@@ -226,6 +226,81 @@ class CheckpointBackend(Protocol):
     ) -> dict[str, Any]: ...
 
 
+_CHECKPOINT_STATS_FAST_SQL = """
+    SELECT source_key, device_id, inode, file_size, mtime_ns, byte_offset, content_sha256, updated_at,
+           json_type(cursor_json, '$.boundary') IS NOT NULL,
+           COALESCE(CAST(json_extract(cursor_json, '$.malformed') AS INTEGER), 0),
+           CASE WHEN json_type(cursor_json, '$.revisions') = 'object' THEN 1 ELSE 0 END
+    FROM collector_checkpoints
+    WHERE collector = ?
+"""
+
+_CHECKPOINT_STATS_SAFE_SQL = """
+    SELECT source_key, device_id, inode, file_size, mtime_ns, byte_offset, content_sha256, updated_at,
+           CASE WHEN valid THEN json_type(cursor_json, '$.boundary') IS NOT NULL ELSE 0 END,
+           CASE WHEN valid THEN COALESCE(CAST(json_extract(cursor_json, '$.malformed') AS INTEGER), 0) ELSE 0 END,
+           CASE WHEN valid AND json_type(cursor_json, '$.revisions') = 'object' THEN 1 ELSE 0 END
+    FROM (
+        SELECT source_key, device_id, inode, file_size, mtime_ns, byte_offset, content_sha256, updated_at,
+               cursor_json, json_valid(cursor_json) AS valid
+        FROM collector_checkpoints
+        WHERE collector = ?
+    )
+"""
+
+
+def _query_checkpoint_stats(conn: sqlite3.Connection, collector: str) -> dict[str, dict[str, Any]]:
+    """Fetch scalar stat columns + lightweight SQL JSON flags without transferring `cursor_json`."""
+    cur = conn.cursor()
+    cur.row_factory = None
+    try:
+        try:
+            rows = cur.execute(_CHECKPOINT_STATS_FAST_SQL, (collector,)).fetchall()
+        except sqlite3.OperationalError:
+            rows = cur.execute(_CHECKPOINT_STATS_SAFE_SQL, (collector,)).fetchall()
+    finally:
+        cur.close()
+    return {
+        row[0]: {
+            "source_key": row[0],
+            "device_id": row[1],
+            "inode": row[2],
+            "file_size": row[3],
+            "mtime_ns": row[4],
+            "byte_offset": row[5],
+            "content_sha256": row[6],
+            "updated_at": row[7],
+            "has_boundary": bool(row[8]),
+            "malformed": int(row[9] or 0),
+            "has_revisions": bool(row[10]),
+        }
+        for row in rows
+    }
+
+
+def _stats_from_full_checkpoints(full: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for source_key, cp in full.items():
+        cursor = cp.get("cursor")
+        has_boundary = isinstance(cursor, dict) and "boundary" in cursor
+        malformed = int((cursor.get("malformed") if isinstance(cursor, dict) else 0) or 0)
+        has_revisions = isinstance(cursor.get("revisions"), dict) if isinstance(cursor, dict) else False
+        out[source_key] = {
+            "source_key": source_key,
+            "device_id": str(cp.get("device_id") or ""),
+            "inode": int(cp.get("inode") or 0),
+            "file_size": int(cp.get("file_size") or 0),
+            "mtime_ns": int(cp.get("mtime_ns") or 0),
+            "byte_offset": int(cp.get("byte_offset") or 0),
+            "content_sha256": str(cp.get("content_sha256") or ""),
+            "updated_at": int(cp.get("updated_at") or 0),
+            "has_boundary": has_boundary,
+            "malformed": malformed,
+            "has_revisions": has_revisions,
+        }
+    return out
+
+
 class HubCheckpointStore:
     """Stores collector checkpoints directly inside `HubStore`'s WAL SQLite DB."""
 
@@ -237,6 +312,14 @@ class HubCheckpointStore:
 
     def get_all(self, collector: str) -> dict[str, dict[str, Any]]:
         return {cp["source_key"]: cp for cp in self.store.list_collector_checkpoints(collector)}
+
+    def get_all_stats(self, collector: str) -> dict[str, dict[str, Any]]:
+        """Return lightweight stat columns & SQL JSON flags without transferring or parsing `cursor_json`."""
+        try:
+            with self.store._tx(False) as conn:
+                return _query_checkpoint_stats(conn, collector)
+        except sqlite3.OperationalError:
+            return _stats_from_full_checkpoints(self.get_all(collector))
 
     def put(
         self,
@@ -322,6 +405,16 @@ class StandaloneCheckpointStore:
                 item["cursor"] = json.loads(item.pop("cursor_json") or "{}")
                 out[item["source_key"]] = item
             return out
+        finally:
+            conn.close()
+
+    def get_all_stats(self, collector: str) -> dict[str, dict[str, Any]]:
+        """Return lightweight stat columns & SQL JSON flags without transferring or parsing `cursor_json`."""
+        conn = sqlite3.connect(str(self.db_path), timeout=15)
+        try:
+            return _query_checkpoint_stats(conn, collector)
+        except sqlite3.OperationalError:
+            return _stats_from_full_checkpoints(self.get_all(collector))
         finally:
             conn.close()
 

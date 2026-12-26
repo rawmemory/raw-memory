@@ -250,7 +250,10 @@ def _can_resume_turns(provider: str, state: Any) -> bool:
 def _report_jsonl_gaps(report: AIChatSyncReport, provider: str, cp: dict[str, Any] | None) -> None:
     if not cp:
         return
-    malformed = int((cp.get("cursor") or {}).get("malformed") or 0)
+    cursor = cp.get("cursor")
+    malformed = int(
+        (cursor.get("malformed") if isinstance(cursor, dict) else cp.get("malformed")) or 0
+    )
     report.skipped_errors += malformed
     report.gap(provider, "malformed_records", malformed)
     if int(cp.get("byte_offset") or 0) < int(cp.get("file_size") or 0):
@@ -933,6 +936,26 @@ class AIChatCollector:
         res = sink.emit_batch(self.name, events)
         report.record_batch(res, len(events))
 
+    @staticmethod
+    def _stat_from_checkpoint(cp: dict[str, Any]) -> dict[str, Any]:
+        cursor = cp.get("cursor")
+        has_boundary = isinstance(cursor, dict) and "boundary" in cursor
+        malformed = int((cursor.get("malformed") if isinstance(cursor, dict) else 0) or 0)
+        has_revisions = isinstance(cursor.get("revisions"), dict) if isinstance(cursor, dict) else False
+        return {
+            "source_key": str(cp.get("source_key") or ""),
+            "device_id": str(cp.get("device_id") or ""),
+            "inode": int(cp.get("inode") or 0),
+            "file_size": int(cp.get("file_size") or 0),
+            "mtime_ns": int(cp.get("mtime_ns") or 0),
+            "byte_offset": int(cp.get("byte_offset") or 0),
+            "content_sha256": str(cp.get("content_sha256") or ""),
+            "updated_at": int(cp.get("updated_at") or 0),
+            "has_boundary": has_boundary,
+            "malformed": malformed,
+            "has_revisions": has_revisions,
+        }
+
     def _upgrade_legacy_boundary(
         self,
         *,
@@ -941,6 +964,7 @@ class AIChatCollector:
         cp: dict[str, Any],
         checkpoints: CheckpointBackend,
         cp_cache: dict[str, dict[str, Any]] | None,
+        cp_stats: dict[str, dict[str, Any]] | None = None,
         inode: int,
         file_size: int,
         mtime_ns: int,
@@ -983,6 +1007,8 @@ class AIChatCollector:
         )
         if cp_cache is not None:
             cp_cache[source_key] = saved_cp
+        if cp_stats is not None:
+            cp_stats[source_key] = self._stat_from_checkpoint(saved_cp)
         return saved_cp
 
     def _sync_incremental_jsonl(
@@ -997,17 +1023,26 @@ class AIChatCollector:
         report: AIChatSyncReport,
         provider_counts: dict[str, int],
         cp_cache: dict[str, dict[str, Any]] | None = None,
+        cp_stats: dict[str, dict[str, Any]] | None = None,
         stat_tuple: tuple[int, int, int] | None = None,
         budget: _CycleBudget | None = None,
     ) -> None:
-        cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
-        cursor = (cp or {}).get("cursor")
-        has_boundary = isinstance(cursor, dict) and "boundary" in cursor
+        stat_cp = cp_stats.get(source_key) if cp_stats is not None else None
+        if cp_stats is not None:
+            has_boundary = bool(stat_cp and stat_cp.get("has_boundary"))
+            cp_for_stat: dict[str, Any] | None = stat_cp
+            cp: dict[str, Any] | None = None
+            cursor: Any = None
+        else:
+            cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
+            cursor = (cp or {}).get("cursor")
+            has_boundary = isinstance(cursor, dict) and "boundary" in cursor
+            cp_for_stat = cp
         stat_matched = False
         if stat_tuple is not None:
             st_mtime_ns, st_ino, st_size = stat_tuple
             stat_matched = self._stat_matches_checkpoint(
-                cp,
+                cp_for_stat,
                 inode=st_ino,
                 file_size=st_size,
                 mtime_ns=st_mtime_ns,
@@ -1016,13 +1051,29 @@ class AIChatCollector:
             if has_boundary and stat_matched:
                 report.sources_scanned += 1
                 report.sources_unchanged += 1
-                _report_jsonl_gaps(report, provider, cp)
+                _report_jsonl_gaps(report, provider, cp_for_stat)
                 return
         if budget is not None and budget.exhausted():
             budget.deferred += 1
             return
         report.sources_scanned += 1
         try:
+            if cp_stats is not None:
+                cp = checkpoints.get(self.name, source_key) if stat_cp is not None else None
+                cursor = (cp or {}).get("cursor")
+                has_boundary = isinstance(cursor, dict) and "boundary" in cursor
+                if stat_tuple is not None and has_boundary and stat_matched and self._stat_matches_checkpoint(
+                    cp,
+                    inode=stat_tuple[1],
+                    file_size=stat_tuple[2],
+                    mtime_ns=stat_tuple[0],
+                    require_full_offset=True,
+                ):
+                    if cp is not None:
+                        cp_stats[source_key] = self._stat_from_checkpoint(cp)
+                    report.sources_unchanged += 1
+                    _report_jsonl_gaps(report, provider, cp)
+                    return
             if stat_tuple is not None and cp is not None and not has_boundary and stat_matched:
                 st_mtime_ns, st_ino, st_size = stat_tuple
                 upgraded = self._upgrade_legacy_boundary(
@@ -1031,6 +1082,7 @@ class AIChatCollector:
                     cp=cp,
                     checkpoints=checkpoints,
                     cp_cache=cp_cache,
+                    cp_stats=cp_stats,
                     inode=st_ino,
                     file_size=st_size,
                     mtime_ns=st_mtime_ns,
@@ -1103,6 +1155,8 @@ class AIChatCollector:
                 )
                 if cp_cache is not None:
                     cp_cache[source_key] = cp
+                if cp_stats is not None:
+                    cp_stats[source_key] = self._stat_from_checkpoint(cp)
                 if pause_mid_file:
                     if budget is not None:
                         budget.record_file_done()
@@ -1134,16 +1188,25 @@ class AIChatCollector:
         report: AIChatSyncReport,
         provider_counts: dict[str, int],
         cp_cache: dict[str, dict[str, Any]] | None = None,
+        cp_stats: dict[str, dict[str, Any]] | None = None,
         budget: _CycleBudget | None = None,
     ) -> None:
         mtime_ns, st_ino, st_size = stat_tuple
         source_key = f"codex:{path}"
-        cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
-        cursor = (cp or {}).get("cursor")
-        has_boundary = isinstance(cursor, dict) and "boundary" in cursor
+        stat_cp = cp_stats.get(source_key) if cp_stats is not None else None
+        if cp_stats is not None:
+            has_boundary = bool(stat_cp and stat_cp.get("has_boundary"))
+            cp_for_stat: dict[str, Any] | None = stat_cp
+            cp: dict[str, Any] | None = None
+            cursor: Any = None
+        else:
+            cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
+            cursor = (cp or {}).get("cursor")
+            has_boundary = isinstance(cursor, dict) and "boundary" in cursor
+            cp_for_stat = cp
         is_compressed = path.suffix in {".zst", ".zstd"}
         stat_matched = self._stat_matches_checkpoint(
-            cp,
+            cp_for_stat,
             inode=st_ino,
             file_size=st_size,
             mtime_ns=mtime_ns,
@@ -1152,13 +1215,29 @@ class AIChatCollector:
         if has_boundary and stat_matched:
             report.sources_scanned += 1
             report.sources_unchanged += 1
-            _report_jsonl_gaps(report, "codex", cp)
+            _report_jsonl_gaps(report, "codex", cp_for_stat)
             return
         if budget is not None and budget.exhausted():
             budget.deferred += 1
             return
         report.sources_scanned += 1
         try:
+            if cp_stats is not None:
+                cp = checkpoints.get(self.name, source_key) if stat_cp is not None else None
+                cursor = (cp or {}).get("cursor")
+                has_boundary = isinstance(cursor, dict) and "boundary" in cursor
+                if has_boundary and stat_matched and self._stat_matches_checkpoint(
+                    cp,
+                    inode=st_ino,
+                    file_size=st_size,
+                    mtime_ns=mtime_ns,
+                    require_full_offset=not is_compressed,
+                ):
+                    if cp is not None:
+                        cp_stats[source_key] = self._stat_from_checkpoint(cp)
+                    report.sources_unchanged += 1
+                    _report_jsonl_gaps(report, "codex", cp)
+                    return
             if cp is not None and not has_boundary and stat_matched:
                 upgraded = self._upgrade_legacy_boundary(
                     path=path,
@@ -1166,6 +1245,7 @@ class AIChatCollector:
                     cp=cp,
                     checkpoints=checkpoints,
                     cp_cache=cp_cache,
+                    cp_stats=cp_stats,
                     inode=st_ino,
                     file_size=st_size,
                     mtime_ns=mtime_ns,
@@ -1231,6 +1311,8 @@ class AIChatCollector:
             _report_jsonl_gaps(report, "codex", saved_cp)
             if cp_cache is not None:
                 cp_cache[source_key] = saved_cp
+            if cp_stats is not None:
+                cp_stats[source_key] = self._stat_from_checkpoint(saved_cp)
         except _CAPTURE_ERRORS as exc:
             if budget is not None:
                 budget.record_file_done()
@@ -1248,10 +1330,14 @@ class AIChatCollector:
         report: AIChatSyncReport,
         provider_counts: dict[str, int],
         cp_cache: dict[str, dict[str, Any]] | None = None,
+        cp_stats: dict[str, dict[str, Any]] | None = None,
         budget: _CycleBudget | None = None,
     ) -> None:
         source_key = f"{provider}:{db_path}"
-        cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
+        if cp_stats is not None:
+            cp = checkpoints.get(self.name, source_key) if source_key in cp_stats else None
+        else:
+            cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
         scanned = False
         try:
             fresh = self._db_freshness(db_path)
@@ -1315,6 +1401,8 @@ class AIChatCollector:
             )
             if cp_cache is not None:
                 cp_cache[source_key] = saved_cp
+            if cp_stats is not None:
+                cp_stats[source_key] = self._stat_from_checkpoint(saved_cp)
             if budget is not None:
                 budget.record_bytes(max(0, size) + max(0, wal_size))
                 budget.record_file_done()
@@ -1337,14 +1425,24 @@ class AIChatCollector:
         report: AIChatSyncReport,
         provider_counts: dict[str, int],
         cp_cache: dict[str, dict[str, Any]] | None = None,
+        cp_stats: dict[str, dict[str, Any]] | None = None,
         budget: _CycleBudget | None = None,
     ) -> None:
         mtime_ns, st_ino, st_size = stat_tuple
         source_key = f"gemini_cli:{path}"
-        cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
-        revisions = ((cp or {}).get("cursor") or {}).get("revisions")
-        if isinstance(revisions, dict) and self._stat_matches_checkpoint(
-            cp, inode=st_ino, file_size=st_size, mtime_ns=mtime_ns
+        stat_cp = cp_stats.get(source_key) if cp_stats is not None else None
+        if cp_stats is not None:
+            has_revisions = bool(stat_cp and stat_cp.get("has_revisions"))
+            cp_for_stat: dict[str, Any] | None = stat_cp
+            cp: dict[str, Any] | None = None
+            revisions: Any = None
+        else:
+            cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
+            revisions = ((cp or {}).get("cursor") or {}).get("revisions")
+            has_revisions = isinstance(revisions, dict)
+            cp_for_stat = cp
+        if has_revisions and self._stat_matches_checkpoint(
+            cp_for_stat, inode=st_ino, file_size=st_size, mtime_ns=mtime_ns
         ):
             report.sources_scanned += 1
             report.sources_unchanged += 1
@@ -1354,6 +1452,9 @@ class AIChatCollector:
             return
         report.sources_scanned += 1
         try:
+            if cp_stats is not None:
+                cp = checkpoints.get(self.name, source_key) if stat_cp is not None else None
+                revisions = ((cp or {}).get("cursor") or {}).get("revisions")
             # A JSON snapshot can replace a partial answer in place
             # without adding a message or changing its native ID.
             snapshot, _ = parse_gemini_session_file(path)
@@ -1382,6 +1483,8 @@ class AIChatCollector:
             )
             if cp_cache is not None:
                 cp_cache[source_key] = saved_cp
+            if cp_stats is not None:
+                cp_stats[source_key] = self._stat_from_checkpoint(saved_cp)
             if budget is not None:
                 budget.record_bytes(st_size)
                 budget.record_file_done()
@@ -1401,11 +1504,15 @@ class AIChatCollector:
         report: AIChatSyncReport,
         *,
         cp_cache: dict[str, dict[str, Any]] | None = None,
+        cp_stats: dict[str, dict[str, Any]] | None = None,
         budget: _CycleBudget | None = None,
     ) -> None:
         # A replica's filename contains a reversible account identifier.
         source_key = provider + ":" + hashlib.sha256(os.fsencode(path)).hexdigest()
-        cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
+        if cp_stats is not None:
+            cp = checkpoints.get(self.name, source_key) if source_key in cp_stats else None
+        else:
+            cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
         cursor = (cp or {}).get("cursor") or {}
         try:
             if provider == "grok-bot":
@@ -1451,6 +1558,8 @@ class AIChatCollector:
             )
             if cp_cache is not None:
                 cp_cache[source_key] = saved_cp
+            if cp_stats is not None:
+                cp_stats[source_key] = self._stat_from_checkpoint(saved_cp)
             if budget is not None:
                 budget.record_bytes(max(0, size) + max(0, wsize))
                 budget.record_file_done()
@@ -1481,10 +1590,15 @@ class AIChatCollector:
         report = AIChatSyncReport(collector=self.name, source=self.source)
         enabled = self.paths.enabled_providers
         provider_counts = report.provider_counts
-        get_all = getattr(checkpoints, "get_all", None)
-        cp_cache: dict[str, dict[str, Any]] | None = (
-            dict(get_all(self.name)) if callable(get_all) else None
-        )
+        get_all_stats = getattr(checkpoints, "get_all_stats", None)
+        cp_stats: dict[str, dict[str, Any]] | None = None
+        cp_cache: dict[str, dict[str, Any]] | None = None
+        if callable(get_all_stats):
+            cp_stats = dict(get_all_stats(self.name))
+        else:
+            get_all = getattr(checkpoints, "get_all", None)
+            if callable(get_all):
+                cp_cache = dict(get_all(self.name))
 
         # Build a global newest-first work queue across all enabled providers so
         # recent/active sessions are always captured on tick 1 even during large backfills.
@@ -1610,7 +1724,7 @@ class AIChatCollector:
         work_queue.sort(key=lambda item: (-item[0], item[1], item[2]))
 
         for idx, (_mtime_ns, _rank, _key, item) in enumerate(work_queue):
-            if cp_cache is None and budget.exhausted():
+            if cp_cache is None and cp_stats is None and budget.exhausted():
                 budget.deferred += len(work_queue) - idx
                 break
             kind = item[0]
@@ -1628,6 +1742,7 @@ class AIChatCollector:
                     report=report,
                     provider_counts=provider_counts,
                     cp_cache=cp_cache,
+                    cp_stats=cp_stats,
                     stat_tuple=stat_tuple,
                     budget=budget,
                 )
@@ -1641,6 +1756,7 @@ class AIChatCollector:
                     report=report,
                     provider_counts=provider_counts,
                     cp_cache=cp_cache,
+                    cp_stats=cp_stats,
                     budget=budget,
                 )
             elif kind == "claude":
@@ -1657,6 +1773,7 @@ class AIChatCollector:
                     report=report,
                     provider_counts=provider_counts,
                     cp_cache=cp_cache,
+                    cp_stats=cp_stats,
                     stat_tuple=stat_tuple,
                     budget=budget,
                 )
@@ -1674,6 +1791,7 @@ class AIChatCollector:
                     report=report,
                     provider_counts=provider_counts,
                     cp_cache=cp_cache,
+                    cp_stats=cp_stats,
                     stat_tuple=stat_tuple,
                     budget=budget,
                 )
@@ -1691,6 +1809,7 @@ class AIChatCollector:
                     report=report,
                     provider_counts=provider_counts,
                     cp_cache=cp_cache,
+                    cp_stats=cp_stats,
                     stat_tuple=stat_tuple,
                     budget=budget,
                 )
@@ -1704,6 +1823,7 @@ class AIChatCollector:
                     report=report,
                     provider_counts=provider_counts,
                     cp_cache=cp_cache,
+                    cp_stats=cp_stats,
                     budget=budget,
                 )
             elif kind == "gemini_cli":
@@ -1716,6 +1836,7 @@ class AIChatCollector:
                     report=report,
                     provider_counts=provider_counts,
                     cp_cache=cp_cache,
+                    cp_stats=cp_stats,
                     budget=budget,
                 )
             elif kind == "opt_in_store":
@@ -1728,6 +1849,7 @@ class AIChatCollector:
                         checkpoints,
                         report,
                         cp_cache=cp_cache,
+                        cp_stats=cp_stats,
                         budget=budget,
                     )
                 except (*_CAPTURE_ERRORS, RecursionError) as exc:
