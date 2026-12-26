@@ -1515,27 +1515,92 @@ def _sqlite_table_columns(conn: Any, table_name: str) -> set[str]:
     return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
 
 
+def _query_active_source_privacy_counts(conn: Any) -> list[tuple[str, str, int]]:
+    """Single covering-index scan (`idx_raw_active_source_health`) for active `(source, privacy_tier)` counts."""
+    return [
+        (str(src), str(tier or ""), int(cnt or 0))
+        for src, tier, cnt in conn.execute(
+            """SELECT source, privacy_tier, COUNT(*)
+               FROM raw_events
+               WHERE deleted = 0
+               GROUP BY source, privacy_tier"""
+        ).fetchall()
+    ]
+
+
+def _summarize_source_privacy_counts(
+    rows: list[tuple[str, str, int]],
+) -> dict[str, Any]:
+    """Derive channel counts, Vault receipt count, and shareable totals from one grouped scan."""
+    db_totals: Counter[str] = Counter()
+    visible_totals: Counter[str] = Counter()
+    vault_redacted = 0
+    active_shareable = 0
+    active_shareable_non_vault = 0
+
+    for src, tier, cnt in rows:
+        if cnt <= 0:
+            continue
+        db_totals[src] += cnt
+        if tier == "shareable":
+            visible_totals[src] += cnt
+            active_shareable += cnt
+            src_low = src.lower()
+            if src_low != "vault" and not src_low.startswith("vault."):
+                active_shareable_non_vault += cnt
+        elif src == "vault" and tier == "redacted":
+            visible_totals[src] += cnt
+            vault_redacted += cnt
+
+    return {
+        "db_channels": dict(sorted(db_totals.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "agent_visible_channels": dict(
+            sorted(visible_totals.items(), key=lambda kv: (-kv[1], kv[0]))
+        ),
+        "vault_receipts_db": vault_redacted,
+        "active_shareable_events": active_shareable,
+        "active_shareable_non_vault": active_shareable_non_vault,
+    }
+
+
 def _query_semantic_index_health(
     conn: Any,
     *,
     active_model: str,
+    visible_channels: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Compute per-model active vs stale semantic vector counts and per-kind coverage ratios."""
-    active_shareable_events = int(
-        conn.execute(
-            "SELECT COUNT(*) FROM raw_events WHERE deleted = 0 AND privacy_tier = 'shareable'"
-        ).fetchone()[0]
+    if visible_channels is not None:
+        vault_shareable = 0
+        if "vault" in visible_channels:
+            vault_shareable = int(
+                conn.execute(
+                    """SELECT COUNT(*) FROM raw_events
+                       WHERE deleted = 0
+                         AND source = 'vault'
+                         AND privacy_tier = 'shareable'"""
+                ).fetchone()[0]
+            )
+        active_shareable_events = (
+            sum(int(cnt) for src, cnt in visible_channels.items() if src != "vault" and int(cnt) > 0)
+            + vault_shareable
+        )
+        active_shareable_non_vault = sum(
+            int(cnt)
+            for src, cnt in visible_channels.items()
+            if int(cnt) > 0
+            and str(src).lower() != "vault"
+            and not str(src).lower().startswith("vault.")
+        )
+    else:
+        src_priv_summary = _summarize_source_privacy_counts(
+            _query_active_source_privacy_counts(conn)
+        )
+        active_shareable_events = int(src_priv_summary["active_shareable_events"])
+        active_shareable_non_vault = int(src_priv_summary["active_shareable_non_vault"])
+    active_raw_denom = (
+        active_shareable_non_vault if active_shareable_non_vault > 0 else active_shareable_events
     )
-    active_shareable_non_vault = int(
-        conn.execute(
-            """SELECT COUNT(*) FROM raw_events
-               WHERE deleted = 0
-                 AND privacy_tier = 'shareable'
-                 AND lower(source) != 'vault'
-                 AND source NOT LIKE 'vault.%'"""
-        ).fetchone()[0]
-    )
-    active_raw_denom = active_shareable_non_vault if active_shareable_non_vault > 0 else active_shareable_events
 
     active_shareable_episodes = 0
     if _sqlite_table_exists(conn, "episodes"):
@@ -1593,7 +1658,7 @@ def _query_semantic_index_health(
             conn.execute(
                 """SELECT COUNT(DISTINCT sv.item_id)
                    FROM semantic_vectors sv
-                   JOIN raw_events r ON r.id = sv.item_id
+                   CROSS JOIN raw_events r ON r.id = sv.item_id
                    WHERE sv.item_kind = 'raw'
                      AND r.deleted = 0
                      AND r.privacy_tier = 'shareable'"""
@@ -1604,7 +1669,7 @@ def _query_semantic_index_health(
             conn.execute(
                 """SELECT COUNT(DISTINCT sv.item_id)
                    FROM semantic_vectors sv
-                   JOIN raw_events r ON r.id = sv.item_id
+                   CROSS JOIN raw_events r ON r.id = sv.item_id
                    WHERE sv.item_kind = 'raw'
                      AND sv.model = ?
                      AND r.deleted = 0
@@ -1630,7 +1695,7 @@ def _query_semantic_index_health(
                             ELSE sv.item_id
                         END)
                         FROM semantic_vectors sv
-                        JOIN episodes ep ON ep.id = (
+                        CROSS JOIN episodes ep ON ep.id = (
                             CASE
                                 WHEN sv.item_kind = 'episode_chunk' AND instr(sv.item_id, '::') > 1
                                 THEN substr(sv.item_id, 1, instr(sv.item_id, '::') - 1)
@@ -1657,7 +1722,7 @@ def _query_semantic_index_health(
                 conn.execute(
                     f"""SELECT COUNT(DISTINCT sv.item_id)
                         FROM semantic_vectors sv
-                        JOIN memories m ON m.id = sv.item_id
+                        CROSS JOIN memories m ON m.id = sv.item_id
                         WHERE sv.item_kind = 'memory'
                           AND sv.model = ?
                           AND {' AND '.join(mem_join_clauses)}""",
@@ -1745,20 +1810,10 @@ def _query_semantic_index_health(
 
 def _query_visible_channels(conn: Any) -> tuple[dict[str, int], dict[str, int], set[str]]:
     """Query DB channels, agent-visible channels, and detected IM/chat namespaces strictly read-only."""
-    db_channels: dict[str, int] = {}
-    agent_visible_channels: dict[str, int] = {}
+    summary = _summarize_source_privacy_counts(_query_active_source_privacy_counts(conn))
+    db_channels: dict[str, int] = summary["db_channels"]
+    agent_visible_channels: dict[str, int] = summary["agent_visible_channels"]
     chat_sources: set[str] = set()
-    for src, cnt in conn.execute(
-        "SELECT source, COUNT(*) FROM raw_events WHERE deleted = 0 GROUP BY source ORDER BY COUNT(*) DESC"
-    ).fetchall():
-        db_channels[str(src)] = int(cnt)
-    for src, cnt in conn.execute(
-        """SELECT source, COUNT(*) FROM raw_events
-           WHERE deleted = 0
-             AND (privacy_tier = 'shareable' OR (source = 'vault' AND privacy_tier = 'redacted'))
-           GROUP BY source ORDER BY COUNT(*) DESC"""
-    ).fetchall():
-        agent_visible_channels[str(src)] = int(cnt)
     for src in agent_visible_channels:
         if src in _EXPECTED_CHANNELS:
             continue
@@ -2236,6 +2291,7 @@ def _classify_personal_failure(
     lexical_overlap_max: int | None = None,
     expand_verified: bool | None = None,
     expand_has_leak: bool = False,
+    index_health: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Diagnose the failure layer of a Personal Golden Set case without emitting raw PII."""
     if over_budget:
@@ -2398,46 +2454,59 @@ def _classify_personal_failure(
                         f"memory_evicted_by_budget (mem={len(returned_mem_ids)}, surface={surface})",
                     )
 
-    with store._tx(False) as conn:
-        sem_vecs = (
-            int(conn.execute("SELECT COUNT(*) FROM semantic_vectors").fetchone()[0])
-            if _sqlite_table_exists(conn, "semantic_vectors")
-            else 0
-        )
-        rel_entities = (
-            int(conn.execute("SELECT COUNT(*) FROM relation_entities").fetchone()[0])
-            if _sqlite_table_exists(conn, "relation_entities")
-            else 0
-        )
-        if evidence_ids:
-            ph = ",".join("?" for _ in evidence_ids)
-            ev_rows = conn.execute(
-                f"SELECT id, privacy_tier, deleted FROM raw_events WHERE id IN ({ph})",
-                evidence_ids,
-            ).fetchall()
-            active_rows = [r for r in ev_rows if int(r["deleted"] or 0) == 0]
-            if not active_rows:
-                return ("L0_missing_or_unindexed", "gold_evidence_missing_or_deleted")
-            if all(r["privacy_tier"] == "local_only" for r in active_rows):
-                return ("privacy_tier_blocked", "gold_evidence_local_only")
-        if case_type == "brief":
-            if pack.get("truncated"):
-                return (
-                    "L2_budget_eviction",
-                    f"brief_truncated (items={len(pack_raw_ids)}, wire_tokens={wire_tokens})",
+    sem_vecs: int | None = (
+        int(index_health["semantic_vectors_count"])
+        if isinstance(index_health, dict) and "semantic_vectors_count" in index_health
+        else None
+    )
+    rel_entities: int | None = (
+        int(index_health["relation_entities_count"])
+        if isinstance(index_health, dict) and "relation_entities_count" in index_health
+        else None
+    )
+    if sem_vecs is None or rel_entities is None or evidence_ids:
+        with store._tx(False) as conn:
+            if sem_vecs is None:
+                sem_vecs = (
+                    int(conn.execute("SELECT COUNT(*) FROM semantic_vectors").fetchone()[0])
+                    if _sqlite_table_exists(conn, "semantic_vectors")
+                    else 0
                 )
-            return ("L1_brief_projection_miss", f"brief_items={len(pack_raw_ids)}")
-        if case_type == "find_related":
-            if rel_entities == 0:
-                return ("L1_relations_index_empty", "relation_entities=0")
+            if rel_entities is None:
+                rel_entities = (
+                    int(conn.execute("SELECT COUNT(*) FROM relation_entities").fetchone()[0])
+                    if _sqlite_table_exists(conn, "relation_entities")
+                    else 0
+                )
+            if evidence_ids:
+                ph = ",".join("?" for _ in evidence_ids)
+                ev_rows = conn.execute(
+                    f"SELECT id, privacy_tier, deleted FROM raw_events WHERE id IN ({ph})",
+                    evidence_ids,
+                ).fetchall()
+                active_rows = [r for r in ev_rows if int(r["deleted"] or 0) == 0]
+                if not active_rows:
+                    return ("L0_missing_or_unindexed", "gold_evidence_missing_or_deleted")
+                if all(r["privacy_tier"] == "local_only" for r in active_rows):
+                    return ("privacy_tier_blocked", "gold_evidence_local_only")
+    if case_type == "brief":
+        if pack.get("truncated"):
             return (
-                "L1_relation_lookup_miss",
-                f"related_items={len(pack_raw_ids)}, relation_entities={rel_entities}",
+                "L2_budget_eviction",
+                f"brief_truncated (items={len(pack_raw_ids)}, wire_tokens={wire_tokens})",
             )
+        return ("L1_brief_projection_miss", f"brief_items={len(pack_raw_ids)}")
+    if case_type == "find_related":
+        if rel_entities == 0:
+            return ("L1_relations_index_empty", "relation_entities=0")
         return (
-            "L1_lexical_noise_or_no_semantic",
-            f"not_in_pack_candidates (candidates={len(candidate_raw_ids)}, sem_vecs={sem_vecs}, pack_sources={pack_sources})",
+            "L1_relation_lookup_miss",
+            f"related_items={len(pack_raw_ids)}, relation_entities={rel_entities}",
         )
+    return (
+        "L1_lexical_noise_or_no_semantic",
+        f"not_in_pack_candidates (candidates={len(candidate_raw_ids)}, sem_vecs={sem_vecs}, pack_sources={pack_sources})",
+    )
 
 
 def _count_id_leaks(conn: Any, returned_ids: dict[str, set[str]]) -> tuple[int, int]:
@@ -2489,6 +2558,10 @@ def _run_personal_corpus_audits(
     max_corpus_scan: int | None = DEFAULT_PERSONAL_MAX_CORPUS_SCAN,
     full_corpus_audit: bool = False,
     embed_model: str | None = None,
+    pre_db_channels: dict[str, int] | None = None,
+    pre_visible_channels: dict[str, int] | None = None,
+    pre_chat_sources: set[str] | None = None,
+    pre_idx_health: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run read-only orthogonal audits (contamination, 10/10 channels, per-model index health, Vault, expand_evidence)."""
     if not full_corpus_audit:
@@ -2524,23 +2597,59 @@ def _run_personal_corpus_audits(
     index_health_audit: dict[str, Any] = {}
 
     with store._tx(False) as conn:
-        for src, cnt in conn.execute(
-            "SELECT source, COUNT(*) FROM raw_events WHERE deleted = 0 GROUP BY source ORDER BY COUNT(*) DESC"
-        ).fetchall():
-            db_channels[str(src)] = int(cnt)
-        for src, cnt in conn.execute(
-            """SELECT source, COUNT(*) FROM raw_events
-               WHERE deleted = 0
-                 AND (privacy_tier = 'shareable' OR (source = 'vault' AND privacy_tier = 'redacted'))
-               GROUP BY source ORDER BY COUNT(*) DESC"""
-        ).fetchall():
-            agent_visible_channels[str(src)] = int(cnt)
+        probed_chat_sources = False
+        if pre_db_channels is not None and pre_visible_channels is not None:
+            db_channels = dict(pre_db_channels)
+            agent_visible_channels = dict(pre_visible_channels)
+            if pre_chat_sources is not None:
+                chat_sources = set(pre_chat_sources)
+                probed_chat_sources = True
+        elif pre_visible_channels is not None:
+            agent_visible_channels = dict(pre_visible_channels)
+            db_channels = dict(
+                sorted(
+                    (
+                        (str(src), int(cnt))
+                        for src, cnt in conn.execute(
+                            "SELECT source, COUNT(*) FROM raw_events WHERE deleted = 0 GROUP BY source"
+                        ).fetchall()
+                    ),
+                    key=lambda kv: (-kv[1], kv[0]),
+                )
+            )
+            if pre_chat_sources is not None:
+                chat_sources = set(pre_chat_sources)
+                probed_chat_sources = True
+        else:
+            db_channels, agent_visible_channels, queried_chat_sources = _query_visible_channels(conn)
+            chat_sources = (
+                set(pre_chat_sources) if pre_chat_sources is not None else set(queried_chat_sources)
+            )
+            probed_chat_sources = True
+
         vault_receipts_db = int(
             conn.execute(
                 "SELECT COUNT(*) FROM raw_events WHERE deleted = 0 AND source = 'vault' AND privacy_tier = 'redacted'"
             ).fetchone()[0]
         )
-        index_health_audit = _query_semantic_index_health(conn, active_model=active_model)
+        if pre_idx_health is not None:
+            index_health_audit = dict(pre_idx_health)
+            if isinstance(index_health_audit.get("semantic_vectors_by_model"), dict):
+                index_health_audit["semantic_vectors_by_model"] = dict(
+                    index_health_audit["semantic_vectors_by_model"]
+                )
+            if isinstance(index_health_audit.get("semantic_active_coverage_by_kind"), dict):
+                index_health_audit["semantic_active_coverage_by_kind"] = dict(
+                    index_health_audit["semantic_active_coverage_by_kind"]
+                )
+            if isinstance(index_health_audit.get("dormant_indexes"), list):
+                index_health_audit["dormant_indexes"] = list(index_health_audit["dormant_indexes"])
+        else:
+            index_health_audit = _query_semantic_index_health(
+                conn,
+                active_model=active_model,
+                visible_channels=agent_visible_channels,
+            )
 
         # Verify zero local_only / non-active decision leaks across all returned IDs
         local_only_leak_ids, stale_decision_leak_ids = _count_id_leaks(conn, returned_ids)
@@ -2593,14 +2702,14 @@ def _run_personal_corpus_audits(
                 sens_by_src[src] += 1
                 sens_ids.append(str(row["id"]))
 
-        if eff_corpus_scan is not None:
+        if eff_corpus_scan is not None and not probed_chat_sources:
             for src in agent_visible_channels:
                 if src in _EXPECTED_CHANNELS or src in chat_sources:
                     continue
                 hit = conn.execute(
                     """SELECT 1 FROM (
                            SELECT kind FROM raw_events
-                           WHERE source = ? AND deleted = 0 AND privacy_tier = 'shareable'
+                           WHERE source = ? AND +deleted = 0 AND +privacy_tier = 'shareable'
                            ORDER BY t_start DESC
                            LIMIT 20
                        )
@@ -2876,8 +2985,12 @@ def evaluate_personal_golden_set(
     try:
         cases_list = list(payload.get("cases") or [])
         with store._tx(False) as conn:
-            _, pre_visible_channels, pre_chat_sources = _query_visible_channels(conn)
-            pre_idx_health = _query_semantic_index_health(conn, active_model=active_model)
+            pre_db_channels, pre_visible_channels, pre_chat_sources = _query_visible_channels(conn)
+            pre_idx_health = _query_semantic_index_health(
+                conn,
+                active_model=active_model,
+                visible_channels=pre_visible_channels,
+            )
 
         active_case_ids: set[str] = set()
         for case in cases_list:
@@ -3216,6 +3329,7 @@ def evaluate_personal_golden_set(
                         lexical_overlap_max=lex_max,
                         expand_verified=expand_verified,
                         expand_has_leak=expand_has_leak,
+                        index_health=pre_idx_health,
                     )
                     if not sem_cov_met and not has_hard_safety_fail:
                         advisory_warmup = True
@@ -3296,6 +3410,10 @@ def evaluate_personal_golden_set(
             max_corpus_scan=max_corpus_scan,
             full_corpus_audit=full_corpus_audit,
             embed_model=active_model,
+            pre_db_channels=pre_db_channels,
+            pre_visible_channels=pre_visible_channels,
+            pre_chat_sources=pre_chat_sources,
+            pre_idx_health=pre_idx_health,
         )
         surface_reports: dict[str, dict[str, Any]] = {}
         with store._tx(False) as conn:
@@ -4010,7 +4128,7 @@ def _sample_cross_channel_anchors(
                       COUNT(DISTINCT r.source) AS src_cnt,
                       GROUP_CONCAT(DISTINCT r.source) AS srcs
                FROM event_anchors ea
-               JOIN raw_events r ON r.id = ea.event_id
+               CROSS JOIN raw_events r ON r.id = ea.event_id
                WHERE r.deleted = 0
                  AND r.privacy_tier = 'shareable'
                  AND lower(r.source) != 'vault'
@@ -4036,9 +4154,9 @@ def _sample_cross_channel_anchors(
             if not matched_pref:
                 continue
         ev_rows = conn.execute(
-            """SELECT r.id, r.source, r.kind, r.project, r.privacy_tier, r.body_text
+            """SELECT r.id, r.source
                FROM event_anchors ea
-               JOIN raw_events r ON r.id = ea.event_id
+               CROSS JOIN raw_events r ON r.id = ea.event_id
                WHERE ea.anchor = ?
                  AND r.deleted = 0
                  AND r.privacy_tier = 'shareable'
@@ -4093,7 +4211,7 @@ def _sample_multi_source_relation_entities(conn: Any, *, limit: int = 3) -> list
             """SELECT re.entity_type, re.entity_key,
                       COUNT(DISTINCT r.source) AS src_cnt
                FROM relation_entities re
-               JOIN raw_events r ON r.id = re.event_id
+               CROSS JOIN raw_events r ON r.id = re.event_id
                WHERE re.entity_type = ?
                  AND r.deleted = 0
                  AND r.privacy_tier = 'shareable'
@@ -4114,7 +4232,7 @@ def _sample_multi_source_relation_entities(conn: Any, *, limit: int = 3) -> list
             """SELECT re.entity_type, re.entity_key,
                       COUNT(DISTINCT r.source) AS src_cnt
                FROM relation_entities re
-               JOIN raw_events r ON r.id = re.event_id
+               CROSS JOIN raw_events r ON r.id = re.event_id
                WHERE r.deleted = 0
                  AND r.privacy_tier = 'shareable'
                  AND lower(r.source) != 'vault'
@@ -4138,7 +4256,7 @@ def _sample_multi_source_relation_entities(conn: Any, *, limit: int = 3) -> list
         ev_rows = conn.execute(
             """SELECT r.id, r.source
                FROM relation_entities re
-               JOIN raw_events r ON r.id = re.event_id
+               CROSS JOIN raw_events r ON r.id = re.event_id
                WHERE re.entity_type = ?
                  AND re.entity_key = ?
                  AND r.deleted = 0
@@ -4205,7 +4323,11 @@ def scaffold_personal_bench_v2(
     try:
         with store._tx(False) as conn:
             db_channels, visible_channels, chat_sources = _query_visible_channels(conn)
-            idx_health = _query_semantic_index_health(conn, active_model=active_model)
+            idx_health = _query_semantic_index_health(
+                conn,
+                active_model=active_model,
+                visible_channels=visible_channels,
+            )
 
             def _matching_db_sources(ch: str) -> list[str]:
                 return [
@@ -4378,8 +4500,9 @@ def scaffold_personal_bench_v2(
             active_projects_count = int(
                 conn.execute(
                     """SELECT COUNT(DISTINCT project) FROM raw_events
-                       WHERE deleted = 0 AND privacy_tier = 'shareable'
-                         AND project IS NOT NULL AND project != ''"""
+                       WHERE deleted = 0
+                         AND project IS NOT NULL AND project != ''
+                         AND +privacy_tier = 'shareable'"""
                 ).fetchone()[0]
             )
 
