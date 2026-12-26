@@ -4580,23 +4580,23 @@ function _maReviewLegacyNotes(trigger) {
     }
   };
   dialog.addEventListener("cancel", ev => { ev.preventDefault(); finish(); });
-  close.onclick = finish;
-  prev.onclick = () => {
+  close.addEventListener("click", finish);
+  prev.addEventListener("click", () => {
     if (at > 0) { at--; show(); } else load(previousPages.pop() || 0, true);
-  };
-  next.onclick = () => {
+  });
+  next.addEventListener("click", () => {
     if (at+1 < items.length) { at++; show(); }
     else {
       previousPages.push(offset);
       load(offset+items.length);
     }
-  };
-  one("fieldset").onchange = () => {
+  });
+  one("fieldset").addEventListener("change", () => {
     submit.disabled = false;
     submit.textContent = one("input:checked")?.value === "save"
       ? lang("确认保存", "Save note") : lang("确认不再提示", "Dismiss note");
-  };
-  one("form").onsubmit = async ev => {
+  });
+  one("form").addEventListener("submit", async ev => {
     ev.preventDefault();
     if (busy || submit.disabled) return;
     if (!items.length) {
@@ -4624,7 +4624,7 @@ function _maReviewLegacyNotes(trigger) {
     } finally {
       busy = close.disabled = false;
     }
-  };
+  });
   document.body.appendChild(dialog);
   dialog.showModal();
   load(0);
