@@ -20,6 +20,7 @@ from .models import (
 from .paths import default_data_dir as default_data_dir
 from .privacy import redact_agent_payload, redact_sensitive_text
 from .store import HubStore, HubStoreError
+from .tokenizer import extract_salient_query_units, score_query_salience
 
 MCPProfile = Literal["brief", "lite", "compact", "full", "curator"]
 
@@ -211,6 +212,50 @@ def _trim_knowledge_vault_to_budget(
     while _json_tokens(trimmed) > token_budget and isinstance(trimmed.get("top_topics"), list) and trimmed["top_topics"]:
         trimmed["top_topics"].pop()
     return trimmed if _json_tokens(trimmed) <= token_budget else None
+
+
+def _is_md_card_reserve_worthy(
+    card: dict[str, Any],
+    *,
+    query: str,
+    project: str | None = None,
+    parent_strong: bool = False,
+) -> bool:
+    """Require genuine multi-term / high salience before carving upfront `pack_budget` for an MD card.
+
+    Tangential single-term or low-coverage cards (e.g., `relevance_score < 0.50` on a broad
+    multi-clause query) are NOT allowed to shrink `pack_budget` and starve core `raw_evidence`;
+    they still ride along cleanly in leftover wire budget when room permits.
+    """
+    if not isinstance(card, dict):
+        return False
+    is_marked_strong = bool(card.get("strong_match")) or (
+        card.get("strong_match") is None and parent_strong
+    )
+    if not is_marked_strong:
+        return False
+    q_clean = (query or "").strip()
+    if not q_clean:
+        return True
+    units = extract_salient_query_units(q_clean, project=project or None)
+    rel = card.get("relevance_score")
+    if rel is not None:
+        rel_f = float(rel)
+        if rel_f >= 0.50:
+            return True
+        if project and str(card.get("project") or "") == project and rel_f >= 0.42:
+            return True
+        return bool(len(units) <= 2 and rel_f >= 0.40)
+    if not units:
+        return True
+    matched, _total, cov, exact = score_query_salience(
+        units,
+        title=str(card.get("title") or ""),
+        body=f"{card.get('summary') or ''}\n{card.get('body') or ''}",
+    )
+    if len(units) <= 2:
+        return cov >= 0.50 and matched >= 1.0
+    return (cov >= 0.45 and matched >= 2.0) or (exact >= 3 and cov >= 0.35)
 
 
 def _compact_md_card_for_wire(card: Any) -> Any:
@@ -1210,7 +1255,7 @@ def execute_recall(
         else bool(p_str and browser_cand)
     )
 
-    envelope_reserve = min(64, max(32, int(total_budget * 0.06)))
+    envelope_reserve = min(72, max(32, int(total_budget * 0.06)))
     usable_budget = max(64, total_budget - envelope_reserve)
 
     md_active = is_markdown_memory_active(store.data_dir)
@@ -1228,14 +1273,21 @@ def execute_recall(
         if raw_md:
             raw_md_cards = [c for c in (raw_md.get("cards") or []) if isinstance(c, dict)]
             if q_str:
-                md_strong = bool(raw_md.get("strong_match")) or any(
-                    bool(c.get("strong_match")) for c in raw_md_cards
-                )
-                # When strong cards exist on a targeted query, drop weak tail cards upfront.
+                parent_strong = bool(raw_md.get("strong_match"))
+                reserve_cards = [
+                    c
+                    for c in raw_md_cards
+                    if _is_md_card_reserve_worthy(
+                        c,
+                        query=q_str,
+                        project=p_str or None,
+                        parent_strong=parent_strong,
+                    )
+                ]
+                md_strong = bool(reserve_cards)
+                # When genuinely high-salience cards exist on a targeted query, drop weak tail cards upfront.
                 if md_strong:
-                    strong_cards = [c for c in raw_md_cards if c.get("strong_match")]
-                    if strong_cards:
-                        raw_md = {**raw_md, "cards": strong_cards}
+                    raw_md = {**raw_md, "cards": reserve_cards}
             else:
                 md_strong = bool(raw_md_cards)
         compacted_md = _compact_markdown_memory_for_wire(
@@ -1389,7 +1441,10 @@ def execute_recall(
     _attach_knowledge_vault(pack, remaining)
 
     raw_floor = (
-        min(len(pack.get("raw_evidence") or []), 2 if total_budget >= 1000 else 1)
+        min(
+            len(pack.get("raw_evidence") or []),
+            4 if total_budget >= 1100 else (2 if total_budget >= 800 else 1),
+        )
         if (q_str and total_budget >= 400)
         else 0
     )

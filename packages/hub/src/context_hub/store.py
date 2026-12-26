@@ -46,12 +46,20 @@ from .blob_store import (
     MAX_BLOB_FTS_CHUNKS,
     MAX_FTS_CHUNKS_PER_EVENT,
     BlobStore,
+    _extract_snippet_terms,
+    _preamble_offsets,
+    _snap_window,
     chunk_text,
     chunk_text_with_offsets,
     extract_query_centered_snippet,
 )
 from .browser_quality import is_placeholder
-from .context_pack import ContextSections, fit_profiles, format_evidence_signal_tags
+from .context_pack import (
+    ContextSections,
+    fit_profiles,
+    format_evidence_signal_tags,
+    query_targets_user_profile,
+)
 from .context_pack import approx_tokens as _approx_tokens
 from .conversation_signals import agent_episode_title, is_pseudo_self_turn, project_reply
 from .curation_health import check_generated_index, curation_funnel
@@ -132,6 +140,8 @@ from .raw_log import RawLog
 from .scene_location import agent_voice_record
 from .speaker_review import automatic, spoken_notes, unconfirmed_words
 from .tokenizer import (
+    _WORD_RUN,
+    _en_stem,
     extract_salient_query_units,
     fts_match_query,
     fts_match_query_or,
@@ -4126,6 +4136,356 @@ class HubStore:
                 (canonical_tokens, rowid, rid),
             )
 
+    _TITLE_DEDUP_SOURCES: frozenset[str] = frozenset({"notes.obsidian", "notes.manual", "browser"})
+    _GENERIC_DEDUP_TITLES: frozenset[str] = frozenset(
+        {"note", "notes", "untitled", "new note", "chat", "event", "message", "page", "事件", "笔记", "对话"}
+    )
+
+    @classmethod
+    def _raw_dedup_keys(
+        cls,
+        *,
+        source: Any,
+        title: Any,
+        blob_sha: Any,
+        text: Any,
+        use_snippet_prefix: bool,
+    ) -> list[tuple[Any, ...]]:
+        """Build deduplication keys for raw candidates (blob SHA, document title, snippet/body)."""
+        keys: list[tuple[Any, ...]] = []
+        sha = str(blob_sha or "").strip()
+        if sha:
+            keys.append(("blob", sha))
+        src = str(source or "").strip().casefold()
+        norm_title = normalize_text(str(title or "")).strip()
+        if (
+            norm_title
+            and len(norm_title) >= 4
+            and norm_title not in cls._GENERIC_DEDUP_TITLES
+            and (src in cls._TITLE_DEDUP_SOURCES or src.startswith("notes."))
+        ):
+            keys.append(("title", src, norm_title))
+        raw_txt = str(text or "").strip()
+        if raw_txt:
+            norm_txt = normalize_text(raw_txt).strip()
+            if use_snippet_prefix:
+                if len(norm_txt) >= 40:
+                    keys.append(("snip120", norm_txt[:120]))
+                elif len(norm_txt) >= 20:
+                    keys.append(("snip_exact", src, norm_txt))
+            elif not sha and len(norm_txt) >= 20:
+                keys.append(("body_exact", src, norm_txt))
+        return keys
+
+    @classmethod
+    def _deduplicate_raw_candidates(
+        cls,
+        candidates: list[dict[str, Any]],
+        *,
+        blob_sha_by_id: dict[str, str] | None = None,
+        use_snippet_prefix: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Collapse duplicate raw candidates in best-first order before diversity / packing."""
+        if len(candidates) <= 1:
+            return list(candidates)
+        blob_map = blob_sha_by_id or {}
+        seen: set[tuple[Any, ...]] = set()
+        out: list[dict[str, Any]] = []
+        for cand in candidates:
+            rid = str(cand.get("id") or "")
+            sha = cand.get("body_blob_sha256") or blob_map.get(rid)
+            txt = (
+                cand.get("snippet")
+                if (use_snippet_prefix and cand.get("snippet"))
+                else cand.get("body_text") or ""
+            )
+            keys = cls._raw_dedup_keys(
+                source=cand.get("source"),
+                title=cand.get("title"),
+                blob_sha=sha,
+                text=txt,
+                use_snippet_prefix=use_snippet_prefix,
+            )
+            if keys and any(k in seen for k in keys):
+                continue
+            seen.update(keys)
+            out.append(cand)
+        return out
+
+    @staticmethod
+    def _score_and_matched_units(
+        units: list[tuple[str, str, str | tuple[str, ...]]],
+        *,
+        title: str = "",
+        body: str = "",
+    ) -> tuple[float, float, float, int, dict[int, float]]:
+        """Single-pass query salience plus per-unit matched weights for submodular MMR coverage."""
+        if not units:
+            return 0.0, 0.0, 0.0, 0, {}
+        doc = normalize_text(f"{title}\n{body}")
+        if not doc.strip():
+            total_w = sum(0.5 if kind == "zh1" else 1.0 for kind, _, _ in units)
+            return 0.0, total_w, 0.0, 0, {}
+
+        doc_en: set[str] = set()
+        for match in _WORD_RUN.finditer(doc):
+            word = match.group(0).strip(".-_")
+            if not word:
+                continue
+            doc_en.add(word)
+            stem = _en_stem(word)
+            if len(stem) >= 3:
+                doc_en.add(stem)
+            if any(sep in word for sep in (".", "-", "_")):
+                for sub in re.split(r"[._-]+", word):
+                    if sub:
+                        doc_en.add(sub)
+                        sub_stem = _en_stem(sub)
+                        if len(sub_stem) >= 3:
+                            doc_en.add(sub_stem)
+
+        matched = 0.0
+        total = 0.0
+        exact_hits = 0
+        unit_weights: dict[int, float] = {}
+        for uidx, (kind, val, aux) in enumerate(units):
+            weight = 0.5 if kind == "zh1" else 1.0
+            total += weight
+            u_w = 0.0
+            if kind == "en":
+                assert isinstance(aux, str)
+                hit = (val in doc_en) or (aux in doc_en)
+                if not hit and len(aux) >= 4:
+                    hit = any(
+                        (t.startswith(aux) and len(t) - len(aux) <= 4)
+                        or (aux.startswith(t) and len(t) >= 4 and len(aux) - len(t) <= 4)
+                        for t in doc_en
+                    )
+                if not hit and ("-" in val or "_" in val):
+                    sub_parts = [s for s in re.split(r"[-_]", val) if len(s) >= 2]
+                    hit = bool(sub_parts) and all(
+                        s in doc_en or _en_stem(s) in doc_en for s in sub_parts
+                    )
+                if hit:
+                    u_w = 1.0
+                    exact_hits += 1
+            elif kind == "zh1":
+                if val in doc:
+                    u_w = 0.5
+                    exact_hits += 1
+            else:
+                if val in doc:
+                    u_w = 1.0
+                    exact_hits += 1
+                else:
+                    bgs = aux
+                    bg_hits = sum(1 for bg in bgs if bg in doc)
+                    if bg_hits:
+                        u_w = bg_hits / len(bgs)
+                        if bg_hits >= 2 or len(bgs) == 1:
+                            exact_hits += 1
+            if u_w > 0.0:
+                matched += u_w
+                unit_weights[uidx] = u_w
+        coverage = matched / max(1e-6, total)
+        return matched, total, coverage, exact_hits, unit_weights
+
+    @staticmethod
+    def _apply_mmr_unit_coverage_or(
+        scored_or: list[tuple[int, float, float, int, str]],
+        unit_weights_by_id: dict[str, dict[int, float]],
+        *,
+        window: int = 10,
+        protected_prefix: int = 2,
+        min_salience_ratio: float = 0.50,
+    ) -> tuple[list[tuple[int, float, float, int, str]], set[str]]:
+        """Promote candidates covering uncovered query units into slots `#2..window-1` (MMR).
+
+        Never displaces rank `#0` or `#1` exact/top winners (`protected_prefix >= 2`).
+        """
+        protect_n = max(2, int(protected_prefix))
+        if len(scored_or) <= protect_n or not unit_weights_by_id:
+            return list(scored_or), set()
+        pool = list(scored_or)
+        selected: list[tuple[int, float, float, int, str]] = []
+        covered: dict[int, float] = {}
+        promoted_ids: set[str] = set()
+        eff_win = min(len(pool), max(protect_n + 2, int(window)))
+
+        def _gain(rid: str) -> float:
+            uw = unit_weights_by_id.get(rid)
+            if not uw:
+                return 0.0
+            return sum(max(0.0, w - covered.get(ui, 0.0)) for ui, w in uw.items())
+
+        def _record(rid: str) -> None:
+            for ui, w in (unit_weights_by_id.get(rid) or {}).items():
+                if w > covered.get(ui, 0.0):
+                    covered[ui] = w
+
+        while pool and len(selected) < eff_win:
+            head = pool[0]
+            if len(selected) >= protect_n and head[0] == 0:
+                ref_sal = -head[1]
+                head_gain = _gain(head[4])
+                if ref_sal > 0.0:
+                    min_sal = max(1.5, ref_sal * min_salience_ratio)
+                    best_idx: int | None = None
+                    best_key = (round(head_gain, 3), round(ref_sal, 3), 0)
+                    scan_end = min(len(pool), 40)
+                    for idx in range(1, scan_end):
+                        cand = pool[idx]
+                        if cand[0] != 0:
+                            continue
+                        cand_sal = -cand[1]
+                        if cand_sal + 1e-9 < min_sal:
+                            continue
+                        cand_gain = _gain(cand[4])
+                        if cand_gain <= head_gain + 1e-6 or cand_gain < 1.0 - 1e-6:
+                            continue
+                        cand_key = (round(cand_gain, 3), round(cand_sal, 3), -idx)
+                        if cand_key > best_key:
+                            best_key = cand_key
+                            best_idx = idx
+                    if best_idx is not None:
+                        picked = pool.pop(best_idx)
+                        selected.append(picked)
+                        promoted_ids.add(picked[4])
+                        _record(picked[4])
+                        continue
+            picked = pool.pop(0)
+            selected.append(picked)
+            _record(picked[4])
+        selected.extend(pool)
+        return selected, promoted_ids
+
+    @staticmethod
+    def _extract_dual_passage_snippet(
+        text: str,
+        query: str,
+        *,
+        chunk_offset: int | None = None,
+        chunk_len: int | None = None,
+        max_chars: int = 320,
+        min_doc_chars: int = 8000,
+        min_separation: int = 400,
+    ) -> tuple[str, int, bool]:
+        """Extract two compact query-centered passages separated by ` … ` for long documents.
+
+        When `len(text) > min_doc_chars` and a second passage `>= min_separation` chars away
+        covers salient query terms missing from the primary passage, returns
+        `(f"{p1} … {p2}", off1, True)` strictly within `<= max_chars`; otherwise falls back
+        to a single query-centered passage.
+        """
+        single_snip, single_off = extract_query_centered_snippet(
+            text,
+            query,
+            chunk_offset=chunk_offset,
+            chunk_len=chunk_len,
+            max_chars=max_chars,
+        )
+        if len(text) <= min_doc_chars or max_chars < 220 or not (query or "").strip():
+            return single_snip, single_off, False
+        terms = _extract_snippet_terms(query)
+        if len(terms) < 2:
+            return single_snip, single_off, False
+
+        sep = " … "
+        p1_budget = max(96, ((max_chars - len(sep)) * 54) // 100)
+        p2_budget = max_chars - len(sep) - p1_budget
+        if p2_budget < 88:
+            return single_snip, single_off, False
+
+        p1_snip, p1_off = extract_query_centered_snippet(
+            text,
+            query,
+            chunk_offset=chunk_offset,
+            chunk_len=chunk_len,
+            max_chars=p1_budget,
+        )
+        p1_end = p1_off + len(p1_snip)
+        # Measure already-covered terms against the full primary window (`single_snip`) so shrinking
+        # passage 1 never tricks passage 2 into chasing a term sitting right next to passage 1.
+        covered_tidx = {
+            tidx
+            for tidx, (term, _w) in enumerate(terms)
+            if re.search(re.escape(term), single_snip, re.IGNORECASE)
+            or re.search(re.escape(term), p1_snip, re.IGNORECASE)
+        }
+        if len(covered_tidx) >= len(terms):
+            return single_snip, single_off, False
+
+        fm_end, header_end = _preamble_offsets(text)
+        uncovered_matches: list[tuple[int, int, int, float, float]] = []
+        for tidx, (term, base_w) in enumerate(terms):
+            if tidx in covered_tidx:
+                continue
+            pat = re.compile(re.escape(term), re.IGNORECASE)
+            # Mild specificity preference for earlier/higher-weight extracted query terms on ties
+            spec_w = base_w * (1.0 - min(0.25, 0.006 * tidx))
+            for count, m in enumerate(pat.finditer(text)):
+                if count >= 64:
+                    break
+                abs_s, abs_e = m.start(), m.end()
+                if abs_e > p1_off - min_separation and abs_s < p1_end + min_separation:
+                    continue
+                if abs_s < fm_end:
+                    reg_mult = 0.20
+                elif abs_s < header_end:
+                    reg_mult = 0.45
+                else:
+                    reg_mult = 1.0
+                uncovered_matches.append((abs_s, abs_e, tidx, spec_w * reg_mult, base_w * reg_mult))
+
+        if not uncovered_matches:
+            return single_snip, single_off, False
+        uncovered_matches.sort(key=lambda item: (item[0], -item[3]))
+
+        span_budget = max(48, p2_budget - 6)
+        best_score = -1.0
+        best_distinct = 0
+        best_max_w = 0.0
+        best_span: tuple[int, int] | None = None
+        n = len(uncovered_matches)
+        for i in range(n):
+            c_start = uncovered_matches[i][0]
+            c_end = uncovered_matches[i][1]
+            seen_terms: dict[int, float] = {uncovered_matches[i][2]: uncovered_matches[i][3]}
+            max_base_w = uncovered_matches[i][4]
+            j = i + 1
+            while j < n and (uncovered_matches[j][1] - c_start) <= span_budget:
+                tid = uncovered_matches[j][2]
+                if tid not in seen_terms or uncovered_matches[j][3] > seen_terms[tid]:
+                    seen_terms[tid] = uncovered_matches[j][3]
+                if uncovered_matches[j][4] > max_base_w:
+                    max_base_w = uncovered_matches[j][4]
+                c_end = max(c_end, uncovered_matches[j][1])
+                j += 1
+            dist_cnt = len(seen_terms)
+            sc = dist_cnt * 5.0 + sum(seen_terms.values())
+            if sc > best_score + 1e-6:
+                best_score = sc
+                best_distinct = dist_cnt
+                best_max_w = max_base_w
+                best_span = (c_start, c_end)
+
+        qualifies = best_span is not None and (
+            best_distinct >= 2
+            or (len(terms) <= 4 and best_distinct >= 1 and best_max_w >= 2.0)
+        )
+        if not qualifies or best_span is None:
+            return single_snip, single_off, False
+
+        p2_snip, p2_off = _snap_window(text, best_span[0], best_span[1], p2_budget)
+        if not p2_snip or (p2_off + len(p2_snip) > p1_off - 40 and p2_off < p1_end + 40):
+            return single_snip, single_off, False
+        combined = f"{p1_snip}{sep}{p2_snip}"
+        if len(combined) > max_chars:
+            trim_p2 = max(32, max_chars - len(p1_snip) - len(sep))
+            p2_snip = p2_snip[:trim_p2].rstrip()
+            combined = f"{p1_snip}{sep}{p2_snip}"
+        return combined, p1_off, True
+
     @staticmethod
     def _diversify_scored_or(
         scored_or: list[tuple[int, float, float, int, str]],
@@ -4135,26 +4495,33 @@ class HubStore:
         max_per_source: int = 2,
         min_salience_ratio: float = 0.80,
         protected_prefix: int = 2,
+        protected_ids: set[str] | None = None,
+        max_promotions_per_source: int = 1,
+        max_total_promotions: int = 1,
     ) -> list[tuple[int, float, float, int, str]]:
         """Apply conservative per-source diversity to slots `#2+` of unfiltered OR-backfill.
 
         Never allows a secondary source to displace a strictly higher-salience rank `#0` or `#1`
-        hit. For slots `#2..window-1`, caps any single source to `max_per_source` only when a
-        non-low-signal secondary source reaches `matched_sc >= min_salience_ratio * displaced_sc`
-        (default `0.80`), preventing lower-salience secondary docs from crowding out winning
-        `ai_chat` turns while preserving strong cross-channel recall.
+        hit (or an MMR unique-coverage winner in `protected_ids`), and grants at most
+        `max_total_promotions` (default `1`) source-diversity swap inside the top window so two
+        lower-salience secondary docs cannot jointly evict a primary-source rank `#2` winner.
         """
         pool = list(scored_or)
         selected: list[tuple[int, float, float, int, str]] = []
         src_counts: Counter[str] = Counter()
+        promoted_by_src: Counter[str] = Counter()
+        total_promotions = 0
         protect_n = max(2, int(protected_prefix))
+        prot_set = protected_ids or set()
         while pool and len(selected) < window:
             head = pool[0]
             head_low, head_neg_sal = head[0], head[1]
             head_src = str(row_by_id[head[4]]["source"] or "").casefold()
             if (
                 len(selected) >= protect_n
+                and total_promotions < max_total_promotions
                 and head_low == 0
+                and head[4] not in prot_set
                 and src_counts[head_src] >= max_per_source
             ):
                 ref_sal = -head_neg_sal
@@ -4168,6 +4535,8 @@ class HubStore:
                         cand_src = str(row_by_id[cand[4]]["source"] or "").casefold()
                         if src_counts[cand_src] >= max_per_source:
                             continue
+                        if promoted_by_src[cand_src] >= max_promotions_per_source:
+                            continue
                         cand_sal = -cand[1]
                         if cand_sal + 1e-9 < min_sal:
                             continue
@@ -4178,6 +4547,8 @@ class HubStore:
                         picked_src = str(row_by_id[picked[4]]["source"] or "").casefold()
                         selected.append(picked)
                         src_counts[picked_src] += 1
+                        promoted_by_src[picked_src] += 1
+                        total_promotions += 1
                         continue
             picked = pool.pop(0)
             selected.append(picked)
@@ -4386,6 +4757,23 @@ class HubStore:
                 -int(row_by_id[rid]["t_start"] or 0),
             ),
         )
+        seen_dedup_keys: set[tuple[Any, ...]] = set()
+        if agent and ordered_ids:
+            deduped_and: list[str] = []
+            for rid in ordered_ids:
+                row = row_by_id[rid]
+                dkeys = self._raw_dedup_keys(
+                    source=row["source"],
+                    title=row["title"],
+                    blob_sha=row["body_blob_sha256"],
+                    text=row["body_text"],
+                    use_snippet_prefix=False,
+                )
+                if dkeys and any(k in seen_dedup_keys for k in dkeys):
+                    continue
+                seen_dedup_keys.update(dkeys)
+                deduped_and.append(rid)
+            ordered_ids = deduped_and
 
         def scoped_or_rows(*, chunks: bool) -> list[sqlite3.Row]:
             """Rank in FTS before loading large event rows, with an exact scoped fallback.
@@ -4473,6 +4861,7 @@ class HubStore:
                 else:
                     top_or_items = ranked_or_bm[:salience_cap]
                 scored_or: list[tuple[int, float, float, int, str]] = []
+                or_unit_weights_by_id: dict[str, dict[int, float]] = {}
                 max_sal_chars = MAX_FTS_CHUNKS_PER_EVENT * FTS_CHUNK_SIZE
                 local_sal_window = 3200
                 for rid, bm_score in top_or_items:
@@ -4503,11 +4892,13 @@ class HubStore:
                             )
                         else:
                             body_for_salience = full_txt
-                        matched_sc, _, _, _ = score_query_salience(
+                        matched_sc, _, _, _, u_weights = self._score_and_matched_units(
                             q_units,
                             title=str(row["title"] or ""),
                             body=body_for_salience,
                         )
+                        if u_weights:
+                            or_unit_weights_by_id[rid] = u_weights
                     else:
                         matched_sc = 0.0
                     scored_or.append(
@@ -4520,12 +4911,37 @@ class HubStore:
                         )
                     )
                 scored_or.sort(key=lambda item: item[:4])
+                if agent and scored_or:
+                    deduped_or: list[tuple[int, float, float, int, str]] = []
+                    for item in scored_or:
+                        row = row_by_id[item[4]]
+                        dkeys = self._raw_dedup_keys(
+                            source=row["source"],
+                            title=row["title"],
+                            blob_sha=row["body_blob_sha256"],
+                            text=row["body_text"],
+                            use_snippet_prefix=False,
+                        )
+                        if dkeys and any(k in seen_dedup_keys for k in dkeys):
+                            continue
+                        seen_dedup_keys.update(dkeys)
+                        deduped_or.append(item)
+                    scored_or = deduped_or
+                mmr_promoted_ids: set[str] = set()
+                if unfiltered and len(q_units) >= 3 and len(scored_or) > 2:
+                    scored_or, mmr_promoted_ids = self._apply_mmr_unit_coverage_or(
+                        scored_or,
+                        or_unit_weights_by_id,
+                        window=max(6, min(limit, 12)),
+                        protected_prefix=2,
+                    )
                 if unfiltered and len(scored_or) > 2:
                     scored_or = self._diversify_scored_or(
                         scored_or,
                         row_by_id,
                         window=4,
                         max_per_source=2,
+                        protected_ids=mmr_promoted_ids,
                     )
                 ordered_ids.extend(item[4] for item in scored_or)
 
@@ -12674,6 +13090,124 @@ class HubStore:
             covered.update(spans[slot])
         return ranked
 
+    @classmethod
+    def _apply_mmr_unit_coverage_pack(
+        cls,
+        rows: list[dict[str, Any]],
+        *,
+        units: list[tuple[str, str, str | tuple[str, ...]]],
+        score_by_id: dict[str, tuple[dict[str, Any], float, float, float, bool]],
+        protected: set[str],
+        voice_window_ids: set[str],
+        low_signal_raw_ids: set[str],
+        window: int = 6,
+        protected_prefix: int = 2,
+        min_salience_ratio: float = 0.50,
+    ) -> tuple[list[dict[str, Any]], set[str]]:
+        """Submodular query-unit coverage (MMR) over visible `(title + snippet)` for pack raw hits.
+
+        Never displaces rank `#0` or `#1`, never crosses conjunctive AND hits or voice-window
+        anchors, and promotes candidates into slots `#2+` when they contribute `>= 1.0` weight
+        of uncovered visible query units with competitive salience.
+        """
+        protect_n = max(2, int(protected_prefix))
+        if len(rows) <= protect_n or len(units) < 3:
+            return list(rows), set()
+
+        vis_weights: dict[str, dict[int, float]] = {}
+        for row in rows:
+            rid = str(row.get("id") or "")
+            _, _, _, _, uw = cls._score_and_matched_units(
+                units,
+                title=str(row.get("title") or ""),
+                body=str(row.get("snippet") or row.get("body_text") or "")[:360],
+            )
+            if uw:
+                vis_weights[rid] = uw
+
+        pool = list(rows)
+        selected: list[dict[str, Any]] = []
+        src_counts: Counter[str] = Counter()
+        covered: dict[int, float] = {}
+        promoted_ids: set[str] = set()
+        eff_win = min(len(pool), max(protect_n + 2, int(window)))
+
+        def _gain(rid: str) -> float:
+            uw = vis_weights.get(rid)
+            if not uw:
+                return 0.0
+            return sum(max(0.0, w - covered.get(ui, 0.0)) for ui, w in uw.items())
+
+        def _record(row_obj: dict[str, Any]) -> None:
+            rid = str(row_obj.get("id") or "")
+            src_counts[str(row_obj.get("source") or "").casefold()] += 1
+            for ui, w in (vis_weights.get(rid) or {}).items():
+                if w > covered.get(ui, 0.0):
+                    covered[ui] = w
+
+        while pool and len(selected) < eff_win:
+            head = pool[0]
+            head_id = str(head.get("id") or "")
+            head_src = str(head.get("source") or "").casefold()
+            head_meta = score_by_id.get(head_id)
+            head_in_and = bool(head_meta[4]) if head_meta else (head_id in protected)
+            head_sal = float(head_meta[1]) if head_meta else 0.0
+            head_low = (head_id in low_signal_raw_ids) or is_low_signal_browser_record(head)
+            if (
+                len(selected) >= protect_n
+                and not head_low
+                and not head_in_and
+                and head_id not in voice_window_ids
+                and head_sal > 0.0
+            ):
+                head_gain = _gain(head_id)
+                head_overrep = src_counts[head_src] >= 2
+                min_sal = max(1.5, head_sal * min_salience_ratio)
+                best_idx: int | None = None
+                best_key = (round(head_gain, 3), 0, round(head_sal, 3), 0)
+                for idx in range(1, min(len(pool), 12)):
+                    cand = pool[idx]
+                    cand_id = str(cand.get("id") or "")
+                    if cand_id in protected or cand_id in voice_window_ids:
+                        break
+                    if (cand_id in low_signal_raw_ids) or is_low_signal_browser_record(cand):
+                        continue
+                    cand_meta = score_by_id.get(cand_id)
+                    cand_sal = float(cand_meta[1]) if cand_meta else 0.0
+                    if cand_sal + 1e-9 < min_sal:
+                        continue
+                    cand_gain = _gain(cand_id)
+                    if cand_gain < 1.0 - 1e-6:
+                        continue
+                    cand_src = str(cand.get("source") or "").casefold()
+                    is_fresh_src = 1 if (head_overrep and cand_src != head_src and src_counts[cand_src] == 0) else 0
+                    strictly_more_gain = cand_gain > head_gain + 1e-6
+                    tied_gain_better = (
+                        abs(cand_gain - head_gain) <= 1e-6
+                        and (
+                            (is_fresh_src and cand_sal + 1e-9 >= head_sal * 0.80)
+                            or cand_sal > head_sal + 0.25
+                        )
+                    )
+                    if not (strictly_more_gain or tied_gain_better):
+                        continue
+                    cand_key = (round(cand_gain, 3), is_fresh_src, round(cand_sal, 3), -idx)
+                    if cand_key > best_key:
+                        best_key = cand_key
+                        best_idx = idx
+                if best_idx is not None:
+                    picked = pool.pop(best_idx)
+                    pid = str(picked.get("id") or "")
+                    selected.append(picked)
+                    promoted_ids.add(pid)
+                    _record(picked)
+                    continue
+            picked = pool.pop(0)
+            selected.append(picked)
+            _record(picked)
+        selected.extend(pool)
+        return selected, promoted_ids
+
     @staticmethod
     def _diversify_pack_raw_by_source(
         rows: list[dict[str, Any]],
@@ -12685,13 +13219,16 @@ class HubStore:
         max_per_source: int = 2,
         min_salience_ratio: float = 0.80,
         protected_prefix: int = 2,
+        protected_ids: set[str] | None = None,
+        max_promotions_per_source: int = 1,
+        max_total_promotions: int = 1,
     ) -> list[dict[str, Any]]:
         """Apply conservative per-source diversity to slots `#2+` of `get_context_pack`.
 
-        Never displaces rank `#0` or `#1` (or voice-window anchors) with a lower-salience
-        secondary source. For slots `#2..window-1`, caps any single source to `max_per_source`
-        only when another non-low-signal source has `matched_sc >= min_salience_ratio * displaced_sc`
-        (default `0.80`), without moving OR-only items ahead of conjunctive AND hits.
+        Never displaces rank `#0` or `#1` (or voice-window anchors / MMR unique-coverage winners)
+        with a lower-salience secondary source, and caps total diversity swaps inside the top
+        window to `max_total_promotions` (default `1`) so two lower-salience secondary docs cannot
+        jointly evict a primary-source rank `#2` winner.
         """
         protect_n = max(2, int(protected_prefix))
         if len(rows) <= max(max_per_source, protect_n):
@@ -12699,6 +13236,9 @@ class HubStore:
         pool = list(rows)
         selected: list[dict[str, Any]] = []
         src_counts: Counter[str] = Counter()
+        promoted_by_src: Counter[str] = Counter()
+        total_promotions = 0
+        prot_set = protected_ids or set()
         while pool and len(selected) < window:
             head = pool[0]
             head_id = str(head.get("id") or "")
@@ -12708,8 +13248,10 @@ class HubStore:
             head_low = (head_id in low_signal_raw_ids) or is_low_signal_browser_record(head)
             if (
                 len(selected) >= protect_n
+                and total_promotions < max_total_promotions
                 and not head_low
                 and head_id not in voice_window_ids
+                and head_id not in prot_set
                 and src_counts[head_src] >= max_per_source
             ):
                 ref_matched = float(head_meta[1]) if head_meta else 0.0
@@ -12721,6 +13263,8 @@ class HubStore:
                     cand_id = str(cand.get("id") or "")
                     cand_src = str(cand.get("source") or "").casefold()
                     if src_counts[cand_src] >= max_per_source:
+                        continue
+                    if promoted_by_src[cand_src] >= max_promotions_per_source:
                         continue
                     if (cand_id in low_signal_raw_ids) or is_low_signal_browser_record(cand):
                         continue
@@ -12757,6 +13301,8 @@ class HubStore:
                     picked_src = str(picked.get("source") or "").casefold()
                     selected.append(picked)
                     src_counts[picked_src] += 1
+                    promoted_by_src[picked_src] += 1
+                    total_promotions += 1
                     continue
             picked = pool.pop(0)
             selected.append(picked)
@@ -12776,10 +13322,16 @@ class HubStore:
         low_signal_raw_ids: set[str] | None = None,
         voice_window_ids: set[str] | None = None,
         full_text_by_id: dict[str, str] | None = None,
+        blob_sha_by_id: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Gate `get_context_pack` raw_evidence to block feed-homepage noise and weak OR tails."""
         if not raw_snippets or not query or not query.strip():
             return raw_snippets
+        raw_snippets = cls._deduplicate_raw_candidates(
+            raw_snippets,
+            blob_sha_by_id=blob_sha_by_id,
+            use_snippet_prefix=True,
+        )
         units = extract_salient_query_units(query, project=project)
         if not units:
             return raw_snippets
@@ -12900,7 +13452,16 @@ class HubStore:
 
         score_by_id = {str(item[0].get("id") or ""): item for item in scored}
         protected = {str(item[0].get("id") or "") for item in scored if item[4]}
-        ranked = cls._complementary_excerpts([item[0] for item in scored], units, protected)
+        ranked, mmr_promoted = cls._apply_mmr_unit_coverage_pack(
+            [item[0] for item in scored],
+            units=units,
+            score_by_id=score_by_id,
+            protected=protected,
+            voice_window_ids=voice_ids,
+            low_signal_raw_ids=low_sig_ids,
+            window=6,
+            protected_prefix=2,
+        )
         return cls._diversify_pack_raw_by_source(
             ranked,
             score_by_id=score_by_id,
@@ -12908,6 +13469,7 @@ class HubStore:
             low_signal_raw_ids=low_sig_ids,
             window=4,
             max_per_source=2,
+            protected_ids=mmr_promoted,
         )
 
     # ------------------------------------------------------------------
@@ -13028,6 +13590,7 @@ class HubStore:
                     low_signal_raw_ids=search_meta.get("low_signal_raw_ids"),
                     voice_window_ids=search_meta.get("voice_window_ids"),
                     full_text_by_id=search_meta.get("full_text_by_id"),
+                    blob_sha_by_id=search_meta.get("blob_sha_by_id"),
                 )
         elif _debug_out is not None:
             _debug_out["decisions"] = []
@@ -13202,8 +13765,20 @@ class HubStore:
             else:
                 stable_memories_src = list(memories[:12])
 
+        omit_user_profile = bool(
+            has_q
+            and has_query_raw
+            and normalized_project is None
+            and budget <= 1400
+            and not query_targets_user_profile(query)
+        )
         user_profile, project_profiles_out, profile_lines = fit_profiles(
-            user_profile, project_profiles_out, normalized_project, self.project_resolver, budget,
+            user_profile,
+            project_profiles_out,
+            normalized_project,
+            self.project_resolver,
+            budget,
+            omit_user_profile=omit_user_profile,
         )
         sections = ContextSections(normalized_project, profile_lines)
         used = sections.used
@@ -13257,6 +13832,10 @@ class HubStore:
         else:
             if not has_query_raw:
                 raw_reserve = 0
+            elif omit_user_profile and len(raw_snippets) >= 3 and remaining >= 600:
+                # Direct freed profile-diet tokens to `raw_evidence` so 1200-token targeted
+                # queries fit 3-4 readable raw hits instead of refilling unmatched boilerplate.
+                raw_reserve = min(int(remaining * 0.66), max(620, int(remaining * 0.60)))
             elif len(raw_snippets) >= 2 and remaining >= 420:
                 raw_reserve = (
                     min(int(remaining * 0.60), max(380, int(remaining * 0.52)))
@@ -13381,6 +13960,8 @@ class HubStore:
             sig_tag_s: str,
             target_tok: int,
             max_snippet_chars: int = 320,
+            allow_dual_passage: bool = False,
+            followup_suffix: str = "",
         ) -> str:
             cur_title = str(item_obj["title"])
             cur_snippet = str(item_obj["snippet"])
@@ -13435,13 +14016,44 @@ class HubStore:
                         # let `extract_query_centered_snippet` center globally on the best clause.
                         hint_off = orig_offset if orig_offset > 0 else None
                         hint_len = orig_snip_len if orig_offset > 0 else None
-                        cur_snippet, cur_offset = extract_query_centered_snippet(
-                            full,
-                            query or "",
-                            chunk_offset=hint_off,
-                            chunk_len=hint_len,
-                            max_chars=chars,
-                        )
+                        if followup_suffix and chars >= 140:
+                            fup_text = followup_suffix[3:] if followup_suffix.startswith(" → ") else followup_suffix
+                            target_base = min(220, int(chars * 0.78))
+                            max_fup_body = min(160, max(48, chars - target_base - 3))
+                            if len(fup_text) > max_fup_body and query and query.strip():
+                                fup_snip, _ = extract_query_centered_snippet(
+                                    fup_text,
+                                    query,
+                                    max_chars=max_fup_body,
+                                )
+                            else:
+                                fup_snip = fup_text[:max_fup_body].rstrip()
+                            eff_fup = f" → {fup_snip}" if fup_snip else ""
+                            base_chars = max(96, chars - len(eff_fup))
+                            base_snip, cur_offset = extract_query_centered_snippet(
+                                full,
+                                query or "",
+                                chunk_offset=hint_off,
+                                chunk_len=hint_len,
+                                max_chars=base_chars,
+                            )
+                            cur_snippet = f"{base_snip}{eff_fup}"
+                        elif allow_dual_passage and len(full) > 8000 and chars >= 220:
+                            cur_snippet, cur_offset, _ = self._extract_dual_passage_snippet(
+                                full,
+                                query or "",
+                                chunk_offset=hint_off,
+                                chunk_len=hint_len,
+                                max_chars=chars,
+                            )
+                        else:
+                            cur_snippet, cur_offset = extract_query_centered_snippet(
+                                full,
+                                query or "",
+                                chunk_offset=hint_off,
+                                chunk_len=hint_len,
+                                max_chars=chars,
+                            )
                     else:
                         if query and query.strip():
                             cur_snippet, sub_off = extract_query_centered_snippet(
@@ -13466,6 +14078,68 @@ class HubStore:
             cur_line, _ = _render_line(cur_title, cur_snippet, cur_offset)
             return cur_line
 
+        followup_by_raw_id: dict[str, str] = {}
+        if has_q and raw_snippets and agent and budget >= 600:
+            chat_targets = [
+                r
+                for r in raw_snippets[:4]
+                if r.get("source") == "ai_chat" and r.get("episode_id") and r.get("id")
+            ]
+            if chat_targets:
+                q_units_pack = extract_salient_query_units(query or "", project=normalized_project)
+                ep_ids_f = list({str(r["episode_id"]) for r in chat_targets})
+                top_raw_ids_f = {str(r["id"]) for r in raw_snippets[:6] if r.get("id")}
+                now_f = _current_now_ms()
+                ph_f = ",".join("?" for _ in ep_ids_f)
+                with self._tx(False) as conn:
+                    ep_turn_rows = conn.execute(
+                        f"""SELECT id, episode_id, actor, t_start, title, body_text, body_blob_sha256
+                            FROM raw_events
+                            WHERE episode_id IN ({ph_f})
+                              AND deleted = 0
+                              AND source = 'ai_chat'
+                              AND {raw_scope_sql(at_ms=now_f)}
+                            ORDER BY episode_id, t_start ASC, id ASC""",
+                        ep_ids_f,
+                    ).fetchall()
+                turns_by_ep: dict[str, list[sqlite3.Row]] = defaultdict(list)
+                for tr in ep_turn_rows:
+                    turns_by_ep[str(tr["episode_id"])].append(tr)
+                self_actors = {"self", "owner", "user", "me"}
+                for r in chat_targets:
+                    rid_t = str(r["id"])
+                    ep_list = turns_by_ep.get(str(r["episode_id"])) or []
+                    pos = next((i for i, tr in enumerate(ep_list) if str(tr["id"]) == rid_t), -1)
+                    if pos < 0 or pos + 1 >= len(ep_list):
+                        continue
+                    nxt = ep_list[pos + 1]
+                    nxt_id = str(nxt["id"])
+                    if nxt_id in top_raw_ids_f or nxt["body_blob_sha256"]:
+                        continue
+                    gap_ms = int(nxt["t_start"] or 0) - int(r.get("t_start") or 0)
+                    if gap_ms < 0 or gap_ms > 900_000:
+                        continue
+                    cur_is_self = str(r.get("actor") or "").casefold() in self_actors
+                    nxt_is_self = str(nxt["actor"] or "").casefold() in self_actors
+                    if cur_is_self == nxt_is_self:
+                        continue
+                    nxt_body = str(nxt["body_text"] or "").strip()
+                    if nxt_is_self:
+                        nxt_reply = project_reply(nxt_body, dict(nxt))
+                        if nxt_reply is not None:
+                            nxt_body = nxt_reply.authored.strip()
+                        if is_pseudo_self_turn(nxt_body)[0]:
+                            continue
+                    if not (16 <= len(nxt_body) <= 240):
+                        continue
+                    if q_units_pack:
+                        n_sc, _, _, _ = score_query_salience(q_units_pack, body=nxt_body)
+                        if n_sc < 1.0:
+                            continue
+                    compact_next = " ".join(nxt_body.split())[:160]
+                    if compact_next:
+                        followup_by_raw_id[rid_t] = f" → {compact_next}"
+
         prepared_raw: list[dict[str, Any]] = []
         for rank, r in enumerate(raw_snippets[:6]):
             title = r["title"]
@@ -13486,6 +14160,7 @@ class HubStore:
                     offset = int(r.get("offset") or 0)
             full_txt = full_text_by_id_meta.get(r["id"])
             is_unclipped_medium = False
+            followup_sfx = followup_by_raw_id.get(str(r["id"]), "")
             if (
                 (rank < 2 or (rank < 3 and r.get("source") == "voice"))
                 and full_txt
@@ -13498,6 +14173,21 @@ class HubStore:
                 snippet = full_txt
                 offset = 0
                 is_unclipped_medium = True
+            elif followup_sfx and r.get("content_quality") != "title_only":
+                fup_raw = followup_sfx[3:] if followup_sfx.startswith(" → ") else followup_sfx
+                max_fup_init = 160
+                if len(fup_raw) > max_fup_init and has_q:
+                    fup_init_snip, _ = extract_query_centered_snippet(
+                        fup_raw,
+                        query or "",
+                        max_chars=max_fup_init,
+                    )
+                else:
+                    fup_init_snip = fup_raw[:max_fup_init].rstrip()
+                eff_init_fup = f" → {fup_init_snip}" if fup_init_snip else ""
+                # Preserve the primary turn's full matched window alongside the concise follow-up;
+                # `_fit_raw_line_to_budget` refits both proportionally when tight.
+                snippet = f"{snippet}{eff_init_fup}"
             item = {
                 "id": r["id"],
                 "source": r["source"],
@@ -13559,7 +14249,7 @@ class HubStore:
             min_readable_chars = (
                 min(len(snippet), 240 if is_dense_cjk else 200)
                 if rank < 2
-                else min(len(snippet), 200 if is_dense_cjk else 160)
+                else min(len(snippet), 200 if is_dense_cjk else 140)
             )
             floor_tok = min(full_tok, hdr_tok + int(min_readable_chars * tok_per_char) + 4)
             prepared_raw.append(
@@ -13574,6 +14264,8 @@ class HubStore:
                     "is_dense_cjk": is_dense_cjk,
                     "is_unclipped_medium": is_unclipped_medium,
                     "max_snippet_chars": max(320, len(snippet)),
+                    "allow_dual_passage": bool(rank < 2 and full_txt and len(full_txt) > 8000),
+                    "followup_suffix": followup_sfx,
                 }
             )
 
@@ -13606,7 +14298,14 @@ class HubStore:
             line = entry["line"]
             rem_raw = raw_cap - sections.used
             if rank < target_raw_slots and rem_raw >= 60:
-                equal_share = rem_raw // max(1, target_raw_slots - rank)
+                rem_floor_sum = sum(
+                    prepared_raw[j]["floor_tok"] for j in range(rank, target_raw_slots)
+                )
+                fair_share = (
+                    int(rem_raw * (entry["floor_tok"] / rem_floor_sum))
+                    if rem_floor_sum > 0
+                    else (rem_raw // max(1, target_raw_slots - rank))
+                )
                 future_floor = sum(
                     prepared_raw[j]["floor_tok"] for j in range(rank + 1, target_raw_slots)
                 )
@@ -13635,14 +14334,16 @@ class HubStore:
                     or (entry["item"]["source"] == "voice" and entry["full_tok"] <= voice_unclip_cap)
                 ):
                     share = entry["full_tok"]
+                elif entry["allow_dual_passage"] and spare_for_this >= entry["floor_tok"]:
+                    share = min(entry["full_tok"], spare_for_this)
                 elif (
                     not entry["is_unclipped_medium"]
                     and future_voice_reserve > future_floor
                     and rem_raw - future_voice_reserve >= entry["floor_tok"]
                 ):
-                    share = min(equal_share, rem_raw - future_voice_reserve)
+                    share = min(fair_share, rem_raw - future_voice_reserve)
                 else:
-                    share = max(equal_share, min(entry["floor_tok"], spare_for_this))
+                    share = max(fair_share, min(entry["floor_tok"], spare_for_this))
                 if share >= 60:
                     line = _fit_raw_line_to_budget(
                         item,
@@ -13650,6 +14351,8 @@ class HubStore:
                         sig_tag_s=sig_tag,
                         target_tok=share,
                         max_snippet_chars=entry["max_snippet_chars"],
+                        allow_dual_passage=entry["allow_dual_passage"],
+                        followup_suffix=entry["followup_suffix"],
                     )
             added_raw = sections.add(sections.EVIDENCE, line, raw_cap)
             if not added_raw:
@@ -13666,6 +14369,8 @@ class HubStore:
                         sig_tag_s=sig_tag,
                         target_tok=rem_after,
                         max_snippet_chars=entry["max_snippet_chars"],
+                        allow_dual_passage=entry["allow_dual_passage"],
+                        followup_suffix=entry["followup_suffix"],
                     )
                     added_raw = sections.add(sections.EVIDENCE, line, raw_cap)
             if added_raw:
@@ -14682,7 +15387,9 @@ class HubStore:
                 used += cost
         low_signal_raw_ids: set[str] = set()
         full_text_by_id: dict[str, str] = {}
+        blob_sha_by_id: dict[str, str] = {}
         pack_candidates: list[dict[str, Any]] = []
+        seen_pack_dedup_keys: set[tuple[Any, ...]] = set()
         title_only_ids = {
             r["id"] for r in raw_hits if agent and r.get("source") == "browser"
             and r.get("kind") in ("page_visit", "page_read") and browser_discovery.signal(r) == 1
@@ -14709,13 +15416,37 @@ class HubStore:
                 if (chunk_hint and chunk_hint[0] > 0)
                 else (None, None)
             )
-            snippet_text, snippet_offset = extract_query_centered_snippet(
-                full_body,
-                query,
-                chunk_offset=c_off,
-                chunk_len=c_len,
-                max_chars=320,
-            )
+            if len(pack_candidates) < 2 and reply is None and len(full_body) > 8000:
+                snippet_text, snippet_offset, _ = self._extract_dual_passage_snippet(
+                    full_body,
+                    query,
+                    chunk_offset=c_off,
+                    chunk_len=c_len,
+                    max_chars=320,
+                )
+            else:
+                snippet_text, snippet_offset = extract_query_centered_snippet(
+                    full_body,
+                    query,
+                    chunk_offset=c_off,
+                    chunk_len=c_len,
+                    max_chars=320,
+                )
+            eff_title = reply.context_title if reply is not None else r["title"]
+            blob_sha = str(r.get("body_blob_sha256") or "").strip()
+            if blob_sha:
+                blob_sha_by_id[rid] = blob_sha
+            if agent:
+                p_dkeys = self._raw_dedup_keys(
+                    source=r.get("source"),
+                    title=eff_title,
+                    blob_sha=blob_sha,
+                    text="" if rid in title_only_ids else snippet_text,
+                    use_snippet_prefix=True,
+                )
+                if p_dkeys and any(k in seen_pack_dedup_keys for k in p_dkeys):
+                    continue
+                seen_pack_dedup_keys.update(p_dkeys)
             compact_r: dict[str, Any] = {
                 "id": r["id"],
                 "source": r["source"],
@@ -14724,7 +15455,7 @@ class HubStore:
                 "project": r.get("project"),
                 "episode_id": r.get("episode_id"),
                 "t_start": r["t_start"],
-                "title": reply.context_title if reply is not None else r["title"],
+                "title": eff_title,
                 **({"projection": "user_answer"} if reply is not None else {}),
                 "snippet": snippet_text,
                 "offset": snippet_offset,
@@ -14799,6 +15530,7 @@ class HubStore:
             "sem_raw_scores": sem_raw_scores,
             "low_signal_raw_ids": low_signal_raw_ids,
             "full_text_by_id": full_text_by_id,
+            "blob_sha_by_id": blob_sha_by_id,
         }
         return result, search_meta
 
