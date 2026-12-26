@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from .anchors import is_valid_issue_tracker_key
 from .tokenizer import normalize_text
 
 # A citation request names the provenance. An email need not say "email"
@@ -34,6 +35,8 @@ _STATUS = re.compile(
 _FIELD = re.compile(r"^([^|·/:—\n]{2,64})\s*(?:[|·—]|:\s|\s/ )")
 _LABEL = re.compile(r"^(?:\[([^\]\n]{2,64})\]|【([^】\n]{2,64})】|「([^」\n]{2,64})」)")
 _REPOSITORY = re.compile(r"[a-z0-9][a-z0-9_.-]+/[a-z0-9][a-z0-9_.-]+")
+_TICKET = r"[A-Z][A-Z0-9]{1,9}-\d{1,6}"
+_TICKET_PREFIX = re.compile(rf"^(?:({_TICKET}):|\[({_TICKET})\])\s+")
 _IDENTIFIER = re.compile(r"^([a-zA-Z][a-zA-Z0-9_.-]{2,63})(?:\s|$)")
 _CODE = re.compile(r"[a-z][A-Z]|[A-Za-z][0-9]|[a-zA-Z][-_.][a-zA-Z0-9]|[A-Z][a-z]+ [A-Z][a-z]+")
 _NAME = re.compile(r"[\w.-]+(?: [\w.-]+){0,3}")
@@ -54,6 +57,17 @@ _CONSTRAINT = re.compile(
     r"days?|weeks?|months?|years?|hours?)\b|\b(?:19|20)\d{2}\b|://",
     re.ASCII,
 )
+
+
+def _project_title(title: str, requested: str) -> str:
+    # In a board-only result the issue key can hide the only project label.
+    # Leave an explicit ticket query and non-ticket headings intact.
+    match = _TICKET_PREFIX.match(title)
+    if match:
+        key = match[1] or match[2]
+        if key.casefold() not in requested and is_valid_issue_tracker_key(key):
+            return title[match.end() :]
+    return title
 
 
 def _heading(title: str) -> str:
@@ -138,6 +152,10 @@ class Overview:
         return not self.channels or source.partition(".")[0] in self.channels
 
     def different_heading(self, title: str) -> bool:
+        caption = _project_title(title, self.name)
+        if caption != title and not self.mentions(caption):
+            return True
+        title = caption
         heading = _heading(title)
         if not heading or heading == self.name:
             return False
@@ -249,7 +267,7 @@ def parse_overview(query: str, titles: Iterable[str] = ()) -> Overview | None:
     if not 2 <= len(query) <= 300:
         return None
     text = " ".join(normalize_text(query).split()).strip(".")
-    original = list(titles)
+    original = [_project_title(t, text) for t in titles]
     headings = [_heading(t) for t in original]
     normalized = [normalize_text(t[:160]) for t in original]
     labels = {n for n in headings if _valid(n)}

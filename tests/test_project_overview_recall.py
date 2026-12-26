@@ -5,6 +5,7 @@ import pytest
 from context_hub.mcp_server import execute_recall
 from context_hub.models import RawEventIn, now_ms
 from context_hub.overview_query import parse_overview
+from context_hub.relations import recall_compact_relations
 from context_hub.store import HubStore
 
 
@@ -384,3 +385,88 @@ def test_recurring_actions_are_not_sibling_projects(subject, titles):
     rows.append(dict(id="other", title="PearlBay / review", source="email.local", snippet=subject))
     hits = HubStore._filter_raw_evidence_for_pack(rows, query=f"{subject} 进展如何？")
     assert {r["id"] for r in hits} == {"0", "1", "2"}
+
+
+def _write_issue(store, n, key, title, *, stage="in_progress"):
+    store.ingest_event(
+        RawEventIn(
+            id=f"ev_ticket_{n}",
+            t_start=now_ms() - 60_000 + n,
+            actor="self",
+            source="dev.linear",
+            kind="issue",
+            project="board",
+            content={"title": title, "text": f"{title}\nReady for review"},
+            context={
+                "issue_key": key,
+                "work_lifecycle": stage,
+                "agent_session_id": f"run-{n}",
+                "execution_status": "completed",
+                "assignee": f"reviewer-{n}",
+            },
+            provenance={"connector": "fixture", "source_id": str(n)},
+            privacy={"tier": "shareable"},
+        ),
+        sync_md=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "subject,neighbour,pattern",
+    [
+        ("VioletPier", "VioletPier West", "{}: {} · signoff"),
+        ("白帆计划", "白帆计划北区", "{}: {} · signoff"),
+        ("HarborGrid", "HarborGridPlus", "[{}] {} — rollout"),
+        ("林海计划", "林海计划分部", "[{}] {} — 公告"),
+    ],
+)
+def test_issue_relations_keep_named_project_and_exact_ticket_queries(
+    tmp_path, subject, neighbour, pattern
+):
+    store = HubStore(tmp_path)
+    try:
+        for n, label in enumerate((subject, neighbour)):
+            key = f"SAIL-{n + 12}"
+            _write_issue(store, n, key, pattern.format(key, label))
+
+        def keys(query):
+            relations = recall_compact_relations(store, query=query)
+            return {r["work_item_key"] for r in relations.get("work_items", [])}
+
+        assert keys(None) == {"work_item:SAIL-12", "work_item:SAIL-13"}
+        assert keys("SAIL-13") == {"work_item:SAIL-13"}
+        questions = (subject, f"What is the current status of {subject}?")
+        for query in questions:
+            assert keys(query) == {"work_item:SAIL-12"}
+            pack = execute_recall(store, query=query, max_tokens=4000)
+            assert [r["id"] for r in pack["raw_evidence"]] == ["ev_ticket_0"]
+            assert "ev_ticket_0" in str(pack["cross_channel_relations"])
+            assert "ev_ticket_1" not in str(pack)
+            assert neighbour not in str(pack)
+        assert store.delete_raw("ev_ticket_0")["deleted"]
+        for query in (*questions, f"{subject} 最新进展如何？"):
+            assert not recall_compact_relations(store, query=query)
+            pack = execute_recall(store, query=query, max_tokens=4000)
+            assert not pack.get("raw_evidence")
+            assert "ev_ticket_1" not in str(pack)
+            assert neighbour not in str(pack)
+        assert keys("SAIL-13") == {"work_item:SAIL-13"}
+    finally:
+        store.close()
+
+
+def test_shared_ticket_does_not_relabel_a_neighbours_latest_state(tmp_path):
+    store = HubStore(tmp_path)
+    try:
+        _write_issue(store, 0, "SAIL-23", "SAIL-23: MoonBay · samples")
+        _write_issue(store, 1, "SAIL-23", "SAIL-23: MoonBay East · samples", stage="closed")
+        ticket = recall_compact_relations(store, query="SAIL-23")["work_items"][0]
+        assert set(ticket["evidence_ids"]) == {"ev_ticket_0", "ev_ticket_1"}
+        assert ticket["latest_stage"] == "closed"
+        assert not recall_compact_relations(store, query="MoonBay").get("work_items")
+        assert store.delete_raw("ev_ticket_1")["deleted"]
+        current = recall_compact_relations(store, query="MoonBay")["work_items"][0]
+        assert current["evidence_ids"] == ["ev_ticket_0"]
+        assert current["latest_stage"] == "in_progress"
+    finally:
+        store.close()
