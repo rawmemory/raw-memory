@@ -1111,6 +1111,15 @@ class AIChatCollector:
             if not _resume_jsonl(cp, path, before.st_ino, before.st_size):
                 cp = None
             resumed_cursor = (cp or {}).get("cursor") or {}
+            # A pre-visibility checkpoint may end just after a private prompt.
+            # Only rescan changed, verified logs. Rebuild the guard without
+            # re-emitting acknowledged rows, including across a budget pause.
+            acknowledged = 0
+            if cp and provider in ("antigravity", "antigravity_cli"):
+                acknowledged = int(resumed_cursor.get("visibility_through_line") or 0)
+                if resumed_cursor["state"].get("visibility_checked") is not True:
+                    acknowledged = int(resumed_cursor.get("line_no"))
+                    cp = None
             malformed = (
                 int(resumed_cursor.get("malformed") or 0)
                 if isinstance(resumed_cursor, dict) and resumed_cursor.get("budget_paused")
@@ -1126,7 +1135,12 @@ class AIChatCollector:
                     report.sources_unchanged += 1
                     return
                 prev_state = {} if batch.rotated else ((cp or {}).get("cursor") or {}).get("state") or {}
-                events, next_state = parse_fn(batch.records, prev_state)
+                records = batch.records
+                if acknowledged and records and records[0][0] <= acknowledged:
+                    split = next((i for i, (n, _) in enumerate(records) if n > acknowledged), len(records))
+                    _, prev_state = parse_fn(records[:split], prev_state)
+                    records = records[split:]
+                events, next_state = parse_fn(records, prev_state)
                 malformed += int(next_state.pop("malformed", 0))
                 boundary, after = _verified_boundary_stat(path, before, original, offset=batch.next_offset)
                 self._emit(sink, events, report)
@@ -1150,6 +1164,8 @@ class AIChatCollector:
                 }
                 if pause_mid_file:
                     next_cursor["budget_paused"] = True
+                if batch.next_line_no < acknowledged:
+                    next_cursor["visibility_through_line"] = acknowledged
                 cp = checkpoints.put(
                     self.name,
                     source_key,
@@ -1281,6 +1297,12 @@ class AIChatCollector:
                 and _can_resume_turns("codex", prev_state)
                 and not prev_state.get("closed_tail")
             )
+            # An old state contains no private-session guard. The verified
+            # prefix supplies that state, never another delivery.
+            acknowledged = 0
+            if can_resume and type(prev_state.get("private_session")) is not bool:
+                acknowledged = int(prev_state.get("line_no"))
+                can_resume = False
             start_offset = cp_offset if can_resume else 0
             next_state: dict[str, Any] = {}
             events = parse_codex_file(
@@ -1290,6 +1312,8 @@ class AIChatCollector:
                 state_out=next_state,
                 allow_complete_tail=self._archived_codex(path),
             )
+            if acknowledged:
+                events = [e for e in events if e.context["source_order"] > acknowledged]
             raw_next_offset = next_state.get("next_offset")
             saved_offset = (
                 raw_next_offset

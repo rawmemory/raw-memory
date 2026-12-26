@@ -48,6 +48,7 @@ _RENDERED_KEYS = {
 _RENDERED = {"rendered_position", "rendered_key"}
 _STABLE = _RENDERED | {"native", "rendered_pair"}
 _RECEIPTS = "ai_web_receipt"
+PRIVATE_SESSIONS = frozenset(("temp", "temporary", "incognito", "anonymous", "private", "guest"))
 
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,179}$")]
 Millis = Annotated[int, Field(ge=1, le=253402300799999)]
@@ -96,7 +97,13 @@ class WebObservation(BaseModel):
 
 
 def check_site(store: HubStore, web: WebObservation) -> None:
+    _check_session(web.session)
     _check_source(store, web.host, web.provider, web.observed_at)
+
+
+def _check_session(sid: str) -> None:
+    if sid.casefold() in PRIVATE_SESSIONS:
+        raise HubStoreError("Private session", 403)
 
 
 def _check_source(store: HubStore, host: str, provider: str, observed_at: int) -> None:
@@ -128,6 +135,7 @@ def web_events(
     last_observed: int | None = None,
 ) -> list[RawEventIn]:
     """Only materialize displayed turns. Unknown send time is explicitly marked."""
+    _check_session(web.session)
     if last_observed is not None and (
         web.history or not web.observed_at <= last_observed <= now_ms() + 300_000
     ):

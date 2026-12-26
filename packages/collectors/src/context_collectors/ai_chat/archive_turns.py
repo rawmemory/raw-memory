@@ -20,6 +20,7 @@ from .parsers import (
     parse_timestamp_ms,
     sanitize_turn_text,
 )
+from .visibility import hidden_message, private_record
 
 _ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,179}")
 _GEMINI_LINK = re.compile(
@@ -104,24 +105,39 @@ def _timestamp(value: Any) -> int | None:
 class _Reply(HTMLParser):
     """Read only text and basic block boundaries from a Takeout response."""
 
+    _VOID = {
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+        "param", "source", "track", "wbr",
+    }
+    _INVISIBLE_STYLE = re.compile(
+        r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\b", re.I
+    )
+
     def __init__(self) -> None:
         super().__init__()
         self.parts: list[str] = []
-        self.ignored = 0
+        self.ignored: list[str] = []
 
     def handle_data(self, data: str) -> None:
         if not self.ignored:
             self.parts.append(data)
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
-        if tag in ("script", "style", "template", "noscript"):
-            self.ignored += 1
+        if self.ignored or tag in ("script", "style", "template", "noscript") or any(
+            k == "hidden"
+            or (k == "aria-hidden" and (v or "").strip().casefold() == "true")
+            or (k == "style" and self._INVISIBLE_STYLE.search(v or ""))
+            for k, v in attrs
+        ):
+            if tag not in self._VOID:
+                self.ignored.append(tag)
         elif tag in ("p", "div", "li", "tr", "br", "pre"):
             self.handle_data("\n")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in ("script", "style", "template", "noscript"):
-            self.ignored = max(0, self.ignored - 1)
+        if self.ignored:
+            if self.ignored[-1] == tag:
+                self.ignored.pop()
         elif tag in ("p", "div", "li", "tr", "pre"):
             self.handle_data("\n")
 
@@ -191,6 +207,8 @@ def _takeout(chat: dict[str, Any], warnings: Counter[str]) -> tuple[str, list[_T
     when = chat.get("time")
     parts: list[str] = []
     for item in _list(chat.get("safeHtmlItem")):
+        if hidden_message(item):
+            continue
         parser = _Reply()
         parser.feed(_text(_dict(item).get("html")))
         parser.close()
@@ -213,7 +231,7 @@ def _takeout(chat: dict[str, Any], warnings: Counter[str]) -> tuple[str, list[_T
 def _tree_messages(
     message: dict[str, Any], provider: str, node: str, warnings: Counter[str]
 ) -> list[_Turn]:
-    if not message:
+    if not message or hidden_message(message):
         return []
     if provider == "deepseek-web":
         parts: dict[str, list[str]] = {}
@@ -221,7 +239,11 @@ def _tree_messages(
             item = _dict(fragment)
             role = {"REQUEST": "user", "RESPONSE": "assistant"}.get(_text(item.get("type")))
             if role:
-                parts.setdefault(role, []).append(_text(item.get("content")))
+                # Keep both role slots when a hidden fragment is removed.
+                # Its sibling's native ID also identifies withdrawals.
+                texts = parts.setdefault(role, [])
+                if not hidden_message(item):
+                    texts.append(_text(item.get("content")))
             elif item.get("type") != "THINK":
                 warnings["unsupported_fragment"] += 1
         native = _id(message.get("id"))
@@ -236,7 +258,7 @@ def _tree_messages(
                 message.get("inserted_at") or message.get("created_at"),
                 not native or len(parts) > 1,
             )
-            for role, texts in parts.items()
+            for role, texts in parts.items() if texts
         ]
     author = _dict(message.get("author"))
     meta = _dict(message.get("metadata"))
@@ -244,7 +266,8 @@ def _tree_messages(
     if (
         author.get("role") not in ("user", "assistant")
         or message.get("recipient") not in (None, "all")
-        or meta.get("is_visually_hidden_from_conversation")
+        or hidden_message(author)
+        or hidden_message(content)
     ):
         return []
     if content.get("content_type") not in ("text", "multimodal_text"):
@@ -273,14 +296,6 @@ def _tree_messages(
     ]
 
 
-def _hidden(item: dict) -> bool:
-    return any(
-        group.get(flag)
-        for group in (item, _dict(item.get("metadata")))
-        for flag in ("hidden", "is_hidden", "is_visually_hidden_from_conversation")
-    )
-
-
 def _flat_message(
     msg: dict[str, Any],
     provider: str,
@@ -288,11 +303,13 @@ def _flat_message(
     warnings: Counter[str],
 ) -> _Turn | None:
     ambiguous = False
+    if hidden_message(msg) or hidden_message(msg.get("content")):
+        warnings["empty_or_filtered"] += 1
+        return None
     if provider == "claude-web":
         kind = _text(msg.get("type")).casefold()
         if (
-            _hidden(msg)
-            or kind in ("thinking", "redacted_thinking", "tool")
+            kind in ("thinking", "redacted_thinking", "tool")
             or kind.startswith("tool_")
             or kind.endswith(("_tool_use", "_tool_result"))
         ):
@@ -302,12 +319,7 @@ def _flat_message(
         mid = _id(msg.get("uuid"))
         when = msg.get("created_at")
         content = msg.get("content")
-        visible = (
-            [part for part in content if not _hidden(_dict(part))]
-            if isinstance(content, list)
-            else content
-        )
-        text = extract_text_blocks(visible, ("text",))
+        text = extract_text_blocks(content, ("text",))
         if not text and content in (None, [], ""):
             text = _text(msg.get("text"))
         elif not text and _text(msg.get("text")).strip():
@@ -352,7 +364,11 @@ def _nodes(
     chat: dict[str, Any],
     provider: str,
     warnings: Counter[str],
+    restricted: set[str],
 ) -> tuple[str | None, dict[str, list[_Turn]], dict[str, str | None], bool]:
+    if hidden_message(chat):
+        warnings["empty_or_filtered"] += 1
+        return None, {}, {}, False
     if provider == "gemini-web" and _activity(chat):
         session, turns, generated = _takeout(chat, warnings)
         if not session:
@@ -373,7 +389,15 @@ def _nodes(
                 warnings["invalid_node"] += 1
                 continue
             parents[node] = _id(data.get("parent"))
-            turns[node] = _tree_messages(_dict(data.get("message")), provider, node, warnings)
+            message = _dict(data.get("message"))
+            if (
+                private_record(data) or private_record(message)
+                or private_record(message.get("content")) or private_record(message.get("author"))
+                or any(_dict(f).get("type") == "REQUEST" and private_record(f)
+                       for f in _list(message.get("fragments")))
+            ):
+                restricted.add(node)
+            turns[node] = [] if hidden_message(data) else _tree_messages(message, provider, node, warnings)
     else:
         # An empty recognized container must not select an unrelated sibling field.
         items = _list(
@@ -391,7 +415,9 @@ def _nodes(
             turn = _flat_message(message, provider, index, warnings)
             if not turn:
                 # Preserve the ancestry through invisible Claude system/tool nodes.
-                hidden = _id(message.get("uuid"))
+                hidden = _id(message.get("uuid") or message.get("id") or message.get("messageId"))
+                if hidden and (private_record(message) or private_record(message.get("content"))):
+                    restricted.add(hidden)
                 if hidden and hidden not in parents:
                     parents[hidden] = parent
                     turns[hidden] = []
@@ -439,7 +465,8 @@ def iter_turns(
     for key in ("mapping", "chat_messages", "messages", "entries"):
         if isinstance(chat.get(key), (list, dict)) and len(chat[key]) > _MAX_NODES:
             raise ArchiveError("archive_too_large")
-    session, turns, parents, generated = _nodes(chat, provider, warnings)
+    restricted: set[str] = set()
+    session, turns, parents, generated = _nodes(chat, provider, warnings, restricted)
     if not session:
         return
     if (
@@ -454,6 +481,16 @@ def iter_turns(
         scope.session_only.add((provider, session))
     broken = warnings["parent_cycle"] + warnings["missing_parent"]
     order = _ordered(parents, warnings)
+    if restricted:
+        # A linked reply can quote a private prompt. Follow explicit parent
+        # edges only. Siblings and a subsequent visible user turn stay intact.
+        for node in order:
+            if node in restricted or (
+                parents[node] in restricted
+                and not any(t.role == "user" and t.text.strip() for t in turns[node])
+            ):
+                restricted.add(node)
+                turns[node] = []
     current = _id(chat.get("current_node")) or _id(chat.get("current_leaf_message_uuid"))
     if broken != warnings["parent_cycle"] + warnings["missing_parent"]:
         # Repairing a path for display cannot establish the selected branch.

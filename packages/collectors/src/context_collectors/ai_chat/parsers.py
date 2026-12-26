@@ -45,6 +45,7 @@ from context_hub.privacy import SECRET_PATTERNS
 from context_hub.project_resolver import normalize_project_slug, project_from_path
 
 from ..runtime import default_device_id, open_maybe_zstd, open_readonly_sqlite
+from .visibility import hidden_message, private_record
 
 _ABS_PATH_RE = re.compile(r"(/(?:Users|home|workspace|Volumes)/[^\s\"'`<>|()]+)")
 _QUOTED_ABS_PATH_RE = re.compile(
@@ -890,6 +891,7 @@ def extract_text_blocks(content: Any, allowed_types: tuple[str, ...]) -> str:
             isinstance(item, dict)
             and (item.get("type") or "") in allowed_types
             and isinstance(item.get("text"), str)
+            and not hidden_message(item)
         ):
             parts.append(item["text"])
     return "\n".join(parts).strip()
@@ -1218,8 +1220,9 @@ def parse_antigravity_records(
         if handoff_turn and (role != "user" or source_tag not in ("USER_EXPLICIT", "")):
             continue
         content = obj.get("content")
-        if role == "user" and _is_private_prompt(content):
-            handoff_turn = True
+        if hidden_message(obj) or (role == "user" and _is_private_prompt(content)):
+            if role == "user":
+                handoff_turn = True
             continue
         cleaned, reflexive_filtered = sanitize_turn_text(role, content)
         if role == "user" and cleaned:
@@ -1295,6 +1298,7 @@ def parse_antigravity_records(
     meta["cwd"] = known_cwd
     meta["seen_user_input"] = seen_user_input
     meta["handoff_turn"] = handoff_turn
+    meta["visibility_checked"] = True
     meta["is_subagent"] = is_subagent
     meta["parent_session_id"] = parent_session_id
     meta["turn_index"] = turn_index
@@ -1314,14 +1318,10 @@ _CODEX_UNRESOLVED_TOOL_CALL_MAX = 128
 def _hidden_codex_message(*parts: dict) -> bool:
     """Only public conversation messages can supply dialogue or reopen a reply."""
     for part in parts:
-        metadata = part.get("metadata")
         if (
             part.get("recipient") not in (None, "all")
             or part.get("channel") not in (None, "final", "commentary", "final_answer")
-            or part.get("phase") in ("analysis", "reasoning", "internal", "hidden")
-            or part.get("visibility") in ("hidden", "internal", "private")
-            or part.get("hidden") or part.get("is_hidden") or part.get("is_visually_hidden_from_conversation")
-            or (isinstance(metadata, dict) and metadata.get("is_visually_hidden_from_conversation"))
+            or hidden_message(part)
         ):
             return True
     return False
@@ -1394,6 +1394,7 @@ def parse_codex_file(
     parent_session_id: str | None = safe_id(resume_state.get("parent_session_id"))
     is_subagent = bool(resume_state.get("is_subagent"))
     own = bool(resume_state.get("own"))
+    private_session = bool(resume_state.get("private_session"))
     base_turn_index = int(resume_state.get("turn_index") or 0)
     line_no = int(resume_state.get("line_no") or 0)
     wire_modes: dict[str, str] = {
@@ -1434,8 +1435,8 @@ def parse_codex_file(
     def _consume_line(raw_line: bytes, number: int) -> None:
         nonlocal session, origin, cwd, model, parent_session_id, is_subagent, own
         nonlocal saw_tool_call, last_ts_ms, handoff_turn, framed, malformed
-        nonlocal last_task, unrecognized_messages
-        if not raw_line.strip():
+        nonlocal last_task, unrecognized_messages, private_session
+        if private_session or not raw_line.strip():
             return
         try:
             obj = json.loads(raw_line)
@@ -1462,6 +1463,15 @@ def parse_codex_file(
             session = session or next((i for i in ids if isinstance(i, str) and i), None)
             own = bool(session and session in ids)
             if own:
+                if hidden_message(p) or hidden_message(obj):
+                    private_session = True
+                    native.clear()
+                    legacy.clear()
+                    messages.clear()
+                    tool_events.clear()
+                    tool_calls_by_id.clear()
+                    cwd = model = None
+                    return
                 if isinstance(p.get("cwd"), str):
                     cwd = p["cwd"]
                 if isinstance(p.get("model"), str) and p["model"].strip():
@@ -1546,7 +1556,7 @@ def parse_codex_file(
             body = p.get("message") or _codex_text(
                 item.get("content") or p.get("content"), ("text", "Text", "input_text")
             )
-            if _is_private_prompt(body):
+            if _is_private_prompt(body) or (hidden and any(private_record(x) for x in (obj, p, item))):
                 handoff_turn = True
             elif (
                 handoff_turn and not framed and not hidden and not unsupported
@@ -1834,6 +1844,7 @@ def parse_codex_file(
                 "parent_session_id": parent_session_id,
                 "is_subagent": is_subagent,
                 "own": own,
+                "private_session": private_session,
                 "line_no": line_no,
                 "turn_index": base_turn_index + len(events),
                 "wire_modes": wire_modes,
