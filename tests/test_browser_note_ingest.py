@@ -149,6 +149,57 @@ def test_replaying_a_legacy_note_does_not_create_a_deletion_receipt(tmp_path, fa
     assert client.post("/api/v2/events/revoke", json=body).json()["deleted"]
 
 
+@pytest.mark.parametrize("headers", [
+    {"X-RawMemory-Revoke-Token": "d1" * 32},
+    {"X-RawMemory-Revoke-Token": ""},
+    {"X-RawMemory-Revoke-Token": "malformed"},
+    {"X-RawMemory-Extension-Token": ""},
+])
+def test_receipt_headers_never_fall_back_to_legacy_undo(tmp_path, headers):
+    note = _note()
+    payload = {"source": "browser", "connector": "browser-mv3", "source_id": note["provenance"]["source_id"]}
+    batch, revoke = "/api/v2/events/batch", "/api/v2/events/revoke"
+    with TestClient(create_workbench_app(tmp_path)) as client:
+        posted = client.post(batch, json={"events": [note]}, headers={**_ORIGIN, **headers})
+        assert posted.json()["created"] == 1
+        assert client.post(batch, json={"events": [note]}, headers=_ORIGIN).json()["existing"] == 1
+        assert client.post(revoke, json=payload, headers=_ORIGIN).status_code == 403
+        assert client.post(revoke, json=payload, headers=headers).status_code == 403
+        assert client.post(revoke, json=payload).json()["deleted"]
+
+
+def test_legacy_undo_can_retry_a_temporary_write_failure(tmp_path, monkeypatch):
+    note = _note()
+    payload = {"source": "browser", "connector": "browser-mv3", "source_id": note["provenance"]["source_id"]}
+
+    def busy(*args):
+        raise HubStoreError("temporarily busy", 503)
+
+    with TestClient(create_workbench_app(tmp_path)) as client:
+        assert client.post("/api/v2/events/batch", json={"events": [note]}, headers=_ORIGIN).json()["created"] == 1
+        with monkeypatch.context() as patch:
+            patch.setattr(HubStore, "undo_recent_browser_capture", busy)
+            assert client.post("/api/v2/events/revoke", json=payload, headers=_ORIGIN).status_code == 503
+        assert client.post("/api/v2/events/revoke", json=payload, headers=_ORIGIN).json()["deleted"]
+        assert client.post("/api/v2/events/revoke", json=payload, headers=_ORIGIN).status_code == 403
+
+
+def test_legacy_undo_checks_exact_live_row_and_rejects_receipt_rows(tmp_path):
+    notes = [_note(n=i) for i in (1, 2)]
+    with TestClient(create_workbench_app(tmp_path)) as client, closing(HubStore(tmp_path)) as hub:
+        for note, headers in zip(notes, [_ORIGIN, {**_ORIGIN, "X-RawMemory-Revoke-Token": "ab" * 32}], strict=True):
+            assert client.post("/api/v2/events/batch", json={"events": [note]}, headers=headers).json()["created"] == 1
+        rows = {row["provenance"]["source_id"]: row["id"] for row in hub.list_raw(agent=False)}
+        old, current = (note["provenance"]["source_id"] for note in notes)
+        assert hub.undo_recent_browser_capture(old, rows[current]) is None
+        assert hub.undo_recent_browser_capture(current, rows[current]) is None
+        assert len(hub.list_raw(agent=False)) == 2
+        assert hub.delete_raw_by_source("browser", "browser-mv3", old)["deleted"]
+        payload = {"source": "browser", "connector": "browser-mv3", "source_id": old}
+        assert client.post("/api/v2/events/revoke", json=payload, headers=_ORIGIN).status_code == 403
+        assert len(hub.list_raw(agent=False)) == 1
+
+
 @pytest.mark.parametrize("factory", [create_app, create_workbench_app])
 def test_timed_out_clip_cancel_only_suppresses_the_same_pending_delivery(tmp_path, factory):
     client = TestClient(factory(tmp_path))

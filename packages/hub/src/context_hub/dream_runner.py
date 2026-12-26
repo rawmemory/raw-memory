@@ -19,6 +19,7 @@ from __future__ import annotations
 import codecs
 import contextlib
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -27,17 +28,18 @@ import selectors
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from . import delivery
+from . import daily_receipts, delivery
 from .agent_catalog import catalog_entries
 from .atomic_io import (
     atomic_write_json,
@@ -4609,6 +4611,322 @@ def _execute_vertex_ai_runner(
 
 DEFAULT_POST_DREAM_SEMANTIC_LIMIT = 128
 DEFAULT_POST_DREAM_SEMANTIC_TIME_BUDGET_S = 8.0
+DEFAULT_DREAM_RUNS_KEEP_LATEST = 14
+DEFAULT_DREAM_RUNS_MAX_AGE_DAYS = 30
+
+
+def _read_active_lock_run_keys(data_dir: Path) -> tuple[set[str], bool]:
+    """Return `(protected_run_keys, fail_closed_abort)` across active dream/voice-fast locks."""
+    protected: set[str] = set()
+    base = Path(data_dir).expanduser()
+    for fname in (DREAM_LOCK_FILENAME, VOICE_FAST_PATH_LOCK_FILENAME):
+        lock_path = base / fname
+        if not is_lock_file_active(lock_path):
+            continue
+        if lock_path.is_symlink() or not lock_path.is_file():
+            return protected, True
+        try:
+            payload = json.loads(lock_path.read_text(encoding="utf-8"))
+            rk = str(payload.get("run_key") or "").strip() if isinstance(payload, dict) else ""
+        except (OSError, ValueError, TypeError, AttributeError):
+            return protected, True
+        if not rk:
+            return protected, True
+        protected.add(rk)
+    return protected, False
+
+
+def _run_dir_recency_mtime(entry: Path) -> float:
+    """Return latest non-symlink mtime across `entry` and its direct children."""
+    try:
+        latest = float(entry.lstat().st_mtime)
+    except OSError:
+        return 0.0
+    with contextlib.suppress(OSError):
+        for child in entry.iterdir():
+            if child.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                cm = float(child.lstat().st_mtime)
+                if cm > latest:
+                    latest = cm
+    return latest
+
+
+def _completed_run_rows(data_dir: Path, keys: list[str]) -> dict[str, dict[str, tuple]]:
+    """Read only completion metadata, once. Unknown and interrupted runs stay intact."""
+    path = data_dir / "hub.sqlite3"
+    records: dict[str, dict[str, tuple]] = {}
+    if not keys or path.is_symlink() or not path.is_file():
+        return records
+    try:
+        with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.15)) as db:
+            for key, rid, status, start, finish, brief in db.execute(
+                """SELECT run_key,id,status,started_at,finished_at,brief_path FROM dream_runs
+                   WHERE run_key IN (SELECT value FROM json_each(?))""",
+                (json.dumps(keys),),
+            ):
+                if not finish or status == "running":
+                    records.setdefault(key, {})[""] = ()
+                else:
+                    records.setdefault(key, {})[rid] = (start, finish, brief)
+    except (OSError, sqlite3.Error):
+        return {}
+    return records
+
+
+def _owned_run_files(folder: Path, ledger: dict[str, tuple]) -> dict[Path, os.stat_result]:
+    """Match files to completed writes. Never claim an untracked brief or a resumable plan."""
+    snapshot = {}
+
+    def collect(directory: Path, depth: int) -> bool:
+        for path in directory.iterdir():
+            info = path.lstat()
+            snapshot[path] = info
+            if stat.S_ISDIR(info.st_mode):
+                if depth >= 2 or not collect(path, depth + 1):
+                    return False
+            elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4_194_304:
+                return False
+        return True
+
+    if "" in ledger or (not ledger and not folder.name.startswith("voice-fast-")) or not collect(folder, 0):
+        return {}
+    files = {str(p.relative_to(folder)) for p, st in snapshot.items() if stat.S_ISREG(st.st_mode)}
+    dirs = {str(p.relative_to(folder)) for p, st in snapshot.items() if stat.S_ISDIR(st.st_mode)}
+    logs = {"runner.log"} | {f"runner_{kind}.log" for kind in VALID_RUNNER_MODES}
+    if folder.name.startswith("voice-fast-"):
+        # Voice review has its own state, outside dream_runs. The writer signs
+        # off with hashes of exactly the files it produced, never their text.
+        if dirs or not {"brief.md", "completion.json"} <= files or files - logs - {"brief.md", "completion.json"}:
+            return {}
+        meta = json.loads((folder / "completion.json").read_bytes())
+        expected = {name: hashlib.sha256((folder / name).read_bytes()).hexdigest()
+                    for name in files - {"completion.json"}}
+        return snapshot if meta == {"run_key": folder.name, "files": expected} else {}
+    if folder.name.startswith("backfill-") and "plan.json" in files:
+        required = {"before_snapshot.json", "plan.json", "committed.json", "report.json", "report.md"}
+        if files != required or any(
+            d != "clusters" and not re.fullmatch(r"clusters/[a-z0-9_\u4e00-\u9fff]{1,40}-[a-f0-9]{12}", d)
+            for d in dirs
+        ):
+            return {}
+        committed = json.loads((folder / "committed.json").read_bytes())
+        rid = committed["run_id"]
+        start, finish, brief = ledger[rid]
+        report = json.loads((folder / "report.json").read_bytes())
+        expected = report.pop("_retention_digest", None)
+        if (brief != str(folder / "plan.json") or report["run_key"] != folder.name
+                or report["run"]["id"] != rid or report["status"] != "succeeded" or not expected):
+            return {}
+        before = json.loads((folder / "before_snapshot.json").read_bytes())
+        plan = json.loads((folder / "plan.json").read_bytes())
+        if expected != digest([before, plan, committed, report, (folder / "report.md").read_text("utf-8")]):
+            return {}
+        # The final report is emitted just after finish_dream_run.
+        if any(not start <= snapshot[folder / name].st_mtime_ns // 1_000_000 <= finish
+               for name in required - {"report.md", "report.json"}):
+            return {}
+        return snapshot
+
+    # start_receipt writes a private attempt directory. No top-level brief,
+    # hand-prepared manifest, unrecognized subdirectory or edited log qualifies.
+    if not dirs:
+        return {}
+    if "manifest.json" in files:
+        data = daily_receipts._read_manifest(folder / "manifest.json")
+        if not daily_receipts._inventory(data) or data.get("run_key") != folder.name:
+            return {}
+        files.remove("manifest.json")
+    for sub in dirs:
+        if not re.fullmatch(r"drun_[A-Za-z0-9]+-[1-9][0-9]*", sub):
+            return {}
+        rid, attempt = sub.split("-")
+        start, finish, brief = ledger[rid]
+        receipt = folder / sub / "receipt.json"
+        if (Path(brief).parent.parent != folder or Path(brief).name != "receipt.json"
+                or Path(brief).parent.name.split("-")[0] != rid):
+            return {}
+        if f"{sub}/receipt.json" not in files:
+            return {}
+        meta = json.loads(receipt.read_bytes())
+        fields = {"attempt", "window_start_ms", "window_end_ms", "episodes_count", "triaged_noise_count",
+                  "active_idle_deferred_count", "pending_annotations_count", "vault_receipts_count"}
+        if (set(meta) != fields | {"run_id"} or meta["run_id"] != rid
+                or meta["attempt"] != int(attempt) or any(type(meta[key]) is not int for key in fields)):
+            return {}
+        for name in {"receipt.json", "plan.json"} | logs:
+            rel = f"{sub}/{name}"
+            if rel in files:
+                if not start <= snapshot[folder / rel].st_mtime_ns // 1_000_000 <= finish:
+                    return {}
+                files.remove(rel)
+    return {} if files else snapshot
+
+
+def _remove_recorded_files(
+    folder: Path, identity: os.stat_result, snapshot: dict[Path, os.stat_result],
+) -> None:
+    """Do not recursively delete whatever happens to be in the directory at unlink time."""
+    def visit(fd: int, directory: Path, *, remove: bool) -> None:
+        for path, before in members[directory]:
+            after = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+                raise OSError("Run changed during cleanup")
+            if stat.S_ISDIR(before.st_mode):
+                child_fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    if not os.path.samestat(before, os.fstat(child_fd)):
+                        raise OSError("Run directory replaced during cleanup")
+                    visit(child_fd, path, remove=remove)
+                finally:
+                    os.close(child_fd)
+                if remove:
+                    os.rmdir(path.name, dir_fd=fd)
+            elif remove:
+                os.unlink(path.name, dir_fd=fd)
+
+    members: dict[Path, list] = {}
+    for path, info in snapshot.items():
+        members.setdefault(path.parent, []).append((path, info))
+        members.setdefault(path, [])
+    # Open through a non-link descriptor even if a run is being moved.
+    parent = folder.parent
+    root_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        members[parent] = [(folder, identity)]
+        # Check every sibling before unlinking the first. Repeat each check
+        # immediately before removal in case a writer changed it since the scan.
+        visit(root_fd, parent, remove=False)
+        visit(root_fd, parent, remove=True)
+    finally:
+        os.close(root_fd)
+
+
+def prune_old_dream_runs(
+    data_dir: Path,
+    *,
+    scope: Literal["all", "non_voice", "voice"] = "all",
+    keep_latest: int = DEFAULT_DREAM_RUNS_KEEP_LATEST,
+    max_age_days: int = DEFAULT_DREAM_RUNS_MAX_AGE_DAYS,
+    active_run_keys: Iterable[str] | None = None,
+    now_s: float | None = None,
+) -> dict[str, Any]:
+    """Safely prune stale `dream_runs/<run_dir>` directories while protecting symlinks and active runs.
+
+    Retention rules:
+    - Scheduled cleanup keeps the voice and daily/history budgets separate.
+      Explicit invocations may still request a single limit across all runs.
+    - Always refuses symlinked `dream_runs/` root or symlinked child entries (never follows or unlinks).
+    - Always skips directories listed in `active_run_keys` or referenced by an active `dream.lock` /
+      `voice_fast_path.lock` (failing closed if an active lock cannot disclose its `run_key`).
+    - Preserves unrecognized, changed, manually prepared and unfinished runs.
+    - Retains up to `keep_latest` most recently updated automatic runs that are within `max_age_days`;
+      prunes directories beyond `keep_latest` OR strictly older than `max_age_days`.
+    """
+    if scope not in ("all", "non_voice", "voice"):
+        raise ValueError("Invalid cleanup scope")
+    base = Path(data_dir).expanduser()
+    runs_root = base / "dream_runs"
+    result: dict[str, Any] = {
+        "ok": True,
+        "pruned": 0,
+        "kept": 0,
+        "skipped_active": 0,
+        "skipped_symlink": 0,
+        "skipped_preserved": 0,
+        "pruned_names": [],
+    }
+    try:
+        if runs_root.is_symlink():
+            result["skipped_symlink"] = 1
+            result["skipped_reason"] = "symlink_root"
+            return result
+        if not runs_root.is_dir():
+            return result
+        runs_root_real = runs_root.resolve()
+    except OSError:
+        result["ok"] = False
+        return result
+
+    lock_keys, abort_unknown_lock = _read_active_lock_run_keys(base)
+    if abort_unknown_lock:
+        result["skipped_reason"] = "active_lock_unknown_run_key"
+        return result
+
+    protected: set[str] = set(lock_keys)
+    if active_run_keys is not None:
+        for rk in active_run_keys:
+            cleaned = str(rk or "").strip()
+            if cleaned:
+                protected.add(cleaned)
+
+    entries: list[tuple[float, str, Path]] = []
+    try:
+        children = list(runs_root.iterdir())
+    except OSError:
+        result["ok"] = False
+        return result
+
+    for entry in children:
+        if scope != "all" and (scope == "voice") != entry.name.startswith("voice-fast-"):
+            continue
+        try:
+            if entry.is_symlink():
+                result["skipped_symlink"] += 1
+                continue
+            if not entry.is_dir():
+                continue
+            if entry.resolve().parent != runs_root_real:
+                result["skipped_symlink"] += 1
+                continue
+        except OSError:
+            continue
+        entries.append((_run_dir_recency_mtime(entry), entry.name, entry))
+
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    keep_cap = max(1, int(keep_latest))
+    age_days = max(0, int(max_age_days))
+    ref_now = time.time() if now_s is None else float(now_s)
+    age_cutoff = (ref_now - age_days * 86_400.0) if age_days > 0 else None
+
+    if scope == "voice" and age_cutoff is None and len(entries) <= keep_cap:
+        result["kept"] = len(entries)
+        result["skipped_active"] = sum(name in protected for _, name, _ in entries)
+        return result
+    records = _completed_run_rows(base, [name for _, name, _ in entries if not name.startswith("voice-fast-")])
+    for mtime_s, name, entry in entries:
+        if name in protected:
+            result["skipped_active"] += 1
+            result["kept"] += 1
+            continue
+        try:
+            identity = entry.lstat()
+            if not stat.S_ISDIR(identity.st_mode) or entry.resolve().parent != runs_root_real:
+                result["skipped_symlink"] += 1
+                continue
+            snapshot = _owned_run_files(entry, records.get(name, {}))
+            if not snapshot:
+                result["skipped_preserved"] += 1
+                result["kept"] += 1
+                continue
+            too_old = age_cutoff is not None and mtime_s < age_cutoff
+            beyond_count = result["kept"] - result["skipped_preserved"] >= keep_cap
+            if not too_old and not beyond_count:
+                result["kept"] += 1
+                continue
+            active, uncertain = _read_active_lock_run_keys(base)
+            if uncertain or name in active:
+                result["skipped_active"] += 1
+                result["kept"] += 1
+                continue
+            _remove_recorded_files(entry, identity, snapshot)
+            result["pruned"] += 1
+            result["pruned_names"].append(name)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            result["kept"] += 1
+            result["skipped_preserved"] += 1
+    return result
 
 
 def _run_post_dream_semantic_index(
@@ -5953,4 +6271,11 @@ def run_daily_dream(
                 )
         raise
     finally:
+        if not dry_run:
+            with contextlib.suppress(Exception):
+                prune_old_dream_runs(
+                    data_dir,
+                    scope="non_voice",
+                    active_run_keys={run_key} if run_key else None,
+                )
         lock.release()

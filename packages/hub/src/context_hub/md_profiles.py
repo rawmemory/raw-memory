@@ -91,7 +91,9 @@ def write_profile(
             ids = list(dict.fromkeys([*ids, *old.evidence_ids]))
         card = draft.ms.upsert_project_readme(
             project=project, display_name=data.display_name, summary=data.summary,
-            parent_project=data.parent_project or current.get("parent_project"),
+            # An explicit empty value clears a withheld parent. Only an
+            # omitted relationship may preserve a previously entered one.
+            parent_project=data.parent_project if data.parent_project is not None else current.get("parent_project"),
             repos=data.repos or current.get("repos"), domains=data.domains or current.get("domains"),
             status_pointers=[x.model_dump() for x in data.status_pointers] or current.get("status_pointers"),
             decisions=decisions, rules=rules, tech_notes=data.tech_notes or current.get("tech_notes"),

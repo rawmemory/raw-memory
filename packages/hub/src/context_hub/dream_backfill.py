@@ -83,12 +83,18 @@ from .dream_checkpoints import (
 from .dream_checkpoints import (
     clone_hub_for_shadow_dream as clone_hub_for_shadow_dream,
 )
-from .evidence_visibility import curation_rows, evidence_sql, visible_profiles
+from .evidence_visibility import (
+    curation_rows,
+    evidence_sql,
+    visible_profiles,
+    withheld_project_refs,
+)
 from .evidence_withdrawal import plan_decision_updates
 from .md_curation import _snapshot as markdown_snapshot
 from .md_curation import protected as protected_card
 from .md_memory import MarkdownCard, MarkdownConflictError, MarkdownMemoryStore
 from .md_memory_bridge import _map_sqlite_memory_kind, load_active_markdown_cards, memory_root_dir
+from .md_profiles import profile_view
 from .models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -1729,6 +1735,7 @@ class _MarkdownHistory:
     protected_ids: set[str]
     revision: dict[str, int]
     archived: dict[tuple[str, tuple[str, str]], set[str]]
+    withheld_projects: set[str]
 
     @classmethod
     def read(cls, store: HubStore, conn: sqlite3.Connection) -> _MarkdownHistory:
@@ -1740,7 +1747,18 @@ class _MarkdownHistory:
         # mixed or expired file. Check the whole citation set for every card.
         cards = load_active_markdown_cards(store.data_dir, conn=conn)
         archived = defaultdict(set)
+        # Reuse the snapshot scan. A hidden profile cannot be exposed via
+        # another card, even if the latter cites a public source.
+        visible_paths = {card.rel_path for card in cards}
+        visible_projects = {card.project for card in cards}
+        withheld_projects: set[str] = set()
         for card in ms._scan_all_cards(include_archived=True, manifest=manifest):
+            if card.project and (
+                card.project not in visible_projects
+                or (card.kind == "project" and card.rel_path not in visible_paths
+                    and not card.rel_path.startswith("archive/"))
+            ):
+                withheld_projects.add(card.project)
             if (card.rel_path.startswith("archive/") or card.status in {
                 "archived", "retracted", "superseded",
             } or not card.available()):
@@ -1760,7 +1778,7 @@ class _MarkdownHistory:
             if (protected_card(card, entry) or not card.evidence_ids
                     or {"owner_reviewed", "tentative"}.intersection(t.casefold() for t in card.tags)):
                 guarded.add(card.id)
-        return cls(version, cards, guarded, revision, archived)
+        return cls(version, cards, guarded, revision, archived, withheld_projects)
 
     def prompt(self, *, today: str, preserve_manual: bool) -> tuple[list, list, list, list, set]:
         manual, memories, decisions, profiles = [], [], [], []
@@ -2691,6 +2709,92 @@ def _write_wiki_candidate(
         "lint_errors": lint_result.get("errors") or [],
         "lint_warnings": lint_result.get("warnings") or [],
     }
+
+
+def _sanitize_backfill_project_parents(
+    store: HubStore,
+    conn: sqlite3.Connection,
+    profiles: list[ProjectProfileIn],
+    *,
+    history: _MarkdownHistory | None = None,
+) -> list[ProjectProfileIn]:
+    """Resolve aliases and check explicit, configured and retained parent references in one batch."""
+    if not profiles:
+        return profiles
+    if history is None and store.markdown_authority:
+        history = _MarkdownHistory.read(store, conn)
+    retained = {
+        card.project: profile_view(card).get("parent_project")
+        for card in history.cards if card.kind == "project"
+    } if history else {}
+
+    def resolve(raw: str) -> str:
+        return (store.project_resolver.resolve({"project": raw}) or raw) if raw else ""
+
+    candidates: set[str] = set()
+    parents = []
+    for pp in profiles:
+        slug = resolve(pp.project.strip())
+        configured = store.project_resolver.parent_of(slug) or ""
+        parent = pp.parent_project
+        if parent is None:
+            parent = configured or retained.get(slug) or ""
+        raw = parent.strip()
+        # Keep each proposal independent even for repeated child slugs.
+        names = (raw, resolve(raw), configured, resolve(configured))
+        parents.append(names)
+        candidates.update(name for name in names if name)
+    hidden = withheld_project_refs(
+        conn, candidates, markdown_withheld=history.withheld_projects if history else None,
+    )
+    sanitized = []
+    for pp, (raw, resolved, configured, fallback) in zip(profiles, parents, strict=True):
+        if raw in hidden or resolved in hidden:
+            # An explicit empty value prevents both static and file fallback.
+            if configured in hidden or fallback in hidden:
+                fallback = ""
+            pp = pp.model_copy(update={"parent_project": fallback})
+        sanitized.append(pp)
+    return sanitized
+
+
+def _sanitize_backfill_user_profile_focus(
+    store: HubStore,
+    conn: sqlite3.Connection,
+    profile: UserProfileIn | None,
+    *,
+    history: _MarkdownHistory | None = None,
+) -> UserProfileIn | None:
+    """Drop LLM-selected dynamic_focus entries linked to private-only/withheld projects."""
+    if profile is None or not profile.dynamic_focus:
+        return profile
+    focus_slugs: set[str] = set()
+    for item in profile.dynamic_focus:
+        if item.project:
+            raw = item.project.strip()
+            resolved = store.project_resolver.resolve({"project": raw}) or raw
+            focus_slugs.add(raw)
+            focus_slugs.add(resolved)
+    if history is None and store.markdown_authority:
+        history = _MarkdownHistory.read(store, conn)
+    hidden = withheld_project_refs(
+        conn, focus_slugs, markdown_withheld=history.withheld_projects if history else None,
+    )
+    if not hidden:
+        return profile
+    kept = [
+        item
+        for item in profile.dynamic_focus
+        if not item.project
+        or (
+            item.project.strip() not in hidden
+            and (store.project_resolver.resolve({"project": item.project.strip()}) or item.project.strip())
+            not in hidden
+        )
+    ]
+    if profile.static_traits or kept:
+        return profile.model_copy(update={"dynamic_focus": kept})
+    return None
 
 
 def _reconcile_rebuild_decisions(
@@ -4581,6 +4685,14 @@ def run_historical_dream_backfill(
                 protected = {p["project"] for p in store.list_project_profiles()
                              if p["project"] not in visible or str(p.get("updated_by") or "").casefold() in owners}
                 final_project_profiles = [p for p in final_project_profiles if p.project not in protected]
+            if final_project_profiles or final_user_profile is not None:
+                with model_input_scope(input_route, cfg), store._tx() as conn:
+                    final_project_profiles = _sanitize_backfill_project_parents(
+                        store, conn, final_project_profiles, history=history,
+                    )
+                    final_user_profile = _sanitize_backfill_user_profile_focus(
+                        store, conn, final_user_profile, history=history,
+                    )
             written_profiles = []
             for pp in final_project_profiles:
                 result = store.upsert_project_profile(pp)
@@ -4711,11 +4823,12 @@ def run_historical_dream_backfill(
             "run": done_run,
             "report_path": str(run_dir / "report.md"),
         }
-        atomic_write_json(run_dir / "report.json", report, mode=0o600)
-        atomic_write_text(
-            run_dir / "report.md",
-            _render_backfill_report_md(report, before_snapshot, after_snapshot),
-        )
+        report_md = _render_backfill_report_md(report, before_snapshot, after_snapshot)
+        # The report is published after the ledger closes. Seal the writer's
+        # own inputs so retention cannot later claim an edited report or plan.
+        receipt = digest([before_snapshot, plan_log, {"run_id": run_id}, report, report_md])
+        atomic_write_json(run_dir / "report.json", {**report, "_retention_digest": receipt}, mode=0o600)
+        atomic_write_text(run_dir / "report.md", report_md, mode=0o600)
         return report
     except Exception as exc:
         if isinstance(exc, (StaleCurationError, MarkdownConflictError, HubStoreError)):

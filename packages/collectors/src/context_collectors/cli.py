@@ -108,6 +108,9 @@ LOW_DISK_PAUSE_BYTES = 1 * 1024 * 1024 * 1024  # 1 GiB
 _LOW_DISK_WARN_COOLDOWN_SECONDS = 900.0
 _WATCH_HOOK_ERROR_COOLDOWN_SECONDS = 300.0
 _DREAM_LOG_ROTATE_INTERVAL_SECONDS = 300.0
+_SEMANTIC_BACKFILL_INTERVAL_SECONDS = 150.0
+_SEMANTIC_BACKFILL_DEFAULT_LIMIT = 32
+_SEMANTIC_BACKFILL_DEFAULT_BUDGET_S = 2.0
 
 
 def _existing_ancestor(path: Path) -> Path:
@@ -557,6 +560,158 @@ class _RelationsBackfillTicker:
         if isinstance(res, dict) and res.get("ok") and res.get("completed"):
             self._completed_cached = True
         return res if isinstance(res, dict) else {"ok": False, "skipped": "invalid_result", "completed": False, "processed": 0}
+
+
+def _env_float(name: str, default: float, *, low: float, high: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return max(low, min(high, val))
+
+
+def _env_int(name: str, default: int, *, low: int, high: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(low, min(high, val))
+
+
+class _SemanticBackfillStepper:
+    """Bounded, strictly offline semantic vector backfill stepper for `raw-collectors watch`.
+
+    Cures semantic index starvation across `memory`, `episode`, and `raw` without contending
+    with `relations_backfill` or triggering network model downloads:
+    - Silently skips when local ONNX runtime or cached model files are unavailable.
+    - Respects `agent_pause`, `privacy_pause`, active `dream.lock` / `voice_fast_path.lock`,
+      `read_only`, SQLite lock contention, and cooldown intervals (150s default).
+    - Bounded per step (`limit=32`, `time_budget_s=2.0`, configurable via env) and gated
+      by `_DiskSpaceGuard` (`< 1 GiB` pause) inside `watch:_on_tick`.
+    """
+
+    def __init__(
+        self,
+        store: HubStore,
+        *,
+        limit: int | None = None,
+        time_budget_s: float | None = None,
+        interval_seconds: float | None = None,
+        ready_check: Callable[[], bool] | None = None,
+        index_fn: Callable[..., dict[str, Any]] | None = None,
+        pause_check: Callable[[], bool] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self._store = store
+        self._limit = (
+            max(1, min(128, int(limit)))
+            if limit is not None
+            else _env_int(
+                "RAW_MEMORY_SEMANTIC_BACKFILL_LIMIT",
+                _SEMANTIC_BACKFILL_DEFAULT_LIMIT,
+                low=1,
+                high=128,
+            )
+        )
+        self._time_budget_s = (
+            max(0.1, min(10.0, float(time_budget_s)))
+            if time_budget_s is not None
+            else _env_float(
+                "RAW_MEMORY_SEMANTIC_BACKFILL_BUDGET_S",
+                _SEMANTIC_BACKFILL_DEFAULT_BUDGET_S,
+                low=0.1,
+                high=10.0,
+            )
+        )
+        self._interval_seconds = (
+            max(0.0, float(interval_seconds))
+            if interval_seconds is not None
+            else _env_float(
+                "RAW_MEMORY_SEMANTIC_BACKFILL_INTERVAL_SECONDS",
+                _SEMANTIC_BACKFILL_INTERVAL_SECONDS,
+                low=15.0,
+                high=3600.0,
+            )
+        )
+        self._ready_check = ready_check
+        self._index_fn = index_fn
+        self._pause_check = pause_check
+        self._monotonic_fn = monotonic_fn or time.monotonic
+        self._next_run_mono: float = 0.0
+
+    def _is_paused(self) -> bool:
+        if self._pause_check is not None:
+            try:
+                return bool(self._pause_check())
+            except Exception:
+                return True
+        try:
+            from context_hub.agent_pause import paused as agent_paused
+            from context_hub.dream_runner import (
+                DREAM_LOCK_FILENAME,
+                VOICE_FAST_PATH_LOCK_FILENAME,
+                is_lock_file_active,
+            )
+
+            data_dir = self._store.data_dir
+            if agent_paused(data_dir) or is_privacy_paused(data_dir):
+                return True
+            if is_lock_file_active(data_dir / DREAM_LOCK_FILENAME):
+                return True
+            return bool(is_lock_file_active(data_dir / VOICE_FAST_PATH_LOCK_FILENAME))
+        except Exception:
+            return True
+
+    def _is_model_ready(self) -> bool:
+        if self._ready_check is not None:
+            return bool(self._ready_check())
+        from context_hub.store import is_local_semantic_model_ready
+
+        return is_local_semantic_model_ready()
+
+    def maybe_step(self) -> dict[str, Any]:
+        if (os.environ.get("RAW_MEMORY_SEMANTIC_BACKFILL_DISABLED") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            return {"ok": True, "skipped": "disabled", "total_indexed": 0}
+        if getattr(self._store, "read_only", False):
+            return {"ok": False, "skipped": "read_only", "total_indexed": 0}
+
+        now_mono = float(self._monotonic_fn())
+        if now_mono < self._next_run_mono:
+            return {"ok": True, "skipped": "cooldown", "total_indexed": 0}
+        if self._is_paused():
+            return {"ok": True, "skipped": "paused", "total_indexed": 0}
+
+        if not self._is_model_ready():
+            self._next_run_mono = now_mono + self._interval_seconds
+            return {"ok": True, "skipped": "model_not_ready", "total_indexed": 0}
+
+        self._next_run_mono = now_mono + self._interval_seconds
+        fn = self._index_fn or self._store.index_semantic_incremental
+        try:
+            res = fn(
+                kinds=("memory", "episode", "raw"),
+                limit=self._limit,
+                time_budget_s=self._time_budget_s,
+                agent=True,
+                cleanup_stale_models=True,
+                offline_only=True,
+            )
+        except sqlite3.OperationalError:
+            return {"ok": False, "skipped": "locked", "total_indexed": 0}
+        if isinstance(res, dict):
+            return res
+        return {"ok": False, "skipped": "invalid_result", "total_indexed": 0}
 
 
 def _build_collectors(
@@ -1312,6 +1467,11 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(sink, DirectHubSink)
             else None
         )
+        semantic_backfill = (
+            _SemanticBackfillStepper(sink.store)
+            if isinstance(sink, DirectHubSink)
+            else None
+        )
         dream_log_rotate_state: dict[str, float] = {"next_mono": 0.0}
 
         def _on_tick(reports: list[Any]) -> None:
@@ -1335,11 +1495,21 @@ def main(argv: list[str] | None = None) -> int:
                     log_mobile_sync(mobile_report)
                 except Exception as exc:  # noqa: BLE001
                     log_hook_error("mobile_sync_logger", exc)
-                if relations_backfill is not None and not disk_status.get("pause_backfill"):
-                    try:
-                        relations_backfill.maybe_step()
-                    except Exception as exc:  # noqa: BLE001
-                        log_hook_error("relations_backfill", exc)
+                if not disk_status.get("pause_backfill"):
+                    rel_locked = False
+                    if relations_backfill is not None:
+                        try:
+                            rel_res = relations_backfill.maybe_step()
+                            rel_locked = bool(
+                                isinstance(rel_res, dict) and rel_res.get("skipped") == "locked"
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            log_hook_error("relations_backfill", exc)
+                    if semantic_backfill is not None and not rel_locked:
+                        try:
+                            semantic_backfill.maybe_step()
+                        except Exception as exc:  # noqa: BLE001
+                            log_hook_error("semantic_backfill", exc)
                 if curation_dispatcher is not None:
                     try:
                         curation_dispatcher.maybe_dispatch()

@@ -25,10 +25,11 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import hashlib
 import json
 import logging
 import os
-import shutil
+import sys
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -74,13 +75,14 @@ from .dream_runner import (
     is_lock_file_active,
     load_dream_config,
     model_input_scope,
+    prune_old_dream_runs,
     require_cli_connection,
     resolve_cli_model_for_stage,
 )
 from .evidence_visibility import eligible_voice, has_raw_blob_col, resolve_row_body
 from .meeting_context import attach_voice_speaker_context
 from .mobile_sync import sync_if_enabled
-from .models import now_ms
+from .models import new_ulid, now_ms
 from .speaker_review import (
     MAX_VOICE_REVIEW_RETRIES,
     _intentional,
@@ -107,6 +109,8 @@ DEFAULT_LOOKBACK_HOURS = 72
 DEFAULT_TIMEOUT_SECONDS = 180
 MAX_VOICE_SNIPPET_LEN = 420
 MAX_RETAINED_RUN_DIRS = 50
+DEFAULT_VOICE_SEMANTIC_LIMIT = 8
+DEFAULT_VOICE_SEMANTIC_TIME_BUDGET_S = 1.0
 
 _STATE_INT_FIELDS = (
     "last_attempt_at_ms",
@@ -220,17 +224,15 @@ def _record_failure_state(
 
 
 def _prune_old_fast_path_run_dirs(data_dir: Path, *, keep: int = MAX_RETAINED_RUN_DIRS) -> None:
-    runs_root = Path(data_dir).expanduser() / "dream_runs"
-    if not runs_root.is_dir() or runs_root.is_symlink():
-        return
-    with contextlib.suppress(OSError):
-        dirs = sorted(
-            (p for p in runs_root.iterdir() if p.is_dir() and not p.is_symlink() and p.name.startswith("voice-fast-")),
-            key=lambda p: p.name,
-            reverse=True,
-        )
-        for stale in dirs[max(1, int(keep)) :]:
-            shutil.rmtree(stale, ignore_errors=True)
+    prune_old_dream_runs(data_dir, scope="voice", keep_latest=keep, max_age_days=0)
+
+
+def _write_voice_output(brief: dict[str, Any], path: Path, text: str) -> None:
+    """Remember only the bytes this invocation wrote, never a later owner edit."""
+    if path.parent.parent.is_symlink() or path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("Unsafe voice output directory")
+    atomic_write_text(path, text, mode=0o600)
+    brief.setdefault("_generated_files", {})[path.name] = hashlib.sha256(text.encode()).hexdigest()
 
 
 def _local_day_ordinal(ts_ms: int) -> int:
@@ -667,10 +669,15 @@ def _prepare_voice_fast_path_brief(
 
     run_dir = store.data_dir / "dream_runs" / run_key
     brief_path = run_dir / "brief.md"
+    outputs: dict[str, Any] = {}
     if not dry_run:
-        atomic_write_text(brief_path, voice_block + "\n", mode=0o600)
+        if run_dir.parent.is_symlink():
+            raise ValueError("Unsafe voice output directory")
+        run_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+        _write_voice_output(outputs, brief_path, voice_block + "\n")
 
     return {
+        **outputs,
         "has_work": True,
         "run_key": run_key,
         "date": today_str,
@@ -724,6 +731,36 @@ def _validate_voice_inputs(store: HubStore, brief: dict[str, Any], *, force: boo
                 raise StaleCurationError("Unexpected non-voice evidence revision in voice fast-path batch.")
 
 
+def _nudge_voice_semantic_index(
+    store: HubStore,
+    *,
+    raw_ids: list[str],
+    limit: int = DEFAULT_VOICE_SEMANTIC_LIMIT,
+    time_budget_s: float = DEFAULT_VOICE_SEMANTIC_TIME_BUDGET_S,
+) -> dict[str, Any] | None:
+    """Best-effort bounded local-only semantic index nudge for newly attributed voice clips."""
+    unique_raw = [rid for rid in dict.fromkeys(raw_ids) if rid]
+    if not unique_raw:
+        return None
+    if is_capture_privacy_paused(store.data_dir):
+        return {
+            "status": "skipped_paused",
+            "total_indexed": 0,
+            "indexed": {"raw": 0},
+        }
+    cap = max(1, int(limit))
+    target_raw = unique_raw[:cap]
+    return store.index_semantic_incremental(
+        kinds=("raw",),
+        limit=cap,
+        time_budget_s=max(0.1, float(time_budget_s)),
+        raw_ids=target_raw,
+        agent=True,
+        cleanup_stale_models=False,
+        offline_only=True,
+    )
+
+
 def _commit_voice_fast_path(
     store: HubStore,
     *,
@@ -747,6 +784,7 @@ def _commit_voice_fast_path(
     moment_ev: set[str] = set()
     updated_revisions: dict[str, int] = {}
 
+    newly_eligible_voice_ids: list[str] = []
     with store.batch_write():
         _validate_voice_inputs(store, brief, force=force)
         with store._tx(True) as conn:
@@ -779,6 +817,7 @@ def _commit_voice_fast_path(
                         dialogue_ids.append(str(row["id"]))
                 else:
                     clips_retried += 1
+            newly_eligible_voice_ids = sorted(set(dialogue_ids + personal_note_ids))
 
             # Keep episodes containing newly-attributed `personal_note` clips open so Slow-Track
             # Nightly AutoDream can still distill L3 memories/decisions from them.
@@ -828,6 +867,20 @@ def _commit_voice_fast_path(
         post_commit_warnings.append(warn_msg)
     clips_reviewed = sum(verdicts_count.values())
 
+    semantic_res: dict[str, Any] | None = None
+    if newly_eligible_voice_ids:
+        try:
+            semantic_res = _nudge_voice_semantic_index(
+                store,
+                raw_ids=newly_eligible_voice_ids,
+            )
+        except Exception as exc:  # noqa: BLE001
+            err_txt = _clean_excerpt(f"{type(exc).__name__}: {exc}", 160)
+            warn_msg = f"voice_semantic_nudge failed: {err_txt}"
+            logger.warning("voice_fast_path post-commit warning: %s", warn_msg)
+            post_commit_warnings.append(warn_msg)
+            semantic_res = {"status": "error", "error": err_txt, "total_indexed": 0}
+
     mobile_res: dict[str, Any] | None = None
     if clips_reviewed > 0 or moments_saved > 0:
         try:
@@ -847,6 +900,7 @@ def _commit_voice_fast_path(
         "moments_saved": moments_saved,
         "moment_drop_reasons": moment_drop_reasons,
         "episodes_finished": episodes_finished,
+        "semantic_index": semantic_res,
         "mobile_sync": mobile_res,
         "post_commit_warnings": post_commit_warnings,
     }
@@ -908,15 +962,15 @@ def _invoke_openai_compat_voice(
             raw_body = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-        atomic_write_text(log_path, _redact_only(err_body[:4000]), mode=0o600)
+        _write_voice_output(brief, log_path, _redact_only(err_body[:4000]))
         code = "auth_required" if exc.code in {401, 403} else ("rate_limited" if exc.code == 429 else "failed")
         return None, code, f"Endpoint HTTP {exc.code}: {_clean_excerpt(err_body, 200)}", model, {}
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        atomic_write_text(log_path, _redact_only(str(exc)), mode=0o600)
+        _write_voice_output(brief, log_path, _redact_only(str(exc)))
         code = "timeout" if isinstance(exc, TimeoutError) else "failed"
         return None, code, _clean_excerpt(str(exc), 200), model, {}
 
-    atomic_write_text(log_path, _redact_only(raw_body[:16000]), mode=0o600)
+    _write_voice_output(brief, log_path, _redact_only(raw_body[:16000]))
     try:
         obj = json.loads(raw_body)
         u = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
@@ -960,10 +1014,9 @@ def _invoke_vertex_voice(
             max_output_tokens=8192,
             timeout_seconds=float(timeout_seconds),
         )
-        atomic_write_text(
-            log_path,
+        _write_voice_output(
+            brief, log_path,
             _redact_only(json.dumps({"usage": usage_raw, "payload": parsed}, ensure_ascii=False, indent=2)[:16000]),
-            mode=0o600,
         )
         usage = {
             "input_tokens": max(0, int((usage_raw or {}).get("prompt_tokens") or 0)),
@@ -972,11 +1025,11 @@ def _invoke_vertex_voice(
         }
         return parsed, "", "", vcfg["model"], usage
     except (ValueError, KeyError, TypeError) as exc:
-        atomic_write_text(log_path, _redact_only(str(exc)), mode=0o600)
+        _write_voice_output(brief, log_path, _redact_only(str(exc)))
         return None, "invalid_output", f"Vertex AI 返回非合法 JSON：{exc}", vcfg["model"], {}
     except RuntimeError as exc:
         msg = str(exc)
-        atomic_write_text(log_path, _redact_only(msg), mode=0o600)
+        _write_voice_output(brief, log_path, _redact_only(msg))
         low = msg.lower()
         code = (
             "auth_required"
@@ -1036,10 +1089,9 @@ def _invoke_cli_voice(
         return None, "failed", _clean_excerpt(str(exc), 200), model or "", {}
 
     log_path = run_dir / f"runner_{cand_kind}.log"
-    atomic_write_text(
-        log_path,
+    _write_voice_output(
+        brief, log_path,
         _redact_only(f"--- VOICE FAST-PATH ({used_model}, rc={rc}) STDOUT ---\n{out[:12000]}\n--- STDERR ---\n{err[:4000]}\n"),
-        mode=0o600,
     )
     if timed_out:
         return None, "timeout", f"{cand_kind} 语音快轨整理超时，已安全终止子进程", used_model, usage
@@ -1106,6 +1158,8 @@ def run_voice_fast_path(
         }
 
     run_key = f"voice-fast-{datetime.datetime.now().astimezone().strftime('%Y%m%d-%H%M%S')}"
+    if os.path.lexists(data_dir / "dream_runs" / run_key):
+        run_key += "-" + new_ulid("")[-10:]
     lock = DreamRunLock(
         data_dir,
         run_key=run_key,
@@ -1116,6 +1170,7 @@ def run_voice_fast_path(
         return {"ok": False, "status": "locked", "run_key": run_key}
 
     prev_state = load_voice_fast_path_state(data_dir)
+    brief: dict[str, Any] = {}
     try:
         # Re-check main dream lock after acquiring our lock (Dekker mutual exclusion with run_daily_dream)
         if is_lock_file_active(
@@ -1282,7 +1337,6 @@ def run_voice_fast_path(
             _record_failure_state(
                 data_dir, prev_state, finished_ms=finished_ms, status=last_err_code, message=last_err_msg
             )
-            _prune_old_fast_path_run_dirs(data_dir)
             return {
                 "ok": False,
                 "status": last_err_code,
@@ -1305,8 +1359,6 @@ def run_voice_fast_path(
             _record_failure_state(
                 data_dir, prev_state, finished_ms=finished_ms, status="stale_voice_input", message=str(exc)
             )
-            with contextlib.suppress(OSError):
-                _prune_old_fast_path_run_dirs(data_dir)
             return {
                 "ok": False,
                 "status": "stale_voice_input",
@@ -1319,8 +1371,6 @@ def run_voice_fast_path(
             _record_failure_state(
                 data_dir, prev_state, finished_ms=finished_ms, status="invalid_output", message=str(exc)
             )
-            with contextlib.suppress(OSError):
-                _prune_old_fast_path_run_dirs(data_dir)
             return {
                 "ok": False,
                 "status": "invalid_output",
@@ -1335,8 +1385,6 @@ def run_voice_fast_path(
                 _record_failure_state(
                     data_dir, prev_state, finished_ms=finished_ms, status="io_error", message=err_msg
                 )
-            with contextlib.suppress(OSError):
-                _prune_old_fast_path_run_dirs(data_dir)
             return {
                 "ok": False,
                 "status": "io_error",
@@ -1346,8 +1394,6 @@ def run_voice_fast_path(
             }
 
         finished_ms = now_ms()
-        with contextlib.suppress(OSError):
-            _prune_old_fast_path_run_dirs(data_dir)
         if stats["clips_selected"] > 0 and stats["clips_reviewed"] == 0:
             msg = f"本批 {stats['clips_selected']} 段语音未产成任何有效核验判定（已转入重试退避）"
             _record_failure_state(
@@ -1393,5 +1439,13 @@ def run_voice_fast_path(
             **stats,
         }
     finally:
+        # Bounded diagnostic output includes handled errors such as runner
+        # timeouts. Never seal a dry run, uncaught failure or interruption.
+        if not dry_run and brief.get("_generated_files") and sys.exc_info()[0] is None:
+            with contextlib.suppress(Exception):
+                marker = data_dir / "dream_runs" / run_key / "completion.json"
+                if not marker.parent.parent.is_symlink() and not marker.parent.is_symlink() and not os.path.lexists(marker):
+                    atomic_write_json(marker, {"run_key": run_key, "files": brief["_generated_files"]}, mode=0o600)
+                    _prune_old_fast_path_run_dirs(data_dir)
         with contextlib.suppress(Exception):
             lock.release()
