@@ -17,13 +17,14 @@ VERSION = digest("fixture", 218)
 
 
 def _meeting(hub, key, when, *, tier="shareable", title=None):
+    # Existing remote grants cover portable history only. Fresh calendar rows stay device-bound.
     hub.ingest_event({
         "id": key, "source": "calendar.local", "kind": "calendar_event", "actor": "self",
         "project": "paper", "privacy": {"tier": tier}, "t_start": when, "t_end": when + 1800000,
         "content": {"title": title or ("Review " + VERSION), "text": "Note " + VERSION},
         "context": {"state": "confirmed"}, "valid_until": when + 3600000,
         "provenance": {"connector": "fixture", "source_id": key},
-    })
+    }, write_l0=False)
 
 
 @pytest.fixture

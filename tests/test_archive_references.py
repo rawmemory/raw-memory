@@ -66,7 +66,8 @@ def test_incomplete_inbox_never_advances_archive_checkpoint(tmp_path, kind):
         write(False)
         assert collector.sync(sink, checkpoints).status == "degraded"
         assert checkpoints.get_all("chat") == saved
-        assert len(hub.list_raw()) == 1 and not hub.list_raw(agent=True)
+        assert len(hub.list_raw()) == len(hub.list_raw(agent=True)) == 1
+        assert hub.list_raw()[0]["privacy"]["device_bound"] is True
 
 
 def test_replaced_archive_never_pins_old_bytes_and_retries_same_size_edits(tmp_path, monkeypatch):
@@ -160,7 +161,8 @@ def test_partial_archive_receipt_is_retried_and_ambiguous_ids_do_not_hide_text(t
     report = collector.sync(DirectHubSink(hub), cp)
     assert report.created == 2 and not report.skipped_errors
     assert collector.sync(DirectHubSink(hub), cp).sources_unchanged == 1
-    assert len(hub.list_raw(agent=False)) == 2 and not hub.list_raw(agent=True)
+    assert len(hub.list_raw(agent=False)) == len(hub.list_raw(agent=True)) == 2
+    assert all(row["privacy"]["device_bound"] for row in hub.list_raw())
     hub.close()
 
 

@@ -196,11 +196,10 @@ def test_history_search_annotations_and_bookmarks_use_original_host_policy(tmp_p
     browser.save_browser_config(hub / "browser_config.json", {
         "blocked_domains": [".google.com."], "local_only_domains": ["www.private.example.org"],
     })
-    assert _sync(store, collector).created == 3
+    assert _sync(store, collector).created == 0
     rows = store.list_raw(sources=["browser"], agent=False)
-    assert {r["kind"] for r in rows} == {"search_query", "bookmark", "page_visit"}
-    assert all(r["privacy"]["tier"] == "local_only" for r in rows)
-    assert all(r["context"]["profile_ref"] == src.profile_ref for r in rows)
+    # Legacy domain restrictions are exclusions for page visits, search and bookmarks alike.
+    assert not rows
     assert not store.list_raw(sources=["browser"], agent=True)
     # A long-lived collector must notice both opt-outs.
     browser.save_browser_config(hub / "browser_config.json", {"sync_bookmarks": False, "sync_search_queries": False})
