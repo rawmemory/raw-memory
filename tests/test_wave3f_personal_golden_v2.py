@@ -2700,4 +2700,3 @@ def test_v2_25_scaffold_emits_safe_item_id_and_executes_multisource_find_related
     assert fb._scan_outbound_leaks({"item_id": ev_br}) == []
     assert fb._scan_outbound_leaks({"item_id": CANARY_PHONE}) == ["item_id"]
     assert fb._scan_outbound_leaks({"item_id": CANARY_EMAIL}) == ["item_id"]
-
