@@ -43,6 +43,7 @@ from .curation_rules import _safe_model_token
 from .dream_runner import (
     CLI_RUNNER_ORDER,
     HEADLESS_DREAM_SENTINEL,
+    _agy_model_effort,
     _analyze_codex_flag_rejection,
     _default_codex_reasoning_effort,
     _is_model_flag_error,
@@ -1008,8 +1009,8 @@ def _build_vault_cli_invocation(
     if runner_kind == "agy":
         argv = [
             executable,
-            "-p",
-            prompt_text,
+            "--no-server",
+            "--disable-slash-commands",
             "--output-format",
             "json",
             "--print-timeout",
@@ -1017,13 +1018,13 @@ def _build_vault_cli_invocation(
         ]
         if mdl:
             argv.extend(["--model", mdl])
-        if eff in {"none", "low", "medium", "high"}:
+        if eff := _agy_model_effort(mdl, eff):
             argv.extend(["--effort", eff])
         if read_only:
             argv.extend(["--sandbox", "--mode", "plan"])
         else:
             argv.extend(["--mode", "accept-edits"])
-        return argv, None
+        return argv, prompt_text
     if runner_kind == "claude":
         argv = [
             executable,
@@ -1061,7 +1062,7 @@ def _build_vault_cli_invocation(
         argv = [
             executable,
             "-p",
-            prompt_text,
+            "",
             "--output-format",
             "json",
         ]
@@ -1069,7 +1070,7 @@ def _build_vault_cli_invocation(
             argv.extend(["-m", mdl])
         if read_only:
             argv.extend(["--sandbox", "--approval-mode", "plan"])
-        return argv, None
+        return argv, prompt_text
     raise ValueError(f"Unsupported CLI runner: {runner_kind}")
 
 

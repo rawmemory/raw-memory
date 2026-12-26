@@ -149,6 +149,17 @@ def _safe_effort_token(runner_kind: str, effort: Any) -> str:
     return ""
 
 
+def _agy_model_effort(model: str | None, effort: str | None) -> str:
+    """An explicit effort-qualified model takes priority over the stage default."""
+    effort = _safe_effort_token("agy", effort)
+    suffix = (model or "").lower().rpartition("-")[2]
+    if suffix in {*_AGY_ALLOWED_EFFORTS, "xhigh", "max"} and suffix != effort:
+        # agy rejects e.g. gemini-4-neon-medium + --effort low. A retry
+        # without the model would silently switch to the user's default.
+        return ""
+    return effort
+
+
 def _default_codex_reasoning_effort(model: str | None) -> str:
     low = (model or "").strip().lower()
     if low and any(tok in low for tok in _CODEX_LIGHT_MODEL_HINTS):
@@ -1066,7 +1077,7 @@ def prepare_daily_dream_brief(
         if should_expand:
             expanded_start_ms = now - 180 * 86_400_000
             if expanded_start_ms < window_start_ms:
-                if auto_triage_noise:
+                if auto_triage_noise and not delivery.is_external():
                     extra_triage = store.triage_low_signal_episodes(
                         min_age_minutes=15,
                         since_ms=expanded_start_ms,
@@ -2170,6 +2181,29 @@ def _kill_pg(pid: int) -> None:
         os.killpg(pid, signal.SIGKILL)
 
 
+def _headless_process_argv(argv: list[str], env: dict[str, str]) -> list[str]:
+    """On macOS keep personal integrations out of the one-shot agy process.
+
+    agy 1.6.4 loads user MCP servers and plugins before its print timeout
+    starts, even in plan mode. Do not modify their files or use the running
+    interactive server. This additional OS restriction applies to this
+    subprocess tree only. Never retry without it on an isolation error.
+    """
+    if sys.platform != "darwin" or not argv or Path(argv[0]).name != "agy" or "--no-server" not in argv:
+        return argv
+    config = (Path(env.get("HOME") or Path.home()) / ".gemini" / "config").resolve()
+    profile = (
+        '(version 1)(allow default)'
+        '(deny file-read* file-write* (literal (param "MCP")) (subpath (param "PLUGINS")))'
+    )
+    return [
+        "/usr/bin/sandbox-exec",
+        "-D", f"MCP={config / 'mcp_config.json'}",
+        "-D", f"PLUGINS={config / 'plugins'}",
+        "-p", profile, *argv,
+    ]
+
+
 def _run_subprocess_with_pgkill(
     argv: list[str],
     *,
@@ -2186,7 +2220,7 @@ def _run_subprocess_with_pgkill(
         eff_env["TMPDIR"] = tmpdir
 
     proc = subprocess.Popen(
-        argv,
+        _headless_process_argv(argv, eff_env),
         stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -2390,7 +2424,10 @@ def _build_cli_invocation(
         # personal briefs off process `argv` (preventing `ps` leakage and `E2BIG`).
         argv = [
             executable,
+            "--no-server",
             "--sandbox",
+            "--mode",
+            "plan",
             "--disable-slash-commands",
             "--output-format",
             "json",
@@ -2399,7 +2436,7 @@ def _build_cli_invocation(
         ]
         if mdl:
             argv.extend(["--model", mdl])
-        if eff:
+        if eff := _agy_model_effort(mdl, eff):
             argv.extend(["--effort", eff])
         return argv, prompt_text
     raise ValueError(f"Unsupported CLI runner: {runner_kind}")
