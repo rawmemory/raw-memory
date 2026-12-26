@@ -3224,10 +3224,12 @@ def build_portable_context_brief(
             raw_focus = []
             with hub._tx(False) as conn:
                 prof_card = ms.get_card("user/profile.md")
+                if prof_card is not None:
+                    prof_card = prof_card.for_project(norm_project)
                 if (
                     prof_card is not None
                     and prof_card.status == "active"
-                    and not _is_expired_date(prof_card.expires_at)
+                    and prof_card.available()
                     and not (prof_card.evidence_ids and has_private_evidence(conn, prof_card.evidence_ids))
                 ):
                     for line in (prof_card.body or "").splitlines():

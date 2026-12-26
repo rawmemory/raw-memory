@@ -35,7 +35,7 @@ import shutil
 import sqlite3
 import tempfile
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +47,7 @@ from .atomic_io import (
     exclusive_file_lock,
     read_json_dict_safe,
 )
+from .bilingual import bilingual_concept_ids
 from .evidence_visibility import (
     evidence_sql,
     hide_withheld_successors,
@@ -125,6 +126,50 @@ class MarkdownCard:
     preload_in_toc: bool = True
     sha256: str = ""
     has_frontmatter: bool = True
+    valid_at_ms: int | None = None
+    expires_at_ms: int | None = None
+
+    def available(
+        self, *, today: str | None = None, include_expired: bool = False, allow_local_only: bool = False,
+        include_scheduled: bool = False,
+    ) -> bool:
+        """Apply declared access and precision of the Markdown validity dates."""
+        if not allow_local_only and self.privacy_tier not in {"shareable", "redacted"}:
+            return False
+        ref = today or _today_iso()
+        if not include_scheduled and (
+            (self.valid_at_ms is not None and self.valid_at_ms > now_ms())
+            or (self.as_of and _ISO_DATE_RE.match(self.as_of) and self.as_of > ref)
+        ):
+            return False
+        if not include_expired and self.expires_at_ms is not None and self.expires_at_ms <= now_ms():
+            return False
+        return include_expired or not _is_expired_date(self.expires_at, today=ref)
+
+    def for_project(self, project: str | None) -> MarkdownCard | None:
+        """Scope a read without rewriting the owner's file or disclosing another focus."""
+        target = _norm_project_key(project)
+        if not target:
+            return self
+        if self.project or self.scope == "project":
+            return self if _norm_project_key(self.project) == target else None
+        if self.kind != "user_profile" or "## Current Focus" not in self.body:
+            return self
+        # _render_user_profile_body writes project-scoped focus as '- (slug) ...'.
+        lines = []
+        focus = skip = False
+        for line in self.body.splitlines():
+            if line.startswith("#"):
+                focus = line.strip() == "## Current Focus"
+                skip = False
+            if focus and line.startswith("- "):
+                tag = re.match(r"^- \(([^)]+)\) ", line)
+                skip = bool(tag and _norm_project_key(tag[1]) != target)
+            if not skip:
+                lines.append(line)
+        body = "\n".join(lines).strip().removesuffix("## Current Focus").rstrip()
+        summary = next((ln[2:] for ln in lines if ln.startswith("- ")), "")
+        return replace(self, body=body, summary=_one_line(summary, 100)) if summary else None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -157,6 +202,7 @@ class MarkdownSearchHit:
     card: MarkdownCard
     score: float
     matched_terms: list[str] = field(default_factory=list)
+    cross_language_match: bool = False
 
 
 def _today_iso() -> str:
@@ -487,9 +533,19 @@ def _parse_markdown_document(
         for e in (m_entry.get("evidence_ids") or [])
         if isinstance(e, str) and e.strip()
     ]
-    privacy_tier = str(m_entry.get("privacy_tier") or "shareable").strip().lower()
-    if privacy_tier not in {"shareable", "redacted"}:
-        privacy_tier = "shareable"
+    # Either declaration can restrict access. Missing fields on legacy/plain
+    # Markdown remain shareable, while unknown explicit tiers fail closed.
+    tiers = {
+        str(source["privacy_tier"]).strip().lower()
+        for source in (meta, m_entry) if "privacy_tier" in source
+    }
+    start = m_entry.get("sqlite_valid_at_ms")
+    end = m_entry.get("sqlite_expires_at_ms")
+    malformed_time = any(value is not None and type(value) is not int for value in (start, end))
+    if tiers - {"shareable", "redacted"} or malformed_time:
+        privacy_tier = "local_only"
+    else:
+        privacy_tier = "redacted" if "redacted" in tiers else "shareable"
     preload_raw = m_entry.get("preload_in_toc")
     preload_in_toc = True if preload_raw is None else bool(preload_raw)
     if "lookup_only" in {t.casefold() for t in tags}:
@@ -517,6 +573,8 @@ def _parse_markdown_document(
         preload_in_toc=preload_in_toc,
         sha256=sha,
         has_frontmatter=has_fm,
+        valid_at_ms=start if not malformed_time else None,
+        expires_at_ms=end if not malformed_time else None,
     )
 
 
@@ -766,6 +824,7 @@ class MarkdownMemoryStore:
         status: str | None = "__default__",
         include_archived: bool = False,
         include_expired: bool = False,
+        allow_local_only: bool = False,
     ) -> list[MarkdownCard]:
         effective_status: str | None = (
             (None if include_archived else "active") if status == "__default__" else status
@@ -782,7 +841,12 @@ class MarkdownMemoryStore:
                 continue
             if effective_status is not None and card.status != effective_status:
                 continue
-            if not include_expired and _is_expired_date(card.expires_at, today=today):
+            # An explicit status is a lifecycle inventory (including scheduled
+            # active rows). Default listing, search and prompt injection are as of now.
+            if not card.available(
+                today=today, include_expired=include_expired, allow_local_only=allow_local_only,
+                include_scheduled=status == "active",
+            ):
                 continue
             if kind is not None and card.kind != kind.strip().lower():
                 continue
@@ -800,6 +864,7 @@ class MarkdownMemoryStore:
         kind: str | None = None,
         limit: int = 10,
         include_archived: bool = False,
+        cross_language: bool = False,
     ) -> list[MarkdownSearchHit]:
         """Stopword-aware EN/CJK salience-ranked search across pure Markdown cards."""
         q_raw = (query or "").strip()
@@ -807,11 +872,17 @@ class MarkdownMemoryStore:
             return []
         units = extract_salient_query_units(q_raw, project=project)
         q_norm = normalize_text(q_raw).strip()
+        # A project slug, tag or a single translated generic word is never
+        # enough. Keep this opt-in for recall, away from write-time deduplication.
+        is_zh = any(unit[0] == "zh" for unit in units)
+        concepts = (
+            bilingual_concept_ids(q_raw, language="zh" if is_zh else "en")
+            if cross_language else set()
+        )
 
         candidates = self.list_cards(
             kind=kind,
             project=project,
-            status=None if include_archived else "active",
             include_archived=include_archived,
             include_expired=False,
         )
@@ -847,6 +918,17 @@ class MarkdownMemoryStore:
                 elif q_norm in normalize_text(card.body):
                     score += 1.5
 
+            translated = (
+                len(concepts) >= 2
+                and card.kind not in {"user_profile", "project"}
+                and concepts <= bilingual_concept_ids(
+                    f"{card.title}\n{card.body}", language="en" if is_zh else "zh"
+                )
+            )
+            if translated:
+                # Backfill at the weight of a single body hit. Literal matches
+                # retain their original ranking and salience checks.
+                score = max(score, 1.0)
             if score <= 0.0:
                 continue
 
@@ -862,6 +944,7 @@ class MarkdownMemoryStore:
                     card=card,
                     score=round(score + (0.25 * exact_total), 4),
                     matched_terms=list(dict.fromkeys(matched_terms)),
+                    cross_language_match=translated,
                 )
             )
 
@@ -1448,6 +1531,7 @@ class MarkdownMemoryStore:
         *,
         max_lines: int = MEMORY_TOC_MAX_LINES,
         manifest: dict[str, Any] | None = None,
+        project: str | None = None,
     ) -> str:
         """Render Prompt-Cache-stable `MEMORY.md` strictly capped at `<= max_lines` (default 200)."""
         cap = max(20, min(int(max_lines), 200))
@@ -1461,14 +1545,17 @@ class MarkdownMemoryStore:
         pending_count = 0
         lookup_only_count = 0
 
-        for c in all_cards:
+        for card in all_cards:
+            c = card.for_project(project)
+            if c is None:
+                continue
             if c.rel_path.startswith(f"{ARCHIVE_DIR}/") or c.status in INACTIVE_STATUSES:
                 archived_count += 1
                 continue
             if c.status == "needs_review":
                 pending_count += 1
                 continue
-            if c.status != "active" or _is_expired_date(c.expires_at, today=today):
+            if c.status != "active" or not c.available(today=today):
                 continue
             if not c.preload_in_toc:
                 lookup_only_count += 1
@@ -1589,6 +1676,8 @@ class MarkdownMemoryStore:
                 "sqlite_mirror",
                 "sqlite_revision",
                 "sqlite_mirror_sha256",
+                "sqlite_valid_at_ms",
+                "sqlite_expires_at_ms",
                 "manual_edited",
                 "folded_memory_ids",
                 "folded_decision_ids",
@@ -2156,6 +2245,7 @@ def migrate_sqlite_to_markdown_memory(
                        superseded_by, privacy_tier, updated_at
                 FROM decisions
                 WHERE privacy_tier IN ('shareable', 'redacted')
+                  AND valid_at <= {int(at_ms)}
                   AND {evidence_sql('decision', at_ms=at_ms)}
                 ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END,
                          CASE WHEN lower(coalesce(project, 'global')) != 'global' THEN 0 ELSE 1 END,
