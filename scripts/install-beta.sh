@@ -820,16 +820,18 @@ if [ "$NO_LAUNCH" -eq 1 ]; then
   echo "  已按要求跳过启动和后台任务注册。"
   echo "  在终端检查命令行工具：\"$RUNTIME_DIR/bin/raw-memory\" --version"
 elif [ "$WORKBENCH_LIVE" -eq 1 ] && [ "$APP_LAUNCHED" -eq 1 ]; then
-echo "     在刚刚弹出的 Raw Memory 窗口里（或浏览器访问 http://127.0.0.1:8765/），"
+  echo "  在 Raw Memory 窗口中打开工作台，或访问 http://127.0.0.1:8765/ 。"
 elif [ "$WORKBENCH_LIVE" -eq 1 ] && [ "$LAUNCHAGENT_LIVE" -eq 1 ]; then
-echo "     后台常驻服务已自动启动，直接在浏览器访问 http://127.0.0.1:8765/ ，"
+  echo "  后台服务已启动。请在浏览器访问 http://127.0.0.1:8765/ 。"
 else
-echo "     浏览器打开 http://127.0.0.1:8765/#agents （或点右上角菜单栏 Raw Memory 图标），"
-fi
-if [ "$WORKBENCH_LIVE" -eq 1 ]; then
-  echo "     找到你常用的 AI（Claude Code / Cursor / Codex 等），点一下「一键接入」即可！"
+  echo "  工作台启动后，请在浏览器访问 http://127.0.0.1:8765/ 。"
 fi
 echo ""
+echo "  选择采集来源，在工作台「接入 Agent」里手动连接本机助手，即可按需检索新记录。"
+echo "  可暂停采集、排除网站或会话，已保存的记录可单独撤回。"
+echo "  安装不会自动接入助手。远程访问需单独授权。"
+echo "  Choose your sources. In Workbench → Connect Agents, manually connect a local assistant to search new records."
+echo "  Pause capture, exclude sites or chats, or withdraw saved records. Remote access needs separate authorization."
 if [ "$ARCH" = "arm64" ]; then
 echo "  💡 以后随时可从 Mac 右上角菜单栏的 Raw Memory 图标打开工作台。"
 echo "     建议在首次引导或菜单栏中开启「登录时自动启动」，重启电脑后自动后台守护，无需终端命令。"

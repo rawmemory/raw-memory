@@ -12,7 +12,7 @@
 
 <p align="center">
   <strong>Your full context lives outside chat.</strong><br />
-  Capture Watch voice, Mac clipboard, browser reads, focus, plugins &amp; 11 AI tools into local SQLite and user-owned Markdown — remembered by every agent.
+  Collect voice notes, clipboard items, browser activity, app focus and AI chats on your Mac. Search the original sources and reuse Markdown memories with the assistants you connect.
 </p>
 
 <p align="center">
@@ -49,17 +49,19 @@ The [Raw Memory](https://github.com/rawmemory) project develops the local memory
 
 [Try the interoperability walkthrough](docs/INTEROPERABILITY.md) to bind an existing Obsidian or Markdown folder, edit a note, recall it in another agent and check its SHA-256 on disk.
 
-1. **Keep your files on disk.** Raw event logs, the SQLite search index and curated state, the Markdown Knowledge Vault and the separate encrypted Vault are local by default. Storage and retrieval require no vendor cloud.
+1. **Keep your files on disk.** Raw event logs and the SQLite search index stay on your device. You can read and edit curated memories as Markdown. Private fields live in a separate encrypted Vault. Storage and retrieval require no vendor cloud.
 2. **Trace a memory to its sources.** Memories and decisions link to `evidence_ids`. Inspect the surrounding conversation and see which decisions superseded earlier ones.
-3. **Reuse context across agents.** [AI chat history](channels/ai-chat/README.md) supports 9 local incremental sources and 4 export formats. Web archives default to local-only. [Get a cited brief](docs/context-brief.md) via CLI or MCP for upcoming events, blockers and confirmed decisions.
+3. **Choose your sources and assistants.** Open **Workbench → Connect Agents** and manually connect each local assistant you want to use. Connected assistants can retrieve newly collected records on request, including [imported AI conversations](channels/ai-chat/README.md). Try a [cited brief](docs/context-brief.md) for upcoming events, blockers and confirmed decisions.
 4. **Control access to private fields.** The local Vault encrypts each record with AES-256-GCM. Agents can read T1 fields. T2 fields require approval. T3 credentials support operations such as origin-bound Blind Fill without returning the plaintext to the agent.
 5. **Add a source.** Community [`.rmplugin` connectors](docs/PLUGIN_SDK.md) run in separate processes and submit events to the local Hub.
+
+You can pause capture or exclude sites and conversations from future collection. Withdraw a saved record separately to stop it appearing in recall. Upgrading keeps previously restricted records protected. Installing Raw Memory and enabling a source do not connect an assistant or upload that history.
 
 ### When context can leave the device
 
 - **Agent inference.** An assistant you connect receives the context it requests. If it uses a hosted model, that provider can receive the snippets even when the CLI or MCP server runs locally.
 - **Optional curation.** AutoDream can send a brief to a lightweight cloud model through a user-configured runner. Scheduling defaults to enabled, and `auto` can select an existing cloud-backed CLI. Check the runner or choose manual maintenance in the [install guide](docs/AGENT_INSTALL.md).
-- **Remote access.** [Remote MCP](packages/hub/src/context_hub/remote_mcp.py) is opt-in. Its Hard Cloud Privacy Wall excludes `local_only` records and encrypted Vault secrets. Clients with `knowledge:read` can request Markdown summaries. Folder sync follows your own storage settings.
+- **Remote access.** [Remote MCP](packages/hub/src/context_hub/remote_mcp.py) requires separate authorization. Device-bound records, restricted history and Vault secrets are excluded. Clients with `knowledge:read` can request Markdown summaries. Folder sync follows your own storage settings.
 
 ### Historical answer accuracy
 
@@ -78,10 +80,10 @@ See the [methodology and category weights](benchmarks/README.md). The published 
 
 ### Option 1 · Paste 1 Prompt to Your AI Agent (Recommended)
 
-Paste this prompt into **Claude Code, Cursor, Codex, Antigravity, or Windsurf** to install Raw Memory and use the client's default integration.
+Paste this prompt into **Claude Code, Cursor, Codex, Antigravity, or Windsurf** to verify the installation and choose whether to connect this assistant.
 
 ```text
-Use https://rawmemory.app/agent-install.md or docs/AGENT_INSTALL.md in https://github.com/rawmemory/raw-memory. Verify the installer and reuse my existing Raw Memory setup if present. Test recall and its source with an isolated sample, connect this assistant and report what you verified. Ask me about sources and dates before importing private history. Before you generate my first memories or schedule curation, explain what each model receives and wait for my choice. Show me how to open the local Workbench.
+Use https://rawmemory.app/agent-install.md or docs/AGENT_INSTALL.md in https://github.com/rawmemory/raw-memory. Verify the installer and reuse my existing Raw Memory setup if present. Test recall and its source with an isolated sample and report what you verified. Show me where to connect this assistant manually. Ask me about sources and dates before importing private history. Before you generate my first memories or schedule curation, explain what each model receives and wait for my choice. Show me how to open the local Workbench.
 ```
 
 > Inspect the exact non-destructive step-by-step runbook: **[`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)** · **[`rawmemory.app/agent-install.md`](https://rawmemory.app/agent-install.md)**
@@ -120,19 +122,19 @@ See **[RFC-0002: Raw Memory & Agent-as-Curator](docs/rfc/0002-hub-v2-agent-curat
 
 ```text
 Multi-Channel Capture Matrix + Open Community Connector Bus (.rmplugin)
-  ├─ AI Sessions (9 incremental, 4 imports)   ├─ Record for Agent (iOS/Watch + local SenseVoice skill)
+  ├─ AI Sessions (10 incremental, 4 imports)  ├─ Record for Agent (iOS/Watch + local SenseVoice skill)
   ├─ Clip for Agent (macOS lossless PNG)     ├─ Read for Agent (Chrome/Arc/Safari + MV3 Defuddle + Blind Fill)
-  ├─ Focus for Agent (0ms macOS focus dwell) ├─ Vault for Agent (AES-256-GCM T1/T2/T3 + Touch ID Broker)
+  ├─ Focus for Agent (macOS active windows)  ├─ Vault for Agent (AES-256-GCM T1/T2/T3 + Touch ID Broker)
   └─ Community Connectors (.rmplugin isolated daemons -> local bus POST /api/v2/events/batch)
                        │
                        ▼
 Raw Memory Engine:
   L0 raw/ (immutable archive) + L0.5 blobs/
-  ──► hub.sqlite3 (L1 FTS5 + optional vectors, curated state and evidence links)
-  ──► Project Profiles (static project identity & live status pointers)
-  ──► L2 Episodes + Wiki v6 + Feed Diffs + markdown/ (MEMORY.md <= 200 lines / projects / daily)
-  ──► L3 Bi-Temporal Decisions & Typed Personal Memories (supersede / retract / ±1 Q&A windows)
-  ──► L4 7-Tool Compact MCP (`raw-memory mcp --profile compact`) + Eval & Debug Workbench (:8765)
+  ──► hub.sqlite3 (full-text search, optional vectors, episodes and evidence links)
+  ──► memory/ (editable Markdown memories, project profiles and decisions)
+  ──► memory/MEMORY.md (up to 200 lines linking to current cards)
+  ──► Source checks (current citations, withdrawn records, superseded decisions)
+  ──► Workbench (:8765), CLI and manually connected assistants via MCP or Skill
 ```
 
 ---
@@ -146,7 +148,7 @@ Raw Memory Engine:
 | **Eval & Workbench** | [`packages/eval/`](packages/eval/) · `raw-memory-eval` | ✅ Active | Local HITL Workbench (`:8765`), Connect Agents Studio, Today Timeline, Feed Diffs, LoCoMo / LongMemEval / RFC-0003 Meta Benchmarks |
 | **Vault for Agent** | [`packages/vault/`](packages/vault/README.md) · `raw-vault` | ✅ Active | Isolated per-record AES-256-GCM SQLite vault, T1/T2/T3 broker, native Touch ID approval, origin-bound Blind Fill & redacted `raw-vault run` |
 | **Read for Agent** | [`extensions/browser/`](extensions/browser/README.md) + `browser.py` | ✅ Active | WAL lock-free browser history + MV3 v0.5.0 Defuddle reader, 3-layer dwell tracker, banking/incognito firewall & origin-bound Blind Fill |
-| **AI Sessions & Focus** | [AI chat sources](channels/ai-chat/README.md) · [collectors](packages/collectors/src/context_collectors/) | ✅ Active | 9 incremental AI chat providers (No-Echo), 4 web archive file imports, macOS focus, clipboard and audio |
+| **AI Sessions & Focus** | [AI chat sources](channels/ai-chat/README.md) · [collectors](packages/collectors/src/context_collectors/) | ✅ Active | 10 incremental AI chat providers (No-Echo), 4 web archive file imports, macOS focus, clipboard and audio |
 | **Connector Plugins** | [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md) | ✅ Active | Open `.rmplugin` protocol, Zip-Slip hardened installer, optional community `registry.json` catalogs, `scaffold`/`validate`/`pack` CLI |
 | **Companion Apps** | [`Record for Agent`](https://apps.apple.com/us/app/record-for-agent/id6831018336) · [`record-for-agent-skill`](https://github.com/rawmemory/record-for-agent-skill) | ✅ Live (`v1.1.3`) | Free Apple Watch/iPhone voice capture (native iCloud Drive sync + Watch-side AAC) + MIT zero-API SenseVoice-Small & 3D-Speaker diarization skill |
 
@@ -176,7 +178,7 @@ uv run raw-memory-eval bench run --suite longmemeval-s
 
 ## Connect Your AI Agent (1-Click Studio or Standard MCP)
 
-Open **Workbench → Connect Agents** at `http://127.0.0.1:8765/`. On `main`, the [11 agent integration presets](docs/AGENT_INSTALL.md) default to **9 CLI Skill** and **2 Lite MCP** installations. Nine support automatic MCP configuration. DeepSeek Harness and WorkBuddy require manual MCP setup.
+Open **Workbench → Connect Agents** at `http://127.0.0.1:8765/`. Choose one client, review the settings and connect it. Start a new conversation to verify recall. On `main`, the [11 agent integration presets](docs/AGENT_INSTALL.md) default to **9 CLI Skill** and **2 Lite MCP** installations. Nine support automatic MCP configuration. DeepSeek Harness and WorkBuddy require manual MCP setup.
 
 For an optional Compact MCP connection in a client that uses `mcpServers`, replace `<HOME>` with your absolute home directory in this macOS installer example.
 

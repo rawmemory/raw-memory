@@ -5,9 +5,9 @@
 1. **本地多浏览器无锁采集器**（[`packages/collectors/src/context_collectors/browser.py`](../../packages/collectors/src/context_collectors/browser.py)）：
    - 自动发现 Chrome / Arc / **Ego Lite** / Brave / Edge / Dia / Comet / Vivaldi / Opera / Safari / **Firefox / Zen** 历史与书签库（支持 `CONTEXT_BROWSER_PATHS` 扩展自定义路径）。
    - 从只读快照分页采集。同步报告按配置档标记积压、权限和 WAL 读取问题。
-   - 过滤 OAuth/登录/子帧跳板噪声，按设置抽取**搜索词**（`kind="search_query"`）、同步**书签**（`kind="bookmark"`）、分组保存短时间连续重复访问和各次明细，并支持用户自定义屏蔽域/仅本机域（`browser_config.json`）。
+   - 过滤 OAuth/登录/子帧跳板噪声，按设置抽取**搜索词**（`kind="search_query"`）、同步**书签**（`kind="bookmark"`）、分组保存短时间连续重复访问和各次明细，并支持用户自定义屏蔽域（`browser_config.json`）。
    - 命令：`uv run raw-collectors sync --collector browser --since-days 7`
 2. **Chrome / Arc / Ego Lite MV3 深度阅读扩展**（[`extensions/browser/`](../../extensions/browser/README.md)）：
    - 三层有效停留门禁（含无痕模式绝对防火墙 + Service Worker 休眠后实时状态恢复）+ Defuddle / Readability 正文转 Markdown。
-   - 选区、复制分别保存为 `excerpt`，主动收藏 `page_pin` 可附批注。额外的 `page_activity` 默认关闭，开启后仅本机可见。
+   - 选区、复制分别保存为 `excerpt`，主动收藏 `page_pin` 可附批注。额外的 `page_activity` 默认关闭。开启采集后，手动连接的本机 Agent 可检索新记录。可排除网站以停止后续采集，已保存的记录可另行撤回。
    - 区分页面标识和清洗后的网址，支持 SPA 路由切换实时刷新 Promnesia 关联侧边栏，并同时直连 Hub (`:8741`) 与 Workbench (`:8765`)。

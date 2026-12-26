@@ -19,10 +19,10 @@ Help the user install or reuse **Raw Memory** on their computer. Start with a sa
 
 ## Explain data flow before installation
 
-- The raw logs, SQLite index and curated state, Markdown Knowledge Vault and separate encrypted Vault stay on disk by default. Search runs locally. A folder the user syncs elsewhere follows that service's settings.
-- Connected assistants receive retrieved context and may send it to hosted models, even when the CLI or stdio server runs locally. Keep recall output out of the chat unless the user wants it shared.
+- Keep raw logs and the SQLite search index on disk. Curated memories are editable Markdown files. Credentials use the separate encrypted Vault. Search runs on the computer. Folder sync follows the user’s storage settings.
+- The user selects sources, then manually connects each local assistant. Enabling capture never connects an assistant or uploads the archive. After connection, the assistant can request collected context and may send retrieved excerpts to a hosted model. Explain how to pause capture, exclude a site or conversation, and withdraw stored records. Previously restricted history remains protected. Keep recall output out of chat unless the user wants it shared.
 - Optional AutoDream curation can send a brief to a cloud-lightweight model through a user-configured runner. The [default configuration](../packages/hub/src/context_hub/dream_runner.py) enables scheduling with `auto` runner selection, which can discover an existing cloud-backed CLI. The [macOS installer](../scripts/install-beta.sh) can register the nightly job. Check the settings before syncing and explain the manual-only option in Step 8.
-- [Remote MCP](../packages/hub/src/context_hub/remote_mcp.py) is opt-in. Its Hard Cloud Privacy Wall blocks `local_only` records and encrypted Vault secrets. A client with `knowledge:read` can still request Markdown summaries.
+- [Remote MCP](../packages/hub/src/context_hub/remote_mcp.py) requires separate authorization. Device-bound records, restricted history and encrypted Vault secrets stay out of Remote MCP. A client with `knowledge:read` can still request Markdown summaries.
 
 The optional [edge bridge](context-brief.md) accepts cited reads only when both endpoints
 are compatible and explicitly connected. Confirm the advertised tool schemas before
@@ -61,7 +61,7 @@ RM_BIN="$RM_DATA/runtime/bin"
   setup="$(mktemp -d)" || exit 1
   trap 'rm -rf "$setup"' EXIT
   installer="$setup/install-beta.sh"
-  expected_sha256="d721a8e220e815c49e34ff23c2d7a9a5575b36cc450a436f1cb8186bcb44da57"
+  expected_sha256="2bbe0b4a3e475ef4053aa9daa549273fd9f2b5024f00778f0d20c35483bc357e"
   curl -q --proto '=https' --proto-redir '=https' -fsSL --max-time 90 \
     -o "$installer" https://rawmemory.app/install || exit 1
   actual="$(shasum -a 256 < "$installer")" || exit 1
@@ -150,6 +150,8 @@ If a sync yields zero records, report that result. Widening the range to `--sinc
 ---
 
 ## Step 4 · Connect the Selected Assistant (Lightweight CLI Skill Default ~50 tok / Lite MCP ≤500 tok)
+
+Show the user **Workbench → Connect Agents**. Ask them to select the local assistant they want to connect and confirm that change. If the user prefers to do this in the app, skip the installation commands below. Do not connect every detected client. Only use the commands for the client and setup method the user explicitly chose.
 
 Check `"$RM_BIN/raw-memory" agent audit` first. Preserve an existing connection, its profile and any paused state. Ask before changing client files or enabling Compact MCP. On `main`, the [11 agent integration presets](../packages/eval/src/context_eval/agent_connect.py) default to **9 CLI Skill** and **2 Lite MCP** installs. **9 support automatic MCP configuration**. DeepSeek Harness and WorkBuddy support automatic Skill installation and manual MCP configuration. Check the installed version's client list before choosing a `client_id`, as older packages may offer fewer presets.
 

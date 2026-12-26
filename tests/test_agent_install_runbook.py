@@ -94,6 +94,28 @@ def _sample_code(marker: str) -> str:
     return block
 
 
+def test_current_setup_guides_keep_capture_and_agent_connections_separate() -> None:
+    for filename, actions in {
+        "README.md": ("manually connect", "exclude sites", "Withdraw a saved record", "separate authorization"),
+        "README.zh-CN.md": ("手动连接", "排除网站", "撤回", "单独授权"),
+        "scripts/install-beta.sh": ("手动连接", "排除网站", "撤回", "单独授权"),
+        "docs/AGENT_INSTALL.md": ("manually connects", "withdraw stored records", "separate authorization"),
+    }.items():
+        content = (REPO_ROOT / filename).read_text()
+        for action in actions:
+            assert action in content, (filename, action)
+        assert not re.search(r"local[_ -]only|仅本机可见|逐会话放行", content, flags=re.I), filename
+
+    guide = (REPO_ROOT / "docs/PLUGIN_SDK.md").read_text()
+    sample = next(
+        json.loads(part)
+        for part in re.findall(r"```json\n(.*?)\n```", guide, re.DOTALL)
+        if '"events":' in part and '"device_bound":' in part
+    )
+    assert sample["events"][0]["privacy"] == {"tier": "shareable", "device_bound": True}
+    assert "device_bound_supported: true" in guide
+
+
 def _executable(path: Path, body: str) -> None:
     path.write_text("#!/bin/bash\nset -eu\n" + body + "\n")
     path.chmod(0o755)
