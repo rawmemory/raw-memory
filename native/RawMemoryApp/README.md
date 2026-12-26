@@ -32,3 +32,18 @@ uv run --frozen python -IBu native/RawMemoryApp/scripts/verify_standalone.py \
 自检要求独立包具备 `RawMemoryInstallationCheck` 协议标记。脚本准备一个空的私有 HOME，将工作目录、`CFFIXED_USER_HOME` 与 `TMPDIR` 指向同处，屏蔽外部 PATH，直接运行包内原生入口。端口由系统分配，地址固定为 `127.0.0.1`。先模拟端口占用，释放后运行真实首启样例、手动模式、引擎归属校验、菜单脉冲、来源状态和退出。验收还检查零事件、无采集器、无自启项、工作台静态资源，以及另一临时 HOME 中的 Codex 重复接入与示例检索。
 
 正式独立包由 `scripts/release_standalone.py` 的专用流程生成，使用独立的应用标识和组织签名。该流程的镜像验证也运行上述自检。发布还需要签名、公证、票据、Gatekeeper 和干净测试账户中的图形界面验收。不要将预览或依赖外部引擎的 DMG 改名分发。
+
+### 正式候选包的本机公证配置
+
+组织签名仍需 `RM_ORG_CERT_SHA1` 与 `RM_ORG_TEAM_ID` 同时匹配。发布人员应在本机选择一种已获授权的公证凭据，彻底取消另一组环境变量。即使变量值为空，同时设置两组也会被拒绝。
+
+| 配置方式 | 本机需要的引用 |
+| --- | --- |
+| 已有钥匙串配置 | 仅设置 `RM_NOTARY_PROFILE`，值为已配置的 profile 名称。 |
+| App Store Connect 团队密钥 | 同时设置 `RM_ASC_KEY_ID` 和 `RM_ASC_ISSUER`。前者是 10 位大写英文字母或数字，后者是带连字符的小写标准 UUID。个人密钥不属于此流程。 |
+
+团队密钥的路径固定为 `~/.appstoreconnect/private_keys/AuthKey_<ID>.p8`。文件必须已完整保存在本地、归当前用户所有、非空、无其他硬链接，权限为 `0400` 或 `0600`。路径各级不能是符号链接，用户目录及其下的凭据目录不允许其他用户写入。脚本只检查元数据，将文件路径、Key ID 和 Issuer ID 交给系统的 `xcrun notarytool`。不要把密钥内容写入命令、配置、日志或仓库。
+
+`doctor` 只报告版本、签名身份数量、配置状态与工具可用性。它不会向 Apple 提交文件，也无法证明远端凭据有效。只有经授权并完整指定 `--submit-to-apple` 的 `notarize` 和 `finalize` 操作才可能上传。候选包摘要一致时可继续等待已有任务，若凭据在提交和等待之间变动则停止。公开下载校验另需 `--approve-download`。
+
+离线回归可运行 `uv run --frozen pytest tests/test_standalone_release.py tests/test_standalone_notary.py`。测试使用合成文件和替代工具，不调用系统签名、公证或上传服务。
