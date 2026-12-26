@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import hmac
 import json
 import math
 import random
@@ -274,6 +275,12 @@ CREATE TABLE IF NOT EXISTS raw_events (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     UNIQUE(source, connector, source_id)
+);
+-- Reversible browser actions are bound only on first creation. A retry
+-- cannot claim someone else's clip. No receipt is exported to L0 or Markdown.
+CREATE TABLE IF NOT EXISTS browser_undo_receipts (
+    raw_id TEXT PRIMARY KEY REFERENCES raw_events(id) ON DELETE CASCADE,
+    binding TEXT NOT NULL
 );
 -- Preserve transport identities of replaced audio even after soft deletion.
 CREATE TABLE IF NOT EXISTS voice_private_windows (
@@ -2352,6 +2359,7 @@ class HubStore:
         write_l0: bool = True,
         sync_md: bool = False,
         _defer_generated_links: bool = False,
+        _browser_undo: str | None = None,
     ) -> dict[str, Any]:
         secret_hook = self._on_secret_detected
         candidates: list[dict[str, str]] | None = [] if secret_hook and write_l0 else None
@@ -2362,6 +2370,7 @@ class HubStore:
                 sync_md=sync_md,
                 _defer_generated_links=_defer_generated_links,
                 _candidates=candidates,
+                _browser_undo=_browser_undo,
             )
             event = res.get("event") or {}
             privacy = event.get("privacy") or {}
@@ -2390,6 +2399,7 @@ class HubStore:
         sync_md: bool = False,
         _defer_generated_links: bool = False,
         _candidates: list[dict[str, str]] | None = None,
+        _browser_undo: str | None = None,
     ) -> dict[str, Any]:
         model = raw_in if isinstance(raw_in, RawEventIn) else RawEventIn.model_validate(raw_in)
         if self._index_repair and write_l0:
@@ -3214,6 +3224,12 @@ class HubStore:
                     now,
                 ),
             )
+            if (write_l0 and _browser_undo and event["source"] == "browser" and prov["connector"] == "browser-mv3"
+                    and event["kind"] in {"excerpt", "page_pin", "content_note"}):
+                conn.execute(
+                    "INSERT INTO browser_undo_receipts(raw_id,binding) VALUES (?,?)",
+                    (event["id"], _browser_undo),
+                )
             self._index_raw_event(
                 conn, event, title=title, full_body=full_body, tier=tier,
                 has_blob=body_blob_sha256 is not None,
@@ -3281,12 +3297,13 @@ class HubStore:
         events: list[RawEventIn | dict[str, Any]],
         *,
         write_l0: bool = True,
+        _browser_undo: str | None = None,
     ) -> dict[str, Any]:
         counts = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
         touched_episodes: set[str] = set()
         for item in events:
             try:
-                res = self.ingest_event(item, write_l0=write_l0, sync_md=False)
+                res = self.ingest_event(item, write_l0=write_l0, sync_md=False, _browser_undo=_browser_undo)
             except HubStoreError as exc:
                 if exc.status == 410:
                     counts["deleted_skipped"] += 1
@@ -4678,6 +4695,22 @@ class HubStore:
             "has_more": end < total,
             "next_offset": end if end < total else None,
         }
+
+    def undo_browser_capture(self, source_id: str, binding: str) -> dict[str, Any] | None:
+        """Delete just the original capture. Duplicate confirmations are idempotent."""
+        key = masked_identity(sanitize_browser_source_id(source_id))
+        with self._tx(True) as conn:
+            row = conn.execute(
+                """SELECT r.id,r.deleted,u.binding FROM raw_events r JOIN browser_undo_receipts u ON u.raw_id=r.id
+                   WHERE r.source='browser' AND r.connector='browser-mv3' AND r.source_id=?
+                   AND r.kind IN ('excerpt','page_pin','content_note')""",
+                (key,),
+            ).fetchone()
+            if not row or not hmac.compare_digest(row["binding"], binding):
+                return None
+            if not row["deleted"]:
+                self._soft_delete_raw_ids_in_tx(conn, [row["id"]], now=now_ms())
+            return {"id": row["id"], "deleted": True}
 
     def delete_raw_by_source(self, source: str, connector: str, source_id: str) -> dict[str, Any]:
         """Soft-delete a raw event by its external provenance key (used for revoked clipboard/chat sync)."""

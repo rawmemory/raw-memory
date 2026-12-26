@@ -22,7 +22,7 @@ from starlette.responses import Response
 from . import __version__
 from .agent_pause import paused, paused_result
 from .atomic_io import atomic_write_text
-from .browser_ingest import EXTENSION_ORIGINS, prepare_events
+from .browser_ingest import EXTENSION_ORIGINS, prepare_events, undo_binding
 from .context_http import check_query
 from .context_stream import RawContext, Scope
 from .curation_rules import (
@@ -619,7 +619,8 @@ def create_app(
         _: str = Depends(require_owner),
     ) -> dict[str, Any]:
         validated = prepare_events(body.events, store, request.headers.get("origin", ""))
-        return store.ingest_batch(validated)
+        binding = undo_binding(request.headers.get("origin", ""), request.headers.get("x-rawmemory-revoke-token"))
+        return store.ingest_batch(validated, _browser_undo=binding)
 
     @app.get("/api/v2/events/{raw_id}")
     def get_event(raw_id: str, role: str = Depends(resolve_role)) -> dict[str, Any]:
@@ -646,10 +647,18 @@ def create_app(
         request: Request,
         _: str = Depends(require_owner),
     ) -> dict[str, Any]:
-        if request.headers.get("origin", "").strip().lower().startswith(EXTENSION_ORIGINS) and (
-            body.source != "browser" or body.connector != "browser-mv3"
-        ):
-            raise HTTPException(status_code=403, detail="Extension origins can only revoke browser captures")
+        origin = request.headers.get("origin", "").strip().lower()
+        if origin.startswith(EXTENSION_ORIGINS):
+            if body.source != "browser" or body.connector != "browser-mv3":
+                raise HTTPException(status_code=403, detail="Extension origins can only revoke browser captures")
+            binding = undo_binding(origin, request.headers.get("x-rawmemory-revoke-token"))
+            if binding and (result := store.undo_browser_capture(body.source_id, binding)):
+                return result
+            # Loopback alone is not an owner credential for an extension.
+            if not request.headers.get("authorization", "").startswith("Bearer "):
+                raise HTTPException(status_code=403, detail="Use the original capture receipt or Workbench to delete.")
+        elif request.headers.get("x-rawmemory-revoke-token") or request.headers.get("x-rawmemory-extension-token"):
+            raise HTTPException(status_code=403, detail="Extension origin required")
         return store.delete_raw_by_source(body.source, body.connector, body.source_id)
 
     @app.patch("/api/v2/events/{raw_id}/privacy")

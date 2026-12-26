@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -139,6 +140,16 @@ def _http_host(value: Any) -> str:
 
 def _is_capture(ev: RawEventIn) -> bool:
     return ev.source == "browser" and ev.provenance.connector == "browser-mv3"
+
+
+def undo_binding(origin: str, token: str | None) -> str | None:
+    """Derive a delete-only receipt. Never store the install secret in evidence or logs."""
+    origin = origin.strip().lower()
+    if not re.fullmatch(r"chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+", origin):
+        return None
+    if not token or not re.fullmatch(r"[a-f0-9]{64}", token):
+        return None
+    return hashlib.sha256(f"browser-undo-v1\0{origin}\0{token}".encode("ascii")).hexdigest()
 
 
 def _observation_access(ev: RawEventIn) -> Privacy:

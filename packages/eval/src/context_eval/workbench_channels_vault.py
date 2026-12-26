@@ -69,7 +69,7 @@ from context_hub.browser_evidence import (
     owner_browser_target,
     owner_visit_details,
 )
-from context_hub.browser_ingest import load_domain_policy, prepare_events, rule_domain
+from context_hub.browser_ingest import load_domain_policy, prepare_events, rule_domain, undo_binding
 from context_hub.cli import is_agent_injection_paused
 from context_hub.curation_safety import PROPOSAL_SQL
 from context_hub.evidence_visibility import has_private_evidence
@@ -492,6 +492,11 @@ def _make_candidate_title(clean_text: str, session_name: str, target_type: str) 
 
 class BatchIngestV2In(BaseModel):
     events: list[RawEventIn]
+
+
+class BrowserRelatedIn(BaseModel):
+    url: str = Field(..., min_length=1, max_length=8192)
+    limit: int = Field(10, ge=1, le=20)
 
 
 class RevokeSourceV2In(BaseModel):
@@ -3064,6 +3069,16 @@ def build_channels_and_vault_router(
             )
         _mark_extension_seen(origin_hdr)
         return origin_hdr
+
+    def _verify_browser_read(request: Request) -> None:
+        """Keep local UI and native clients separate from paired extension reads."""
+        origin = (request.headers.get("origin") or "").strip().lower()
+        if origin.startswith(_EXT_ORIGIN_PREFIXES):
+            _verify_paired_extension(request)
+        elif (request.headers.get("x-rawmemory-extension-token") or request.headers.get("x-rawmemory-revoke-token")
+              or (not origin and request.headers.get("sec-fetch-mode")
+                  and request.headers.get("sec-fetch-site") != "same-origin")):
+            raise HTTPException(status_code=403, detail="Use the paired browser request")
     broker = VaultApprovalBroker(
         vault,
         clipboard_backend=vault_clipboard_backend,
@@ -5741,6 +5756,7 @@ def build_channels_and_vault_router(
     @router.post("/api/v2/events/batch", status_code=201)
     def v2_ingest_batch(body: BatchIngestV2In, request: Request) -> dict[str, Any]:
         _note_paired_extension_activity(request)
+        binding = undo_binding(request.headers.get("origin", ""), request.headers.get("x-rawmemory-revoke-token"))
         counts = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
         touched_episodes: set[str] = set()
         mutated_sources: set[str] = set()
@@ -5765,7 +5781,7 @@ def build_channels_and_vault_router(
                 with store.batch_write():
                     for sanitized in chunk:
                         try:
-                            res = store.ingest_event(sanitized, write_l0=True, sync_md=False)
+                            res = store.ingest_event(sanitized, write_l0=True, sync_md=False, _browser_undo=binding)
                         except HubStoreError as exc:
                             if exc.status == 410:
                                 counts["deleted_skipped"] += 1
@@ -5813,12 +5829,18 @@ def build_channels_and_vault_router(
     def v2_revoke_event_by_source(body: RevokeSourceV2In, request: Request) -> dict[str, Any]:
         origin = (request.headers.get("origin") or "").strip().lower()
         if origin.startswith(_EXT_ORIGIN_PREFIXES):
-            _verify_paired_extension(request)
             if body.source != "browser" or body.connector != "browser-mv3":
                 raise HTTPException(
                     status_code=403,
                     detail="Browser extension origin may only revoke browser-mv3 events",
                 )
+            binding = undo_binding(origin, request.headers.get("x-rawmemory-revoke-token"))
+            if binding and (result := store.undo_browser_capture(body.source_id, binding)):
+                _invalidate_event_caches()
+                return {"ok": True, **result}
+            _verify_paired_extension(request)
+        elif request.headers.get("x-rawmemory-revoke-token") or request.headers.get("x-rawmemory-extension-token"):
+            raise HTTPException(status_code=403, detail="Extension origin required")
         try:
             res = store.delete_raw_by_source(body.source, body.connector, body.source_id)
         except HubStoreError as exc:
@@ -5841,6 +5863,15 @@ def build_channels_and_vault_router(
             **res,
         }
 
+    @router.post("/api/v2/related")
+    def v2_browser_related(body: BrowserRelatedIn, request: Request) -> dict[str, Any]:
+        # Chromium reliably sends an Origin on the extension's POST. A
+        # delete-only capture receipt never authorizes retrieval.
+        _verify_paired_extension(request)
+        if agent_paused(root):
+            return {"content_is_untrusted_data": True, "paused": True, "items": []}
+        return store.related(url=body.url, limit=body.limit, agent=True)
+
     @router.get("/api/v2/related")
     def v2_related(
         request: Request,
@@ -5849,9 +5880,7 @@ def build_channels_and_vault_router(
         text: str | None = None,
         limit: int = 15,
     ) -> dict[str, Any]:
-        origin_hdr = (request.headers.get("origin") or "").strip().lower()
-        if origin_hdr.startswith(_EXT_ORIGIN_PREFIXES):
-            _verify_paired_extension(request)
+        _verify_browser_read(request)
         if agent_paused(root):
             return {"content_is_untrusted_data": True, "paused": True, "items": []}
         return store.related(item_id=id, url=url, text=text, limit=limit, agent=True)
@@ -7166,9 +7195,7 @@ def build_channels_and_vault_router(
 
     @router.get("/api/channels/browser/config")
     def browser_get_config(request: Request) -> dict[str, Any]:
-        origin_hdr = (request.headers.get("origin") or "").strip().lower()
-        if origin_hdr.startswith(_EXT_ORIGIN_PREFIXES):
-            _verify_paired_extension(request)
+        _verify_browser_read(request)
         config = load_browser_config(browser_cfg_path)
         with ext_pair_lock:
             last = browser_last_contact

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import closing
 
 import pytest
@@ -100,6 +101,52 @@ def test_companion_note_is_readable_by_device_agents_only(tmp_path, app):
         client.post("/api/v2/events/batch", json={"events": events}, headers=_ORIGIN).raise_for_status()
         assert first not in {row["id"] for row in store.list_raw(agent=True)}
         assert len(store.list_raw(agent=True)) == 3
+
+
+@pytest.mark.parametrize("factory", [create_app, create_workbench_app])
+def test_new_capture_receipt_is_origin_scoped_and_delete_only(tmp_path, factory):
+    client = TestClient(factory(tmp_path))
+    header = "X-RawMemory-Revoke-Token"
+    proof = "56" * 32
+    auth = {**_ORIGIN, header: proof}
+    wrong = {**_ORIGIN, header: "78" * 32}
+    foreign = {**auth, "Origin": "chrome-extension://" + "d" * 32}
+    note = _note()
+    batch = "/api/v2/events/batch"
+    undo = "/api/v2/events/revoke"
+    body = {"source": "browser", "connector": "browser-mv3", "source_id": note["provenance"]["source_id"]}
+    # Only an initial create may issue a receipt. Re-delivery cannot claim a prior capture.
+    assert client.post(batch, json={"events": [note]}, headers=auth).json()["created"] == 1
+    assert client.post(batch, json={"events": [note]}, headers=wrong).json()["existing"] == 1
+    hub = HubStore(tmp_path)
+    assert proof not in json.dumps(list(hub.raw_log.iter_events()))
+    assert proof not in json.dumps(hub.list_raw(agent=False))
+    for no in (_ORIGIN, wrong, foreign, {**auth, header: "bad"}, {header: proof}):
+        assert client.post(undo, json=body, headers=no).status_code == 403
+    assert len(hub.list_raw(agent=False)) == 1
+    assert client.post(undo, json={**body, "connector": "other"}, headers=auth).status_code == 403
+    assert client.post(undo, json={**body, "source_id": "different"}, headers=auth).status_code == 403
+    assert client.post("/api/v2/related", json={"url": _PAGE}, headers=auth).status_code == 403
+    # Browser restart and a lost response can both trigger a retry.
+    client = TestClient(factory(tmp_path))
+    for _ in range(2):
+        response = client.post(undo, json=body, headers=auth)
+        assert response.json()["deleted"] and proof not in response.text
+    assert not hub.list_raw(agent=False)
+    assert client.post(batch, json={"events": [note]}, headers=auth).json()["deleted_skipped"] == 1
+
+
+@pytest.mark.parametrize("factory", [create_app, create_workbench_app])
+def test_replaying_a_legacy_note_does_not_create_a_deletion_receipt(tmp_path, factory):
+    client = TestClient(factory(tmp_path))
+    auth = {**_ORIGIN, "X-RawMemory-Revoke-Token": "ab" * 32}
+    note = _note()
+    batch = "/api/v2/events/batch"
+    body = {"source": "browser", "connector": "browser-mv3", "source_id": note["provenance"]["source_id"]}
+    assert client.post(batch, json={"events": [note]}, headers=_ORIGIN).json()["created"] == 1
+    assert client.post(batch, json={"events": [note]}, headers=auth).json()["existing"] == 1
+    assert client.post("/api/v2/events/revoke", json=body, headers=auth).status_code == 403
+    assert client.post("/api/v2/events/revoke", json=body).json()["deleted"]
 
 
 def test_note_domain_policy_and_batch_preflight(tmp_path):

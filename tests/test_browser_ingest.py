@@ -180,7 +180,7 @@ def test_actions_confined_to_owner_no_fields_or_query_and_no_cross_page_join(tmp
 
 
 def test_legacy_clip_url_cleanup_and_revoke(tmp_path: Path) -> None:
-    client = TestClient(create_app(tmp_path), headers=_ORIGIN)
+    client = TestClient(create_app(tmp_path), headers={**_ORIGIN, "X-RawMemory-Revoke-Token": "53" * 32})
     store = HubStore(tmp_path)
     dirty_url = _URL + "&token=remove_this"
     parent = dirty_url + "#session"

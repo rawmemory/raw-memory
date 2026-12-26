@@ -322,12 +322,26 @@ def test_p1_4_cors_middleware_order_paired_extension_and_agent_pause(tmp_path: P
     assert client.get("/api/channels/browser/config", headers=good_hdrs).status_code == 200
 
     r_rel_live = client.get("/api/v2/related", params={"text": "Orion"}, headers=good_hdrs)
+    related_body = {"url": "https://example.org/story", "limit": 10}
+    assert client.post("/api/v2/related", json=related_body, headers=good_hdrs).status_code == 200
+    assert client.post("/api/v2/related", json=related_body, headers=rogue_hdrs).status_code == 403
+    assert client.post("/api/v2/related", json=related_body, headers={"Origin": paired_ext}).status_code == 403
+    # Extension service workers can omit Origin on a GET. A missing origin
+    # must never be treated as an owner request from a paired client.
+    for hdrs in ({"X-RawMemory-Extension-Token": ext_tok}, {"Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "cors"}):
+        assert client.get("/api/v2/related", params=related_body, headers=hdrs).status_code == 403
+        assert client.get("/api/channels/browser/config", headers=hdrs).status_code == 403
+    assert client.get("/api/channels/browser/config", headers={
+        "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors",
+    }).status_code == 200
     assert r_rel_live.status_code == 200
     assert len(r_rel_live.json()["items"]) >= 1
 
     # 4. Enforce agent_paused(root) on GET /api/v2/related -> returns paused=True, items=[]
     (hub_dir / "agent_pause_snapshot.json").write_text(json.dumps({"paused": True}), encoding="utf-8")
     r_rel_paused_ext = client.get("/api/v2/related", params={"text": "Orion"}, headers=good_hdrs)
+    paused_post = client.post("/api/v2/related", json=related_body, headers=good_hdrs).json()
+    assert paused_post["paused"] is True and not paused_post["items"]
     assert r_rel_paused_ext.status_code == 200
     assert r_rel_paused_ext.json()["paused"] is True
     assert r_rel_paused_ext.json()["items"] == []
