@@ -1586,36 +1586,76 @@ def execute_expand(
     level: str = "raw",
     offset: int = 0,
     limit: int = 4000,
+    max_tokens: int | None = None,
     context_before: int = 1,
     context_after: int = 1,
 ) -> dict[str, Any]:
-    """Shared privacy-filtered (`agent=True`) evidence drill-down with outbound secret redaction."""
+    """Shared privacy-filtered (`agent=True`) evidence drill-down with outbound redaction and hard wire budget."""
     from .md_memory_bridge import expand_markdown_card
 
+    eff_offset = max(0, int(offset or 0))
+    eff_limit = (
+        int(limit)
+        if (limit is not None and int(limit) > 0)
+        else HubStore._DEFAULT_EXPAND_AGENT_MAX_TOKENS
+    )
+    eff_before = max(0, min(int(context_before or 0), HubStore._MAX_EVIDENCE_CONTEXT_TURNS))
+    eff_after = max(0, min(int(context_after or 0), HubStore._MAX_EVIDENCE_CONTEXT_TURNS))
+
+    def _resolve_budget(resolved_kind: str) -> int:
+        if max_tokens is not None:
+            return max(
+                HubStore._MIN_EXPAND_AGENT_MAX_TOKENS,
+                min(int(max_tokens), HubStore._MAX_EXPAND_AGENT_MAX_TOKENS),
+            )
+        if resolved_kind == "raw" and eff_limit < 256:
+            return 256
+        return max(
+            HubStore._MIN_EXPAND_AGENT_MAX_TOKENS,
+            min(eff_limit, HubStore._MAX_EXPAND_AGENT_MAX_TOKENS),
+        )
+
     if kind in {"auto", "memory", "decision", "markdown", "markdown_card"}:
+        md_budget = _resolve_budget("markdown_card")
         md_res = expand_markdown_card(
             store,
             item_id,
-            limit=limit,
-            context_before=context_before,
-            context_after=context_after,
+            limit=md_budget,
+            context_before=eff_before,
+            context_after=eff_after,
         )
         if md_res is not None:
-            return _redact_expanded_payload(md_res)
+            out = _redact_expanded_payload(md_res)
+            if _json_tokens(out) > md_budget:
+                out = HubStore.compact_expand_payload_to_budget(out, md_budget)
+            return out
 
-    res = store.expand(item_id, kind=kind, level=level, offset=offset, limit=limit, agent=True)
+    res = store.expand(
+        item_id,
+        kind=kind,
+        level=level,
+        offset=eff_offset,
+        limit=eff_limit,
+        max_tokens=max_tokens,
+        agent=True,
+    )
     rec = res.get("record")
     if isinstance(rec, dict) and (
         str(rec.get("source") or "").strip().lower() == "vault"
+        or str(rec.get("source") or "").strip().lower().startswith("vault.")
         or str(rec.get("privacy_tier") or "").strip().lower() == "local_only"
         or (isinstance(rec.get("privacy"), dict) and rec["privacy"].get("tier") == "local_only")
     ):
         raise HubStoreError("Record is privacy-protected and cannot be expanded in agent mode", 403)
-    if res.get("kind") == "raw" and (context_before > 0 or context_after > 0):
+    if res.get("kind") == "raw" and (eff_before > 0 or eff_after > 0):
         res["exchange_window"] = store.get_evidence_context_window(
-            item_id, before=context_before, after=context_after, agent=True
+            item_id, before=eff_before, after=eff_after, agent=True
         )
-    return _redact_expanded_payload(res)
+    out = _redact_expanded_payload(res)
+    eff_budget = _resolve_budget(str(out.get("kind") or kind))
+    if _json_tokens(out) > eff_budget:
+        out = HubStore.compact_expand_payload_to_budget(out, eff_budget)
+    return out
 
 
 _PROFILE_TOKEN_CACHE: dict[str, dict[str, int]] = {}
@@ -2363,7 +2403,7 @@ def build_mcp_server(
             context_after: int = 1,
             stamp: str | None = None,
         ) -> dict[str, Any]:
-            """With a brief stamp, verify that exact raw event without neighbors. Just-in-time drill-down when exact wording, quotes, code snippets, timestamps, or ±1 Q&A conversation context are needed for a record ID (`ev_...`, `ep_...`, `dec_...`, `mem_...`) returned by `recall_memory`."""
+            """With a brief stamp, verify that exact raw event without neighbors. Just-in-time drill-down when exact wording, quotes, code snippets, timestamps, or ±1 Q&A conversation context are needed for a record ID (`ev_...`, `ep_...`, `dec_...`, `mem_...`) returned by `recall_memory`. Paginate large episodes/evidence with `offset=next_offset` within token `limit` (default 4000, max 16000)."""
             if stamp is not None:
                 from .context_brief import paused
                 from .context_stream import RawContext
