@@ -351,12 +351,20 @@ def fetch_derived_artifact_counts(
     if not uniq_ids:
         return {}
 
-    from .workbench_md_atlas import markdown_counts
+    from .workbench_md_atlas import counts_owner, markdown_counts
 
-    current = markdown_counts(store, conn, uniq_ids)
-    if current is not None:
-        return current
+    try:
+        root = counts_owner(store, conn)
+        if root is not None:
+            return markdown_counts(root, conn, uniq_ids)
+        counts = _legacy_counts(conn, uniq_ids)
+        return counts if counts_owner(store, conn) is None else {}
+    except (HTTPException, OSError, ValueError):
+        # Keep raw channel pages usable while the memory library is offline.
+        return {}
 
+
+def _legacy_counts(conn: sqlite3.Connection, uniq_ids: list[str]) -> dict[str, dict[str, int]]:
     mem_counts: dict[str, int] = {}
     dec_counts: dict[str, int] = {}
 
@@ -392,8 +400,6 @@ def fetch_derived_artifact_counts(
                 "derived_memory_count": mc,
                 "derived_decision_count": dc,
             }
-    if store is not None and markdown_active(store):
-        return {}
     return out
 
 

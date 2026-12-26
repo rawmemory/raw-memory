@@ -191,7 +191,7 @@ def test_offline_library_refuses_l3_and_keeps_raw_view_without_old_counts(tmp_pa
         ms.root.rename(offline)
         with monkeypatch.context() as patch:
             patch.setattr(HubStore, "markdown_authority", property(lambda store: True))
-            patch.setattr(memory_layout, "markdown_memory_unavailable", lambda root: True, raising=False)
+            patch.setattr(memory_layout, "markdown_memory_unavailable", lambda root: True)
             attempts = _deny_legacy(patch)
             for path in (ATLAS, GRAPH, PROV + "mem_owner", PROV + ids[0] + "?target_kind=raw"):
                 _get(client, path, 409)
@@ -215,7 +215,7 @@ def test_reconnect_cannot_restore_a_card_when_raw_was_deleted_offline(tmp_path, 
         detached.rename(ms.root)
         # Exercise the same client before any restart or explicit reconciliation.
         denied = _deny_legacy(monkeypatch)
-        pending = getattr(memory_layout, "markdown_withdrawal_pending", lambda root: False)(tmp_path)
+        pending = memory_layout.markdown_withdrawal_pending(tmp_path)
         for uri in (ATLAS, GRAPH):
             response = str(_get(client, uri, 409 if pending else 200, include_inactive=True))
             assert "mem_owner" not in response and "第一条人工修改" not in response
@@ -228,7 +228,7 @@ def test_reconnect_cannot_restore_a_card_when_raw_was_deleted_offline(tmp_path, 
 def test_pending_scrub_blocks_even_unrelated_reverse_links(tmp_path, monkeypatch):
     ids, _, _ = _upgraded(tmp_path)
     with _open(tmp_path) as client, closing(HubStore(tmp_path)) as store:
-        monkeypatch.setattr(memory_layout, "markdown_withdrawal_pending", lambda root: True, raising=False)
+        monkeypatch.setattr(memory_layout, "markdown_withdrawal_pending", lambda root: True)
         attempts = _deny_legacy(monkeypatch)
         _get(client, ATLAS, 409)
         _get(client, PROV + ids[0], 409, target_kind="raw")
@@ -249,6 +249,96 @@ def test_channel_counts_read_only_citing_files_and_recheck_editor_changes(tmp_pa
         assert fetch_derived_artifact_counts(conn, ids[:1], store=store)[ids[0]]["derived_count"] == 1
         path.write_text(path.read_text().replace("status: active", "status: retracted"))
         assert fetch_derived_artifact_counts(conn, ids[:1], store=store) == {}
+
+
+def test_duplicate_active_manifest_ids_block_both_citations_even_on_single_event_pages(tmp_path, monkeypatch):
+    ids, _, ms = _upgraded(tmp_path)
+    other = ms.get_card("mem_second")
+    path = ms.root / other.rel_path
+    path.write_text(path.read_text().replace("mem_second", "mem_owner", 1))
+    manifest = ms.load_manifest()
+    manifest["entries"][other.rel_path]["id"] = "mem_owner"
+    ms._save_manifest(manifest)
+    with _open(tmp_path) as client, closing(HubStore(tmp_path)) as store:
+        denied = _deny_legacy(monkeypatch)
+        assert not _get(client, ATLAS)["memories"]
+        assert _get(client, GRAPH)["stats"]["memories"] == 0
+        _get(client, PROV + "mem_owner", 404)
+        # Badge and reverse queries must detect the other identity without reading its body.
+        def unrelated_scan(*args, **kwargs):
+            raise AssertionError("An event lookup scanned unrelated Markdown notes")
+
+        monkeypatch.setattr(MarkdownMemoryStore, "_scan_all_cards", unrelated_scan)
+        for rid in ids[:2]:
+            assert _get(client, PROV + rid, target_kind="raw")["derived_count"] == 0
+            assert _get(client, CHANNEL + "source/event/" + rid + "/full")["derived_count"] == 0
+            with store._tx(False) as conn:
+                assert fetch_derived_artifact_counts(conn, [rid]) == {}
+                assert fetch_derived_artifact_counts(conn, [rid], store=store) == {}
+        assert not denied
+
+
+def test_edited_card_id_cannot_claim_another_manifest_identity(tmp_path):
+    ids, _, ms = _upgraded(tmp_path)
+    path = ms.root / ms.get_card("mem_second").rel_path
+    path.write_text(path.read_text().replace("mem_second", "mem_owner", 1))
+    with _open(tmp_path) as client:
+        memories = _get(client, ATLAS)["memories"]
+        assert [(m["id"], m["body"]) for m in memories] == [("mem_owner", "第一条人工修改")]
+        assert _get(client, PROV + "mem_owner")["target"]["evidence_ids"] == ids[:1]
+        _get(client, PROV + "mem_second", 404)
+        assert _get(client, PROV + ids[0], target_kind="raw")["derived_count"] == 1
+        assert _get(client, PROV + ids[1], target_kind="raw")["derived_count"] == 0
+
+
+def test_archived_index_entry_does_not_displace_a_live_card_or_an_independent_file(tmp_path):
+    ids, _, ms = _upgraded(tmp_path)
+    manifest = ms.load_manifest()
+    manifest["entries"]["archive/older.md"] = {"id": "mem_owner", "status": "archived", "evidence_ids": ids[:1]}
+    ms._save_manifest(manifest)
+    (ms.root / "user" / "external.md").write_text("# External note\n\nIndependent file")
+    with _open(tmp_path) as client:
+        memories = _get(client, ATLAS)["memories"]
+        assert any(m["id"] == "mem_owner" for m in memories)
+        assert any("Independent file" in m["body"] for m in memories)
+        assert _get(client, PROV + ids[0], target_kind="raw")["derived_count"] == 1
+
+
+def test_malformed_evidence_list_cannot_turn_a_cited_card_into_an_uncited_card(tmp_path):
+    ids, _, ms = _upgraded(tmp_path)
+    rel = ms.get_card("mem_owner").rel_path
+    with _open(tmp_path) as client, closing(HubStore(tmp_path)) as store:
+        with store._tx(True) as conn:
+            conn.execute("UPDATE raw_events SET privacy_tier='local_only' WHERE id=?", (ids[0],))
+        _get(client, PROV + "mem_owner", 404)
+        manifest = ms.load_manifest()
+        manifest["entries"][rel]["evidence_ids"] = [{"id": ids[0]}]
+        ms._save_manifest(manifest)
+        _get(client, ATLAS, 409)
+        _get(client, PROV + "mem_owner", 409)
+        with store._tx(False) as conn:
+            assert fetch_derived_artifact_counts(conn, ids[:1], store=store) == {}
+
+
+@pytest.mark.parametrize("bare", [True, False])
+def test_channel_counts_discard_legacy_numbers_when_cutover_overlaps_the_last_query(tmp_path, bare):
+    ids, _ = _legacy(tmp_path)
+    stage = tmp_path / "prepared"
+    MarkdownMemoryStore(stage).upsert_card(title="New library", body="No previous citations.")
+    with closing(HubStore(tmp_path)) as store, store._tx(False) as conn:
+        assert not store.markdown_authority
+        assert fetch_derived_artifact_counts(conn, ids)[ids[0]]["derived_count"] == 1
+
+        def publish(sql):
+            if "FROM decision_evidence de" in sql and stage.exists():
+                stage.rename(tmp_path / "memory")
+
+        conn.set_trace_callback(publish)
+        result = fetch_derived_artifact_counts(conn, ids, store=None if bare else store)
+        conn.set_trace_callback(None)
+        assert store.markdown_authority
+        assert result == {}
+        assert fetch_derived_artifact_counts(conn, ids) == {}
 
 
 def test_redaction_search_does_not_probe_hidden_text_or_scheduled_cards(tmp_path):

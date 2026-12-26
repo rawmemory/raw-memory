@@ -36,10 +36,9 @@ _UNAVAILABLE = "记忆库暂不可用，请检查目录后刷新。"
 
 
 def _unavailable(root: Path) -> bool:
-    check = getattr(memory_layout, "markdown_memory_unavailable", None)
-    pending = getattr(memory_layout, "markdown_withdrawal_pending", None)
     return (
-        bool(check and check(root)) or bool(pending and pending(root))
+        memory_layout.markdown_memory_unavailable(root)
+        or memory_layout.markdown_withdrawal_pending(root)
         or memory_layout.memory_root_dir(root).is_symlink()
     )
 
@@ -60,20 +59,49 @@ def _visible(conn: sqlite3.Connection, ids: set[str]) -> set[str]:
     return _visible_evidence_ids(conn, ids.difference(row[0] for row in deferred))
 
 
-def _cited_cards(ms: MarkdownMemoryStore, entries: dict[str, Any], cited: set[str]) -> list[MarkdownCard]:
+def _cited_cards(
+    ms: MarkdownMemoryStore, entries: dict[str, Any], cited: set[str], owners: dict[str, str | None],
+) -> list[MarkdownCard]:
     # Evidence IDs live exclusively in the manifest. Narrow by them first, then check
     # each live file (including edits outside Workbench) without opening unrelated notes.
     cards = []
-    for rel, entry in entries.items():
-        if rel.startswith("archive/") or not cited.intersection(entry.get("evidence_ids") or ()):
+    for rel in owners.values():
+        if rel is None:
+            continue
+        entry = entries[rel]
+        if not any(ref.strip() in cited for ref in entry.get("evidence_ids", ())):
             continue
         canonical, path = ms._resolve_safe_rel(rel)
         if canonical != rel or local_file_stat(path) is None:
             continue
         card = _parse_markdown_document(path.read_text(), rel_path=rel, manifest_entry=entry)
-        if card.kind not in _PROFILES and card.id == entry.get("id", card.id):
+        if card.kind not in _PROFILES:
             cards.append(card)
     return cards
+
+
+def _card_owners(entries: dict[str, Any]) -> dict[str, str | None]:
+    # Check the whole index even when only one citation's files were opened. A
+    # duplicate ID has no unique owner. A hand-edited ID cannot claim another path.
+    owners: dict[str, str | None] = {}
+    for rel, entry in entries.items():
+        if not isinstance(entry, dict):
+            raise HTTPException(409, _UNAVAILABLE)
+        # Dropping a malformed source would treat a restricted card as uncited.
+        refs = entry.get("evidence_ids", [])
+        if not isinstance(refs, list) or any(not isinstance(ref, str) or not ref.strip() for ref in refs):
+            raise HTTPException(409, _UNAVAILABLE)
+        mid = entry.get("id")
+        if (
+            not isinstance(mid, str) or not mid.strip()
+            or rel.partition("/")[0] not in memory_layout.ACTIVE_DIRS
+            or entry.get("status", "active") != "active" or entry.get("superseded_by")
+            or entry.get("privacy_tier", "shareable") not in ("shareable", "redacted")
+        ):
+            continue
+        mid = mid.strip()
+        owners[mid] = rel if mid not in owners else None
+    return owners
 
 
 @contextmanager
@@ -89,10 +117,18 @@ def _cards(
         if corrupt:
             raise HTTPException(409, _UNAVAILABLE)
         entries = (manifest or {}).get("entries", {})
-        if not isinstance(entries, dict) or any(not isinstance(v, dict) for v in entries.values()):
+        tombstones = (manifest or {}).get("deleted_ids", [])
+        if not isinstance(entries, dict) or not isinstance(tombstones, list) or not all(
+            isinstance(key, str) and key.strip() for key in tombstones
+        ):
             raise HTTPException(409, _UNAVAILABLE)
-        deleted = set((manifest or {}).get("deleted_ids") or ())
-        cards = ms.list_cards() if cited is None else _cited_cards(ms, entries, cited)
+        deleted = {key.strip() for key in tombstones}
+        owners = _card_owners(entries)
+        cards = ms.list_cards() if cited is None else _cited_cards(ms, entries, cited, owners)
+        cards = [
+            c for c in cards
+            if owners.get(c.id) == c.rel_path or (c.rel_path not in entries and c.id not in owners)
+        ]
         counts = Counter(c.id for c in cards)
         candidates = [
             c for c in cards
@@ -110,40 +146,31 @@ def _cards(
         raise HTTPException(409, _UNAVAILABLE) from exc
 
 
-def markdown_counts(
-    store: HubStore | None, conn: sqlite3.Connection, ids: list[str],
-) -> dict[str, dict[str, int]] | None:
-    """Only None permits the caller to use the legacy SQL count query."""
-    try:
-        if store is not None:
-            if not active(store):
-                return None
-            root = store.data_dir
-        else:
-            # Older callers pass a bare SQLite connection. Do not let that bypass cutover.
-            path = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
-            if not path:
-                return None
-            root = Path(path).parent
-            if _unavailable(root):
-                return {}
-            if not memory_layout.is_markdown_memory_active(root):
-                return None
-        wanted = set(ids)
-        result: dict[str, dict[str, int]] = {}
-        with _cards(root, conn, cited=wanted) as (cards, _):
-            for card in cards:
-                key = "derived_decision_count" if card.kind == "decision" else "derived_memory_count"
-                for rid in wanted.intersection(card.evidence_ids):
-                    counts = result.setdefault(
-                        rid, {"derived_count": 0, "derived_memory_count": 0, "derived_decision_count": 0},
-                    )
-                    counts[key] += 1
-                    counts["derived_count"] += 1
-        return result
-    except (HTTPException, OSError, ValueError):
-        # Raw channel pages can still be used when the memory directory is offline.
-        return {}
+def counts_owner(store: HubStore | None, conn: sqlite3.Connection) -> Path | None:
+    """Only None permits legacy SQL counts, both before the query and before delivery."""
+    if store is not None:
+        return store.data_dir if active(store) else None
+    # Older callers pass a bare SQLite connection. Do not let that bypass cutover.
+    path = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
+    if not path:
+        return None
+    root = Path(path).parent
+    return root if _unavailable(root) or memory_layout.is_markdown_memory_active(root) else None
+
+
+def markdown_counts(root: Path, conn: sqlite3.Connection, ids: list[str]) -> dict[str, dict[str, int]]:
+    wanted = set(ids)
+    result: dict[str, dict[str, int]] = {}
+    with _cards(root, conn, cited=wanted) as (cards, _):
+        for card in cards:
+            key = "derived_decision_count" if card.kind == "decision" else "derived_memory_count"
+            for rid in wanted.intersection(card.evidence_ids):
+                counts = result.setdefault(
+                    rid, {"derived_count": 0, "derived_memory_count": 0, "derived_decision_count": 0},
+                )
+                counts[key] += 1
+                counts["derived_count"] += 1
+    return result
 
 
 def _raw_rows(conn: sqlite3.Connection, ids: set[str]) -> dict[str, sqlite3.Row]:
