@@ -152,13 +152,13 @@ cat > "${CONTENTS}/Info.plist" <<EOF
   <key>NSLocalNetworkUsageDescription</key>
   <string>Raw Memory 需要访问本机 127.0.0.1:8765 工作台与上下文引擎。</string>
   <key>NSCalendarsFullAccessUsageDescription</key>
-  <string>Raw Memory 需要只读访问您的日历日程，以便在本地建立日程上下文记忆（绝不修改日程、绝不上传云端）。</string>
+  <string>读取日程需要完全访问权限。Raw Memory 不修改日历。手动连接的本机助手可检索新日程，云模型服务商可能收到检索片段。</string>
   <key>NSCalendarsUsageDescription</key>
-  <string>Raw Memory 需要只读访问您的日历日程，以便在本地建立日程上下文记忆。</string>
+  <string>Raw Memory 只读取日程，不修改日历。手动连接的本机助手可检索新日程，云模型服务商可能收到检索片段。</string>
   <key>NSRemindersFullAccessUsageDescription</key>
-  <string>Raw Memory 需要只读访问您的提醒事项，以便在本地归档待办上下文（绝不修改提醒、绝不上传云端）。</string>
+  <string>读取未完成的提醒需要完全访问权限。Raw Memory 不修改待办。手动连接的本机助手可检索新提醒，云模型服务商可能收到检索片段。</string>
   <key>NSRemindersUsageDescription</key>
-  <string>Raw Memory 需要只读访问您的提醒事项，以便在本地归档待办上下文。</string>
+  <string>Raw Memory 只读取未完成的提醒，不修改待办。手动连接的本机助手可检索新提醒，云模型服务商可能收到检索片段。</string>
   <key>NSAppleEventsUsageDescription</key>
   <string>Raw Memory 需要通过 macOS 系统自动化接口只读同步您启用的本地应用上下文。</string>
 </dict>

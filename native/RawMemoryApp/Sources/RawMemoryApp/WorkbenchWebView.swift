@@ -738,7 +738,7 @@ struct WorkbenchWindowView: View {
                     Text(state.statusNote)
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
-                    Text("首次启动约需 5–10 秒，就绪后自动进入新手引导（数据全部保存在本机）")
+                    Text("首次启动约需 5–10 秒。本地引擎就绪后会自动打开设置向导。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.tertiary)
                     HStack(spacing: 10) {

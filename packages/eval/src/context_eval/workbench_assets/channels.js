@@ -830,7 +830,7 @@ function renderPluginSettingsDrawer(pluginCh) {
                   </div>
                 </div>
                 <div style="font-size:12px;color:var(--fg-2);line-height:1.55;">
-                  点击「同步」后，Raw Memory 会请求系统日历只读权限。可在渠道中撤回记录，也可从下方的 <code>.ics</code> 目录导入日程。
+                  首次同步系统日历时需授权「完全访问」。Raw Memory 只读取日程，不修改日历。记录可单独撤回。也可从下方的 <code>.ics</code> 目录导入。
                 </div>
                 <div style="display:flex;gap:7px;flex-wrap:wrap;">
                   <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="sync-cal-native" data-plugin-id="${esc(pluginCh.plugin_id)}">同步系统日历与提醒</button>
@@ -3323,7 +3323,7 @@ async function syncCalendarViaNativeEventKit(pluginId, promptIfNeeded = true, sk
     }
     if (!perms.calendar) {
       openPermissionPrimer("calendars", {
-        contextReason: "同步系统日历与待办提醒需要只读访问 macOS 日历权限，默认仅留在你的电脑本地。",
+        contextReason: "读取日程需要日历的「完全访问」权限。Raw Memory 不修改日程。同步提醒事项需单独授权。",
         continueLabel: "立即同步日历与提醒",
         onGranted: () => syncCalendarViaNativeEventKit(pluginId, false, true),
       });
@@ -3350,7 +3350,7 @@ async function syncCalendarViaNativeEventKit(pluginId, promptIfNeeded = true, sk
     if (res && res.status === "permission_denied") {
       if (typeof openPermissionPrimer === "function") {
         openPermissionPrimer("calendars", {
-          contextReason: (res && res.note) || "尚未开启系统日历只读权限，开启后即可自动同步近期与未来日程。",
+          contextReason: (res && res.note) || "读取日程需要日历的「完全访问」权限。Raw Memory 不修改日程。",
           continueLabel: "重新同步日历与提醒",
           onGranted: () => syncCalendarViaNativeEventKit(pluginId, false, true),
         });
@@ -5320,7 +5320,7 @@ function renderCalendarWorkspace(ch) {
                     </div>
                     <div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">
                       ${isNative
-                        ? "点击下方按钮授权 Raw Memory 只读同步近 30 天至未来 14 天的日程与待办提醒。手动连接的本机 Agent 可使用新记录。"
+                        ? "日历与提醒事项分别授权。默认读取过去 30 天到未来 14 天的日程，以及未完成的提醒。"
                         : "将标准 .ics 日历文件放入收件箱目录，或在 Raw Memory macOS 桌面应用内一键开启系统日历直接同步。"}
                     </div>
                     ${isNative ? `
@@ -7554,6 +7554,7 @@ function _browserWarehousePanel(prefix = "whBr") {
         <button type="button" class="wh-br-check md-btn md-btn--outlined md-btn--compact" ${action}="browser-check">重新检测</button>
       </div>
       <div id="${prefix}Status" role="status">正在检测扩展…</div>
+      <div class="settings-row-s">桌面配套版按设置采集。手动连接的本机助手可检索符合条件的新记录，包括阅读进度、信息流互动和 Note。使用云模型时，服务商可能收到检索片段。</div>
       <details id="${prefix}Setup"><summary>安装与连接步骤</summary>
         <div class="setup-steps">
           <div class="setup-step">
@@ -7571,7 +7572,7 @@ function _browserWarehousePanel(prefix = "whBr") {
             <div class="setup-step-body">点「加载已解压的扩展程序」，选中 <code>dist</code> 文件夹，再回到这里重新检测。无痕窗口不采集。</div>
           </div>
         </div>
-        <p>扩展默认在前台活动满 30 秒后尝试保存快照。点击、滚动和提交事件需单独开启。</p>
+        <p>默认设置下，符合条件的文章在前台满 10 秒尝试保存片段，满 30 秒尝试补全正文。详细页面活动需单独开启。</p>
       </details>
     </section>
     <section id="${prefix}Policy" class="wh-cfg-sec">

@@ -1792,16 +1792,16 @@ struct PermissionsWindowView: View {
             PermissionGuideItem(
                 id: "calendars",
                 icon: "calendar",
-                title: "日历（只读）",
-                benefit: "同步近期与未来日程，帮助 AI 了解你的会议与安排。",
-                privacyNote: "仅只读获取，默认仅留本机，绝不修改原日历。",
+                title: "日历（只读同步）",
+                benefit: "macOS 需要「完全访问」。Raw Memory 只读取近期和未来的日程，不修改日历。",
+                privacyNote: "远程客户端无法读取新日程。",
                 granted: p.calendar,
                 buttonTitle: p.calendarState == "not_determined" ? "立即授权" : "打开设置",
                 requiresRestart: false,
                 steps: p.calendarState == "not_determined"
                     ? [
                         "点击右侧「立即授权」，系统将弹出原生权限确认框。",
-                        "在弹窗中选择「完全访问」即可立即同步近期与未来日程。",
+                        "在系统确认框中选择「完全访问」，允许读取日程。",
                     ]
                     : [
                         "点击右侧「打开设置」，跳转至「隐私与安全性 → 日历」。",
@@ -1812,9 +1812,9 @@ struct PermissionsWindowView: View {
             PermissionGuideItem(
                 id: "reminders",
                 icon: "checklist",
-                title: "提醒事项（只读）",
-                benefit: "归档未完成的待办提醒，让 AI 记住你需要跟进的事。",
-                privacyNote: "仅只读获取，默认仅留本机，不会改动你的待办清单。",
+                title: "提醒事项（只读同步）",
+                benefit: "macOS 需要完全访问权限。Raw Memory 只读取未完成的提醒，不修改或勾选待办。",
+                privacyNote: "远程客户端无法读取新提醒。",
                 granted: p.reminders,
                 buttonTitle: p.remindersState == "not_determined" ? "立即授权" : "打开设置",
                 requiresRestart: false,
@@ -1832,8 +1832,8 @@ struct PermissionsWindowView: View {
                 id: "accessibility",
                 icon: "macwindow",
                 title: "辅助功能",
-                benefit: "识别当前专注的窗口标题，让工作时间线更准确。",
-                privacyNote: "自动跳过密码管理器与无痕窗口，数据仅保存在本机。",
+                benefit: "读取前台窗口标题和可用的文档路径，用于关联项目。",
+                privacyNote: "跳过已识别的密码管理器和隐私浏览窗口。",
                 granted: p.accessibility,
                 buttonTitle: "去开启",
                 requiresRestart: false,
@@ -1848,7 +1848,7 @@ struct PermissionsWindowView: View {
                 icon: "externaldrive.badge.checkmark",
                 title: "完全磁盘访问",
                 benefit: "读取 Safari 浏览历史等受系统保护的本地记录。",
-                privacyNote: "仅按你启用的来源只读扫描，不上传云端，随时可关闭。",
+                privacyNote: "Raw Memory 按已启用的来源只读同步。",
                 granted: p.fullDiskAccess,
                 buttonTitle: "去开启",
                 requiresRestart: true,
@@ -1862,8 +1862,8 @@ struct PermissionsWindowView: View {
                 id: "screenRecording",
                 icon: "rectangle.dashed.badge.record",
                 title: "屏幕录制（按需）",
-                benefit: "仅在你主动启用桌面视觉采集类连接器时用于识别前台文本。",
-                privacyNote: "默认不录屏、不存截图；仅在你手动开启对应连接器后工作。",
+                benefit: "启用需要识别窗口文字的连接器时才使用。",
+                privacyNote: "请先核对连接器的采集范围。",
                 granted: p.screenRecording,
                 buttonTitle: "去开启",
                 requiresRestart: true,
@@ -1940,7 +1940,7 @@ struct PermissionsWindowView: View {
                             )
                             .foregroundStyle(grantedCount == items.count ? palette.emerald : palette.inkSecondary)
                     }
-                    Text("所有权限均为按需选配，不开也能正常使用 AI 对话记忆。数据默认只留在你的电脑本地，随时可在系统设置中关闭。")
+                    Text("系统权限按需开启，可随时在系统设置中关闭。手动连接的本机助手可检索符合条件的新记录。使用云模型时，服务商可能收到检索片段。")
                         .font(.system(size: 12))
                         .foregroundStyle(palette.inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)

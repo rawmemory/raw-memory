@@ -932,7 +932,7 @@ final class AppState: ObservableObject {
                 _ = await calendarSensor.requestCalendarAccess(promptIfNeeded: true)
                 let after = await refreshPermissionsAsync()
                 self.statusNote = after.calendar
-                    ? "已开启日历只读权限"
+                    ? "已授予日历访问权限，Raw Memory 只读取日程"
                     : "尚未开启日历权限，可在系统设置中随时开启"
                 return after
             } else {
@@ -944,7 +944,7 @@ final class AppState: ObservableObject {
                 _ = await calendarSensor.requestRemindersAccess(promptIfNeeded: true)
                 let after = await refreshPermissionsAsync()
                 self.statusNote = after.reminders
-                    ? "已开启提醒事项只读权限"
+                    ? "已授予提醒事项访问权限，Raw Memory 只读取未完成的提醒"
                     : "尚未开启提醒事项权限，可在系统设置中随时开启"
                 return after
             } else {

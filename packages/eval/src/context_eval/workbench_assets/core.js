@@ -4502,24 +4502,25 @@ async function dismissAppUpdateNow() {
 
 // ==================== Unified Just-in-Time System Permission Primer (REC-266) ====================
 const PERM_PRIMER_ORDER = ["calendars", "reminders", "accessibility", "fullDiskAccess", "screenRecording"];
+const PERM_AGENT_ACCESS = "手动连接的本机助手可检索符合条件的新记录。使用云模型时，服务商可能收到检索片段。";
 
 const PERM_PRIMER_CATALOG = {
   calendars: {
     key: "calendars",
     permField: "calendar",
     stateField: "calendarState",
-    title: "日历（只读）",
+    title: "日历（只读同步）",
     shortTitle: "日历",
-    headline: "需要「日历」只读权限",
-    defaultReason: "开启后，Raw Memory 可以只读同步你的近期与未来日程，帮助 AI 了解会议安排与项目节奏。",
-    privacyNote: "仅只读获取，默认仅留本机，绝不修改或删除原日历。",
+    headline: "允许读取日历",
+    defaultReason: "macOS 需要「完全访问」。Raw Memory 只读取近期和未来的日程，不修改日历。",
+    privacyNote: "远程客户端无法读取新日程。" + PERM_AGENT_ACCESS,
     settingsPath: "系统设置 → 隐私与安全性 → 日历",
     requiresRestart: false,
     directPrompt: true,
     iconSvg: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`,
     stepsPrompt: [
       "点击下方「立即授权」，macOS 会弹出原生权限确认框。",
-      "在系统确认框中选择「完全访问」，授权后立即生效并继续同步。",
+      "在系统确认框中选择「完全访问」，允许读取日程。",
     ],
     stepsSettings: [
       "点击下方「前往系统设置」，打开「隐私与安全性 → 日历」。",
@@ -4531,11 +4532,11 @@ const PERM_PRIMER_CATALOG = {
     key: "reminders",
     permField: "reminders",
     stateField: "remindersState",
-    title: "提醒事项（只读）",
+    title: "提醒事项（只读同步）",
     shortTitle: "提醒事项",
-    headline: "需要「提醒事项」只读权限",
-    defaultReason: "开启后，Raw Memory 可以只读归档未完成的待办提醒，让 AI 协助你跟进重要事项。",
-    privacyNote: "仅只读获取，默认仅留本机，不会修改或勾选你的原待办。",
+    headline: "允许读取提醒事项",
+    defaultReason: "macOS 需要完全访问权限。Raw Memory 只读取未完成的提醒，不修改或勾选待办。",
+    privacyNote: "远程客户端无法读取新提醒。" + PERM_AGENT_ACCESS,
     settingsPath: "系统设置 → 隐私与安全性 → 提醒事项",
     requiresRestart: false,
     directPrompt: true,
@@ -4556,8 +4557,8 @@ const PERM_PRIMER_CATALOG = {
     title: "辅助功能",
     shortTitle: "辅助功能",
     headline: "需要「辅助功能」权限",
-    defaultReason: "开启后，可以精准识别当前专注的窗口标题，让你的工作时间线与项目归属更准确。",
-    privacyNote: "自动跳过密码管理器与浏览器无痕窗口，数据仅保存在你的电脑本地。",
+    defaultReason: "读取前台窗口标题和可用的文档路径，用于关联项目。跳过已识别的密码管理器和隐私浏览窗口。",
+    privacyNote: PERM_AGENT_ACCESS,
     settingsPath: "系统设置 → 隐私与安全性 → 辅助功能",
     requiresRestart: false,
     directPrompt: false,
@@ -4575,8 +4576,8 @@ const PERM_PRIMER_CATALOG = {
     title: "完全磁盘访问",
     shortTitle: "完全磁盘访问",
     headline: "需要「完全磁盘访问」权限",
-    defaultReason: "Safari 浏览历史等本地文件受 macOS 系统保护，开启后可按需只读同步，丰富你的阅读上下文。",
-    privacyNote: "仅按你开启的来源只读扫描，绝不上传云端，随时可在系统设置关闭。",
+    defaultReason: "读取 Safari 浏览历史等受 macOS 保护的文件。Raw Memory 按已启用的来源只读同步。",
+    privacyNote: PERM_AGENT_ACCESS,
     settingsPath: "系统设置 → 隐私与安全性 → 完全磁盘访问权限",
     requiresRestart: true,
     directPrompt: false,
@@ -4594,8 +4595,8 @@ const PERM_PRIMER_CATALOG = {
     title: "屏幕录制（按需）",
     shortTitle: "屏幕录制",
     headline: "需要「屏幕录制」权限",
-    defaultReason: "你启用的桌面采集连接器需要读取当前窗口中的可见文字内容，才能为你整理上下文。",
-    privacyNote: "默认不录屏、不保存截图，仅在你主动启用的连接器范围内本地处理。",
+    defaultReason: "启用需要识别窗口文字的连接器时才使用。请先核对它的采集范围。",
+    privacyNote: PERM_AGENT_ACCESS,
     settingsPath: "系统设置 → 隐私与安全性 → 录屏与系统录音",
     requiresRestart: true,
     directPrompt: false,
@@ -4909,7 +4910,7 @@ function renderPermissionPrimerModal() {
     body.innerHTML = `
       <div class="perm-wrap">
         <div class="perm-overview-head">
-          <p class="perm-lead">${esc(PERM_PRIMER_STATE.contextReason || "所有系统权限均为按需选配，不开也能正常使用 AI 对话记忆。数据默认只留在你的电脑本地，随时可在系统设置关闭。")}</p>
+          <p class="perm-lead">${esc(PERM_PRIMER_STATE.contextReason || "系统权限按需开启，可随时在系统设置中关闭。" + PERM_AGENT_ACCESS)}</p>
           ${isNative ? `<span class="chip ${grantedCount === PERM_PRIMER_ORDER.length ? "ok" : ""}">已开启 ${grantedCount} / ${PERM_PRIMER_ORDER.length}</span>` : `<span class="chip">需在桌面端开启</span>`}
         </div>
         <div class="perm-overview-list">

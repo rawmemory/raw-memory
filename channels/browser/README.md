@@ -9,5 +9,11 @@
    - 命令：`uv run raw-collectors sync --collector browser --since-days 7`
 2. **Chrome / Arc / Ego Lite MV3 深度阅读扩展**（[`extensions/browser/`](../../extensions/browser/README.md)）：
    - 三层有效停留门禁（含无痕模式绝对防火墙 + Service Worker 休眠后实时状态恢复）+ Defuddle / Readability 正文转 Markdown。
-   - 选区、复制分别保存为 `excerpt`，主动收藏 `page_pin` 可附批注。额外的 `page_activity` 默认关闭。开启采集后，手动连接的本机 Agent 可检索新记录。可排除网站以停止后续采集，已保存的记录可另行撤回。
+   - 选区、复制分别保存为 `excerpt`，主动收藏 `page_pin` 可附批注。额外的 `page_activity` 默认关闭。可排除网站以停止后续采集，已保存的记录可另行撤回。
    - 区分页面标识和清洗后的网址，支持 SPA 路由切换实时刷新 Promnesia 关联侧边栏，并同时直连 Hub (`:8741`) 与 Workbench (`:8765`)。
+
+## 助手访问范围
+
+桌面配套版按设置采集，跳过隐身窗口、排除网站和敏感内容。手动连接的本机助手可检索符合条件的新活动、阅读进度、信息流及相关摘录、跳转、对象事件、Note 和书签变化。私有统计和聚合视图仍只在工作台展示。
+
+这些新记录不向远程客户端、跨设备同步或导出开放。使用云模型时，助手可能把检索片段发给服务商。旧离线队列、历史私密记录和明确设置的限制保持不变。独立商店送审版仍需在扩展中单独授权助手读取。

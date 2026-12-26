@@ -148,7 +148,7 @@ final class NativeCalendarSensor {
             if calState == "write_only" {
                 hint = "当前仅为「仅添加日程」权限，请在 系统设置 → 隐私与安全性 → 日历 中将 Raw Memory 改为「完全访问」"
             } else {
-                hint = "尚未授予 Raw Memory 日历只读权限，请在 系统设置 → 隐私与安全性 → 日历 中开启 Raw Memory"
+                hint = "请在「系统设置 → 隐私与安全性 → 日历」中允许 Raw Memory「完全访问」。应用只读取日程，不修改日历。"
             }
             return CalendarSyncResult(
                 ok: false,

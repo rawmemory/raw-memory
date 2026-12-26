@@ -120,12 +120,12 @@ function renderQuickStartCard() {
         <div>
           <div class="qs-eyebrow">
             <span class="dot ok"></span>
-            <span>本地引擎运行中 · 所有数据仅保存在你的电脑</span>
+            <span>本地引擎运行中 · 云端助手可能将检索片段发给模型服务商</span>
           </div>
-          <div class="qs-title">${connectedCount > 0 ? "🎉 已连上你的 AI！现在已经可以开始用了" : "欢迎使用 Raw Memory · 只需要做 1 步即可生效"}</div>
+          <div class="qs-title">${connectedCount > 0 ? "本机助手已连接" : "选择要连接的本机助手"}</div>
           <div class="qs-sub">${connectedCount > 0
-            ? "之后正常和 AI 对话即可自动调用本地记忆；下面的扩展数据源都是选配，随时按需开启。"
-            : "你已经安装成功了，不需要配置复杂参数。点一下你常用的 AI 客户端完成「一键接入」，其余扩展全部是可选的。"}</div>
+            ? "按提示重启助手后，可在新对话里查找记录并核对原文。发送下方示例会请求保存一条偏好。"
+            : "开启采集不会自动接入助手。手动连接后，助手可检索符合条件的新记录。"}</div>
         </div>
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="qs-dismiss">${connectedCount > 0 ? "完成，进入工作台" : "稍后再说"}</button>
       </div>
@@ -152,7 +152,7 @@ function renderQuickStartCard() {
           <button type="button" class="qs-opt-item" data-tl-action="qs-open-channel" data-channel="browser">
             <div>
               <div class="qs-opt-title">浏览器阅读插件</div>
-              <div class="qs-opt-desc">自动沉淀读过的网页重点</div>
+              <div class="qs-opt-desc">按设置保存网页片段和互动</div>
             </div>
             <span style="color:var(--muted);font-size:12px;">→</span>
           </button>
