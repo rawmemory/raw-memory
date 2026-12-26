@@ -78,7 +78,13 @@ See the [methodology and category weights](benchmarks/README.md). The published 
 
 ## Quick Install
 
-### Option 1 · Paste 1 Prompt to Your AI Agent (Recommended)
+### Install the Mac app
+
+On Apple silicon with macOS 14 or later, download [Raw Memory Standalone](https://rawmemory.app/beta) when available. Drag **Raw Memory Standalone.app** to Applications, eject the disk image and open the app. The engine is included. Start with the sample, then select sources and connect an assistant when ready.
+
+Already have a library? Back it up before upgrading. Quit the earlier app and its engine before opening the same library. If you used both Markdown and the old timeline, check **Memory index → Review earlier notes**. Some of these originals may have been removed on purpose. Only the notes you confirm become new Markdown cards.
+
+### CLI option 1 · Paste 1 Prompt to Your AI Agent
 
 Paste this prompt into **Claude Code, Cursor, Codex, Antigravity, or Windsurf** to verify the installation and choose whether to connect this assistant.
 
@@ -88,7 +94,7 @@ Use https://rawmemory.app/agent-install.md or docs/AGENT_INSTALL.md in https://g
 
 > Inspect the exact non-destructive step-by-step runbook: **[`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)** · **[`rawmemory.app/agent-install.md`](https://rawmemory.app/agent-install.md)**
 
-### Option 2 · Verified terminal setup (macOS 14+)
+### CLI option 2 · Verified terminal setup (macOS 14+)
 
 Follow [Step 1 of the install guide](docs/AGENT_INSTALL.md). On a fresh Mac, it checks the installer SHA-256 before installing an isolated Python 3.12 runtime and the browser extension. Apple silicon Macs also receive the menu bar app in `~/Applications`. This path skips the clipboard companion, recording skill and background registration.
 

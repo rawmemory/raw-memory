@@ -76,7 +76,13 @@
 
 ## 快速安装
 
-### 方式 1 · 复制一段话给你的 AI Agent 协助安装（推荐）
+### 直接安装 Mac 版
+
+如果你的 Mac 使用 Apple 芯片并运行 macOS 14 或更新系统，可在[下载页](https://rawmemory.app/zh/beta)选择已开放下载的独立版。将 **Raw Memory Standalone.app** 拖入「应用程序」，弹出磁盘映像，再启动应用。它已带有引擎。先试用样例，再按需开启数据源、手动连接助手。
+
+升级前请备份整个资料库。先退出旧应用及其引擎，再用独立版打开同一个库。若以前同时使用过 Markdown 和旧版时间线，可在「记忆全景 → 记忆目录」选择「核对旧版手记」。有些原文可能是你曾经主动移除的内容，只有逐条确认保存才会生成 Markdown 卡片。
+
+### 命令行方式 1 · 复制一段话给你的 AI Agent 协助安装
 
 把下面这段话粘贴给 **Claude Code、Cursor、Codex、Antigravity 或 Windsurf**，让助手核对安装，再由你选择是否接入。
 
@@ -86,7 +92,7 @@
 
 > 审查完整的非破坏性执行步骤：**[`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)** · **[`rawmemory.app/agent-install.md`](https://rawmemory.app/agent-install.md)**
 
-### 方式 2 · 在终端安装并核对校验值（macOS 14+）
+### 命令行方式 2 · 在终端安装并核对校验值（macOS 14+）
 
 按[安装指南的第一步](docs/AGENT_INSTALL.md)检查现有环境。首次安装会先核对脚本的 SHA-256，再安装独立的 Python 3.12 运行目录和浏览器扩展。Apple 芯片 Mac 还会把菜单栏应用放入 `~/Applications`。这个流程会跳过剪贴板伴侣、录音 Skill 和后台任务注册。
 

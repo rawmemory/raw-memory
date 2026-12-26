@@ -37,6 +37,10 @@ Work on the intended computer. Installing the engine, connecting this assistant,
 
 Check `uname -s`, `uname -m` and the installation the user actually uses. An app named **Raw Memory Standalone** includes its own engine. Use its sample and check the [Mac release page](https://rawmemory.app/beta) for a signed standalone update. Leave its bundle intact. An installed CLI runtime or a trusted source checkout follows the separate paths below.
 
+If the user runs **Raw Memory Standalone.app**, stay in its Workbench. A missing external CLI is expected. Do not install a second engine. The standalone app has no Launch at Login switch. Capture stops on quit and must be selected again on the next launch.
+
+Before switching versions, back up the entire library and quit its previous app and engine. If an older timeline and a Markdown folder were used together, the owner can choose **Memory index → Review earlier notes** (记忆目录 → 核对旧版手记). This step is optional. Only the owner can distinguish a missing card from a deliberately removed file. Never approve or dismiss those notes on the owner's behalf.
+
 ### Path A · Apple silicon or Intel Mac
 
 The installer writes an isolated Python runtime, local CLI links and the browser extension. On Apple silicon it also places the menu bar app under `~/Applications`. It may need GitHub or the release mirror, PyPI and a Python runtime download. This first-install command leaves the app closed and skips the clipboard companion, recording skill and new schedules. Keep any existing connections or schedules intact.
@@ -139,7 +143,7 @@ Check `"$RM_BIN/raw-memory" dream-status` first. If `"$RM_BIN/raw-memory" dream 
 
 The [AI chat collector](https://github.com/rawmemory/raw-memory/blob/main/channels/ai-chat/README.md) supports incremental local providers and separate file imports. Choose only the authorized example and replace the lookback with the agreed range. Keep the resulting record counts local unless the user wants them shared.
 
-For local AI conversations, a 30-day import looks like this.
+This 30-day example reads **all enabled local AI conversation providers**. Use it only if the user picked that full scope. For a single provider, check its supported filters or import only the selected file.
 
 ```bash
 "$RM_BIN/raw-collectors" sync --collector ai_chat --since-days 30
@@ -433,7 +437,7 @@ Finish with a crisp, welcoming handoff in the user's language:
 3. **Workbench Quick Links & Auto-Start**:
    - Daily overview & review: `http://127.0.0.1:8765/#today`
    - Personal & project memory: `http://127.0.0.1:8765/#memory`
-   - **macOS Apple Silicon** — explain **Launch at Login (开机自动启动)** only if the user has chosen ongoing collection.
+   - **macOS Apple Silicon with the separate engine** — explain **Launch at Login (开机自动启动)** only if the user has chosen ongoing collection. The standalone app uses session capture.
    - **Intel Mac / Source Install** — mention login services only when requested and verified. Report a CLI-only setup accurately.
 4. **Only For Optional Extras They Picked in Step 6** (keep brief):
    - **macOS Permissions**: Accessibility (window focus / clipboard), Full Disk Access (Safari / local Mail), Calendar & Reminders.
