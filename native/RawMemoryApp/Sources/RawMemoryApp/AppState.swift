@@ -5,6 +5,8 @@ import SwiftUI
 
 @MainActor
 final class AppState: ObservableObject {
+    @Published private(set) var showWelcome = EngineManager.isStandalone
+    @Published private(set) var standalonePortBusy = false
     @Published var engineOnline: Bool = false
     @Published var engineHostMode: String = "unknown"
     @Published var permissions: PermissionStatus = PermissionStatus()
@@ -71,7 +73,7 @@ final class AppState: ObservableObject {
             engine: eng,
             isPaused: { [weak self] in self?.isPrivacyPaused ?? false }
         )
-        loadPersistedPrivacyPause()
+        if !showWelcome { loadPersistedPrivacyPause() }
     }
 
     var isPrivacyPaused: Bool {
@@ -116,6 +118,7 @@ final class AppState: ObservableObject {
         if args.contains("--silent") {
             return false
         }
+        if showWelcome { return true }
         let defaults = UserDefaults.standard
         if args.contains("--open-workbench") {
             defaults.set(true, forKey: Self.didAutoOpenFirstRunKey)
@@ -140,21 +143,33 @@ final class AppState: ObservableObject {
         return "已入库 \(counts.total.formatted()) 条 · \(modeTag)"
     }
 
+    func startStandaloneWorkbench(allowCollection: Bool) {
+        guard showWelcome, !StandaloneSetup.mustMove else { return }
+        standalonePortBusy = !StandaloneSetup.canStartWorkbench(port: engine.port)
+        guard !standalonePortBusy else { return }
+        engine.collectionEnabled = allowCollection
+        loadPersistedPrivacyPause()
+        showWelcome = false
+        bootstrap()
+    }
+
     func bootstrap() {
-        guard !didBootstrap else { return }
+        guard !showWelcome, !didBootstrap else { return }
         didBootstrap = true
-        refreshPermissions()
+        if engine.collectionEnabled { refreshPermissions() }
         refreshLoginState()
 
-        let focus = NativeFocusSensor(
-            engine: engine,
-            isPaused: { [weak self] in self?.isPrivacyPaused ?? false },
-            onEventsIngested: { [weak self] created in
-                self?.sessionCapturedCount += created
-            }
-        )
-        self.focusSensor = focus
-        focus.start()
+        if engine.collectionEnabled {
+            let focus = NativeFocusSensor(
+                engine: engine,
+                isPaused: { [weak self] in self?.isPrivacyPaused ?? false },
+                onEventsIngested: { [weak self] created in
+                    self?.sessionCapturedCount += created
+                }
+            )
+            self.focusSensor = focus
+            focus.start()
+        }
 
         bootstrapTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -354,6 +369,7 @@ final class AppState: ObservableObject {
     }
 
     func periodicRefresh(mode: String = "full", checkSystemState: Bool = true) {
+        guard !showWelcome else { return }
         if isAnySleepActive && !isPopoverVisible {
             return
         }
@@ -364,7 +380,7 @@ final class AppState: ObservableObject {
             statusNote = "隐私暂停已结束，恢复本地采集"
         }
         if checkSystemState {
-            refreshPermissions()
+            if engine.collectionEnabled { refreshPermissions() }
             refreshLoginState()
         }
         refreshCountsAsync(mode: mode)
@@ -647,6 +663,11 @@ final class AppState: ObservableObject {
     }
 
     func checkForUpdatesNow() {
+        guard !showWelcome else { return }
+        if EngineManager.isStandalone {
+            showTransientUpdateNotice("独立版请从原下载渠道检查更新")
+            return
+        }
         guard !isCheckingUpdate else { return }
         isCheckingUpdate = true
         updateCheckNotice = "正在检查更新…"
@@ -697,6 +718,8 @@ final class AppState: ObservableObject {
     /// quit, replace, and relaunch `/Applications/Raw Memory.app` without killing itself mid-run.
     @discardableResult
     func launchInstallerUpdateInTerminal() -> Bool {
+        // The legacy installer replaces a different app and registers background services.
+        guard !EngineManager.isStandalone else { return false }
         let defaultCmd = "curl -fsSL https://rawmemory.app/install | bash"
         let rawCmd = pulse.update.installCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         let safePattern = #"^curl\s+-[A-Za-z]+\s+https://rawmemory\.app/[A-Za-z0-9._/-]+\s*\|\s*bash$"#
@@ -744,6 +767,7 @@ final class AppState: ObservableObject {
     }
 
     private func maybeRunPeriodicCalendarSync() {
+        guard engine.collectionEnabled else { return }
         guard engineOnline,
               !isAnySleepActive,
               !isPrivacyPaused,

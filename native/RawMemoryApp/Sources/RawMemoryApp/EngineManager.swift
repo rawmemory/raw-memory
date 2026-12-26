@@ -176,6 +176,9 @@ final class EngineManager {
     private static let supervisorWindowSec: TimeInterval = 120.0
     private static let supervisorMaxRestartsPerWindow: Int = 5
 
+    static let isStandalone = Bundle.main.object(forInfoDictionaryKey: "RawMemoryEmbeddedEngine") as? Bool == true
+    // Set once on the welcome screen before bootstrap starts any workers.
+    var collectionEnabled = !EngineManager.isStandalone
     let dataDir: URL
     let port: Int
     private var workbenchProcess: Process?
@@ -242,6 +245,13 @@ final class EngineManager {
     }
 
     func runtimeBin(_ name: String) -> URL? {
+        if Self.isStandalone {
+            guard let runtime = Bundle.main.resourceURL?.appendingPathComponent("runtime"),
+                  FileManager.default.fileExists(atPath: runtime.appendingPathComponent(".raw-memory-bundled").path)
+            else { return nil }
+            let bin = runtime.appendingPathComponent("bin").appendingPathComponent(name)
+            return FileManager.default.isExecutableFile(atPath: bin.path) ? bin : nil
+        }
         let candidates = [
             dataDir.appendingPathComponent("runtime/bin/\(name)"),
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/\(name)"),
@@ -320,7 +330,7 @@ final class EngineManager {
             }
             // If the standalone LaunchAgent holds :8765, hand off cleanly to app-owned mode.
             // If a developer started workbench manually in a terminal (not launchd), leave it untouched.
-            if preferAppOwned,
+            if preferAppOwned, !Self.isStandalone,
                runtimeBin("raw-memory-eval") != nil,
                await isLaunchAgentLoaded(Self.workbenchAgentLabel)
             {
@@ -340,7 +350,8 @@ final class EngineManager {
             return await waitForHealth(ownedProcess: running)
         }
 
-        guard let bin = runtimeBin("raw-memory-eval") else {
+        let bin: URL? = Self.isStandalone ? runtimeBin("python3.12") : runtimeBin("raw-memory-eval")
+        guard let bin else {
             return await checkHealth()
         }
 
@@ -359,6 +370,7 @@ final class EngineManager {
     /// granted to Raw Memory (Full Disk Access, etc.) automatically cover Safari & local collectors.
     /// Serialized single-flight so concurrent refresh/bootstrap callers can never spawn duplicates.
     func ensureCollectorsRunning() async {
+        guard collectionEnabled else { return }
         guard let task = acquireOrCreateCollectorsStartTask() else {
             return
         }
@@ -382,9 +394,11 @@ final class EngineManager {
                 guard !Task.isCancelled,
                       !self.isAppShuttingDown(),
                       !self.isCollectorsRunning,
-                      let bin = self.runtimeBin("raw-collectors")
+                      let bin = Self.isStandalone ? self.runtimeBin("python3.12") : self.runtimeBin("raw-collectors")
                 else { return }
                 if await self.isLaunchAgentLoaded(Self.collectorsAgentLabel) {
+                    // Standalone trials must never evict a user's existing service.
+                    if Self.isStandalone { return }
                     await self.bootoutLaunchAgent(Self.collectorsAgentLabel)
                     for _ in 0..<10 {
                         if Task.isCancelled || self.isAppShuttingDown() { return }
@@ -522,7 +536,9 @@ final class EngineManager {
     private func buildChildEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let runtimeBinDir = dataDir.appendingPathComponent("runtime/bin").path
+        let runtimeBinDir = Self.isStandalone
+            ? Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/runtime/bin").path
+            : dataDir.appendingPathComponent("runtime/bin").path
         var requiredPaths: [String] = [
             runtimeBinDir,
             "\(home)/.local/bin",
@@ -553,6 +569,11 @@ final class EngineManager {
         env["CONTEXT_HUB_DATA_DIR"] = dataDir.path
         env["PYTHONUNBUFFERED"] = "1"
         env["RAW_MEMORY_NATIVE_HOST"] = "1"
+        if Self.isStandalone {
+            // No automatic nightly registration, including when collection is enabled.
+            env["RAW_MEMORY_DISABLE_WARMUP"] = "1"
+            env["RAWMEMORY_UPDATE_CHECK_DISABLED"] = "1"
+        }
         env["RAW_MEMORY_WORKBENCH_URL"] = baseURL.absoluteString
         // Always assign macOS's canonical OS-owned per-user temp directory (never inherit
         // ephemeral shell/sandbox TMPDIR subdirs that may vanish while daemons keep running).
@@ -778,12 +799,21 @@ final class EngineManager {
         let proc = Process()
         proc.executableURL = bin
         proc.currentDirectoryURL = dataDir
-        proc.arguments = [
-            "workbench",
-            "--data-dir", dataDir.path,
-            "--host", "127.0.0.1",
-            "--port", String(port),
-        ]
+        if Self.isStandalone {
+            proc.arguments = [
+                "-IBu", "-m", "context_eval.desktop_setup", "workbench",
+                "--data-dir", dataDir.path,
+                "--host", "127.0.0.1",
+                "--port", String(port),
+            ]
+        } else {
+            proc.arguments = [
+                "workbench",
+                "--data-dir", dataDir.path,
+                "--host", "127.0.0.1",
+                "--port", String(port),
+            ]
+        }
         proc.environment = buildChildEnvironment()
 
         let outFH = openAppendLogHandle("workbench.out.log")
@@ -837,12 +867,22 @@ final class EngineManager {
         proc.currentDirectoryURL = dataDir
         let intervalInt = ProcessInfo.processInfo.isLowPowerModeEnabled ? 180 : 60
         let intervalSec = String(intervalInt)
-        proc.arguments = [
-            "--data-dir", dataDir.path,
-            "watch",
-            "--collector", Self.defaultWatchCollectors,
-            "--interval", intervalSec,
-        ]
+        if Self.isStandalone {
+            proc.arguments = [
+                "-IBu", "-m", "context_eval.desktop_setup", "watch-collect-only",
+                "--data-dir", dataDir.path,
+                "--collector", Self.defaultWatchCollectors,
+                "--interval", intervalSec,
+                "--asr-mode", "existing_only",
+            ]
+        } else {
+            proc.arguments = [
+                "--data-dir", dataDir.path,
+                "watch",
+                "--collector", Self.defaultWatchCollectors,
+                "--interval", intervalSec,
+            ]
+        }
         proc.environment = buildChildEnvironment()
 
         let outFH = openAppendLogHandle("collectors.out.log")
