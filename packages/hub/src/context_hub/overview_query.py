@@ -32,6 +32,8 @@ _STATUS = re.compile(
 # Match complete label fields, never a stem or a shared prefix. A first
 # identifier is also common in subjects with no explicit field separator.
 _FIELD = re.compile(r"^([^|·/:—\n]{2,64})\s*(?:[|·—]|:\s|\s/ )")
+_LABEL = re.compile(r"^(?:\[([^\]\n]{2,64})\]|【([^】\n]{2,64})】|「([^」\n]{2,64})」)")
+_REPOSITORY = re.compile(r"[a-z0-9][a-z0-9_.-]+/[a-z0-9][a-z0-9_.-]+")
 _IDENTIFIER = re.compile(r"^([a-zA-Z][a-zA-Z0-9_.-]{2,63})(?:\s|$)")
 _CODE = re.compile(r"[a-z][A-Z]|[A-Za-z][0-9]|[a-zA-Z][-_.][a-zA-Z0-9]|[A-Z][a-z]+ [A-Z][a-z]+")
 _NAME = re.compile(r"[\w.-]+(?: [\w.-]+){0,3}")
@@ -55,7 +57,14 @@ _CONSTRAINT = re.compile(
 
 
 def _heading(title: str) -> str:
-    head = _FIELD.match(normalize_text(title[:72]).strip())
+    text = normalize_text(title[:72]).strip()
+    label = _LABEL.match(text)
+    if label:
+        return label[label.lastindex].strip()
+    repo = _REPOSITORY.match(text)
+    if repo and re.match(r"\s*(?:[|·—]|:\s|$)", text[repo.end():]):
+        return repo[0]
+    head = _FIELD.match(text)
     if head:
         return head[1].strip()
     word = _IDENTIFIER.match(title)
@@ -69,7 +78,7 @@ def _valid(name: str) -> bool:
         2 <= len(name) <= 64
         and not _RESERVED.fullmatch(name)
         and not name.isnumeric()
-        and bool(_NAME.fullmatch(name))
+        and bool(_NAME.fullmatch(name) or _REPOSITORY.fullmatch(name))
         and (not name.isascii() or (len(name) >= 4 and bool(re.search("[a-z]", name))))
     )
 
@@ -84,7 +93,9 @@ _BRANCH = re.compile(
     r" (?:east|west|north|south|next|plus|pro|international)\b",
     re.ASCII,
 )
-_COMPACT = re.compile(r"([\u3400-\u9fff]{2,4})(?:近况|进展|进度)[？?]?")
+_COMPACT = re.compile(
+    r"([\u3400-\u9fff]{2,4})(?:近况|进展|进度)(?:如何|怎么样|怎样|呢)?[？?]?"
+)
 
 
 def compact_subject(query: str) -> str:
@@ -165,8 +176,40 @@ class Overview:
         )
 
 
+def _qualified_subject(query: str, text: str, labels: set[str], titles: list[str]) -> str:
+    """Do not turn an explicit longer name into its still-visible parent."""
+    for slug in _REPOSITORY.finditer(text):
+        owner = slug[0].partition("/")[0]
+        if (
+            _valid(slug[0])
+            and not text[:slug.start()].endswith("/")
+            and not text[slug.end():].startswith("/")
+            and (owner in labels or any(t.startswith(owner + "/") for t in titles))
+        ):
+            return slug[0]
+    for pair in re.finditer(r"\b([A-Z][a-z]+) ([A-Z][a-z]+|[0-9]+)\b", query, re.ASCII):
+        parent, extra = normalize_text(pair[1]), normalize_text(pair[2])
+        common_words = (_RESERVED, _STATUS, _ACTIVITY, _SOURCE, _REQUEST)
+        if parent in labels and not any(p.fullmatch(extra) for p in common_words):
+            return normalize_text(pair[0])
+    front = re.match(
+        r"([\u3400-\u9fff]{2,16}?)(?:的?项目)?(?:最新|最近|目前|当前|现在)?"
+        r"(?=(?:研发|开发|落地|交付)?(?:进展|进度)|近况|现状|状态)",
+        text,
+    )
+    if front:
+        parent = max((h for h in labels if front[1].startswith(h)), key=len, default="")
+        extra = front[1][len(parent):]
+        if parent and _strip_request(_SOURCE.sub("", extra)).strip() and not _ACTIVITY.search(extra):
+            return front[1]
+    return ""
+
+
 def _subject(query: str, text: str, labels: set[str], titles: list[str]) -> str:
     names = {label for label in labels if label in text}
+    longer = _qualified_subject(query, text, labels, titles)
+    if longer and all(n in longer and n not in text.replace(longer, " ") for n in names):
+        return longer
     # Prefer the longest name unless the shorter one was also requested.
     if names:
         name = max(names, key=len)
