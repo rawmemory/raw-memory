@@ -516,7 +516,7 @@
     let offset=0,full="";
     async function readMore() {
       const reply=q.pin?await api(path,{pin:q.pin,offset,nearby:paired}):
-        await api(path+"&offset="+offset+"&nearby="+(paired?"true":"false"));
+        await api(path+"&offset="+offset+(q.lead?"":"&nearby="+paired));
       if (key!==dialogRun) return;
       const body=$(".td-dbody");
       if (paired) {
