@@ -42,6 +42,8 @@
   const COMPACT_EGO_PAD_TOP = 46;
   const COMPACT_EGO_PAD_BOTTOM = 32;
   const COMPACT_EGO_ARC_MARGIN = 34;
+  const MAX_RENDER_NODES = 180;
+  const MAX_RENDER_EDGES = 450;
 
   function _esc(s) {
     return String(s ?? "").replace(/[&<>"']/g, (c) => ({
@@ -104,7 +106,7 @@
     const isCompactEgo = mode === "ego" && rawNodes.length > 0 && rawNodes.length <= COMPACT_EGO_MAX_NODES;
     const dimsTable = isCompactEgo ? COMPACT_EGO_DIMS : NODE_DIMS;
 
-    const nodes = [];
+    let nodes = [];
     const nodeMap = new Map();
     rawNodes.forEach((n) => {
       if (!n || !n.id) return;
@@ -135,7 +137,7 @@
       nodeMap.set(id, item);
     });
 
-    const edges = [];
+    let edges = [];
     const seenEdges = new Set();
     rawEdges.forEach((e, idx) => {
       if (!e || !e.src || !e.dst) return;
@@ -158,10 +160,19 @@
 
     // Ensure degree reflects visible edges if backend omitted or zeroed it
     const degCounter = new Map();
+    const weightCounter = new Map();
     const groundedCounter = new Map();
+    const focusNeighbors = new Set();
     edges.forEach((e) => {
+      const w = Number.isFinite(e.weight) ? e.weight : 1;
       degCounter.set(e.src, (degCounter.get(e.src) || 0) + 1);
       degCounter.set(e.dst, (degCounter.get(e.dst) || 0) + 1);
+      weightCounter.set(e.src, (weightCounter.get(e.src) || 0) + w);
+      weightCounter.set(e.dst, (weightCounter.get(e.dst) || 0) + w);
+      if (focusId) {
+        if (e.src === focusId) focusNeighbors.add(e.dst);
+        else if (e.dst === focusId) focusNeighbors.add(e.src);
+      }
       if (e.edge_kind === "grounded_by") {
         const sNode = nodeMap.get(e.src);
         const dNode = nodeMap.get(e.dst);
@@ -184,14 +195,67 @@
       n.is_hub = n.node_kind === "raw" && (n.hub_count >= 2 || Boolean(n.meta && n.meta.is_shared_hub));
     });
 
+    // Deterministic client-side node/edge cap to keep SVG DOM bounded on large vaults
+    const rawNodeCount = nodes.length;
+    const rawEdgeCount = edges.length;
+    let clientCapped = false;
+
+    if (nodes.length > MAX_RENDER_NODES) {
+      clientCapped = true;
+      const ranked = nodes.slice().sort((a, b) => {
+        if (a.is_focus !== b.is_focus) return a.is_focus ? -1 : 1;
+        const aNear = focusNeighbors.has(a.id);
+        const bNear = focusNeighbors.has(b.id);
+        if (aNear !== bNear) return aNear ? -1 : 1;
+        if (a.is_hub !== b.is_hub) return a.is_hub ? -1 : 1;
+        const aw = weightCounter.get(a.id) || 0;
+        const bw = weightCounter.get(b.id) || 0;
+        if (aw !== bw) return bw - aw;
+        if (a.degree !== b.degree) return b.degree - a.degree;
+        if ((a.status === "active") !== (b.status === "active")) return a.status === "active" ? -1 : 1;
+        return a.id.localeCompare(b.id);
+      });
+      const keptIds = new Set(ranked.slice(0, MAX_RENDER_NODES).map((n) => n.id));
+      nodes = nodes.filter((n) => keptIds.has(n.id));
+      edges = edges.filter((e) => keptIds.has(e.src) && keptIds.has(e.dst));
+    }
+
+    if (edges.length > MAX_RENDER_EDGES) {
+      clientCapped = true;
+      edges = edges
+        .slice()
+        .sort((a, b) => {
+          const aFocus = Boolean(focusId && (a.src === focusId || a.dst === focusId));
+          const bFocus = Boolean(focusId && (b.src === focusId || b.dst === focusId));
+          if (aFocus !== bFocus) return aFocus ? -1 : 1;
+          const aw = Number.isFinite(a.weight) ? a.weight : 1;
+          const bw = Number.isFinite(b.weight) ? b.weight : 1;
+          if (aw !== bw) return bw - aw;
+          const ap = _edgePriority(a.edge_kind);
+          const bp = _edgePriority(b.edge_kind);
+          if (ap !== bp) return ap - bp;
+          return a.src.localeCompare(b.src) || a.dst.localeCompare(b.dst) || a.id.localeCompare(b.id);
+        })
+        .slice(0, MAX_RENDER_EDGES);
+    }
+
+    const baseStats = raw.stats && typeof raw.stats === "object" ? { ...raw.stats } : {};
+    if (clientCapped) {
+      baseStats.client_capped = true;
+      baseStats.raw_node_count = rawNodeCount;
+      baseStats.raw_edge_count = rawEdgeCount;
+      baseStats.rendered_node_count = nodes.length;
+      baseStats.rendered_edge_count = edges.length;
+    }
+
     return {
       mode,
       focus_id: focusId,
       isCompactEgo,
-      truncated: Boolean(raw.truncated),
+      truncated: Boolean(raw.truncated || clientCapped),
       nodes,
       edges,
-      stats: raw.stats && typeof raw.stats === "object" ? raw.stats : {},
+      stats: baseStats,
     };
   }
 

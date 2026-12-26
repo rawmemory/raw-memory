@@ -20,6 +20,9 @@ const ONBOARDING_STATE = {
   extractRunning: false,
   extractStatusText: "",
   extractPollTimer: null,
+  extractPollInFlight: false,
+  onboardingSessionSeq: 0,
+  _prevFocusEl: null,
   agentImport: {
     loading: false,
     loaded: false,
@@ -128,12 +131,44 @@ function _obLeaveForSubpage(stepNum) {
   _obRenderReturnBar();
 }
 
+let _obStateReqSeq = 0;
+let _obDiscoverSeq = 0;
+let _obTelemetrySeq = 0;
+let _obPreviewSeq = 0;
+let _obExtractAbortCtrl = null;
+
+async function _obFetchJson(url, opts) {
+  if (typeof fetchJsonChecked === "function") {
+    return fetchJsonChecked(url, opts);
+  }
+  if (typeof fetch !== "function") {
+    const err = new Error("fetch unavailable");
+    err.status = 0;
+    throw err;
+  }
+  const res = opts ? await fetch(url, opts) : await fetch(url);
+  if (!res || !res.ok) {
+    let body = null;
+    try { if (res && typeof res.json === "function") body = await res.json(); } catch (_) {}
+    const detail = (body && typeof body === "object" && (body.detail || body.error || body.message))
+      ? String(body.detail || body.error || body.message)
+      : "";
+    const err = new Error(detail ? `HTTP ${res ? res.status : 0}: ${detail}` : `HTTP ${res ? res.status : 0}`);
+    err.status = res ? Number(res.status || 0) : 0;
+    err.detail = detail;
+    err.body = body;
+    throw err;
+  }
+  return res.json();
+}
+
 async function loadOnboardingState(force = false) {
   if (ONBOARDING_STATE.loaded && !force) return ONBOARDING_STATE;
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return ONBOARDING_STATE;
+  const seq = ++_obStateReqSeq;
   try {
-    const res = await fetch("/api/v1/onboarding/state");
-    if (!res.ok) return ONBOARDING_STATE;
-    const data = await res.json();
+    const data = await _obFetchJson("/api/v1/onboarding/state");
+    if (seq !== _obStateReqSeq || !data || typeof data !== "object") return ONBOARDING_STATE;
     ONBOARDING_STATE.loaded = true;
     ONBOARDING_STATE.completed = Boolean(data.completed);
     ONBOARDING_STATE.dismissed = Boolean(data.dismissed);
@@ -147,8 +182,9 @@ async function loadOnboardingState(force = false) {
 }
 
 async function _persistOnboardingState(patch) {
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return;
   try {
-    await fetch("/api/v1/onboarding/state", {
+    await _obFetchJson("/api/v1/onboarding/state", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
@@ -221,6 +257,8 @@ async function _obDiscoverAgentMemories(force = false) {
   const ai = ONBOARDING_STATE.agentImport;
   if (ai.loading) return ai.data;
   if (ai.loaded && !force) return ai.data;
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return ai.data;
+  const seq = ++_obDiscoverSeq;
   ai.loading = true;
   ai.error = "";
   if (force) ai.result = null;
@@ -228,10 +266,10 @@ async function _obDiscoverAgentMemories(force = false) {
     renderOnboardingOverlay();
   }
   try {
-    const res = await fetch("/api/v1/connect/agent-memories/discover");
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) {
-      throw new Error(data.detail || data.error || "扫描本机已有记忆失败");
+    const data = await _obFetchJson("/api/v1/connect/agent-memories/discover");
+    if (seq !== _obDiscoverSeq) return ai.data;
+    if (!data || data.ok === false) {
+      throw new Error((data && (data.detail || data.error)) || "扫描本机已有记忆失败");
     }
     const sources = Array.isArray(data.sources) ? data.sources : [];
     const sel = {};
@@ -244,23 +282,27 @@ async function _obDiscoverAgentMemories(force = false) {
     ai.selected = sel;
     ai.loaded = true;
   } catch (err) {
-    ai.error = String((err && err.message) || err || "扫描失败");
+    if (seq !== _obDiscoverSeq) return ai.data;
+    ai.error = String((err && (err.detail || err.message)) || err || "扫描失败");
     ai.loaded = true;
   } finally {
-    ai.loading = false;
-    if (ONBOARDING_STATE.open && ONBOARDING_STATE.step === 4) {
-      renderOnboardingOverlay();
+    if (seq === _obDiscoverSeq) {
+      ai.loading = false;
+      if (ONBOARDING_STATE.open && ONBOARDING_STATE.step === 4) {
+        renderOnboardingOverlay();
+      }
     }
   }
   return ai.data;
 }
 
 async function _obRefreshDiscoverDataSilently() {
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return;
   const ai = ONBOARDING_STATE.agentImport;
+  const seq = ++_obDiscoverSeq;
   try {
-    const res = await fetch("/api/v1/connect/agent-memories/discover");
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) return;
+    const data = await _obFetchJson("/api/v1/connect/agent-memories/discover");
+    if (seq !== _obDiscoverSeq || !data || data.ok === false) return;
     ai.data = data;
     ai.loaded = true;
     const sources = Array.isArray(data.sources) ? data.sources : [];
@@ -277,6 +319,7 @@ async function _obRefreshDiscoverDataSilently() {
 async function _obImportSelectedAgentMemories() {
   const ai = ONBOARDING_STATE.agentImport;
   if (!ai || ai.importing) return;
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return;
   const keys = Object.entries(ai.selected || {})
     .filter(([, checked]) => Boolean(checked))
     .map(([k]) => k);
@@ -288,14 +331,13 @@ async function _obImportSelectedAgentMemories() {
   ai.error = "";
   renderOnboardingOverlay();
   try {
-    const res = await fetch("/api/v1/connect/agent-memories/import", {
+    const data = await _obFetchJson("/api/v1/connect/agent-memories/import", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ authorized: true, source_keys: keys }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) {
-      throw new Error(data.detail || data.error || "导入失败");
+    if (!data || data.ok === false) {
+      throw new Error((data && (data.detail || data.error)) || "导入失败");
     }
     ai.result = data;
     const sum = data.summary || {};
@@ -324,7 +366,7 @@ async function _obImportSelectedAgentMemories() {
       : (added > 0 ? `已导入 ${added} 条长期记忆` : "所选记忆已同步完成");
     showToast(toastMsg);
   } catch (err) {
-    ai.error = String((err && err.message) || err || "导入失败");
+    ai.error = String((err && (err.detail || err.message)) || err || "导入失败");
     showToast("导入失败：" + ai.error);
   } finally {
     ai.importing = false;
@@ -340,6 +382,9 @@ async function initOnboardingOnBoot() {
 }
 
 async function openOnboardingOverlay(startStep) {
+  if (!ONBOARDING_STATE.open && typeof document !== "undefined" && document.activeElement instanceof Element) {
+    ONBOARDING_STATE._prevFocusEl = document.activeElement;
+  }
   await loadOnboardingState(true);
   if (typeof loadSkillsLibrary === "function" && (!SKILLS_CENTER_STATE || !SKILLS_CENTER_STATE.loaded)) {
     loadSkillsLibrary(false);
@@ -357,6 +402,7 @@ async function openOnboardingOverlay(startStep) {
   if (typeof STATE !== "undefined" && STATE && STATE.cmdkOpen && typeof closeCmdK === "function") {
     closeCmdK();
   }
+  ONBOARDING_STATE.onboardingSessionSeq += 1;
   ONBOARDING_STATE.returnStep = null;
   ONBOARDING_STATE.open = true;
   document.body.classList.toggle("has-ob-open", true);
@@ -374,13 +420,28 @@ async function openOnboardingOverlay(startStep) {
     }
   }
   renderOnboardingOverlay();
+  const host = typeof document !== "undefined" ? document.getElementById("onboardingOverlay") : null;
+  if (host && (!document.activeElement || !host.contains(document.activeElement))) {
+    const firstFocusable = host.querySelector(
+      'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    if (firstFocusable && typeof firstFocusable.focus === "function") {
+      try { firstFocusable.focus(); } catch (_) {}
+    }
+  }
 }
 
 function closeOnboardingOverlay(markDismissed = false) {
+  ONBOARDING_STATE.onboardingSessionSeq += 1;
+  if (_obExtractAbortCtrl) {
+    try { _obExtractAbortCtrl.abort(); } catch (_) {}
+    _obExtractAbortCtrl = null;
+  }
   if (ONBOARDING_STATE.extractPollTimer) {
     clearInterval(ONBOARDING_STATE.extractPollTimer);
     ONBOARDING_STATE.extractPollTimer = null;
   }
+  ONBOARDING_STATE.extractPollInFlight = false;
   ONBOARDING_STATE.extractRunning = false;
   ONBOARDING_STATE.open = false;
   document.body.classList.toggle("has-ob-open", false);
@@ -394,13 +455,19 @@ function closeOnboardingOverlay(markDismissed = false) {
   const host = document.getElementById("onboardingOverlay");
   if (host) host.classList.add("hidden");
   _obRenderReturnBar();
+  const prevEl = ONBOARDING_STATE._prevFocusEl;
+  ONBOARDING_STATE._prevFocusEl = null;
+  if (prevEl && prevEl.isConnected && typeof prevEl.focus === "function") {
+    try { prevEl.focus(); } catch (_) {}
+  }
 }
 
 async function _obLoadTelemetryPreview() {
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return;
+  const seq = ++_obTelemetrySeq;
   try {
-    const res = await fetch("/api/v1/telemetry/status?preview=1");
-    if (!res.ok) return;
-    const data = await res.json();
+    const data = await _obFetchJson("/api/v1/telemetry/status?preview=1");
+    if (seq !== _obTelemetrySeq) return;
     if (data && data.ok) {
       ONBOARDING_STATE.telemetryPreviewJson = String(data.preview_json || "");
       ONBOARDING_STATE.telemetryErrorPreviewJson = String(data.error_preview_json || "");
@@ -415,10 +482,10 @@ async function _obLoadTelemetryPreview() {
 }
 
 async function finishOnboardingFlow() {
-  if (typeof ONBOARDING_STATE.telemetryChoice === "boolean") {
+  if (typeof ONBOARDING_STATE.telemetryChoice === "boolean" && (typeof fetchJsonChecked === "function" || typeof fetch === "function")) {
     const chosen = ONBOARDING_STATE.telemetryChoice;
     try {
-      const r = await fetch("/api/v1/telemetry/config", {
+      const d = await _obFetchJson("/api/v1/telemetry/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -427,9 +494,8 @@ async function finishOnboardingFlow() {
           auto_error_reports: chosen,
         }),
       });
-      if (r.ok && typeof STATE !== "undefined" && STATE) {
-        const d = await r.json().catch(() => null);
-        if (d && d.ok) STATE.telemetry = d;
+      if (typeof STATE !== "undefined" && STATE && d && d.ok) {
+        STATE.telemetry = d;
       }
     } catch (_) {}
   }
@@ -478,25 +544,24 @@ function setOnboardingStep(nextStep) {
 
 async function _obSyncAiChatNow() {
   if (ONBOARDING_STATE.syncingAiChat) return;
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return;
   ONBOARDING_STATE.syncingAiChat = true;
   renderOnboardingOverlay();
   try {
-    const res = await fetch("/api/channels/sync", {
+    const data = await _obFetchJson("/api/channels/sync", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ collector: "ai_chat", since_days: 14.0 }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "同步失败");
-    const created = Number((data.report && data.report.created) || 0);
+    const created = Number((data && data.report && data.report.created) || 0);
     await loadOnboardingState(true);
     if (typeof loadChannels === "function") loadChannels();
     showToast(created > 0 ? `已扫描到 ${created} 条新增 AI 对话记录` : "本机 AI 对话记录已是最新");
   } catch (err) {
-    showToast("同步失败：" + String(err.message || err));
+    showToast("同步失败：" + String((err && (err.detail || err.message)) || err));
   } finally {
     ONBOARDING_STATE.syncingAiChat = false;
-    renderOnboardingOverlay();
+    if (ONBOARDING_STATE.open) renderOnboardingOverlay();
   }
 }
 
@@ -533,33 +598,68 @@ async function _obCopySkillById(skillId) {
 
 async function _obRunFirstExtraction() {
   if (ONBOARDING_STATE.extractRunning) return;
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return;
   const totalEvCnt = Number((ONBOARDING_STATE.summary || {}).total_events || 0);
   if (totalEvCnt <= 0) {
     showToast("当前本机还没有历史素材，直接进入工作台即可边聊边记");
     return;
   }
+  const sessionSeq = ONBOARDING_STATE.onboardingSessionSeq;
+  if (_obExtractAbortCtrl) {
+    try { _obExtractAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _obExtractAbortCtrl = ctrl;
   ONBOARDING_STATE.extractRunning = true;
   ONBOARDING_STATE.extractStatusText = "正在从本机历史对话中自动提炼首批记忆…";
   renderOnboardingOverlay();
   try {
-    const res = await fetch("/api/v1/dream/run-now", {
+    await _obFetchJson("/api/v1/dream/run-now", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ force: true, dry_run: false, goal: null }),
+      ...(ctrl ? { signal: ctrl.signal } : {}),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "启动提炼失败");
-    if (ONBOARDING_STATE.extractPollTimer) clearInterval(ONBOARDING_STATE.extractPollTimer);
+    if (_obExtractAbortCtrl === ctrl) _obExtractAbortCtrl = null;
+    if (!ONBOARDING_STATE.open || ONBOARDING_STATE.onboardingSessionSeq !== sessionSeq) {
+      ONBOARDING_STATE.extractRunning = false;
+      return;
+    }
+    if (ONBOARDING_STATE.extractPollTimer) {
+      clearInterval(ONBOARDING_STATE.extractPollTimer);
+      ONBOARDING_STATE.extractPollTimer = null;
+    }
+    ONBOARDING_STATE.extractPollInFlight = false;
     let ticks = 0;
     ONBOARDING_STATE.extractPollTimer = setInterval(async () => {
-      ticks += 1;
-      try {
-        const stRes = await fetch("/api/v1/dream/config");
-        if (!stRes.ok) return;
-        const stData = await stRes.json();
-        if (!stData.running_now || ticks >= 45) {
+      if (!ONBOARDING_STATE.open || ONBOARDING_STATE.onboardingSessionSeq !== sessionSeq) {
+        if (ONBOARDING_STATE.extractPollTimer) {
           clearInterval(ONBOARDING_STATE.extractPollTimer);
           ONBOARDING_STATE.extractPollTimer = null;
+        }
+        ONBOARDING_STATE.extractPollInFlight = false;
+        ONBOARDING_STATE.extractRunning = false;
+        return;
+      }
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (ONBOARDING_STATE.extractPollInFlight) return;
+      ONBOARDING_STATE.extractPollInFlight = true;
+      ticks += 1;
+      try {
+        const stData = await _obFetchJson("/api/v1/dream/config");
+        if (!ONBOARDING_STATE.open || ONBOARDING_STATE.onboardingSessionSeq !== sessionSeq) {
+          if (ONBOARDING_STATE.extractPollTimer) {
+            clearInterval(ONBOARDING_STATE.extractPollTimer);
+            ONBOARDING_STATE.extractPollTimer = null;
+          }
+          ONBOARDING_STATE.extractRunning = false;
+          return;
+        }
+        if (!stData.running_now || ticks >= 45) {
+          if (ONBOARDING_STATE.extractPollTimer) {
+            clearInterval(ONBOARDING_STATE.extractPollTimer);
+            ONBOARDING_STATE.extractPollTimer = null;
+          }
           ONBOARDING_STATE.extractRunning = false;
           const lr = stData.latest_run || {};
           if (lr.status === "succeeded") {
@@ -575,23 +675,33 @@ async function _obRunFirstExtraction() {
               ? `暂未完成自动提炼：${lr.error_message}（你可以直接进入工作台，日常对话仍会自动沉淀记忆）`
               : "首轮扫描已结束，直接进入工作台即可开始使用";
           }
-          renderOnboardingOverlay();
+          if (ONBOARDING_STATE.open && ONBOARDING_STATE.onboardingSessionSeq === sessionSeq) {
+            renderOnboardingOverlay();
+          }
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        ONBOARDING_STATE.extractPollInFlight = false;
+      }
     }, 2500);
   } catch (err) {
+    if (_obExtractAbortCtrl === ctrl) _obExtractAbortCtrl = null;
     ONBOARDING_STATE.extractRunning = false;
-    ONBOARDING_STATE.extractStatusText = `暂未能启动提炼：${String(err.message || err)}（可直接进入工作台，之后随时重试）`;
+    if ((err && err.name === "AbortError") || !ONBOARDING_STATE.open || ONBOARDING_STATE.onboardingSessionSeq !== sessionSeq) {
+      return;
+    }
+    ONBOARDING_STATE.extractStatusText = `暂未能启动提炼：${String((err && (err.detail || err.message)) || err)}（可直接进入工作台，之后随时重试）`;
     renderOnboardingOverlay();
   }
 }
 
 async function _obFetchLatestPreviewMemories() {
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return;
+  const seq = ++_obPreviewSeq;
   try {
-    const res = await fetch("/api/memory/atlas?limit=5");
-    if (!res.ok) return;
-    const data = await res.json();
-    const mems = Array.isArray(data.memories) ? data.memories : [];
+    const data = await _obFetchJson("/api/memory/atlas?limit=5");
+    if (seq !== _obPreviewSeq) return;
+    const mems = Array.isArray(data && data.memories) ? data.memories : [];
     ONBOARDING_STATE.previewMemories = mems.slice(0, 3);
   } catch (_) {}
 }
@@ -710,6 +820,37 @@ function _bindOnboardingEvents(host) {
       const activeEl = document.activeElement;
       const tag = (activeEl && activeEl.tagName || "").toUpperCase();
       const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(activeEl && activeEl.isContentEditable);
+      if (ev.key === "Tab") {
+        const modalEl = document.getElementById("onboardingOverlay");
+        if (!modalEl || modalEl.classList.contains("hidden")) return;
+        const focusables = Array.from(
+          modalEl.querySelectorAll(
+            'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((node) => (
+          node instanceof Element
+          && !node.hasAttribute("hidden")
+          && node.getAttribute("aria-hidden") !== "true"
+          && !node.closest(".hidden")
+        ));
+        if (!focusables.length) {
+          ev.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const inside = Boolean(activeEl && modalEl.contains(activeEl));
+        if (ev.shiftKey) {
+          if (!inside || activeEl === first) {
+            ev.preventDefault();
+            if (typeof last.focus === "function") last.focus();
+          }
+        } else if (!inside || activeEl === last) {
+          ev.preventDefault();
+          if (typeof first.focus === "function") first.focus();
+        }
+        return;
+      }
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopImmediatePropagation();
