@@ -37,6 +37,7 @@ _LABEL = re.compile(r"^(?:\[([^\]\n]{2,64})\]|【([^】\n]{2,64})】|「([^」\n
 _REPOSITORY = re.compile(r"[a-z0-9][a-z0-9_.-]+/[a-z0-9][a-z0-9_.-]+")
 _TICKET = r"[A-Z][A-Z0-9]{1,9}-\d{1,6}"
 _TICKET_PREFIX = re.compile(rf"^(?:({_TICKET}):|\[({_TICKET})\])\s+")
+_TICKET_QUERY = re.compile(rf"(?<![\w-]){_TICKET}(?![\w-])", re.ASCII | re.IGNORECASE)
 _IDENTIFIER = re.compile(r"^([a-zA-Z][a-zA-Z0-9_.-]{2,63})(?:\s|$)")
 _CODE = re.compile(r"[a-z][A-Z]|[A-Za-z][0-9]|[a-zA-Z][-_.][a-zA-Z0-9]|[A-Z][a-z]+ [A-Z][a-z]+")
 _NAME = re.compile(r"[\w.-]+(?: [\w.-]+){0,3}")
@@ -224,7 +225,10 @@ def _qualified_subject(query: str, text: str, labels: set[str], titles: list[str
     if front:
         parent = max((h for h in labels if front[1].startswith(h)), key=len, default="")
         extra = front[1][len(parent):]
-        if parent and _strip_request(_SOURCE.sub("", extra)).strip() and not _ACTIVITY.search(extra):
+        if (
+            parent and _strip_request(_SOURCE.sub("", extra)).strip()
+            and not _CONSTRAINT.search(extra) and not _ACTIVITY.search(extra)
+        ):
             return front[1]
     return ""
 
@@ -277,7 +281,18 @@ def parse_overview(query: str, titles: Iterable[str] = ()) -> Overview | None:
     headings = [project_heading(t, text) for t in original]
     normalized = [normalize_text(_project_title(t, text)[:160]) for t in original]
     labels = {n for n in headings if _valid(n)}
-    name = _subject(query, text, labels, normalized)
+    # A different issue on the same board is not a fallback for a
+    # withdrawn key. Keep the requested digits, not a shared prefix.
+    keys = set(_TICKET_QUERY.findall(text))
+    key = next(iter(keys)) if len(keys) == 1 else ""
+    if key and is_valid_issue_tracker_key(key) and any(
+        (m := _TICKET_PREFIX.match(t))
+        and (m[1] or m[2]).partition("-")[0].casefold() == key.partition("-")[0]
+        for t in original
+    ):
+        name = key
+    else:
+        name = _subject(query, text, labels, normalized)
     if not name:
         return None
     anchor = re.compile(rf"(?<![a-z0-9_.-]){re.escape(name)}(?![a-z0-9_-]|\.[a-z0-9])")

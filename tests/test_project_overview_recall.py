@@ -473,3 +473,23 @@ def test_shared_ticket_does_not_relabel_a_neighbours_latest_state(tmp_path):
         assert current["latest_stage"] == "in_progress"
     finally:
         store.close()
+
+@pytest.mark.parametrize("pattern", ["{}: 灰度发布清单", "[{}] 灰度发布清单"])
+def test_explicit_key_does_not_fall_through_to_a_longer_key(tmp_path, pattern):
+    store = HubStore(tmp_path)
+    try:
+        _write_issue(store, 1, "OPS-190", pattern.format("OPS-190"))
+        _write_issue(store, 2, "OPS-19", pattern.format("OPS-19"))
+
+        def read(query):
+            return execute_recall(store, query=query, max_tokens=2400)
+
+        assert "ev_ticket_2" in str(read("OPS-19"))
+        assert store.delete_raw("ev_ticket_2")["deleted"]
+        for question in ("OPS-19", "OPS-19 进展怎么样？", "What is the status of OPS-19?"):
+            reply = read(question)
+            assert not reply.get("raw_evidence")
+            assert "OPS-190" not in str(reply)
+        assert "ev_ticket_1" in str(read("OPS-190"))
+    finally:
+        store.close()

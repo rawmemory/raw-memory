@@ -78,6 +78,7 @@ def test_explicit_heading_and_repository_slug_survive_withdrawal(question, title
         ("Review src/lib/module release status", "src/lib/module · review"),
         ("Review document / budget for the last week", "document / budget"),
         ("【星港】和【云河】项目进度", "【星港】运营会议"),
+        ("澄海本月进度如何？", "澄海｜验收步骤"),
     ],
 )
 def test_heading_inference_ignores_paths_and_unscoped_requests(query, title):
