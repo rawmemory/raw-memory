@@ -116,6 +116,7 @@ from .plugin_conformance import verify_plugin_conformance
 from .plugin_manager import (
     BUILTIN_OFFICIAL_NAMESPACES,
     PluginManager,
+    RegistryUpstreamError,
     is_builtin_module_enabled,
     list_builtin_modules_state,
     set_builtin_module_config,
@@ -12414,6 +12415,10 @@ def build_channels_and_vault_router(
     def plugins_add_registry(body: PluginRegistryIn) -> dict[str, Any]:
         try:
             return plugin_mgr.add_registry(body.url, name=body.name)
+        except RegistryUpstreamError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -12425,6 +12430,10 @@ def build_channels_and_vault_router(
     def plugins_registry_catalog(url: str, refresh: bool = False) -> dict[str, Any]:
         try:
             return plugin_mgr.fetch_registry_catalog(url, force_refresh=refresh)
+        except RegistryUpstreamError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

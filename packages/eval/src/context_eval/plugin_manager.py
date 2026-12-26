@@ -12,10 +12,14 @@ from the core Raw Memory engine — similar to Magpie / Raycast / Obsidian commu
 from __future__ import annotations
 
 import contextlib
+import copy
+import errno
 import hashlib
 import hmac
+import http.client
 import io
 import json
+import math
 import os
 import platform
 import re
@@ -28,6 +32,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from datetime import UTC, datetime
@@ -59,6 +64,11 @@ SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 ENV_KEY_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 DEFAULT_OFFICIAL_REGISTRY_URL = "https://rawmemory.app/registry.json"
 REGISTRY_FETCH_TIMEOUT_SEC = 5.0
+REGISTRY_FETCH_RETRY_COUNT = 1
+REGISTRY_FETCH_RETRY_BACKOFF_SEC = 0.35
+REGISTRY_CACHE_MAX_ENTRIES = 32
+REGISTRY_STALE_MAX_AGE_SEC = 24 * 60 * 60.0
+_REGISTRY_RETRYABLE_HTTP_CODES = frozenset({429, 502, 503, 504})
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_ARCHIVE_FILES = 2000
 MAX_UNCOMPRESSED_BYTES = 150 * 1024 * 1024  # 150 MB
@@ -147,6 +157,88 @@ _BLOCKED_ENV_SUBSTRINGS: tuple[str, ...] = (
     "AUTH_HEADER",
     "COOKIE",
 )
+
+
+class RegistryUpstreamError(ValueError):
+    """Upstream network/HTTP failure while fetching a remote community registry catalog.
+
+    Subclasses `ValueError` so existing callers/tests catching `ValueError` remain compatible,
+    while exposing an HTTP proxy status code (`502`, `503`, or `504`) for Workbench routes.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 502,
+        allow_stale_fallback: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.allow_stale_fallback = bool(allow_stale_fallback)
+
+
+def _registry_sleep(seconds: float) -> None:
+    """Patchable sleep helper for bounded registry fetch retries."""
+    if seconds > 0:
+        time.sleep(seconds)
+
+
+def _classify_registry_upstream_error(exc: Exception) -> tuple[RegistryUpstreamError, bool]:
+    """Classify an upstream registry fetch exception into `(typed_error, retryable)`."""
+    if isinstance(exc, TimeoutError) or getattr(exc, "errno", None) == errno.ETIMEDOUT:
+        return (
+            RegistryUpstreamError(
+                f"社区目录请求超时（>{int(REGISTRY_FETCH_TIMEOUT_SEC)} 秒），请检查网络连接或稍后重试",
+                status_code=504,
+                allow_stale_fallback=True,
+            ),
+            True,
+        )
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(getattr(exc, "code", 0) or 0)
+        reason = str(getattr(exc, "reason", "") or "").strip()
+        with contextlib.suppress(Exception):
+            exc.close()
+        detail = f"HTTP {code}: {reason}" if reason else f"HTTP {code}"
+        status_code = 503 if code in (503, 429) else 502
+        retryable = code in _REGISTRY_RETRYABLE_HTTP_CODES
+        allow_stale = retryable or code >= 500
+        return (
+            RegistryUpstreamError(
+                f"无法获取社区目录（{detail}），请检查网络或地址是否正确",
+                status_code=status_code,
+                allow_stale_fallback=allow_stale,
+            ),
+            retryable,
+        )
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, TimeoutError) or getattr(reason, "errno", None) == errno.ETIMEDOUT:
+            return (
+                RegistryUpstreamError(
+                    f"社区目录请求超时（>{int(REGISTRY_FETCH_TIMEOUT_SEC)} 秒），请检查网络连接或稍后重试",
+                    status_code=504,
+                    allow_stale_fallback=True,
+                ),
+                True,
+            )
+        return (
+            RegistryUpstreamError(
+                f"无法获取社区目录（{reason}），请检查网络或地址是否正确",
+                status_code=502,
+                allow_stale_fallback=True,
+            ),
+            True,
+        )
+    return (
+        RegistryUpstreamError(
+            f"获取社区目录失败：{exc}",
+            status_code=502,
+            allow_stale_fallback=True,
+        ),
+        True,
+    )
 
 
 class PluginSettingField(BaseModel):
@@ -610,6 +702,7 @@ class PluginManager:
         self._scheduler_last_summary: dict[str, Any] | None = None
         self._daemon_supervision_lock = threading.Lock()
         self._daemon_supervision: dict[str, dict[str, Any]] = {}
+        self._registry_disk_lru: dict[str, float] = {}
 
     def _ensure_dirs(self) -> None:
         self.plugins_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2512,8 +2605,178 @@ class PluginManager:
         return {"ok": True, "registries": state["registries"]}
 
     _REGISTRY_CACHE_LOCK = threading.Lock()
+    _REGISTRY_DISK_CACHE_LOCK = threading.Lock()
     _REGISTRY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+    _REGISTRY_CACHE_LRU: dict[str, float] = {}
+    _REGISTRY_CACHE_LIVE: set[str] = set()
     _REGISTRY_CACHE_TTL_SEC = 300.0
+    _REGISTRY_STALE_MAX_AGE_SEC = REGISTRY_STALE_MAX_AGE_SEC
+    _REGISTRY_CACHE_MAX_ENTRIES = REGISTRY_CACHE_MAX_ENTRIES
+    _REGISTRY_RETRY_COUNT = REGISTRY_FETCH_RETRY_COUNT
+    _REGISTRY_RETRY_BACKOFF_SEC = REGISTRY_FETCH_RETRY_BACKOFF_SEC
+
+    @staticmethod
+    def _registry_cache_key(url: str) -> str:
+        return hashlib.sha256(url.encode("utf-8")).hexdigest()
+
+    def _registry_disk_cache_path(self) -> Path:
+        return self.root / "runtime" / "registry_catalog_cache.json"
+
+    @staticmethod
+    def _is_valid_registry_catalog(obj: Any) -> bool:
+        return isinstance(obj, dict) and isinstance(obj.get("plugins"), list)
+
+    @staticmethod
+    def _parse_disk_cache_entry(
+        raw_entry: Any, *, expected_url: str | None = None
+    ) -> tuple[float, float, dict[str, Any]] | None:
+        if not isinstance(raw_entry, dict):
+            return None
+        entry_url = raw_entry.get("url")
+        if not isinstance(entry_url, str) or not entry_url:
+            return None
+        if expected_url is not None and entry_url != expected_url:
+            return None
+        fetched_at = raw_entry.get("fetched_at")
+        if isinstance(fetched_at, bool) or not isinstance(fetched_at, (int, float)):
+            return None
+        fetched_f = float(fetched_at)
+        if not math.isfinite(fetched_f) or fetched_f <= 0:
+            return None
+        last_used_raw = raw_entry.get("last_used_at", fetched_f)
+        if isinstance(last_used_raw, bool) or not isinstance(last_used_raw, (int, float)):
+            last_used_f = fetched_f
+        else:
+            last_used_f = float(last_used_raw)
+            if not math.isfinite(last_used_f) or last_used_f <= 0:
+                last_used_f = fetched_f
+        catalog = raw_entry.get("catalog")
+        if not PluginManager._is_valid_registry_catalog(catalog):
+            return None
+        return fetched_f, last_used_f, copy.deepcopy(catalog)
+
+    def _read_registry_disk_cache_entry(self, url: str) -> tuple[float, dict[str, Any]] | None:
+        cache_path = self._registry_disk_cache_path()
+        key = self._registry_cache_key(url)
+        with self._REGISTRY_DISK_CACHE_LOCK:
+            data, corrupt = read_json_dict_safe(cache_path, backup_invalid=True)
+        if corrupt or not isinstance(data, dict):
+            return None
+        entries = data.get("entries")
+        if not isinstance(entries, dict):
+            return None
+        parsed = self._parse_disk_cache_entry(entries.get(key), expected_url=url)
+        if parsed is None:
+            return None
+        fetched_at, _last_used, catalog = parsed
+        return fetched_at, catalog
+
+    def _touch_registry_disk_cache_lru(self, url: str, *, now_wall: float) -> None:
+        key = self._registry_cache_key(url)
+        with self._REGISTRY_DISK_CACHE_LOCK:
+            self._registry_disk_lru[key] = now_wall
+
+    def _write_registry_disk_cache_entry(self, url: str, catalog: dict[str, Any], *, now_wall: float) -> None:
+        cache_path = self._registry_disk_cache_path()
+        key = self._registry_cache_key(url)
+        max_entries = max(1, int(self._REGISTRY_CACHE_MAX_ENTRIES))
+        with self._REGISTRY_DISK_CACHE_LOCK:
+            data, corrupt = read_json_dict_safe(cache_path, backup_invalid=True)
+            raw_entries = (
+                data.get("entries")
+                if (not corrupt and isinstance(data, dict) and isinstance(data.get("entries"), dict))
+                else {}
+            )
+            cleaned: dict[str, dict[str, Any]] = {}
+            for k, raw_item in raw_entries.items():
+                if not isinstance(k, str):
+                    continue
+                parsed = self._parse_disk_cache_entry(raw_item)
+                if parsed is None:
+                    continue
+                fetched_f, last_used_f, item_catalog = parsed
+                mem_touch = self._registry_disk_lru.get(k)
+                if mem_touch is not None and mem_touch > last_used_f:
+                    last_used_f = mem_touch
+                cleaned[k] = {
+                    "url": str(raw_item["url"]),
+                    "fetched_at": fetched_f,
+                    "last_used_at": last_used_f,
+                    "catalog": item_catalog,
+                }
+            cleaned.pop(key, None)
+            cleaned[key] = {
+                "url": url,
+                "fetched_at": now_wall,
+                "last_used_at": now_wall,
+                "catalog": copy.deepcopy(catalog),
+            }
+            self._registry_disk_lru[key] = now_wall
+            while len(cleaned) > max_entries:
+                oldest_k = min(
+                    cleaned,
+                    key=lambda k: (float(cleaned[k]["last_used_at"]), float(cleaned[k]["fetched_at"])),
+                )
+                cleaned.pop(oldest_k, None)
+                self._registry_disk_lru.pop(oldest_k, None)
+            payload = {
+                "schema_version": 1,
+                "entries": cleaned,
+            }
+            with contextlib.suppress(OSError):
+                atomic_write_json(cache_path, payload, mode=0o600)
+
+    def _store_memory_registry_cache(
+        self,
+        url: str,
+        catalog: dict[str, Any],
+        *,
+        mono_ts: float,
+        lru_ts: float,
+        from_live: bool,
+    ) -> None:
+        max_entries = max(1, int(self._REGISTRY_CACHE_MAX_ENTRIES))
+        with self._REGISTRY_CACHE_LOCK:
+            if len(self._REGISTRY_CACHE) >= max_entries and url not in self._REGISTRY_CACHE:
+                oldest_key = min(
+                    self._REGISTRY_CACHE,
+                    key=lambda k: self._REGISTRY_CACHE_LRU.get(k, self._REGISTRY_CACHE[k][0]),
+                )
+                self._REGISTRY_CACHE.pop(oldest_key, None)
+                self._REGISTRY_CACHE_LRU.pop(oldest_key, None)
+                self._REGISTRY_CACHE_LIVE.discard(oldest_key)
+            self._REGISTRY_CACHE.pop(url, None)
+            self._REGISTRY_CACHE[url] = (mono_ts, copy.deepcopy(catalog))
+            self._REGISTRY_CACHE_LRU[url] = lru_ts
+            if from_live:
+                self._REGISTRY_CACHE_LIVE.add(url)
+            else:
+                self._REGISTRY_CACHE_LIVE.discard(url)
+
+    def _fetch_remote_registry_json(self, url: str) -> dict[str, Any]:
+        req = urllib.request.Request(url, headers={"User-Agent": "RawMemory-PluginHost/1.0"})
+        max_attempts = 1 + max(0, int(self._REGISTRY_RETRY_COUNT))
+        raw_bytes: bytes | None = None
+        for attempt in range(max_attempts):
+            try:
+                with urllib.request.urlopen(req, timeout=REGISTRY_FETCH_TIMEOUT_SEC) as resp:
+                    raw_bytes = resp.read(2 * 1024 * 1024)
+                break
+            except (TimeoutError, urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+                typed_err, retryable = _classify_registry_upstream_error(exc)
+                if retryable and attempt + 1 < max_attempts:
+                    _registry_sleep(float(self._REGISTRY_RETRY_BACKOFF_SEC))
+                    continue
+                raise typed_err from exc
+        if raw_bytes is None:
+            raise RegistryUpstreamError("获取社区目录失败：空响应", status_code=502)
+        try:
+            obj = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"Invalid community registry JSON: {exc}") from exc
+        if not self._is_valid_registry_catalog(obj):
+            raise ValueError("Invalid community registry JSON: expected object with 'plugins' array")
+        return obj
 
     def _sync_registry_metadata_if_subscribed(self, url: str, catalog: dict[str, Any]) -> None:
         """Keep cached `plugin_count` / description fresh in `plugins_state.json` for subscribed registries."""
@@ -2537,60 +2800,108 @@ class PluginManager:
                 self._save_state(state)
 
     def fetch_registry_catalog(self, url: str, *, force_refresh: bool = False) -> dict[str, Any]:
-        u = url.strip()
-        p = Path(u).expanduser()
-        if p.is_file():
-            obj = json.loads(p.read_text(encoding="utf-8"))
-        elif u.startswith("https://") or u.startswith("http://"):
-            now_mono = time.monotonic()
-            cached_entry: tuple[float, dict[str, Any]] | None = None
-            with self._REGISTRY_CACHE_LOCK:
-                cached_entry = self._REGISTRY_CACHE.get(u)
-                if (
-                    cached_entry is not None
-                    and not force_refresh
-                    and (now_mono - cached_entry[0]) < self._REGISTRY_CACHE_TTL_SEC
-                ):
-                    self._sync_registry_metadata_if_subscribed(u, cached_entry[1])
-                    return cached_entry[1]
-            req = urllib.request.Request(u, headers={"User-Agent": "RawMemory-PluginHost/1.0"})
+        u = (url or "").strip()
+        if not u:
+            raise ValueError("Registry must be an https://, http://, or local JSON file path")
+        is_http = u.startswith("https://") or u.startswith("http://")
+        if not is_http:
+            p = Path(u).expanduser()
             try:
-                with urllib.request.urlopen(req, timeout=REGISTRY_FETCH_TIMEOUT_SEC) as resp:
-                    obj = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
-            except TimeoutError as exc:
-                if cached_entry is not None:
-                    return cached_entry[1]
-                raise ValueError(
-                    f"社区目录请求超时（>{int(REGISTRY_FETCH_TIMEOUT_SEC)} 秒），请检查网络连接或稍后重试"
-                ) from exc
-            except urllib.error.URLError as exc:
-                if cached_entry is not None:
-                    return cached_entry[1]
-                reason = exc.reason
-                if isinstance(reason, TimeoutError):
-                    raise ValueError(
-                        f"社区目录请求超时（>{int(REGISTRY_FETCH_TIMEOUT_SEC)} 秒），请检查网络连接或稍后重试"
-                    ) from exc
-                raise ValueError(f"无法获取社区目录（{reason}），请检查网络或地址是否正确") from exc
-            except OSError as exc:
-                if cached_entry is not None:
-                    return cached_entry[1]
-                raise ValueError(f"获取社区目录失败：{exc}") from exc
-            if not isinstance(obj, dict) or not isinstance(obj.get("plugins"), list):
+                is_local_file = p.is_file()
+            except OSError:
+                is_local_file = False
+            if not is_local_file:
+                raise ValueError("Registry must be an https://, http://, or local JSON file path")
+            try:
+                obj = json.loads(p.read_text(encoding="utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(f"Invalid community registry JSON: {exc}") from exc
+            if not self._is_valid_registry_catalog(obj):
                 raise ValueError("Invalid community registry JSON: expected object with 'plugins' array")
-            with self._REGISTRY_CACHE_LOCK:
-                if len(self._REGISTRY_CACHE) >= 32 and u not in self._REGISTRY_CACHE:
-                    oldest_key = min(self._REGISTRY_CACHE, key=lambda k: self._REGISTRY_CACHE[k][0])
-                    self._REGISTRY_CACHE.pop(oldest_key, None)
-                self._REGISTRY_CACHE[u] = (time.monotonic(), obj)
             self._sync_registry_metadata_if_subscribed(u, obj)
             return obj
-        else:
-            raise ValueError("Registry must be an https://, http://, or local JSON file path")
-        if not isinstance(obj, dict) or not isinstance(obj.get("plugins"), list):
-            raise ValueError("Invalid community registry JSON: expected object with 'plugins' array")
+
+        if any(ch.isspace() or ord(ch) < 32 for ch in u):
+            raise ValueError("Invalid community registry URL")
+        parsed = urllib.parse.urlsplit(u)
+        if parsed.scheme.lower() not in {"https", "http"} or not parsed.netloc or not parsed.hostname:
+            raise ValueError("Invalid community registry URL: missing host")
+
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        mem_entry: tuple[float, dict[str, Any]] | None = None
+        mem_fresh = False
+        mem_stale_ok = False
+        mem_from_live = False
+        mem_hit: dict[str, Any] | None = None
+        with self._REGISTRY_CACHE_LOCK:
+            mem_entry = self._REGISTRY_CACHE.get(u)
+            if mem_entry is not None:
+                mem_age = max(0.0, now_mono - mem_entry[0])
+                mem_fresh = mem_age < self._REGISTRY_CACHE_TTL_SEC
+                mem_stale_ok = mem_age <= self._REGISTRY_STALE_MAX_AGE_SEC
+                mem_from_live = u in self._REGISTRY_CACHE_LIVE
+                if not force_refresh and mem_fresh:
+                    self._REGISTRY_CACHE_LRU[u] = now_mono
+                    mem_hit = copy.deepcopy(mem_entry[1])
+
+        if mem_hit is not None:
+            self._touch_registry_disk_cache_lru(u, now_wall=now_wall)
+            self._sync_registry_metadata_if_subscribed(u, mem_hit)
+            return mem_hit
+
+        disk_entry: tuple[float, dict[str, Any]] | None = None
+        disk_fresh = False
+        disk_stale_ok = False
+        if not force_refresh:
+            disk_entry = self._read_registry_disk_cache_entry(u)
+            if disk_entry is not None:
+                disk_age = now_wall - disk_entry[0]
+                disk_fresh = -5.0 <= disk_age < self._REGISTRY_CACHE_TTL_SEC
+                disk_stale_ok = -5.0 <= disk_age <= self._REGISTRY_STALE_MAX_AGE_SEC
+                if disk_fresh:
+                    adjusted_mono = now_mono - max(0.0, disk_age)
+                    self._store_memory_registry_cache(
+                        u,
+                        disk_entry[1],
+                        mono_ts=adjusted_mono,
+                        lru_ts=now_mono,
+                        from_live=False,
+                    )
+                    self._touch_registry_disk_cache_lru(u, now_wall=now_wall)
+                    self._sync_registry_metadata_if_subscribed(u, disk_entry[1])
+                    return copy.deepcopy(disk_entry[1])
+
+        try:
+            obj = self._fetch_remote_registry_json(u)
+        except RegistryUpstreamError as exc:
+            if exc.allow_stale_fallback:
+                if force_refresh:
+                    if mem_entry is not None and mem_fresh and mem_from_live:
+                        self._sync_registry_metadata_if_subscribed(u, mem_entry[1])
+                        return copy.deepcopy(mem_entry[1])
+                else:
+                    if mem_entry is not None and mem_stale_ok:
+                        self._sync_registry_metadata_if_subscribed(u, mem_entry[1])
+                        return copy.deepcopy(mem_entry[1])
+                    if disk_entry is not None and disk_stale_ok:
+                        self._touch_registry_disk_cache_lru(u, now_wall=now_wall)
+                        self._sync_registry_metadata_if_subscribed(u, disk_entry[1])
+                        return copy.deepcopy(disk_entry[1])
+            raise
+
+        fetched_mono = time.monotonic()
+        fetched_wall = time.time()
+        self._store_memory_registry_cache(
+            u,
+            obj,
+            mono_ts=fetched_mono,
+            lru_ts=fetched_mono,
+            from_live=True,
+        )
+        self._write_registry_disk_cache_entry(u, obj, now_wall=fetched_wall)
         self._sync_registry_metadata_if_subscribed(u, obj)
-        return obj
+        return copy.deepcopy(obj)
 
     # ---------------- Authoring, Validation & Packaging Tools ("插件上传方法") ----------------
     @staticmethod
