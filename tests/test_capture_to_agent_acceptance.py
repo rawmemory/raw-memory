@@ -285,6 +285,12 @@ async def _exercise(library):
         for name in {"memories", "decisions", "user_profiles", "project_profiles"} & tables:
             assert not conn.execute(f"SELECT 1 FROM {name} LIMIT 1").fetchone()
     assert not (data / "markdown").exists()
+    history = cli("dream", "history")
+    assert not any(word in str(history) for word in (CHECK, KEEP, PRIVATE))
+    for file in (data / "dream_runs").rglob("*"):
+        if file.is_file():
+            assert not file.stat().st_mode & 0o077
+            assert not any(word in file.read_text() for word in (CHECK, KEEP, PRIVATE))
 
 
 def test_capture_to_agent_then_withdrawal(library):

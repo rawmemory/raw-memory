@@ -61,6 +61,7 @@ from .curation_safety import (
     tentative_evidence,
     untrusted_excerpt,
 )
+from .daily_receipts import save_prepared_brief, start_receipt
 from .daily_signals import (
     daily_samples,
     link_submitted_turns,
@@ -881,6 +882,7 @@ def prepare_daily_dream_brief(
     run_key: str | None = None,
     expand_on_empty: bool | None = None,
     dry_run: bool = False,
+    save_brief: bool = True,
     min_episode_idle_minutes: int = 0,
 ) -> dict[str, Any]:
     """Deterministically package a redacted, high-signal Daily Dream Brief (zero LLM)."""
@@ -1427,10 +1429,13 @@ def prepare_daily_dream_brief(
 
     existing_profiles: list[dict[str, Any]] = []
     profile_shas: dict[str, str] = {}
+    inventory_sources: dict[str, int] = {}
     if store.markdown_authority:
         md_manifest_entries = MarkdownMemoryStore(memory_root_dir(store.data_dir)).load_manifest()["entries"]
         with store._tx(False) as conn:
             md_cards = load_active_markdown_cards(store.data_dir, allow_local_only=False, conn=conn)
+            if save_brief and not dry_run:
+                inventory_sources = evidence_revisions(conn, {r for c in md_cards for r in c.evidence_ids})
         existing_memories = []
         existing_decisions = []
         for card in md_cards:
@@ -1468,6 +1473,7 @@ def prepare_daily_dream_brief(
                 existing_profiles.append(
                     {
                         "id": card.project or card.id,
+                        "card_id": card.id,
                         "kind": "project_profile",
                         "project": card.project or "global",
                         "title": card.title,
@@ -1500,6 +1506,9 @@ def prepare_daily_dream_brief(
                 existing_memories = [m for m in existing_memories if derivative_allowed(conn, "memory", m["id"])]
                 existing_decisions = [d for d in existing_decisions if derivative_allowed(conn, "decision", d["id"])]
     visible = {x["id"] for x in (*existing_memories, *existing_decisions)}
+    rendered = {x["id"] for x in (*existing_memories[:30], *existing_decisions[:20])}
+    rendered.update(p.get("card_id") or p["id"] for p in existing_profiles[:15])
+    rendered.update(a["target_id"] for a in pending_annotations)
 
     # Render compact Markdown Daily Brief
     lines: list[str] = [
@@ -1563,30 +1572,35 @@ def prepare_daily_dream_brief(
         for dup in (dream_status.get("duplicate_memory_candidates") or [])[:8]:
             if dup["keep_id"] not in visible or dup["duplicate_id"] not in visible:
                 continue
+            rendered.update((dup["keep_id"], dup["duplicate_id"]))
             lines.append(
                 f"- Possible duplicate: keep `{dup['keep_id']}` ({dup['keep_title']}) vs delete `{dup['duplicate_id']}` ({dup['duplicate_title']})"
             )
         for st in (dream_status.get("stale_relative_time_memories") or [])[:8]:
             if st["id"] not in visible:
                 continue
+            rendered.add(st["id"])
             lines.append(
                 f"- Relative date wording `{st['matched_phrase']}` in `{st['id']}` ({st['title']})"
             )
         for cf in (lifecycle_snapshot.get("conflict_candidates") or [])[:5]:
             if cf["item_a"]["id"] not in visible or cf["item_b"]["id"] not in visible:
                 continue
+            rendered.update((cf["item_a"]["id"], cf["item_b"]["id"]))
             lines.append(
                 f"- Potential conflict ({cf['conflict_type']}): `{cf['item_a']['id']}` ({cf['item_a']['title']}) vs `{cf['item_b']['id']}` ({cf['item_b']['title']})"
             )
         for ex in (lifecycle_snapshot.get("expiring_soon") or [])[:5]:
             if ex["id"] not in visible:
                 continue
+            rendered.add(ex["id"])
             lines.append(
                 f"- Expiring soon ({ex['days_remaining']}d): `{ex['id']}` ({ex['title']})"
             )
         for pc in (lifecycle_snapshot.get("procedural_candidates") or [])[:5]:
             if pc["memory_id"] not in visible:
                 continue
+            rendered.add(pc["memory_id"])
             lines.append(
                 f"- Procedural rule candidate ({pc['distinct_days']}d / {pc['distinct_evidence_count']} ev): `{pc['memory_id']}` ({pc['title']})"
             )
@@ -1633,8 +1647,6 @@ def prepare_daily_dream_brief(
     run_dir = store.data_dir / "dream_runs" / resolved_run_key
     brief_path = run_dir / "brief.md"
     manifest_path = run_dir / "manifest.json"
-    if not dry_run:
-        atomic_write_text(brief_path, brief_md)
 
     prompt_text = _build_headless_dream_prompt(
         run_key=resolved_run_key,
@@ -1737,8 +1749,8 @@ def prepare_daily_dream_brief(
         "episode_evidence_map": {ep["id"]: [s["id"] for s in ep["samples"]] for ep in episodes_packed},
         "episode_catalog": episode_catalog,
         "episodes_packed": episodes_packed,
-        "brief_path": "" if dry_run else str(brief_path),
-        "manifest_path": "" if dry_run else str(manifest_path),
+        "brief_path": str(brief_path) if save_brief and not dry_run else "",
+        "manifest_path": str(manifest_path) if save_brief and not dry_run else "",
         "prompt_text": prompt_text,
         "inventory_md": inventory_md,
         "raw_episodes_md": raw_episodes_md,
@@ -1749,7 +1761,16 @@ def prepare_daily_dream_brief(
         if k not in {"prompt_text", "inventory_md", "raw_episodes_md", "episodes_packed"}
     }
     if not dry_run:
-        atomic_write_json(manifest_path, manifest_disk, mode=0o600)
+        if save_brief:
+            # A hand-prepared brief can include text from a prior file even
+            # when this run samples no new events. Track its citations for
+            # invalidation without authorizing their use by the model.
+            if inventory_sources:
+                manifest_disk["inventory_sources"] = {
+                    ref: inventory_sources[ref] for card in md_cards
+                    if card.id in rendered for ref in card.evidence_ids
+                }
+            save_prepared_brief(store, manifest_disk, brief_md)
         manifest["_append_guards"] = append_guards
     return manifest
 
@@ -4075,7 +4096,7 @@ def _commit_daily_dream(
             episodes=episodes_in,
             decisions=decisions_in,
             memories=memories_in,
-            notes=summary_text,
+            notes="",
         )
         result = store.commit_curation_batch(batch, allow_local_only=allow_local_only)
         committed = result["committed"]
@@ -4198,7 +4219,7 @@ def _commit_daily_dream(
     ]
     pruned = store.prune_and_reindex(
         curator_agent=curator_agent,
-        summary=summary_text,
+        summary="",
         delete_memory_ids=delete_mem_ids,
         retract_decision_ids=retract_dec_ids,
         allow_local_only=allow_local_only,
@@ -4324,16 +4345,13 @@ def _execute_openai_compat_runner(
         with _open_model_request(req, timeout=float(config.get("timeout_seconds") or 180)) as resp:
             raw_body = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-        atomic_write_text(log_path, _redact_only(err_body[:4000]))
         code = "auth_required" if exc.code in {401, 403} else ("rate_limited" if exc.code == 429 else "failed")
-        return False, code, f"Endpoint HTTP {exc.code}: {_clean_excerpt(err_body, 220)}", str(log_path)
+        exc.close()
+        return False, code, f"Endpoint HTTP {exc.code}", str(log_path)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        atomic_write_text(log_path, _redact_only(str(exc)))
         code = "timeout" if isinstance(exc, TimeoutError) else "failed"
-        return False, code, _clean_excerpt(str(exc), 220), str(log_path)
+        return False, code, f"Endpoint {type(exc).__name__}", str(log_path)
 
-    atomic_write_text(log_path, _redact_only(raw_body[:16000]))
     try:
         resp_obj = json.loads(raw_body)
         if meta_out is not None:
@@ -4352,7 +4370,7 @@ def _execute_openai_compat_runner(
             allow_local_only=allow_local_only,
         )
     except (ValueError, KeyError, IndexError, TypeError) as exc:
-        return False, "invalid_output", f"模型返回非合法 JSON：{exc}", str(log_path)
+        return False, "invalid_output", f"模型返回的数据无效（{type(exc).__name__}）", str(log_path)
 
     return True, "", summary_text or f"OpenAI-compatible AutoDream completed ({model})", str(log_path)
 
@@ -4370,7 +4388,7 @@ def _execute_vertex_ai_runner(
     if allow_local_only:
         return False, "privacy_blocked", "安全门禁：禁止将 local_only 隐私数据发送到云端 Vertex AI，请使用本机回环模型", ""
     vcfg = resolve_vertex_config(config, allow_adc_auto_project=True)
-    log_path = run_dir / "runner_vertex_ai.log"
+    log_path = run_dir / "runner.log"
     if not vcfg["project"]:
         return False, "runner_missing", "未配置 Vertex AI GCP 项目（请配置 vertex_ai.project 或 GOOGLE_CLOUD_PROJECT）", ""
     system_prompt = (
@@ -4394,10 +4412,6 @@ def _execute_vertex_ai_runner(
             meta_out["input_tokens"] = max(0, int((usage or {}).get("prompt_tokens") or 0))
             meta_out["output_tokens"] = max(0, int((usage or {}).get("completion_tokens") or 0))
             meta_out["thinking_tokens"] = max(0, int((usage or {}).get("thoughts_tokens") or 0))
-        atomic_write_text(
-            log_path,
-            _redact_only(json.dumps({"usage": usage, "payload": parsed}, ensure_ascii=False, indent=2)[:16000]),
-        )
         summary_text = _apply_structured_dream_payload(
             store,
             parsed=parsed,
@@ -4407,20 +4421,18 @@ def _execute_vertex_ai_runner(
         )
         return True, "", summary_text or f"Vertex AI AutoDream completed ({vcfg['model']})", str(log_path)
     except (ValueError, KeyError, TypeError) as exc:
-        atomic_write_text(log_path, _redact_only(str(exc)))
-        return False, "invalid_output", f"Vertex AI 返回非合法 JSON：{exc}", str(log_path)
+        return False, "invalid_output", f"Vertex AI 返回的数据无效（{type(exc).__name__}）", str(log_path)
     except StaleCurationError:
         raise
     except RuntimeError as exc:
         msg = str(exc)
-        atomic_write_text(log_path, _redact_only(msg))
         low = msg.lower()
         code = (
             "auth_required"
             if any(tok in low for tok in ("401", "403", "adc", "token", "credential"))
             else ("rate_limited" if "429" in low else "failed")
         )
-        return False, code, _clean_excerpt(msg, 240), str(log_path)
+        return False, code, f"Vertex AI {code}", str(log_path)
 
 
 DEFAULT_POST_DREAM_SEMANTIC_LIMIT = 128
@@ -4829,6 +4841,7 @@ def run_daily_dream(
             run_key=run_key,
             expand_on_empty=(bool(force) or is_first_dream),
             dry_run=dry_run,
+            save_brief=False,
             min_episode_idle_minutes=scheduled_idle_minutes,
         )
 
@@ -4882,6 +4895,7 @@ def run_daily_dream(
             )
             run_id = str(run_row["id"])
 
+        brief["brief_path"] = str(start_receipt(data_dir, brief, run_id, stale_retries_used + 1))
         lc_expired_n = len(lifecycle.get("ttl_expired_ids") or [])
         lc_decayed_n = len(lifecycle.get("unused_decayed_ids") or [])
         lc_promoted_n = len(lifecycle.get("procedural_promoted_ids") or [])
@@ -4933,13 +4947,13 @@ def run_daily_dream(
         tmpdir = ensure_valid_tempdir()
 
         winning_runner: str | None = None
-        summary_msg = ""
         runner_log_path = str(run_dir / "runner.log")
         failed_attempts: list[dict[str, str]] = []
         attempt_logs: list[str] = []
         active_model_tier = str(cfg.get("model_tier") or "skill_auto")
         winning_model_used = ""
         winning_plan_summary = ""
+        plan_label = ""
         winning_usage = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0}
 
         def before_send() -> None:
@@ -4966,10 +4980,10 @@ def run_daily_dream(
                 if ok:
                     brief = v_brief
                     winning_runner = cand_kind
-                    summary_msg = msg
+                    attempt_logs.append(f"=== {cand_kind} SUCCEEDED ===")
                     runner_log_path = log_path
                     winning_model_used = str(v_meta.get("model_used") or "")
-                    winning_plan_summary = f"[vertex_ai] {_clean_excerpt(active_goal, 140)}"
+                    winning_plan_summary = "[vertex_ai]"
                     winning_usage = {
                         "input_tokens": int(v_meta.get("input_tokens") or 0),
                         "output_tokens": int(v_meta.get("output_tokens") or 0),
@@ -4999,10 +5013,10 @@ def run_daily_dream(
                 if ok:
                     brief = o_brief
                     winning_runner = cand_kind
-                    summary_msg = msg
+                    attempt_logs.append(f"=== {cand_kind} SUCCEEDED ===")
                     runner_log_path = log_path
                     winning_model_used = str(o_meta.get("model_used") or "")
-                    winning_plan_summary = f"[openai_compat] {_clean_excerpt(active_goal, 140)}"
+                    winning_plan_summary = "[openai_compat]"
                     winning_usage = {
                         "input_tokens": int(o_meta.get("input_tokens") or 0),
                         "output_tokens": int(o_meta.get("output_tokens") or 0),
@@ -5087,17 +5101,13 @@ def run_daily_dream(
                         effort=p_effort,
                     )
                 except OSError as exc:
-                    err_msg = f"{cand_kind} 启动失败：{exc}"
-                    stage_log_chunks.append(_redact_only(f"--- PLANNER OSERROR ---\n{exc}\n"))
+                    err_msg = f"{cand_kind} 启动失败（{type(exc).__name__}）"
+                    stage_log_chunks.append(f"PLANNER OSERROR errno={exc.errno}")
                     atomic_write_text(per_log, "\n".join(stage_log_chunks))
                     failed_attempts.append({"runner": cand_kind, "code": "runner_failed", "message": err_msg})
-                    attempt_logs.append(f"=== {cand_kind} PLANNER OSERROR ===\n{exc}")
+                    attempt_logs.append(f"=== {cand_kind} PLANNER OSERROR errno={exc.errno} ===")
                     continue
-                stage_log_chunks.append(
-                    _redact_only(
-                        f"--- PLANNER ({p_used}, rc={p_rc}) STDOUT ---\n{p_out[:6000]}\n--- PLANNER STDERR ---\n{p_err[:2000]}\n"
-                    )
-                )
+                stage_log_chunks.append(f"PLANNER rc={p_rc} timeout={p_timed_out}")
                 for k in stage_usage_acc:
                     stage_usage_acc[k] += int(p_u.get(k) or 0)
                 if p_timed_out:
@@ -5126,7 +5136,10 @@ def run_daily_dream(
                             force_lightweight=(active_model_tier == "lightweight"),
                         )
                         planner_model_label = p_used
-                        atomic_write_json(run_dir / "plan.json", active_plan, mode=0o600)
+                        atomic_write_json(run_dir / "plan.json", {
+                            "execution_strategy": active_plan["execution_strategy"],
+                            "counts": active_plan["counts"],
+                        }, mode=0o600)
                         skip_noise_entries = _build_skip_noise_episode_entries(brief, active_plan)
                         sel_m = active_plan.get("selected_models") or {}
                         plan_extract_model = str(sel_m.get("extract") or "").strip() or None
@@ -5209,19 +5222,15 @@ def run_daily_dream(
                             effort=s1_effort,
                         )
                     except OSError as exc:
-                        err_msg = f"{cand_kind} 启动失败：{exc}"
-                        stage_log_chunks.append(_redact_only(f"--- STAGE1 OSERROR ---\n{exc}\n"))
+                        err_msg = f"{cand_kind} 启动失败（{type(exc).__name__}）"
+                        stage_log_chunks.append(f"STAGE1 OSERROR errno={exc.errno}")
                         atomic_write_text(per_log, "\n".join(stage_log_chunks))
                         failed_attempts.append({"runner": cand_kind, "code": "runner_failed", "message": err_msg})
-                        attempt_logs.append(f"=== {cand_kind} STAGE1 OSERROR ===\n{exc}")
+                        attempt_logs.append(f"=== {cand_kind} STAGE1 OSERROR errno={exc.errno} ===")
                         s1_abort_runner = True
                         break
                     s1_tag = f"STAGE1 {s1_idx}/{len(s1_chunks)}" if len(s1_chunks) > 1 else "STAGE1"
-                    stage_log_chunks.append(
-                        _redact_only(
-                            f"--- {s1_tag} ({s1_used}, rc={s1_rc}) STDOUT ---\n{s1_out[:8000]}\n--- {s1_tag} STDERR ---\n{s1_err[:3000]}\n"
-                        )
-                    )
+                    stage_log_chunks.append(f"{s1_tag} rc={s1_rc} timeout={s1_timed_out}")
                     for k in stage_usage_acc:
                         stage_usage_acc[k] += int(s1_u.get(k) or 0)
                     if s1_timed_out:
@@ -5299,7 +5308,7 @@ def run_daily_dream(
                     else {k: v for k, v in brief.items() if k != "_skipped_episode_ids"}
                 )
                 try:
-                    applied_summary = _apply_structured_dream_payload(
+                    _apply_structured_dream_payload(
                         store,
                         parsed=short_circuit_payload,
                         brief=call_brief,
@@ -5308,7 +5317,7 @@ def run_daily_dream(
                     )
                 except (ValueError, KeyError, TypeError) as exc:
                     short_circuit_payload = None
-                    stage_log_chunks.append(f"\n--- SHORT-CIRCUIT FALLBACK: {exc} ---\n")
+                    stage_log_chunks.append(f"SHORT-CIRCUIT FALLBACK {type(exc).__name__}")
                 else:
                     for key in ("pending_review", "annotations_consumed", "_committed"):
                         if key in call_brief:
@@ -5317,13 +5326,13 @@ def run_daily_dream(
                     used_sc = stage1_model_label or planner_model_label or "light"
                     winning_model_used = f"{used_sc} (stage1-only)"
                     winning_plan_summary = (
-                        f"[{active_plan['execution_strategy']}] {active_plan['goal_interpretation']}"
+                        f"[{active_plan['execution_strategy']}]"
                         if active_plan
                         else "[stage1-only] 常规低信号片段轻量归档"
                     )
+                    plan_label = active_plan["goal_interpretation"] if active_plan else ""
                     winning_usage = dict(stage_usage_acc)
                     runner_log_path = str(per_log)
-                    summary_msg = applied_summary or str(short_circuit_payload["summary"])
                     attempt_logs.append(f"=== {cand_kind} SUCCEEDED (SHORT-CIRCUIT) ===\n{stage_log_chunks[-1][:2000]}")
                     break
 
@@ -5420,22 +5429,18 @@ def run_daily_dream(
                         effort=req_effort,
                     )
                 except OSError as exc:
-                    stage_log_chunks.append(_redact_only(f"--- FINAL OSERROR ---\n{exc}\n"))
+                    stage_log_chunks.append(f"FINAL OSERROR errno={exc.errno}")
                     batch_fail_code = "runner_failed"
-                    batch_fail_msg = f"{cand_kind} 启动失败：{exc}"
+                    batch_fail_msg = f"{cand_kind} 启动失败（{type(exc).__name__}）"
                     batch_fail_tag = "OSERROR"
                     break
                 for k in stage_usage_acc:
                     stage_usage_acc[k] += int(batch_u.get(k) or 0)
                 if batch_used and batch_used not in final_used_models:
                     final_used_models.append(batch_used)
-                batch_hdr = (
-                    f"STDOUT ({batch_used})"
-                    if use_single_verbatim
-                    else f"FINAL BATCH {batch_seq} ({len(batch_eps)} eps, depth={split_depth}, {batch_used}, rc={rc}) STDOUT"
-                )
                 stage_log_chunks.append(
-                    _redact_only(f"--- {batch_hdr} ---\n{out[:16000]}\n--- STDERR ---\n{err[:8000]}\n")
+                    f"FINAL batch={batch_seq} episodes={len(batch_eps)} depth={split_depth} "
+                    f"rc={rc} timeout={timed_out}"
                 )
                 if timed_out:
                     rem_after_s = runner_deadline - time.monotonic()
@@ -5455,6 +5460,8 @@ def run_daily_dream(
                     break
                 if rc != 0:
                     batch_fail_code, batch_fail_msg = _classify_runner_error(err, out, rc)
+                    if batch_fail_code == "failed":
+                        batch_fail_msg = f"{cand_kind} 整理失败（退出码 {rc}）"
                     batch_fail_tag = f"FAILED ({batch_fail_code}, rc={rc})"
                     break
                 try:
@@ -5464,7 +5471,7 @@ def run_daily_dream(
                         raise ValueError("JSON payload missing expected AutoDream schema keys")
                 except (ValueError, KeyError, TypeError) as exc:
                     batch_fail_code = "invalid_output"
-                    batch_fail_msg = f"{cand_kind} 返回非合法结构化 JSON：{exc}"
+                    batch_fail_msg = f"{cand_kind} 返回的数据无效（{type(exc).__name__}）"
                     batch_fail_tag = "INVALID_OUTPUT"
                     break
                 batch_ep_ids = {ep["id"] for ep in batch_eps}
@@ -5490,7 +5497,7 @@ def run_daily_dream(
                     call_brief = {**brief, "_skipped_episode_ids": [e["episode_id"] for e in skip_noise_entries]}
                 else:
                     call_brief = {k: v for k, v in brief.items() if k != "_skipped_episode_ids"}
-                applied_summary = _apply_structured_dream_payload(
+                _apply_structured_dream_payload(
                     store,
                     parsed=parsed_json,
                     brief=call_brief,
@@ -5502,7 +5509,7 @@ def run_daily_dream(
                         brief[key] = call_brief[key]
             except (ValueError, KeyError, TypeError) as exc:
                 err_code = "invalid_output"
-                err_msg = f"{cand_kind} 返回非合法结构化 JSON：{exc}"
+                err_msg = f"{cand_kind} 返回的数据无效（{type(exc).__name__}）"
                 failed_attempts.append({"runner": cand_kind, "code": err_code, "message": err_msg})
                 attempt_logs.append(f"=== {cand_kind} INVALID_OUTPUT ===\n{log_text[:1200]}")
                 continue
@@ -5517,20 +5524,14 @@ def run_daily_dream(
             if active_plan is not None:
                 c_map = active_plan.get("counts") or {}
                 winning_plan_summary = (
-                    f"[{active_plan['execution_strategy']} · 精提{c_map.get('extract_deep', 0)}/轻归{c_map.get('summarize_light', 0)}/略噪{c_map.get('skip_noise', 0)}{batch_note}] "
-                    f"{active_plan['goal_interpretation']}"
+                    f"[{active_plan['execution_strategy']} · 精提{c_map.get('extract_deep', 0)}/轻归{c_map.get('summarize_light', 0)}/略噪{c_map.get('skip_noise', 0)}{batch_note}]"
                 )
+                plan_label = active_plan["goal_interpretation"]
             else:
-                winning_plan_summary = f"[{active_model_tier}{batch_note}] {_clean_excerpt(active_goal, 140)}"
+                winning_plan_summary = f"[{active_model_tier}{batch_note}]"
             winning_usage = dict(stage_usage_acc)
             runner_log_path = str(per_log)
-            failover_note = (
-                f"（自动切换跳过：{' / '.join(a['runner'] + ':' + a['code'] for a in failed_attempts)}）"
-                if failed_attempts
-                else ""
-            )
-            summary_msg = f"{applied_summary}{failover_note}" if applied_summary else f"AutoDream ({cand_kind}) 已完成每日整理{failover_note}"
-            attempt_logs.append(f"=== {cand_kind} SUCCEEDED ({winning_model_used}) ===\n{log_text[:2000]}")
+            attempt_logs.append(f"=== {cand_kind} SUCCEEDED ===\n{log_text[:2000]}")
             break
 
         if attempt_logs:
@@ -5575,6 +5576,15 @@ def run_daily_dream(
 
         consumed = int(brief.get("annotations_consumed") or 0)
         delta = brief["_committed"]
+        # Keep runner failures and progress useful without retaining model text.
+        summary_msg = (
+            f"已整理 {delta['episodes_curated']} 段会话，新增 {delta['memories_added']} 条记忆、"
+            f"{delta['decisions_added']} 条决策。"
+        )
+        if failed_attempts:
+            summary_msg += "（已切换服务 " + " / ".join(
+                a["runner"] + ":" + a["code"] for a in failed_attempts
+            ) + "）"
         done = store.finish_dream_run(
             run_id,
             status="succeeded",
@@ -5597,6 +5607,10 @@ def run_daily_dream(
             thinking_tokens=winning_usage["thinking_tokens"],
         )
         run_id = None  # A failed export cannot change the completed curation ledger.
+        # A requested planner explanation is transient. Never include it in
+        # the scheduled result, log, run history or consumption ledger.
+        if trigger == "manual" and plan_label and not brief["markdown_authority"]:
+            done["plan_summary"] = f"{winning_plan_summary} {plan_label}"
         semantic_index_info = _run_post_dream_semantic_index(store)
         from .mobile_sync import sync_if_enabled
 
@@ -5695,7 +5709,8 @@ def run_daily_dream(
                     "autodream_runtime_error",
                     severity="error",
                     signature=make_signature("autodream", type(exc).__name__),
-                    detail=f"{type(exc).__name__}: {exc}",
+                    detail=type(exc).__name__,
+                    force_strict_scrub=True,
                     extra={
                         "path": "autodream/runtime_error",
                         "exc": type(exc).__name__,

@@ -118,9 +118,10 @@ def plan_updates(
     from .md_memory_bridge import is_markdown_memory_active
 
     md_active = is_markdown_memory_active(store.data_dir)
-    if md_active:
+    if md_active or (store.data_dir / "dream_runs").is_dir():
+        action = "md_memory" if md_active else "daily"
         if withdraw_md is True:
-            updates.update(("md_memory", rid) for rid in ids)
+            updates.update((action, rid) for rid in ids)
         elif withdraw_md is None:
             raw_ids_json = json.dumps(ids)
             restricted_rows = conn.execute(
@@ -130,7 +131,7 @@ def plan_updates(
                           OR source = 'vault' COLLATE NOCASE OR source LIKE 'vault.%')""",
                 (raw_ids_json,),
             ).fetchall()
-            updates.update(("md_memory", str(r[0])) for r in restricted_rows)
+            updates.update((action, str(r[0])) for r in restricted_rows)
 
     if root.is_dir() and not root.is_symlink() and any(root.iterdir()):
         from . import wiki_projection
@@ -332,6 +333,10 @@ def flush_updates(store: HubStore) -> None:
 
         if is_markdown_memory_active(store.data_dir):
             MarkdownMemoryStore(memory_root_dir(store.data_dir)).withdraw_evidence(md_withdraw_ids)
+
+    from .daily_receipts import withdraw_daily
+
+    withdraw_daily(store, md_withdraw_ids | {key for kind, key in pending if kind in {"daily", "tombstone"}})
 
     from . import wiki_projection
 
