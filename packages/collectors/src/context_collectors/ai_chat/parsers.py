@@ -1554,6 +1554,7 @@ def parse_codex_file(
                 idx = _codex_turn_id(explicit, role="assistant", ts_ms=ts_ms, text_hash=text_hash)
                 extra_ctx: dict[str, Any] = {
                     "has_tool_calls": True,
+                    "curation_tier": "tool_trace",
                     **_tool_time(rec_ts, ts_ms),
                 }
                 if name:
@@ -1583,7 +1584,11 @@ def parse_codex_file(
                     or (f"out-{call_id}" if call_id else None)
                 )
                 idx = _codex_turn_id(explicit, role="tool", ts_ms=ts_ms, text_hash=text_hash)
-                extra_ctx = {"has_tool_results": True, **_tool_time(rec_ts, ts_ms)}
+                extra_ctx = {
+                    "has_tool_results": True,
+                    "curation_tier": "tool_trace",
+                    **_tool_time(rec_ts, ts_ms),
+                }
                 if tool_name:
                     extra_ctx["tool_name"] = tool_name
                     extra_ctx["tool_names"] = [tool_name]
@@ -1930,6 +1935,8 @@ def parse_claude_code_records(
             ev.context["has_tool_calls"] = True
         if has_tool_results:
             ev.context["has_tool_results"] = True
+        if not cleaned_text and (has_tool_calls or has_tool_results):
+            ev.context["curation_tier"] = "tool_trace"
         if tool_names:
             ev.context["tool_names"] = tool_names
         events.append(ev)
@@ -2809,6 +2816,8 @@ def parse_atif_trajectory(data: Any, *, project: str | None = None) -> list[RawE
                 if call_summaries:
                     ev.context.update(_tool_time(rec_ts, step_ts))
                     ev.context["has_tool_calls"] = True
+                    if not cleaned_msg:
+                        ev.context["curation_tier"] = "tool_trace"
                 if call_tool_names:
                     ev.context["tool_names"] = call_tool_names
                 events.append(ev)
@@ -2877,6 +2886,7 @@ def parse_atif_trajectory(data: Any, *, project: str | None = None) -> list[RawE
                 obs_ev.context["trajectory_format"] = "atif"
                 obs_ev.context["schema_version"] = schema_version
                 obs_ev.context["has_tool_results"] = True
+                obs_ev.context["curation_tier"] = "tool_trace"
                 obs_ev.context.update(_tool_time(rec_ts, step_ts))
                 if step_id is not None:
                     obs_ev.context["step_id"] = step_id
@@ -3106,6 +3116,8 @@ def parse_opencode_json_export(data: Any, *, project: str | None = None) -> list
                 if call_summaries:
                     ev.context.update(_tool_time(rec_ts, msg_ts))
                     ev.context["has_tool_calls"] = True
+                    if not cleaned_text:
+                        ev.context["curation_tier"] = "tool_trace"
                 if call_tool_names:
                     ev.context["tool_names"] = call_tool_names
                 events.append(ev)
@@ -3135,6 +3147,7 @@ def parse_opencode_json_export(data: Any, *, project: str | None = None) -> list
                 )
                 res_ev.context["trajectory_format"] = "opencode-json"
                 res_ev.context["has_tool_results"] = True
+                res_ev.context["curation_tier"] = "tool_trace"
                 res_ev.context.update(_tool_time(rec_ts, msg_ts))
                 if cid:
                     res_ev.context["call_id"] = cid
@@ -3367,6 +3380,7 @@ def parse_acp_transcript(data: Any, *, project: str | None = None) -> list[RawEv
                 )
                 ev.context["trajectory_format"] = "acp"
                 ev.context["has_tool_calls"] = True
+                ev.context["curation_tier"] = "tool_trace"
                 ev.context.update(_tool_time(rec_ts, ev_ts))
                 ev.context["tool_name"] = title
                 ev.context["tool_names"] = [title]
@@ -3420,6 +3434,7 @@ def parse_acp_transcript(data: Any, *, project: str | None = None) -> list[RawEv
                     )
                     res_ev.context["trajectory_format"] = "acp"
                     res_ev.context["has_tool_results"] = True
+                    res_ev.context["curation_tier"] = "tool_trace"
                     res_ev.context.update(_tool_time(rec_ts, ev_ts))
                     res_ev.context["tool_name"] = title
                     res_ev.context["tool_names"] = [title]
@@ -3480,6 +3495,7 @@ def parse_acp_transcript(data: Any, *, project: str | None = None) -> list[RawEv
             )
             res_ev.context["trajectory_format"] = "acp"
             res_ev.context["has_tool_results"] = True
+            res_ev.context["curation_tier"] = "tool_trace"
             res_ev.context.update(_tool_time(rec_ts, ev_ts))
             if title:
                 res_ev.context["tool_name"] = title

@@ -1,0 +1,1165 @@
+"""Wave 3H-1 Shift-Left Tests: Tool-Call Signal-to-Noise Guard & Reversible Derived-Index Prune."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import struct
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from context_collectors.ai_chat.parsers import (
+    parse_acp_transcript,
+    parse_atif_trajectory,
+    parse_claude_code_records,
+    parse_codex_file,
+    parse_opencode_json_export,
+)
+from context_hub import relations as cc_relations
+from context_hub import semantic
+from context_hub.models import RawEventIn
+from context_hub.store import HubStore, HubStoreError
+from context_hub.tool_signal import (
+    is_mechanical_ai_tool_record,
+    mechanical_ai_tool_sql,
+    query_targets_tool_trace,
+)
+
+
+class _FakeMatrix:
+    """Minimal float32-row matrix matching HubStore's semantic embedder interface."""
+
+    def __init__(self, rows: list[bytes], dim: int) -> None:
+        self._rows = rows
+        self.shape = (len(rows), dim)
+
+    def __getitem__(self, idx: int) -> bytes:
+        return self._rows[idx]
+
+
+class _FakeEmbedCache:
+    """Deterministic lightweight embedder for semantic coverage/purge unit tests."""
+
+    def __init__(self, model_name: str = "fake-wave3h-model", dim: int = 8) -> None:
+        self.model_name = model_name
+        self.dim = dim
+        self.embedded_texts: list[str] = []
+
+    def embed_texts(
+        self, texts: list[str], *, model_name: str | None = None, batch_size: int = 32
+    ) -> _FakeMatrix:
+        self.embedded_texts.extend(texts)
+        rows: list[bytes] = []
+        for idx, txt in enumerate(texts):
+            seed = (sum(ord(ch) for ch in txt[:64]) + idx) % 97
+            vec = [0.0] * self.dim
+            vec[seed % self.dim] = 1.0
+            rows.append(struct.pack(f"<{self.dim}f", *vec))
+        return _FakeMatrix(rows, self.dim)
+
+
+def _ai_turn(
+    raw_id: str,
+    text: str,
+    *,
+    role: str = "assistant",
+    actor: str = "codex",
+    kind: str = "chat_turn",
+    t_start: int = 1_772_000_000_000,
+    project: str | None = "proj-snr",
+    session_id: str = "sess-snr-1",
+    extra_ctx: dict[str, Any] | None = None,
+    title: str | None = None,
+) -> RawEventIn:
+    ctx: dict[str, Any] = {
+        "session_id": session_id,
+        "provider": "codex",
+        "role": role,
+        "origin": "tool" if role == "tool" else "user",
+    }
+    if extra_ctx:
+        ctx.update(extra_ctx)
+    return RawEventIn(
+        id=raw_id,
+        source="ai_chat",
+        kind=kind,
+        t_start=t_start,
+        t_end=t_start,
+        actor="self" if role == "user" else actor,
+        project=project,
+        content={
+            "role": role,
+            "title": title or f"[codex] {text.splitlines()[0][:80]}",
+            "text": text,
+        },
+        context=ctx,
+        provenance={
+            "connector": "chat-history/codex",
+            "source_id": f"{session_id}:{raw_id}",
+            "locator": f"codex://{session_id}#{raw_id}",
+        },
+        privacy={"tier": "shareable"},
+    )
+
+
+# ----------------------------------------------------------------------
+# 1. Canonical Classifier + Bilingual Intent Escape Hatch + 2-Valued SQL
+# ----------------------------------------------------------------------
+
+
+def test_w3h_classifier_and_bilingual_intent_precision(tmp_path: Path) -> None:
+    # Positive mechanical tool records
+    assert is_mechanical_ai_tool_record(
+        {"source": "ai_chat", "kind": "chat_turn", "body_text": "[tool_call: exec] command=ls -la"}
+    )
+    assert is_mechanical_ai_tool_record(
+        {"source": "ai_chat", "kind": "chat_turn", "body_text": "  \n[tool_result: Bash (error)]\nFAILED"}
+    )
+    assert is_mechanical_ai_tool_record(
+        {"source": "ai_chat", "kind": "chat_turn", "body_text": "[tool_result]\nstdout line"}
+    )
+    assert is_mechanical_ai_tool_record(
+        {"source": "ai_chat", "kind": "chat_turn", "body_text": "[tool_result (error, exit=1)]\nboom"}
+    )
+    assert is_mechanical_ai_tool_record(
+        {"source": "ai_chat", "kind": "chat_turn", "curation_tier": "tool_trace", "body_text": "short"}
+    )
+    assert is_mechanical_ai_tool_record(
+        {"source": "ai_chat", "kind": "tool_call", "body_text": "custom"}
+    )
+    assert is_mechanical_ai_tool_record(
+        {"source": "ai_chat", "kind": "mcp_tool_use", "body_text": "custom"}
+    )
+    assert is_mechanical_ai_tool_record(
+        {"source": "ai_chat", "kind": "server_tool_result", "body_text": "custom"}
+    )
+    assert is_mechanical_ai_tool_record(
+        {"source": "ai_chat", "kind": "chat_turn", "context": {"role": "tool"}, "body_text": "ok"}
+    )
+    assert is_mechanical_ai_tool_record(
+        {"source": "ai_chat", "kind": "chat_turn", "context": {"origin": "tool"}, "body_text": "ok"}
+    )
+
+    # Negative: NEVER misclassify real human/assistant prose turns or non-ai_chat records!
+    assert not is_mechanical_ai_tool_record(
+        {
+            "source": "ai_chat",
+            "kind": "chat_turn",
+            "context": {"role": "assistant", "origin": "user", "has_tool_calls": True},
+            "body_text": "Inspecting the parser file now.\n\n[tool_call: Read] file_path=src/parser.py",
+        }
+    )
+    assert not is_mechanical_ai_tool_record(
+        {
+            "source": "ai_chat",
+            "kind": "chat_turn",
+            "context": {"role": "user", "origin": "user"},
+            "body_text": "Can we stop [tool_call: exec] rows from flooding recall?",
+        }
+    )
+    # Compact candidate centered mid-turn (offset > 0) must not misclassify a prose turn
+    assert not is_mechanical_ai_tool_record(
+        {
+            "source": "ai_chat",
+            "kind": "chat_turn",
+            "offset": 42,
+            "snippet": "[tool_call: Read] file_path=src/parser.py",
+        }
+    )
+    # Non-ai_chat sources are never classified as mechanical AI tool records
+    assert not is_mechanical_ai_tool_record(
+        {"source": "notes.obsidian", "kind": "note", "body_text": "[tool_call: exec] example note"}
+    )
+    assert not is_mechanical_ai_tool_record(None)
+
+    # Works directly on sqlite3.Row with zero json.loads
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE raw_events (source TEXT, kind TEXT, curation_tier TEXT, body_text TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO raw_events VALUES (?, ?, ?, ?)",
+        [
+            ("ai_chat", "chat_turn", None, "[tool_call: exec] ls"),
+            ("ai_chat", "chat_turn", None, "Normal assistant explanation with no prefix."),
+            ("ai_chat", "chat_turn", "tool_trace", "opaque summary"),
+            ("ai_chat", "mcp_tool_use", None, "custom payload"),
+            ("notes.obsidian", "note", None, "[tool_call: exec] doc example"),
+            (None, None, None, None),
+        ],
+    )
+    rows = conn.execute("SELECT * FROM raw_events").fetchall()
+    assert [is_mechanical_ai_tool_record(r) for r in rows] == [True, False, True, True, False, False]
+
+    # SQL predicate is strictly 2-valued (NOT predicate works even when curation_tier IS NULL!)
+    sql_pred = mechanical_ai_tool_sql("r")
+    matched = [
+        bool(r[0])
+        for r in conn.execute(f"SELECT ({sql_pred}) FROM raw_events r").fetchall()
+    ]
+    inverted = [
+        bool(r[0])
+        for r in conn.execute(f"SELECT (NOT {sql_pred}) FROM raw_events r").fetchall()
+    ]
+    assert matched == [True, False, True, True, False, False]
+    assert inverted == [False, True, False, False, True, True]
+    conn.close()
+
+    with pytest.raises(ValueError):
+        mechanical_ai_tool_sql("r; DROP TABLE raw_events")
+
+    # Bilingual tool-intent escape hatch
+    for q in (
+        "What shell command did codex run?",
+        "Show me the bash stdout and stderr",
+        "Check pytest exit code and traceback",
+        "Which tool_call failed during git status?",
+        "curl -I error log",
+        "刚才终端执行了什么命令？",
+        "上次跑 pytest 报错堆栈输出了什么",
+        "查看日志和退出码",
+        "find [tool_call: exec] records",
+    ):
+        assert query_targets_tool_trace(q), f"Expected True for: {q}"
+
+    for q in (
+        "What did we decide about Raw Memory privacy?",
+        "Summarize our architecture design for AppUIDB",
+        "昨天讨论的架构方案与权衡",
+        "我的偏好和写作风格是什么",
+        "",
+        None,
+    ):
+        assert not query_targets_tool_trace(q), f"Expected False for: {q}"
+
+
+# ----------------------------------------------------------------------
+# 2. Parser & Ingest `curation_tier="tool_trace"` Tagging (Preserving kind="chat_turn")
+# ----------------------------------------------------------------------
+
+
+def test_w3h_parsers_and_ingest_stamp_tool_trace_only_on_pure_mechanical_turns(
+    tmp_path: Path,
+) -> None:
+    # Codex rollout
+    rollout = tmp_path / "rollout-w3h.jsonl"
+    rollout.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in [
+                {
+                    "timestamp": "2026-12-26T10:00:00Z",
+                    "type": "session_meta",
+                    "payload": {"id": "sess-codex-w3h", "cwd": "/workspace/demo", "source": "cli"},
+                },
+                {
+                    "timestamp": "2026-12-26T10:00:01Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Check test suite status"}],
+                    },
+                },
+                {
+                    "timestamp": "2026-12-26T10:00:02Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "exec",
+                        "call_id": "fc_1",
+                        "arguments": json.dumps({"command": "pytest -q"}),
+                    },
+                },
+                {
+                    "timestamp": "2026-12-26T10:00:03Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": "fc_1",
+                        "output": "12 passed in 0.4s",
+                    },
+                },
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    codex_events = parse_codex_file(rollout, project="demo")
+    assert len(codex_events) == 3
+    assert all(ev.kind == "chat_turn" for ev in codex_events)
+    assert codex_events[0].context.get("curation_tier") is None
+    assert codex_events[1].context.get("curation_tier") == "tool_trace"
+    assert codex_events[2].context.get("curation_tier") == "tool_trace"
+
+    # Claude Code: pure tool_use/tool_result stamped; mixed prose+tool_use NOT stamped!
+    claude_records = [
+        (
+            1,
+            {
+                "type": "assistant",
+                "uuid": "a-mixed",
+                "sessionId": "cl-1",
+                "timestamp": "2026-12-26T10:01:00Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Let me read the store module first."},
+                        {"type": "tool_use", "id": "tu-1", "name": "Read", "input": {"file_path": "store.py"}},
+                    ],
+                },
+            },
+        ),
+        (
+            2,
+            {
+                "type": "assistant",
+                "uuid": "a-pure",
+                "sessionId": "cl-1",
+                "timestamp": "2026-12-26T10:01:01Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "tu-2", "name": "Bash", "input": {"command": "ruff check ."}},
+                    ],
+                },
+            },
+        ),
+        (
+            3,
+            {
+                "type": "user",
+                "uuid": "u-res",
+                "sessionId": "cl-1",
+                "timestamp": "2026-12-26T10:01:02Z",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "tu-2", "content": "All checks passed!"},
+                    ],
+                },
+            },
+        ),
+    ]
+    claude_events, _ = parse_claude_code_records(claude_records, path=tmp_path / "cl.jsonl")
+    assert len(claude_events) == 3
+    assert all(ev.kind == "chat_turn" for ev in claude_events)
+    mixed_ev, pure_call_ev, pure_res_ev = claude_events
+    assert mixed_ev.context.get("has_tool_calls") is True
+    assert mixed_ev.context.get("curation_tier") is None
+    assert not is_mechanical_ai_tool_record(mixed_ev.model_dump())
+    assert pure_call_ev.context.get("curation_tier") == "tool_trace"
+    assert pure_res_ev.context.get("curation_tier") == "tool_trace"
+
+    # ATIF, OpenCode, ACP pure tool turns also stamp tool_trace while keeping kind="chat_turn"
+    atif_events = parse_atif_trajectory(
+        {
+            "schema_version": "ATIF-v1.2",
+            "session_id": "atif-1",
+            "agent": {"name": "demo-agent"},
+            "steps": [
+                {
+                    "step_id": 1,
+                    "source": "agent",
+                    "message": "Explaining the fix before running tests.",
+                    "tool_calls": [{"tool_call_id": "c1", "function_name": "exec", "arguments": {"cmd": "pytest"}}],
+                    "observation": {"results": [{"source_call_id": "c1", "content": "ok"}]},
+                },
+                {
+                    "step_id": 2,
+                    "source": "agent",
+                    "message": "",
+                    "tool_calls": [{"tool_call_id": "c2", "function_name": "exec", "arguments": {"cmd": "ls"}}],
+                },
+            ],
+        }
+    )
+    assert atif_events[0].context.get("curation_tier") is None  # mixed prose + tool_call
+    assert atif_events[1].context.get("curation_tier") == "tool_trace"  # observation
+    assert atif_events[2].context.get("curation_tier") == "tool_trace"  # pure tool_call
+
+    oc_events = parse_opencode_json_export(
+        {
+            "id": "oc-1",
+            "messages": [
+                {
+                    "id": "m1",
+                    "role": "assistant",
+                    "parts": [
+                        {
+                            "type": "tool-invocation",
+                            "toolInvocation": {
+                                "toolName": "bash",
+                                "callID": "oc-c1",
+                                "state": "result",
+                                "args": {"command": "ls"},
+                                "result": "file.py",
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    assert len(oc_events) == 2
+    assert all(ev.kind == "chat_turn" and ev.context.get("curation_tier") == "tool_trace" for ev in oc_events)
+
+    acp_events = parse_acp_transcript(
+        [
+            {
+                "sessionId": "acp-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-1",
+                    "title": "shell",
+                    "rawInput": {"command": "pwd"},
+                    "status": "completed",
+                    "rawOutput": "/tmp",
+                },
+            }
+        ]
+    )
+    assert len(acp_events) == 2
+    assert all(ev.kind == "chat_turn" and ev.context.get("curation_tier") == "tool_trace" for ev in acp_events)
+
+    # HubStore.ingest_event stamps curation_tier="tool_trace" even on untagged mechanical inputs
+    with closing(HubStore(tmp_path / "hub_ingest")) as store:
+        store.ingest_event(
+            _ai_turn("raw_untagged_tool", "[tool_call: exec] command=git status"),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _ai_turn(
+                "raw_mixed_prose",
+                "We decided to keep SQLite WAL passive.\n\n[tool_call: Read] file_path=store.py",
+                extra_ctx={"has_tool_calls": True},
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _ai_turn(
+                "raw_curated_override",
+                "[tool_call: exec] command=important-manual-pin",
+                extra_ctx={"curation_tier": "curated"},
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        with store._tx(False) as conn:
+            rows = {
+                r["id"]: (r["kind"], r["curation_tier"])
+                for r in conn.execute("SELECT id, kind, curation_tier FROM raw_events").fetchall()
+            }
+        assert rows["raw_untagged_tool"] == ("chat_turn", "tool_trace")
+        assert rows["raw_mixed_prose"] == ("chat_turn", None)
+        assert rows["raw_curated_override"] == ("chat_turn", "curated")
+
+
+# ----------------------------------------------------------------------
+# 3. Retrieval SNR Guards: 100-Tool Flood, Escape Hatch, Pack Cap, Paginated list_raw
+# ----------------------------------------------------------------------
+
+
+def test_w3h_retrieval_never_starved_by_100_tool_rows_and_honors_escape_hatch(
+    tmp_path: Path,
+) -> None:
+    base_ts = 1_772_100_000_000
+    with closing(HubStore(tmp_path / "hub_flood")) as store:
+        # 100 short mechanical tool turns matching "zirconium" (short docs -> better raw BM25!)
+        for i in range(100):
+            body = (
+                f"[tool_call: exec] command=pytest tests/test_zirconium_{i}.py"
+                if i % 2 == 0
+                else f"[tool_result: exec (exit=0)]\nzirconium check {i} ok"
+            )
+            store.ingest_event(
+                _ai_turn(
+                    f"tool_{i:03d}",
+                    body,
+                    role="assistant" if i % 2 == 0 else "tool",
+                    t_start=base_ts + i * 1_000,
+                    project="proj-flood",
+                    session_id="sess-flood",
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+
+        # 2 real substantive human + mixed assistant turns (longer -> worse raw BM25!)
+        filler = "Detailed architectural review context across subsystems and latency budgets. " * 6
+        store.ingest_event(
+            _ai_turn(
+                "human_real",
+                f"{filler} We finalized the zirconium rollout milestones and release checklist for Q4.",
+                role="user",
+                t_start=base_ts + 200_000,
+                project="proj-flood",
+                session_id="sess-flood",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _ai_turn(
+                "asst_mixed_real",
+                f"{filler} Confirmed the zirconium rollout milestones and updated the design doc.\n\n[tool_call: Read] file_path=docs/zirconium.md",
+                role="assistant",
+                t_start=base_ts + 201_000,
+                project="proj-flood",
+                session_id="sess-flood",
+                extra_ctx={"has_tool_calls": True},
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+
+        # (a) Unfiltered AND project-scoped normal recall: real turns MUST NOT be starved!
+        for scope_kwargs in ({}, {"project": "proj-flood"}):
+            res = store.search_context(
+                "zirconium rollout milestones design",
+                agent=True,
+                limit=10,
+                **scope_kwargs,
+            )
+            top_ids = [r["id"] for r in res["raw_matches"][:2]]
+            assert set(top_ids) == {"human_real", "asst_mixed_real"}, (
+                f"Real turns displaced in scope={scope_kwargs}: got {top_ids}"
+            )
+
+            pack = store.get_context_pack(
+                query="zirconium rollout milestones design",
+                agent=True,
+                max_tokens=2000,
+                **scope_kwargs,
+            )
+            pack_ids = [r["id"] for r in pack["raw_evidence"]]
+            assert "human_real" in pack_ids
+            assert "asst_mixed_real" in pack_ids
+            assert not any(pid.startswith("tool_") for pid in pack_ids), (
+                f"Mechanical tool rows leaked into pack when non-tool survived: {pack_ids}"
+            )
+
+        # (b) Bilingual tool-intent escape hatch DOES recall [tool_call:] / [tool_result:]!
+        for tool_q in (
+            "what pytest command ran on zirconium?",
+            "终端执行了什么命令输出 zirconium",
+        ):
+            res_tool = store.search_context(tool_q, agent=True, limit=10)
+            assert any(r["id"].startswith("tool_") for r in res_tool["raw_matches"]), (
+                f"Tool-intent query failed to recall tool traces: {tool_q}"
+            )
+            pack_tool = store.get_context_pack(query=tool_q, agent=True, max_tokens=2000)
+            assert any(r["id"].startswith("tool_") for r in pack_tool["raw_evidence"]), (
+                f"Tool-intent pack failed to recall tool traces: {tool_q}"
+            )
+
+        # (c) Paginated list_raw() (no query) & owner search (agent=False) stay unaffected!
+        page0 = store.list_raw(limit=15, offset=0, agent=True)
+        assert len(page0) == 15
+        assert any(r["id"].startswith("tool_") for r in page0)
+        ep_id = page0[0]["episode_id"]
+        ep_rows = store.list_raw(episode_id=ep_id, q="zirconium", limit=15, offset=0, agent=True)
+        assert any(r["id"].startswith("tool_") for r in ep_rows)
+        owner_rows = store.list_raw(q="zirconium", limit=10, offset=0, agent=False)
+        assert any(r["id"].startswith("tool_") for r in owner_rows)
+
+
+def test_w3h_pack_filter_tool_cap_and_rrf_low_signal_demotion(tmp_path: Path) -> None:
+    # Direct _filter_raw_evidence_for_pack checks:
+    # 1. >=1 non-tool survivor => 0 mechanical tool rows
+    mixed_rows = [
+        {"id": "t1", "source": "ai_chat", "kind": "chat_turn", "snippet": "[tool_call: exec] cobalt alpha"},
+        {"id": "t2", "source": "ai_chat", "kind": "chat_turn", "snippet": "[tool_result: exec]\ncobalt alpha"},
+        {"id": "prose1", "source": "ai_chat", "kind": "chat_turn", "snippet": "We finalized cobalt alpha architecture."},
+    ]
+    out_mixed = HubStore._filter_raw_evidence_for_pack(mixed_rows, query="cobalt alpha architecture")
+    assert [r["id"] for r in out_mixed] == ["prose1"]
+
+    # 2. Exclusively mechanical tool rows matched => at most 1 fallback
+    only_tool_rows = [
+        {"id": "t1", "source": "ai_chat", "kind": "chat_turn", "snippet": "[tool_call: exec] cobalt alpha"},
+        {"id": "t2", "source": "ai_chat", "kind": "chat_turn", "snippet": "[tool_result: exec]\ncobalt alpha"},
+        {"id": "t3", "source": "ai_chat", "kind": "chat_turn", "snippet": "[tool_result]\ncobalt alpha"},
+    ]
+    out_fallback = HubStore._filter_raw_evidence_for_pack(only_tool_rows, query="cobalt alpha")
+    assert len(out_fallback) == 1
+    assert out_fallback[0]["id"] == "t1"
+
+    # 3. Tool-intent query recalls multiple mechanical tool rows normally
+    out_tool_q = HubStore._filter_raw_evidence_for_pack(
+        only_tool_rows, query="which shell command ran cobalt alpha?"
+    )
+    assert len(out_tool_q) >= 2
+
+    # 4. RRF cross-tier signal_factor=0.15 + low_signal_raw_ids population
+    with closing(HubStore(tmp_path / "hub_rrf")) as store:
+        store.ingest_event(
+            _ai_turn(
+                "rrf_tool_1",
+                "[tool_call: exec] command=echo obsidian_beacon",
+                t_start=1_772_200_000_000,
+                session_id="sess-tool-only",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _ai_turn(
+                "rrf_prose_1",
+                "Human discussion about obsidian_beacon roadmap and priorities.",
+                role="user",
+                t_start=1_772_200_010_000,
+                session_id="sess-human",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        _, meta_normal = store._search_context_impl("obsidian_beacon", agent=True, limit=10)
+        assert "rrf_tool_1" in meta_normal["low_signal_raw_ids"]
+        assert "rrf_prose_1" not in meta_normal["low_signal_raw_ids"]
+
+        _, meta_tool = store._search_context_impl(
+            "what shell command ran obsidian_beacon?", agent=True, limit=10
+        )
+        assert "rrf_tool_1" not in meta_tool["low_signal_raw_ids"]
+
+
+# ----------------------------------------------------------------------
+# 4. Relation-Graph & Semantic Index SNR Guards
+# ----------------------------------------------------------------------
+
+
+def test_w3h_relations_skip_mechanical_tools_across_all_sync_and_backfill_paths(
+    tmp_path: Path,
+) -> None:
+    base_ts = 1_772_300_000_000
+    with closing(HubStore(tmp_path / "hub_rel")) as store:
+        # Ingest real human turn, mixed prose+tool_call turn, and 2 pure mechanical tool turns
+        store.ingest_event(
+            _ai_turn(
+                "rel_human",
+                "We merged PR #42 for proj-rel.",
+                role="user",
+                t_start=base_ts,
+                project="proj-rel",
+                session_id="sess-rel",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _ai_turn(
+                "rel_mixed",
+                "Running verification for proj-rel now.\n\n[tool_call: Bash] command=pytest",
+                role="assistant",
+                t_start=base_ts + 1_000,
+                project="proj-rel",
+                session_id="sess-rel",
+                extra_ctx={"has_tool_calls": True},
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _ai_turn(
+                "rel_tool_call",
+                "[tool_call: exec] command=pytest -q",
+                role="assistant",
+                t_start=base_ts + 2_000,
+                project="proj-rel",
+                session_id="sess-rel",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _ai_turn(
+                "rel_tool_res",
+                "[tool_result: exec (exit=0)]\nAll passed",
+                role="tool",
+                t_start=base_ts + 3_000,
+                project="proj-rel",
+                session_id="sess-rel",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+
+        # (a) Live ingest: 0 relation entities/edges for mechanical tools; >0 for prose & mixed!
+        with store._tx(False) as conn:
+            ent_ids = {r[0] for r in conn.execute("SELECT DISTINCT event_id FROM relation_entities").fetchall()}
+            edge_ids = {
+                r[0] for r in conn.execute("SELECT DISTINCT evidence_raw_id FROM relation_edges").fetchall()
+            }
+        assert "rel_human" in ent_ids
+        assert "rel_mixed" in ent_ids
+        assert "rel_tool_call" not in ent_ids
+        assert "rel_tool_res" not in ent_ids
+        assert "rel_tool_call" not in edge_ids
+        assert "rel_tool_res" not in edge_ids
+
+        # (b) rebuild_all_relations skips mechanical tools even if curation_tier was NULL (legacy row)
+        with store._tx(True) as conn:
+            conn.execute("UPDATE raw_events SET curation_tier = NULL")
+            stats = cc_relations.rebuild_all_relations(conn, store.entity_registry, blobs=store.blobs)
+            ent_ids = {r[0] for r in conn.execute("SELECT DISTINCT event_id FROM relation_entities").fetchall()}
+            edge_ids = {
+                r[0] for r in conn.execute("SELECT DISTINCT evidence_raw_id FROM relation_edges").fetchall()
+            }
+        assert stats["events_indexed"] == 2
+        assert ent_ids == {"rel_human", "rel_mixed"}
+        assert "rel_tool_call" not in edge_ids
+        assert "rel_tool_res" not in edge_ids
+
+        # (c) backfill_relations_incremental skips mechanical tools cleanly
+        with store._tx(True) as conn:
+            conn.execute("DELETE FROM relation_entities")
+            conn.execute("DELETE FROM relation_edges")
+        bf = cc_relations.backfill_relations_incremental(store, limit=50, time_budget_s=5.0, reset=True)
+        assert bf["ok"] is True
+        assert bf["processed"] == 2
+        assert bf["skipped_ineligible"] >= 2
+        assert bf["completed"] is True
+        with store._tx(False) as conn:
+            ent_ids = {r[0] for r in conn.execute("SELECT DISTINCT event_id FROM relation_entities").fetchall()}
+        assert ent_ids == {"rel_human", "rel_mixed"}
+
+        # (d) resync_incoming_relations_for_raw skips mechanical tool referencing target_raw_id
+        with store._tx(True) as conn:
+            conn.execute(
+                """INSERT INTO raw_events (
+                    id, source, connector, source_id, kind, t_start, t_end, t_observed,
+                    actor, project, privacy_tier, curation_tier, title, body_text, event_json,
+                    deleted, revision, created_at, updated_at
+                ) VALUES (
+                    'rel_tool_ref', 'ai_chat', 'chat-history/codex', 'sess-rel:ref', 'chat_turn',
+                    ?, ?, ?, 'codex', 'proj-rel', 'shareable', NULL,
+                    '[codex] [tool_call: exec]', '[tool_call: exec] grep rel_human',
+                    ?, 0, 1, ?, ?
+                )""",
+                (
+                    base_ts + 4_000,
+                    base_ts + 4_000,
+                    base_ts + 4_000,
+                    json.dumps(
+                        {
+                            "id": "rel_tool_ref",
+                            "source": "ai_chat",
+                            "kind": "chat_turn",
+                            "project": "proj-rel",
+                            "t_start": base_ts + 4_000,
+                            "content": {"text": "[tool_call: exec] grep rel_human"},
+                            "context": {"session_id": "sess-rel", "ref": "rel_human"},
+                        }
+                    ),
+                    base_ts + 4_000,
+                    base_ts + 4_000,
+                ),
+            )
+            resynced = cc_relations.resync_incoming_relations_for_raw(
+                conn, "rel_human", store.entity_registry, blobs=store.blobs
+            )
+            has_ref = conn.execute(
+                "SELECT 1 FROM relation_entities WHERE event_id='rel_tool_ref'"
+            ).fetchone()
+        assert resynced == 0
+        assert has_ref is None
+
+
+def test_w3h_semantic_excludes_tools_from_index_coverage_and_lazily_purges_bounded(
+    tmp_path: Path,
+) -> None:
+    fake = _FakeEmbedCache()
+    base_ts = 1_772_400_000_000
+    with closing(HubStore(tmp_path / "hub_sem")) as store:
+        # 10 real prose turns + 40 mechanical tool turns
+        for i in range(10):
+            store.ingest_event(
+                _ai_turn(
+                    f"sem_prose_{i:02d}",
+                    f"Substantive architecture discussion #{i} on memory distillation and indexing.",
+                    role="user",
+                    t_start=base_ts + i * 1_000,
+                    session_id="sess-sem",
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+        for i in range(40):
+            store.ingest_event(
+                _ai_turn(
+                    f"sem_tool_{i:02d}",
+                    f"[tool_call: exec] command=echo verbose shell trace number {i} padding text",
+                    role="assistant",
+                    t_start=base_ts + 50_000 + i * 1_000,
+                    session_id="sess-sem",
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+
+        with patch.object(semantic, "semantic_available", return_value=True):
+            res = store.index_semantic_incremental(
+                kinds=("raw",),
+                limit=100,
+                time_budget_s=10.0,
+                embed_cache=fake,
+                model_name=fake.model_name,
+                cleanup_stale_models=False,
+            )
+        assert res["indexed"]["raw"] == 10
+        assert res["total_indexed"] == 10
+
+        # Coverage denominator excludes the 40 mechanical tool rows -> 10/10 = 1.0 (enabled=True)!
+        with store._tx(False) as conn:
+            cov = store._semantic_kind_coverage(
+                conn,
+                model=fake.model_name,
+                agent=True,
+                at_ms=base_ts + 1_000_000,
+            )
+        enabled, ratio, weight = cov["raw"]
+        assert enabled is True
+        assert ratio == pytest.approx(1.0)
+        assert weight > 0.55
+
+        # Inject 5 already-embedded mechanical tool vectors + 1 deleted raw vector,
+        # and verify bounded lazy purge: privacy/deleted vector purged immediately,
+        # mechanical tool vectors purged in bounded batches (`batch_size=2, max_tool_rows=3`).
+        vec_bytes = struct.pack("<8f", 1.0, *([0.0] * 7))
+        with store._tx(True) as conn:
+            conn.execute("UPDATE raw_events SET deleted=1 WHERE id='sem_prose_00'")
+            for i in range(5):
+                conn.execute(
+                    """INSERT OR REPLACE INTO semantic_vectors
+                       (item_kind, item_id, model, dim, text_hash, vec_blob, updated_at)
+                       VALUES ('raw', ?, ?, 8, ?, ?, ?)""",
+                    (f"sem_tool_{i:02d}", fake.model_name, f"h{i}", vec_bytes, base_ts),
+                )
+
+        purged_1 = store._purge_ineligible_semantic_vectors(
+            kinds=("raw",),
+            at_ms=base_ts + 1_000_000,
+            batch_size=2,
+            max_tool_rows=3,
+        )
+        assert purged_1 == 4  # 1 deleted prose vector + 3 bounded tool vectors
+        with store._tx(False) as conn:
+            deleted_still_present = conn.execute(
+                "SELECT 1 FROM semantic_vectors WHERE item_kind='raw' AND item_id='sem_prose_00'"
+            ).fetchone()
+            rem_tool_vecs = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM semantic_vectors WHERE item_kind='raw' AND item_id LIKE 'sem_tool_%'"
+                ).fetchone()[0]
+            )
+        assert deleted_still_present is None
+        assert rem_tool_vecs == 2
+
+        purged_2 = store._purge_ineligible_semantic_vectors(
+            kinds=("raw",),
+            at_ms=base_ts + 1_000_000,
+            batch_size=2,
+            max_tool_rows=3,
+        )
+        assert purged_2 == 2
+        # Clean pass does 0 writes
+        assert (
+            store._purge_ineligible_semantic_vectors(
+                kinds=("raw",), at_ms=base_ts + 1_000_000, batch_size=2, max_tool_rows=3
+            )
+            == 0
+        )
+
+
+# ----------------------------------------------------------------------
+# 5. 100%-Reversible Derived-Index Cleanup Utility (`prune_mechanical_tool_derived_bloat`)
+# ----------------------------------------------------------------------
+
+
+def test_w3h_prune_mechanical_tool_derived_bloat_dry_run_execute_fts_and_idempotency(
+    tmp_path: Path,
+) -> None:
+    base_ts = 1_772_500_000_000
+    hub_dir = tmp_path / "hub_prune"
+    with closing(HubStore(hub_dir)) as store:
+        # Seed 3 real turns (human, assistant, mixed prose+tool_call)
+        prose_ids = ["keep_human", "keep_asst", "keep_mixed"]
+        store.ingest_event(
+            _ai_turn(
+                "keep_human",
+                "Human planning note about sapphire protocol.",
+                role="user",
+                t_start=base_ts,
+                project="proj-prune",
+                session_id="sess-p",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _ai_turn(
+                "keep_asst",
+                "Assistant summary of sapphire protocol trade-offs.",
+                role="assistant",
+                t_start=base_ts + 1_000,
+                project="proj-prune",
+                session_id="sess-p",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _ai_turn(
+                "keep_mixed",
+                "Checking sapphire protocol config now.\n\n[tool_call: Read] file_path=cfg.yaml",
+                role="assistant",
+                t_start=base_ts + 2_000,
+                project="proj-prune",
+                session_id="sess-p",
+                extra_ctx={"has_tool_calls": True},
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+
+        # Seed 6 mechanical tool turns + simulate pre-Wave-3H legacy state:
+        # curation_tier=NULL + derived relation_entities, relation_edges, semantic_vectors,
+        # tracked raw_fts/raw_fts_rowids, AND 1 untracked legacy raw_fts row!
+        tool_ids: list[str] = []
+        for i in range(6):
+            tid = f"legacy_tool_{i}"
+            tool_ids.append(tid)
+            if i == 5:
+                # Non-prefix mechanical kind with custom body
+                ev = _ai_turn(
+                    tid,
+                    "custom synthetic mechanical payload sapphire",
+                    role="tool",
+                    kind="tool_call",
+                    t_start=base_ts + 10_000 + i * 1_000,
+                    project="proj-prune",
+                    session_id="sess-p",
+                )
+            else:
+                body = (
+                    f"[tool_call: exec] command=echo sapphire_{i}"
+                    if i % 2 == 0
+                    else f"[tool_result: exec (exit=0)]\nsapphire_{i} ok"
+                )
+                ev = _ai_turn(
+                    tid,
+                    body,
+                    role="assistant" if i % 2 == 0 else "tool",
+                    t_start=base_ts + 10_000 + i * 1_000,
+                    project="proj-prune",
+                    session_id="sess-p",
+                )
+            store.ingest_event(ev, write_l0=False, sync_md=False)
+
+        vec_bytes = struct.pack("<8f", 1.0, *([0.0] * 7))
+        with store._tx(True) as conn:
+            # Revert curation_tier to NULL on mechanical tool rows to emulate pre-Wave-3H DB
+            conn.executemany(
+                "UPDATE raw_events SET curation_tier = NULL WHERE id = ?",
+                [(tid,) for tid in tool_ids],
+            )
+            # Inject legacy derived relation bloat (2 entities + 1 edge per tool row)
+            for idx, tid in enumerate(tool_ids):
+                conn.execute(
+                    """INSERT OR REPLACE INTO relation_entities
+                       (event_id, entity_type, entity_key, role, confidence, resolution_state, metadata_json)
+                       VALUES (?, 'project', 'proj-prune', 'scope', 1.0, 'resolved', '{}')""",
+                    (tid,),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO relation_entities
+                       (event_id, entity_type, entity_key, role, confidence, resolution_state, metadata_json)
+                       VALUES (?, 'session', 'sess-p', 'session', 1.0, 'resolved', '{}')""",
+                    (tid,),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO relation_edges
+                       (id, dimension, src_kind, src_id, relation, dst_kind, dst_id,
+                        evidence_raw_id, project, t_event, confidence, metadata_json)
+                       VALUES (?, 'execution', 'raw', ?, 'executed_in', 'session', 'sess-p',
+                               ?, 'proj-prune', ?, 1.0, '{}')""",
+                    (f"rel_legacy_{idx}", tid, tid, base_ts + idx),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO semantic_vectors
+                       (item_kind, item_id, model, dim, text_hash, vec_blob, updated_at)
+                       VALUES ('raw', ?, 'fake-model', 8, ?, ?, ?)""",
+                    (tid, f"th_{idx}", vec_bytes, base_ts),
+                )
+            # Also insert a semantic vector for a real prose turn (must survive!)
+            conn.execute(
+                """INSERT OR REPLACE INTO semantic_vectors
+                   (item_kind, item_id, model, dim, text_hash, vec_blob, updated_at)
+                   VALUES ('raw', 'keep_human', 'fake-model', 8, 'th_keep', ?, ?)""",
+                (vec_bytes, base_ts),
+            )
+            # Drop tracking row on legacy_tool_0 to test untracked legacy raw_fts deletion too!
+            conn.execute("DELETE FROM raw_fts_rowids WHERE raw_id='legacy_tool_0'")
+
+        # 1. Dry-run (prune_fts=False and prune_fts=True) makes ZERO mutations
+        dry_no_fts = store.prune_mechanical_tool_derived_bloat(dry_run=True, prune_fts=False)
+        assert dry_no_fts["dry_run"] is True
+        assert dry_no_fts["tagged_events"] == 6
+        assert dry_no_fts["deleted_relation_entities"] == 12
+        assert dry_no_fts["deleted_relation_edges"] == 6
+        assert dry_no_fts["deleted_semantic_vectors"] == 6
+        assert dry_no_fts["deleted_fts_rows"] == 0
+        assert dry_no_fts["has_more"] is True
+        assert dry_no_fts["batches_written"] == 0
+
+        dry_with_fts = store.prune_mechanical_tool_derived_bloat(dry_run=True, prune_fts=True)
+        assert dry_with_fts["dry_run"] is True
+        assert dry_with_fts["deleted_fts_rows"] == 6
+        assert dry_with_fts["has_more"] is True
+
+        # Verify nothing mutated by dry_run
+        with store._tx(False) as conn:
+            assert int(conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0]) == 9
+            assert (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM raw_events WHERE curation_tier='tool_trace'"
+                    ).fetchone()[0]
+                )
+                == 0
+            )
+
+        # 2. Bounded incremental execution (`batch_size=3, max_batches=2`) leaves `has_more=True`
+        part1 = store.prune_mechanical_tool_derived_bloat(
+            dry_run=False,
+            batch_size=3,
+            prune_fts=True,
+            max_batches=2,
+            time_budget_s=20.0,
+        )
+        assert part1["dry_run"] is False
+        assert part1["tagged_events"] == 6  # 2 batches of 3
+        assert part1["batches_written"] == 2
+        assert part1["has_more"] is True
+
+        # 3. Drain remaining derived bloat (relations, semantic vectors, FTS)
+        part2 = store.prune_mechanical_tool_derived_bloat(
+            dry_run=False,
+            batch_size=3,
+            prune_fts=True,
+            max_batches=None,
+            time_budget_s=20.0,
+        )
+        assert part2["dry_run"] is False
+        assert part2["tagged_events"] == 0
+        assert part2["deleted_relation_entities"] == 12
+        assert part2["deleted_relation_edges"] == 6
+        assert part2["deleted_semantic_vectors"] == 6
+        assert part2["deleted_fts_rows"] == 6
+        assert part2["has_more"] is False
+        assert part2["elapsed_ms"] >= 0
+
+        # 4. Invariant checks: ZERO L0 raw_events deleted; prose derived indexes 100% intact; FTS valid!
+        with store._tx(False) as conn:
+            total_raw = int(conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0])
+            tagged_raw = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM raw_events WHERE curation_tier='tool_trace'"
+                ).fetchone()[0]
+            )
+            rem_tool_ents = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_entities WHERE event_id LIKE 'legacy_tool_%'"
+                ).fetchone()[0]
+            )
+            rem_tool_edges = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_edges WHERE evidence_raw_id LIKE 'legacy_tool_%'"
+                ).fetchone()[0]
+            )
+            rem_tool_vecs = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM semantic_vectors WHERE item_id LIKE 'legacy_tool_%'"
+                ).fetchone()[0]
+            )
+            rem_tool_fts = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM raw_fts WHERE raw_id LIKE 'legacy_tool_%'"
+                ).fetchone()[0]
+            )
+            rem_tool_rowids = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM raw_fts_rowids WHERE raw_id LIKE 'legacy_tool_%'"
+                ).fetchone()[0]
+            )
+            kept_prose_ents = {
+                r[0] for r in conn.execute("SELECT DISTINCT event_id FROM relation_entities").fetchall()
+            }
+            kept_prose_vecs = {
+                r[0] for r in conn.execute("SELECT item_id FROM semantic_vectors").fetchall()
+            }
+            kept_prose_fts = {r[0] for r in conn.execute("SELECT raw_id FROM raw_fts").fetchall()}
+            quick_check = str(conn.execute("PRAGMA quick_check(1)").fetchone()[0])
+
+        assert total_raw == 9  # ZERO L0 deletion!
+        assert tagged_raw == 6
+        assert rem_tool_ents == 0
+        assert rem_tool_edges == 0
+        assert rem_tool_vecs == 0
+        assert rem_tool_fts == 0
+        assert rem_tool_rowids == 0
+        assert set(prose_ids).issubset(kept_prose_ents)
+        assert kept_prose_vecs == {"keep_human"}
+        assert kept_prose_fts == set(prose_ids)
+        assert quick_check == "ok"
+
+        # FTS5 internal integrity check passes after deletes
+        with store._tx(True) as conn:
+            conn.execute("INSERT INTO raw_fts(raw_fts) VALUES('integrity-check')")
+
+        # 5. Strict idempotency: second run acquires ZERO write transactions!
+        write_tx_calls = 0
+        orig_tx = store._tx
+
+        def _spy_tx(write: bool = False, *, batch: bool = False):
+            nonlocal write_tx_calls
+            if write:
+                write_tx_calls += 1
+            return orig_tx(write, batch=batch)
+
+        with patch.object(store, "_tx", side_effect=_spy_tx):
+            clean_run = store.prune_mechanical_tool_derived_bloat(
+                dry_run=False,
+                batch_size=3,
+                prune_fts=True,
+            )
+        assert write_tx_calls == 0
+        assert clean_run["tagged_events"] == 0
+        assert clean_run["deleted_relation_entities"] == 0
+        assert clean_run["deleted_relation_edges"] == 0
+        assert clean_run["deleted_semantic_vectors"] == 0
+        assert clean_run["deleted_fts_rows"] == 0
+        assert clean_run["batches_written"] == 0
+        assert clean_run["has_more"] is False
+
+        # 6. Full reversibility: L0 rows still readable via get_raw() and FTS rebuildable
+        raw_t0 = store.get_raw("legacy_tool_0")
+        assert "[tool_call: exec]" in raw_t0["body_text"]
+        assert raw_t0["curation_tier"] == "tool_trace"
+
+    # 7. Read-only store guard: dry_run=True allowed, dry_run=False rejected with 403
+    with closing(HubStore(hub_dir, read_only=True)) as ro_store:
+        ro_dry = ro_store.prune_mechanical_tool_derived_bloat(dry_run=True, prune_fts=True)
+        assert ro_dry["dry_run"] is True
+        assert ro_dry["has_more"] is False
+        with pytest.raises(HubStoreError) as exc_info:
+            ro_store.prune_mechanical_tool_derived_bloat(dry_run=False)
+        assert exc_info.value.status == 403

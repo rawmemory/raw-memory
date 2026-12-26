@@ -46,6 +46,7 @@ from .evidence_visibility import (
 )
 from .models import new_ulid, now_ms
 from .tokenizer import _WORD_RUN, _en_stem, extract_salient_query_units, normalize_text
+from .tool_signal import is_mechanical_ai_tool_record
 from .work_lifecycle import delivery_stage, is_production_shipment
 
 if TYPE_CHECKING:
@@ -1132,6 +1133,20 @@ def sync_relations_for_raw(
         or privacy_tier == "local_only"
         or not ordinary_source(source)
         or browser_ingest.observation_only(source, kind)
+        or is_mechanical_ai_tool_record(event)
+        or (
+            full_body is not None
+            and source.casefold() == "ai_chat"
+            and is_mechanical_ai_tool_record(
+                {
+                    "source": source,
+                    "kind": kind,
+                    "curation_tier": event.get("curation_tier"),
+                    "context": event.get("context"),
+                    "body_text": full_body,
+                }
+            )
+        )
     ):
         return 0, 0
 
@@ -1189,7 +1204,8 @@ def resync_incoming_relations_for_raw(
     if not target_raw_id or not has_relations_tables(conn):
         return 0
     rows = conn.execute(
-        """SELECT id, source, kind, project, privacy_tier, body_text, body_blob_sha256, event_json
+        """SELECT id, source, kind, project, privacy_tier, curation_tier,
+                  body_text, body_blob_sha256, event_json
            FROM raw_events
            WHERE id != ?
              AND deleted = 0
@@ -1202,7 +1218,10 @@ def resync_incoming_relations_for_raw(
     ).fetchall()
     updated = 0
     for row in rows:
-        if browser_ingest.observation_only(str(row["source"]), str(row["kind"])):
+        if (
+            browser_ingest.observation_only(str(row["source"]), str(row["kind"]))
+            or is_mechanical_ai_tool_record(row)
+        ):
             continue
         try:
             ev_obj = json.loads(row["event_json"] or "{}")
@@ -1212,6 +1231,8 @@ def resync_incoming_relations_for_raw(
             continue
         ev_obj["id"] = row["id"]
         ev_obj["project"] = row["project"]
+        if is_mechanical_ai_tool_record(ev_obj):
+            continue
         anchors = [
             str(r[0])
             for r in conn.execute(
@@ -1314,7 +1335,8 @@ def rebuild_all_relations(
     entities_created = 0
     edges_created = 0
     rows = conn.execute(
-        """SELECT id, source, kind, project, privacy_tier, body_text, body_blob_sha256, event_json
+        """SELECT id, source, kind, project, privacy_tier, curation_tier,
+                  body_text, body_blob_sha256, event_json
            FROM raw_events
            WHERE deleted = 0
              AND privacy_tier IN ('shareable', 'redacted')
@@ -1323,7 +1345,10 @@ def rebuild_all_relations(
            ORDER BY rowid ASC"""
     ).fetchall()
     for row in rows:
-        if browser_ingest.observation_only(str(row["source"]), str(row["kind"])):
+        if (
+            browser_ingest.observation_only(str(row["source"]), str(row["kind"]))
+            or is_mechanical_ai_tool_record(row)
+        ):
             continue
         try:
             ev_obj = json.loads(row["event_json"] or "{}")
@@ -1333,6 +1358,8 @@ def rebuild_all_relations(
             continue
         ev_obj["id"] = row["id"]
         ev_obj["project"] = row["project"]
+        if is_mechanical_ai_tool_record(ev_obj):
+            continue
         anchors = [
             str(r[0])
             for r in conn.execute(
@@ -1521,7 +1548,7 @@ def backfill_relations_incremental(
             if cursor_rowid is None:
                 cand_rows = rconn.execute(
                     f"""SELECT r.rowid AS _rid, r.id, r.source, r.kind, r.project,
-                               r.privacy_tier, r.body_text{blob_col}, r.event_json
+                               r.privacy_tier, r.curation_tier, r.body_text{blob_col}, r.event_json
                         FROM raw_events r
                         WHERE {vis_sql}{share_sql}{unindexed_sql}
                         ORDER BY r.rowid DESC
@@ -1531,7 +1558,7 @@ def backfill_relations_incremental(
             else:
                 cand_rows = rconn.execute(
                     f"""SELECT r.rowid AS _rid, r.id, r.source, r.kind, r.project,
-                               r.privacy_tier, r.body_text{blob_col}, r.event_json
+                               r.privacy_tier, r.curation_tier, r.body_text{blob_col}, r.event_json
                         FROM raw_events r
                         WHERE r.rowid < ? AND {vis_sql}{share_sql}{unindexed_sql}
                         ORDER BY r.rowid DESC
@@ -1542,7 +1569,7 @@ def backfill_relations_incremental(
             mode = "forward"
             cand_rows = rconn.execute(
                 f"""SELECT r.rowid AS _rid, r.id, r.source, r.kind, r.project,
-                           r.privacy_tier, r.body_text{blob_col}, r.event_json
+                           r.privacy_tier, r.curation_tier, r.body_text{blob_col}, r.event_json
                     FROM raw_events r
                     WHERE r.rowid > ? AND {vis_sql}{share_sql}{unindexed_sql}
                     ORDER BY r.rowid ASC
@@ -1611,6 +1638,7 @@ def backfill_relations_incremental(
                         or (shareable_only and tier != "shareable")
                         or not ordinary_source(source)
                         or browser_ingest.observation_only(source, kind)
+                        or is_mechanical_ai_tool_record(row)
                     ):
                         skipped_ineligible += 1
                         last_rowid = rid_int
@@ -1623,7 +1651,7 @@ def backfill_relations_incremental(
                         last_rowid = rid_int
                         max_batch_rowid = max(max_batch_rowid, rid_int)
                         continue
-                    if not isinstance(ev_obj, dict):
+                    if not isinstance(ev_obj, dict) or is_mechanical_ai_tool_record(ev_obj):
                         skipped_ineligible += 1
                         last_rowid = rid_int
                         max_batch_rowid = max(max_batch_rowid, rid_int)
