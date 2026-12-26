@@ -1477,16 +1477,26 @@ class HubStore:
         return review_bound_sources(conn, refs)
 
     @contextmanager
+    def _legacy_memory_write(self):
+        """Reject legacy requests queued before an owner changed the active library.
+
+        Only SQL memory mutations need this check. A batch already owns the reservation.
+        Raw capture, index repair and evidence withdrawal keep their existing write paths.
+        """
+        with self._tx(True) as conn:
+            if self.markdown_authority:
+                raise HubStoreError("The memory store changed. Retry after migration.", 409)
+            yield conn
+            if self.markdown_authority:
+                raise HubStoreError("The memory store changed during curation. Retry after migration.", 409)
+
+    @contextmanager
     def _curation_write(self):
         from .md_memory import MarkdownConflictError
 
         if not self.markdown_authority:
-            with self._tx(True) as conn:
-                if self.markdown_authority:
-                    raise HubStoreError("The memory store changed. Retry after migration.", 409)
+            with self._legacy_memory_write() as conn:
                 yield conn, None
-                if self.markdown_authority:
-                    raise HubStoreError("The memory store changed during curation. Retry after migration.", 409)
             return
         try:
             with self.batch_write():
@@ -9033,7 +9043,7 @@ class HubStore:
         if not clean_title or not clean_body:
             raise HubStoreError("Both `title` and `body` are required", 400)
 
-        with self._memory_change():
+        with self._memory_change(), self._legacy_memory_write():
             replaced_id: str | None = None
             norm_project, scope, expires_at = self.memory_target(
                 project, replace_memory_id, allow_local_only=allow_local_only,
@@ -9135,7 +9145,7 @@ class HubStore:
 
             return save(self, model, author=author, owner=allow_local_only and author in {"owner", "manual"})
         now = now_ms()
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             if not allow_local_only:
                 refs = set(model.evidence_ids)
                 if self.review_sources(conn, refs):
@@ -9176,27 +9186,26 @@ class HubStore:
                 self, decision_id, statement=statement, evidence_ids=evidence_ids,
                 authority=authority, author=author, owner=allow_local_only and author == "owner",
             )
-        with self._tx(False) as conn:
+        with self.batch_write(), self._legacy_memory_write() as conn:
             old = conn.execute("SELECT * FROM decisions WHERE id=?", (decision_id,)).fetchone()
             if old is None:
                 raise HubStoreError("Decision not found", 404)
-        batch = CurationBatchIn(
-            curator_agent=author,
-            decisions=[
-                DecisionCurationIn(
-                    project=old["project"],
-                    topic=old["topic"],
-                    statement=statement,
-                    authority=authority,  # type: ignore[arg-type]
-                    supersedes_decision_id=decision_id,
-                    evidence_ids=evidence_ids,
-                )
-            ],
-            notes=f"Decision correction for {decision_id}",
-        )
-        committed = self.commit_curation_batch(batch, allow_local_only=allow_local_only)
-        new_id = committed["committed"]["decisions"][0]
-        with self._tx(False) as conn:
+            batch = CurationBatchIn(
+                curator_agent=author,
+                decisions=[
+                    DecisionCurationIn(
+                        project=old["project"],
+                        topic=old["topic"],
+                        statement=statement,
+                        authority=authority,  # type: ignore[arg-type]
+                        supersedes_decision_id=decision_id,
+                        evidence_ids=evidence_ids,
+                    )
+                ],
+                notes=f"Decision correction for {decision_id}",
+            )
+            committed = self.commit_curation_batch(batch, allow_local_only=allow_local_only)
+            new_id = committed["committed"]["decisions"][0]
             row = conn.execute("SELECT * FROM decisions WHERE id=?", (new_id,)).fetchone()
             return self._decision_dict(conn, row)
 
@@ -9214,7 +9223,7 @@ class HubStore:
             archive(self, decision_id, decision=True, owner=author == "owner")
             return {"id": decision_id, "status": "retracted", "reason": reason}
         now = now_ms()
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             row = conn.execute("SELECT * FROM decisions WHERE id=?", (decision_id,)).fetchone()
             if row is None:
                 raise HubStoreError("Decision not found", 404)
@@ -9244,7 +9253,7 @@ class HubStore:
             archive(self, memory_id, decision=False, owner=True)
             return {"id": memory_id, "deleted": True}
         now = now_ms()
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             row = conn.execute(
                 "SELECT * FROM memories WHERE id=? AND deleted=0", (memory_id,)
             ).fetchone()
@@ -9378,7 +9387,7 @@ class HubStore:
                 model.model_copy(update={"project": slug, "parent_project": parent_slug}), agent=agent
             )
         now = now_ms()
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             if agent:
                 existing = conn.execute(
                     "SELECT * FROM project_profiles WHERE project=?", (slug,)
@@ -9555,7 +9564,7 @@ class HubStore:
             if f.text.strip()
         ]
         traits = [t.strip() for t in model.static_traits if t.strip()]
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             if agent:
                 existing = conn.execute(
                     "SELECT * FROM user_profiles WHERE profile_key=?", (model.profile_key.strip(),)
@@ -13066,6 +13075,8 @@ class HubStore:
         updated = 0
         try:
             with self._tx(True) as conn:
+                if self.markdown_authority:
+                    return 0
                 # A late usage receipt must not wake an item the owner or the
                 # lifecycle sweep withdrew while the recall was being served.
                 updated = conn.execute(
@@ -13167,6 +13178,8 @@ class HubStore:
         now_val = now_ts_ms if now_ts_ms is not None else now_ms()
         expired_items: list[dict[str, Any]] = []
         with self._tx(not dry_run) as conn:
+            if self.markdown_authority:
+                return []
             m_cols = self._memory_columns(conn)
             if "expires_at" not in m_cols or "decayed" not in m_cols:
                 return []
@@ -13220,6 +13233,8 @@ class HubStore:
         decayed_items: list[dict[str, Any]] = []
 
         with self._tx(not dry_run) as conn:
+            if self.markdown_authority:
+                return []
             m_cols = self._memory_columns(conn)
             where = [
                 "deleted = 0",
@@ -13745,7 +13760,7 @@ class HubStore:
         if not promote:
             if dry_run:
                 return {"ok": True, "action": "would_demote", "dry_run": True, "memory": mem_before}
-            with self._tx(True) as conn:
+            with self._legacy_memory_write() as conn:
                 conn.execute(
                     "UPDATE memories SET procedural = 0, procedural_promoted_at = NULL, updated_at = ? WHERE id = ?",
                     (now_val, memory_id),
@@ -13793,7 +13808,7 @@ class HubStore:
             }
 
         was_promoted = bool(mem_before.get("procedural"))
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             current = conn.execute(
                 "SELECT revision FROM memories WHERE id=?", (memory_id,)
             ).fetchone()
@@ -13861,7 +13876,7 @@ class HubStore:
         if extend_days is not None and (int(extend_days) < 1 or int(extend_days) > 3650):
             raise HubStoreError("extend_days must be between 1 and 3650", 400)
 
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             row = conn.execute(
                 "SELECT * FROM memories WHERE id = ? AND deleted = 0",
                 (memory_id,),
@@ -14548,7 +14563,7 @@ class HubStore:
 
             return action(self, diff_id, annotation=note)
         ts = now_ms()
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             row = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (diff_id,)).fetchone()
             if row is None:
                 raise HubStoreError(f"Dream diff not found: {diff_id}", 404)
@@ -14572,6 +14587,10 @@ class HubStore:
             from .md_feed import action
 
             return action(self, diff_id)
+        with self.batch_write(), self._legacy_memory_write():
+            return self._revert_legacy_dream_diff(diff_id)
+
+    def _revert_legacy_dream_diff(self, diff_id: str) -> dict[str, Any]:
         ts = now_ms()
         with self._tx(False) as conn:
             row = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (diff_id,)).fetchone()

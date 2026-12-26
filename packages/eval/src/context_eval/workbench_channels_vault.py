@@ -8359,6 +8359,10 @@ def build_channels_and_vault_router(
             for result in results:
                 _owner_receipt(result, "accurate", "由连接器对话高信号提炼沉淀")
             return {"ok": True, "created_count": len(results), "created": results, "curated_episodes": count}
+        with owner_memory.legacy_write(store):
+            return _legacy_chat_distill_commit(body)
+
+    def _legacy_chat_distill_commit(body: ChatDistillIn) -> dict[str, Any]:
         now = now_ms()
         created: list[dict[str, Any]] = []
         all_ev_ids: set[str] = set()
@@ -9880,8 +9884,11 @@ def build_channels_and_vault_router(
             "snapshot_summary": snapshot_summary[:280],
             "recorded_at_ms": now_ms(),
         }
-        with _adjudications_path().open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        def publish() -> None:
+            with _adjudications_path().open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        store._after_commit(publish)
         return {
             **record,
             "verdict_label": _VERDICT_LABELS.get(verdict, verdict),
@@ -9906,12 +9913,15 @@ def build_channels_and_vault_router(
         }
 
     def _safe_sync_markdown(project: str | None = None) -> None:
-        try:
-            if project and project != "unassigned":
-                store.sync_markdown_for_project(project)
-            store.sync_markdown_memory_layer()
-        except Exception:
-            pass
+        def publish() -> None:
+            try:
+                if project and project != "unassigned":
+                    store.sync_markdown_for_project(project)
+                store.sync_markdown_memory_layer()
+            except Exception:
+                pass
+
+        store._after_commit(publish)
 
     def _parse_tags_json(raw: Any) -> list[str]:
         if not raw:
@@ -10650,6 +10660,10 @@ def build_channels_and_vault_router(
                 "ok": True, **changed, "target_id": payload.target_id,
                 "feedback": _owner_receipt(changed, payload.verdict, payload.note),
             }
+        with contextlib.nullcontext() if payload.artifact_type == "episode" else owner_memory.legacy_write(store):
+            return _legacy_timeline_memory_feedback(payload)
+
+    def _legacy_timeline_memory_feedback(payload: TimelineFeedbackIn) -> dict[str, Any]:
         now = now_ms()
         proj: str | None = None
         snapshot = ""
@@ -10759,7 +10773,7 @@ def build_channels_and_vault_router(
             return {"ok": True, **changed, "feedback": receipt}
 
         if payload.artifact_type == "memory":
-            with store._tx(True) as conn:
+            with owner_memory.legacy_write(store) as conn:
                 row = conn.execute("SELECT * FROM memories WHERE id=?", (payload.target_id,)).fetchone()
                 if row is None:
                     raise HTTPException(status_code=404, detail="Memory not found")
@@ -10865,7 +10879,7 @@ def build_channels_and_vault_router(
             _safe_sync_markdown(proj_to_sync)
         else:
             # Recheck sources and apply any supersession under one writer lock.
-            with store.batch_write():
+            with owner_memory.legacy_write(store):
                 with store._tx(False) as conn:
                     old = conn.execute("SELECT * FROM decisions WHERE id=?", (payload.target_id,)).fetchone()
                     if old is None:
@@ -10974,7 +10988,8 @@ def build_channels_and_vault_router(
         now = now_ms()
         proj: str | None = None
         snapshot = ""
-        with store._tx(True) as conn:
+        write = store._tx(True) if payload.artifact_type == "episode" else owner_memory.legacy_write(store)
+        with write as conn:
             if payload.artifact_type == "decision":
                 row = conn.execute("SELECT * FROM decisions WHERE id=?", (payload.target_id,)).fetchone()
                 if row is None:
@@ -11057,6 +11072,10 @@ def build_channels_and_vault_router(
                 "ok": True, **saved, "source_episode_id": payload.source_episode_id,
                 "feedback": _owner_receipt(saved, "accurate", note),
             }
+        with owner_memory.legacy_write(store):
+            return _legacy_timeline_memory_create(payload)
+
+    def _legacy_timeline_memory_create(payload: TimelineCreateIn) -> dict[str, Any]:
         now = now_ms()
         title = payload.title.strip()
         body = payload.body.strip()
@@ -11787,6 +11806,10 @@ def build_channels_and_vault_router(
                 saved = owner_memory.create(store, conn, draft, body)
             _owner_receipt(saved, "accurate", "由连接器记录一键沉淀")
             return {"ok": True, **saved}
+        with owner_memory.legacy_write(store):
+            return _legacy_source_event_promote(body)
+
+    def _legacy_source_event_promote(body: SourceEventPromoteIn) -> dict[str, Any]:
         now = now_ms()
         with store._tx(False) as conn:
             row = conn.execute(

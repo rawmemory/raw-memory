@@ -92,6 +92,18 @@ def cited_ids(store: HubStore, conn: sqlite3.Connection) -> set[str]:
 
 
 @contextmanager
+def legacy_write(store: HubStore):
+    """Keep legacy edits and related SQL changes on the same side of an owner cutover."""
+    try:
+        with store.batch_write(), store._legacy_memory_write() as conn:
+            yield conn
+    except HubStoreError as exc:
+        if exc.status != 409:
+            raise
+        raise HTTPException(409, "记忆库已变化，请刷新后重新核对。") from None
+
+
+@contextmanager
 def write(store: HubStore):
     try:
         with store._curation_write() as (conn, draft):

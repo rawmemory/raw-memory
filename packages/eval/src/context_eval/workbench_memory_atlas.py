@@ -60,6 +60,7 @@ from context_hub.tokenizer import index_tokens
 
 from .workbench_decision_versions import restore_version
 from .workbench_flow import select_flow_page
+from .workbench_owner_memory import legacy_write
 from .workbench_profile_review import register_profile_review
 from .workbench_proposal_review import register_proposal_review
 
@@ -1910,7 +1911,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
         project: str | None = None
         rolled_back_from: str | None = None
 
-        with store._tx(True) as conn:
+        with legacy_write(store) as conn:
             mem_row = conn.execute(
                 "SELECT * FROM memories WHERE id = ?",
                 (item_id,),
