@@ -437,3 +437,32 @@ def test_changed_checkpoint_parent_cannot_redirect_output(hub, tmp_path):
     assert len(caller.prompts) == 1
     assert not list(other.iterdir())
     assert not cards(ms)
+
+
+@pytest.mark.parametrize("stage", ["map", "final"])
+def test_decision_authority_survives_rewording_and_retries_without_supersession(hub, stage):
+    store, ms = hub
+    run(store, Caller(*ingest(store, 1)))
+    previous = cards(ms)
+    later = Caller(*ingest(store, 2))
+    decision = later.output["decisions"][0]
+    decision["statement"] = "Try another storage plan."
+    decision["authority"] = "observed" if stage == "final" else "user_confirmed"
+    later.output["memories"][0]["body"] = "Alternative suggested by an assistant."
+
+    def propose(system, prompt, budget):
+        reply, usage = later(system, prompt, budget)
+        if stage == "map" and "<untrusted_cluster_shard>" in prompt:
+            reply["candidate_decisions"] = [{**decision, "authority": "assistant_suggested"}]
+        return reply, usage
+
+    report = run(store, propose)
+    assert report["committed"]["pending_review"] == 1
+    assert report["committed"]["decisions"] == report["committed"]["memories"] == 0
+    assert report["replaced"]["decisions"]["superseded"] == 0
+    assert all((ms.root / path).read_bytes() == content for path, content in previous.items())
+    pending, = ms.list_cards(status="needs_review")
+    assert pending.kind == "decision" and not pending.supersedes
+    assert pending.tags == ["assistant_suggested" if stage == "map" else "observed"]
+    assert run(store, propose)["committed"]["pending_review"] == 0
+    assert len(ms.list_cards(status="needs_review")) == 1

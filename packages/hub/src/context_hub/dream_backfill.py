@@ -72,6 +72,7 @@ from .curation_safety import (
     tentative_evidence,
     untrusted_excerpt,
 )
+from .decision_review import authority, least_authority, review_sources
 from .dream_checkpoints import (
     aggregate_report,
     digest,
@@ -1431,7 +1432,7 @@ Return ONLY ONE valid JSON object matching this exact schema:
     {"date": "YYYY-MM-DD", "title": "...", "pitfall": "...", "fix": "...", "evidence_ids": ["ev_..."]}
   ],
   "candidate_decisions": [
-    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
+    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "authority": "user_confirmed|assistant_suggested|observed", "evidence_ids": ["ev_..."]}
   ],
   "superseded_history": [
     {"date": "YYYY-MM-DD", "topic": "...", "summary": "Older rule replaced by newer dated rule", "evidence_ids": ["ev_..."]}
@@ -1485,7 +1486,7 @@ Return ONLY ONE valid JSON object matching this exact schema:
     {"date": "YYYY-MM-DD", "title": "...", "pitfall": "...", "fix": "...", "evidence_ids": ["ev_..."]}
   ],
   "decisions": [
-    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
+    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "authority": "user_confirmed|assistant_suggested|observed", "evidence_ids": ["ev_..."]}
   ],
   "superseded_history": [
     {"date": "YYYY-MM-DD", "topic": "...", "summary": "...", "evidence_ids": ["ev_..."]}
@@ -1550,7 +1551,7 @@ Return ONLY ONE valid JSON object matching this exact schema (EVERY field name i
     {"date": "YYYY-MM-DD", "title": "...", "pitfall": "...", "fix": "...", "evidence_ids": ["ev_..."]}
   ],
   "candidate_decisions": [
-    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
+    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "authority": "user_confirmed|assistant_suggested|observed", "evidence_ids": ["ev_..."]}
   ],
   "superseded_history": [
     {"date": "YYYY-MM-DD", "topic": "...", "summary": "Older rule or view replaced by newer dated view", "evidence_ids": ["ev_..."]}
@@ -1589,7 +1590,7 @@ Return ONLY ONE valid JSON object matching this exact schema:
     {"date": "YYYY-MM-DD", "title": "...", "pitfall": "...", "fix": "...", "evidence_ids": ["ev_..."]}
   ],
   "decisions": [
-    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
+    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "authority": "user_confirmed|assistant_suggested|observed", "evidence_ids": ["ev_..."]}
   ],
   "superseded_history": [
     {"date": "YYYY-MM-DD", "topic": "...", "summary": "...", "evidence_ids": ["ev_..."]}
@@ -1615,6 +1616,7 @@ You receive:
 
 CRITICAL SYNTHESIS INVARIANTS:
 1. STRICT BI-TEMPORAL NO-HEDGING SUPERSESSION (REC-203):
+   - Mark each decision user_confirmed only when the evidence shows the user explicitly adopted it. Preserve assistant_suggested and observed labels across stages. Neither can supersede an existing decision.
    - Latest chronological rule wins cleanly and decisively with absolute `YYYY-MM-DD` dates.
    - NEVER hedge or blend obsolete conditions into active text. Put superseded evolutions strictly in `superseded_decisions`.
 2. STRICT SCOPE PURITY & PROJECT HIERARCHY (ZERO MISATTRIBUTIONS):
@@ -1648,7 +1650,7 @@ Return ONLY ONE valid JSON object matching this exact schema:
     {"date": "YYYY-MM-DD", "kind": "preference|fact|commitment|workflow|person", "scope": "global|project", "project": "slug-or-null", "confidence": "confirmed|tentative", "title": "...", "body": "...", "evidence_ids": ["ev_..."]}
   ],
   "decisions": [
-    {"date": "YYYY-MM-DD", "project": "slug-or-global", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
+    {"date": "YYYY-MM-DD", "project": "slug-or-global", "topic": "short_topic_key", "statement": "...", "authority": "user_confirmed|assistant_suggested|observed", "evidence_ids": ["ev_..."]}
   ],
   "superseded_decisions": [
     {"date": "YYYY-MM-DD", "project": "slug-or-global", "topic": "...", "summary": "Why/when superseded", "evidence_ids": ["ev_..."]}
@@ -1867,7 +1869,7 @@ class _MarkdownHistory:
                 continue
             seen.add(key)
             matches = by_title[True, key]
-            if matches:
+            if matches and d.authority == "user_confirmed":
                 old = matches[0]
                 valid = old.valid_at_ms or _parse_date_to_ms(old.as_of, 0)
                 if (len(matches) != 1 or old.body.strip() == d.statement.strip()
@@ -2246,6 +2248,7 @@ def _validate_cluster_shard_output(
                 "project": cluster_slug,
                 "topic": topic,
                 "statement": stmt,
+                **({"authority": authority(d)} if "authority" in d else {}),
                 "evidence_ids": evs,
             }
         )
@@ -3868,10 +3871,10 @@ def run_historical_dream_backfill(
                 }
 
             # 2-level chronological Epoch Reduce for very large clusters (>16 shards, e.g. global or multi-month projects)
+            epoch_outs: list[dict[str, Any]] = []
             if len(ordered_shards) > 16:
                 bucket_sz = max(10, (len(ordered_shards) + 5) // 6)
                 buckets = [ordered_shards[i : i + bucket_sz] for i in range(0, len(ordered_shards), bucket_sz)]
-                epoch_outs: list[dict[str, Any]] = []
                 for b_idx, b_shards in enumerate(buckets, 1):
                     ep_ckpt = c_dir / f"epoch_{b_idx:02d}.json"
                     ep_payload = {
@@ -3979,6 +3982,12 @@ def run_historical_dream_backfill(
                     "fallback": True,
                 }
             if not cluster_failed:
+                # Epoch decisions may be rephrased or stripped of labels in
+                # the cluster output. Keep their source restrictions on retry.
+                out["_epoch_decisions"] = [
+                    {"authority": label, "evidence_ids": [ref]}
+                    for ref, label in review_sources(epoch_outs, all_valid_ev_ids).items()
+                ]
                 _record(ckpt, signature, out)
             return c_slug, out
 
@@ -4118,7 +4127,13 @@ def run_historical_dream_backfill(
         # paraphrase nor a generic profile, wiki or replacement has that scope.
         proposed = held
         held = proposed | blocked_changes
-        promotable = all_valid_ev_ids - rejected - held - review_bound - notes.keys()
+        decision_refs = all_valid_ev_ids - rejected - held - review_bound - notes.keys()
+        suggested = review_sources([
+            final_raw, *cluster_playbooks.values(),
+            *(shard for group in shard_by_cluster.values() for shard in group.values()),
+        ], all_valid_ev_ids)
+        held.update(suggested)
+        promotable = decision_refs - suggested.keys()
         partial_synthesis = bool(held) or bool(notes and any(
             notes.keys() & set(citations(item, all_valid_ev_ids))
             for group in ("decisions", "superseded_decisions", "project_profiles", "user_profile", "wiki_cards")
@@ -4130,6 +4145,8 @@ def run_historical_dream_backfill(
             if not isinstance(m, dict):
                 continue
             evs = citations(m, all_valid_ev_ids)
+            if suggested.keys() & set(evs):
+                continue
             title = str(m.get("title") or "").strip()
             body = str(m.get("body") or "").strip()
             if not evs or not title or not body:
@@ -4166,10 +4183,13 @@ def run_historical_dream_backfill(
         for d in final_raw.get("decisions") or []:
             if not isinstance(d, dict):
                 continue
-            evs = citations(d, promotable)
+            evs = citations(d, decision_refs)
             topic = str(d.get("topic") or "").strip()
             stmt = str(d.get("statement") or "").strip()
             if not evs or rejected.intersection(evs) or not topic or not stmt:
+                continue
+            label = least_authority(suggested[e] for e in evs if e in suggested)
+            if label != "user_confirmed" and not history:
                 continue
             proj_raw = str(d.get("project") or "global").strip()
             proj = (
@@ -4184,6 +4204,7 @@ def run_historical_dream_backfill(
                     project=proj,
                     topic=topic[:140],
                     statement=stmt[:800],
+                    authority=label,
                     valid_at=valid_at,
                     evidence_ids=evs,
                 )
@@ -4263,7 +4284,9 @@ def run_historical_dream_backfill(
                     updated_by=curator_agent,
                 )
 
-        if not final_memories_in and not final_decisions_in:
+        if not final_memories_in and not final_decisions_in and not (
+            history and suggested and review_bound.issuperset(suggested)
+        ):
             raise RuntimeError("Global Reduce produced zero evidence-verified memories or decisions; aborting before mutating DB")
 
         reviewed = {r["id"]: r["revision"] for r in prior_mems if r.get("revision") is not None}

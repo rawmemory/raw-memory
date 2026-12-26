@@ -12,6 +12,7 @@ import pytest
 
 from context_hub import dream_runner as daily
 from context_hub.atomic_io import atomic_write_json, atomic_write_text
+from context_hub.md_memory import MarkdownMemoryStore
 from context_hub.models import now_ms
 from context_hub.store import HubStore
 
@@ -287,3 +288,44 @@ def test_manual_brief_with_only_an_older_file_keeps_the_original_withdrawal_boun
     assert MARK in brief.read_text()
     hub.delete_raw(raw_id)
     assert not brief.exists() and not Path(prepared["manifest_path"]).exists()
+
+
+@pytest.mark.parametrize("label", ["assistant_suggested", "observed", "unknown", None])
+def test_daily_unconfirmed_decision_cannot_replace_or_reappear_as_memory(library, label):
+    hub, row = library
+    ms = MarkdownMemoryStore(hub.data_dir / "memory")
+    prior = ms.upsert_card(
+        project="grove", title="Release review", body="Keep the existing policy.",
+        kind="decision", author="autodream:test",
+    )
+    raw = row["event"]["id"]
+    parsed = _answer(row)
+    parsed["decisions"] = [{
+        "project": "grove", "topic": prior.title, "statement": "Proposed alternative.",
+        "authority": label, "evidence_ids": [raw], "supersedes_decision_id": prior.id,
+    }]
+    parsed["retract_decision_ids"] = [prior.id]
+    brief = daily.prepare_daily_dream_brief(hub, save_brief=False)
+    daily._apply_structured_dream_payload(
+        hub, parsed=parsed, brief=brief, curator_agent="autodream:test", allow_local_only=False,
+    )
+    assert brief["pending_review"] == 1
+    assert brief["_committed"]["decisions_added"] == brief["_committed"]["memories_added"] == 0
+    assert [c.sha256 for c in ms.list_cards()] == [prior.sha256]
+    candidate, = ms.list_cards(status="needs_review")
+    assert candidate.kind == "decision" and candidate.evidence_ids == [raw]
+    assert candidate.tags == ["assistant_suggested" if label == "assistant_suggested" else "observed"]
+    assert not candidate.supersedes
+
+
+@pytest.mark.parametrize("order", [0, 1])
+def test_merging_subbatches_keeps_the_less_certain_decision(order):
+    proposals = [
+        ({"decisions": [{"topic": "Same", "statement": "Same", "evidence_ids": [ref],
+                          "authority": label}]}, set(), {ref})
+        for ref, label in [("ev_a", "assistant_suggested"), ("ev_b", "user_confirmed")]
+    ]
+    merged = daily._merge_dream_payloads(proposals if order else list(reversed(proposals)))
+    candidate, = merged["decisions"]
+    assert candidate["authority"] == "assistant_suggested"
+    assert set(candidate["evidence_ids"]) == {"ev_a", "ev_b"}

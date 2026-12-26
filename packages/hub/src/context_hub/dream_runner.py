@@ -69,6 +69,7 @@ from .daily_signals import (
     review_candidates,
     unverified_claim_sources,
 )
+from .decision_review import authority, least_authority, review_sources
 from .dream_backfill import (
     VERTEX_DEFAULT_LOCATION,
     VERTEX_DEFAULT_MODEL,
@@ -1788,6 +1789,7 @@ def _build_headless_dream_prompt(*, run_key: str, brief_md: str, today_str: str)
         "6. Only resolve relative dates when the time actually matters. Never prefix a memory with its capture date.\n"
         "7. Write crisp minimalist prose in the user's primary language with ZERO bureaucratic IDs (`UP-01`, `WF-03`) or raw `ev_...` strings inside titles/bodies (put evidence IDs strictly inside `evidence_ids`).\n"
         "Plan focus, episode titles and inferred projects are search hints, never evidence of authorship or a decision. "
+        "Use user_confirmed only for explicit user adoption, assistant_suggested for assistant proposals and observed for indirect evidence. "
         "Mark single-session inferences as tentative. Only explicit instructions, direct facts or independently corroborated behavior can be confirmed. Never use tentative observations to change profiles, decisions or earlier rules.\n"
         "Preserve reusable mechanisms proposed or co-developed by the user as kind=fact, even once. "
         "A discussion can establish the idea without establishing adoption. Cite the linked turns together, "
@@ -1803,7 +1805,7 @@ def _build_headless_dream_prompt(*, run_key: str, brief_md: str, today_str: str)
         '  "summary": "One-sentence summary of this daily consolidation pass",\n'
         '  "applied_annotation_ids": ["diff_... only for corrections actually incorporated"],\n'
         '  "episodes": [{"episode_id": "ep_...", "title": "...", "summary": "...", "overview": "...", "project": null, "evidence_ids": ["ev_..."]}],\n'
-        '  "decisions": [{"project": "project-slug-or-global", "topic": "...", "statement": "...", "supersedes_decision_id": null, "evidence_ids": ["ev_..."]}],\n'
+        '  "decisions": [{"project": "project-slug-or-global", "topic": "...", "statement": "...", "authority": "user_confirmed|assistant_suggested|observed", "supersedes_decision_id": null, "evidence_ids": ["ev_..."]}],\n'
         '  "memories": [{"kind": "preference|fact|commitment|workflow|person", "confidence": "confirmed|tentative", "title": "...", "body": "...", "project": null, "scope": "global|project", "evidence_ids": ["ev_..."]}],\n'
         '  "audio_attributions": [], "audio_moments": [], "nightly_closings": [],\n'
         '  "project_profiles": [],\n'
@@ -3454,6 +3456,8 @@ def _merge_dream_payloads(
                     dec_by_stmt[s_key] = idx
             else:
                 prev = decisions_out[match_idx]
+                if "authority" in prev or "authority" in dec:
+                    prev["authority"] = least_authority((authority(prev), authority(dec)))
                 prev["evidence_ids"] = _merge_ev_lists(prev.get("evidence_ids"), cand_evs)
                 if len(str(dec.get("statement") or "")) > len(str(prev.get("statement") or "")):
                     prev["statement"] = dec["statement"]
@@ -3970,6 +3974,9 @@ def _commit_daily_dream(
         held = expanded
     proposed = held
     held = proposed | blocked_changes
+    decision_refs = valid_ev - held - rejected - review_bound
+    suggested = review_sources([parsed], valid_ev)
+    held.update(suggested)
     brief["pending_review"] = 0
     visible_decisions = set(brief.get("inventory_decision_ids") or [])
     visible_memories = set(brief.get("inventory_memory_ids") or [])
@@ -4007,10 +4014,16 @@ def _commit_daily_dream(
     for dec in parsed.get("decisions") or []:
         if not isinstance(dec, dict):
             continue
-        ev_ids = citations(dec)
-        if not ev_ids or (rejected | held).intersection(ev_ids) or not str(dec.get("topic") or "").strip() or not str(dec.get("statement") or "").strip():
+        ev_ids = citations(dec, decision_refs)
+        if not ev_ids or not str(dec.get("topic") or "").strip() or not str(dec.get("statement") or "").strip():
+            continue
+        label = least_authority(suggested[e] for e in ev_ids if e in suggested)
+        # The old SQL writer has no pending decision status.
+        if label != "user_confirmed" and not store.markdown_authority:
             continue
         sup_id = str(dec.get("supersedes_decision_id") or "").strip() or None
+        if label != "user_confirmed":
+            sup_id = None
         if unconfirmed_words(notes, ev_ids, str(dec["statement"])):
             continue
         if sup_id and sup_id not in visible_decisions:
@@ -4024,6 +4037,7 @@ def _commit_daily_dream(
                 project=str(dec.get("project") or "global").strip()[:160] or "global",
                 topic=str(dec["topic"]).strip()[:140],
                 statement=str(dec["statement"]).strip()[:600],
+                authority=label,
                 supersedes_decision_id=sup_id,
                 evidence_ids=ev_ids,
             )
@@ -4039,6 +4053,8 @@ def _commit_daily_dream(
         kind = raw_kind if raw_kind in allowed_kinds else "fact"
         allow_dlg = bool(dialogue_fact_ev) and raw_kind == "fact"
         ev_ids = citations(mem, fact_allowed_ev if allow_dlg else valid_ev)
+        if suggested.keys() & set(ev_ids):
+            continue
         if not ev_ids or not str(mem.get("title") or "").strip() or not str(mem.get("body") or "").strip():
             continue
         cites_dialogue = bool(dialogue_fact_ev.intersection(ev_ids))
@@ -4317,7 +4333,7 @@ def _execute_openai_compat_runner(
         "Return ONLY one valid JSON object matching this schema (no markdown prose outside JSON):\n"
         '{"summary": "...", "applied_annotation_ids": [], '
         '"episodes": [{"episode_id": "ep_...", "title": "...", "summary": "...", "overview": "...", "project": null}], '
-        '"decisions": [{"project": null, "topic": "...", "statement": "...", "evidence_ids": ["ev_..."]}], '
+        '"decisions": [{"project": null, "topic": "...", "statement": "...", "authority": "user_confirmed|assistant_suggested|observed", "evidence_ids": ["ev_..."]}], '
         '"memories": [{"kind": "preference|fact|commitment|workflow|person", "confidence": "confirmed|tentative", "title": "...", "body": "...", "project": null, "scope": "global|project", "evidence_ids": ["ev_..."]}], '
         '"audio_attributions": [], "audio_moments": [], "nightly_closings": [], "delete_memory_ids": [], "retract_decision_ids": []}\n'
         "CRITICAL: Every `evidence_ids` entry MUST be copied verbatim from the `ev_...` IDs in the brief. "
