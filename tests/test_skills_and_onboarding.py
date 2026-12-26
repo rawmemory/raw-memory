@@ -335,6 +335,7 @@ const html = fs.readFileSync(process.argv[1], 'utf8');
 async function runScenario(opts) {
   const errs = [];
   const importBodies = [];
+  let discoveryCount = 0;
   const dreamBodies = [];
   let copiedTexts = [];
 
@@ -378,6 +379,7 @@ async function runScenario(opts) {
           };
         }
         if (u.includes('/api/v1/connect/agent-memories/discover')) {
+          discoveryCount++;
           if (opts.discoverError) {
             return { ok: false, status: 500, json: async () => ({ detail: opts.discoverError }) };
           }
@@ -491,6 +493,10 @@ async function runScenario(opts) {
   w.setOnboardingStep(4);
   await tick(60);
   checkStepClean(4);
+  if (discoveryCount !== 0) errs.push('File scan before explicit choice');
+  obEl.querySelector('[data-testid="onboarding-import-choice"] button').click();
+  await tick(60);
+  if (discoveryCount !== 1) errs.push('Expected one user-requested file scan');
   const hasImportCard = Boolean(obEl.querySelector('[data-testid="onboarding-step4-import"]'));
   const hasExtractCard = Boolean(obEl.querySelector('[data-testid="onboarding-step4-extract"]'));
   const hasReadyCard = Boolean(obEl.querySelector('[data-testid="onboarding-step4-ready"]'));
@@ -503,6 +509,11 @@ async function runScenario(opts) {
   let importRowTextAfter = '';
   let importBtnTextWhenRecheckingImported = '';
   if (opts.clickImport && hasImportCard) {
+    if (!obEl.querySelector('[data-ob-action="import-agent-memories"]').disabled ||
+        obEl.querySelector('input[data-ob-imp-source]:checked')) errs.push('Sources selected by default');
+    const first = obEl.querySelector('input[data-ob-imp-source]');
+    first.click();
+    await tick(20);
     obEl.querySelector('[data-ob-action="import-agent-memories"]').click();
     await tick(90);
     previewVisibleAfterImport = Boolean(obEl.querySelector('[data-testid="onboarding-memory-preview"]'));

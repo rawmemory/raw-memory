@@ -233,15 +233,9 @@ async function _obDiscoverAgentMemories(force = false) {
     if (!res.ok || data.ok === false) {
       throw new Error(data.detail || data.error || "扫描本机已有记忆失败");
     }
-    const sources = Array.isArray(data.sources) ? data.sources : [];
-    const sel = {};
-    for (const s of sources) {
-      if (s && s.source_key && Number(s.new_entry_count || 0) > 0) {
-        sel[s.source_key] = true;
-      }
-    }
     ai.data = data;
-    ai.selected = sel;
+    // A scan only offers sources. Re-scanning cannot carry approval across file changes.
+    ai.selected = {};
     ai.loaded = true;
   } catch (err) {
     ai.error = String((err && err.message) || err || "扫描失败");
@@ -364,9 +358,6 @@ async function openOnboardingOverlay(startStep) {
   document.body.classList.toggle("has-ob-open", true);
   _obRenderReturnBar();
   _refreshOnboardingNativePerms();
-  if (ONBOARDING_STATE.step >= 3 && !ONBOARDING_STATE.agentImport.loaded && !ONBOARDING_STATE.agentImport.loading) {
-    _obDiscoverAgentMemories(false);
-  }
   if (ONBOARDING_STATE.step === 4) {
     if (!ONBOARDING_STATE.telemetryPreviewJson) _obLoadTelemetryPreview();
     if (!ONBOARDING_STATE.previewMemories.length && Number((ONBOARDING_STATE.summary || {}).active_memories || 0) > 0) {
@@ -467,9 +458,6 @@ function setOnboardingStep(nextStep) {
     Promise.resolve(loadAgents()).then(() => {
       if (ONBOARDING_STATE.open && ONBOARDING_STATE.step === 3) renderOnboardingOverlay();
     });
-  }
-  if (clamped >= 3 && !ONBOARDING_STATE.agentImport.loaded && !ONBOARDING_STATE.agentImport.loading) {
-    _obDiscoverAgentMemories(false);
   }
   if (clamped === 4 && typeof loadSkillsLibrary === "function" && (!SKILLS_CENTER_STATE || !SKILLS_CENTER_STATE.loaded)) {
     loadSkillsLibrary(false);
@@ -605,6 +593,8 @@ async function _obRunFirstExtraction() {
           if (!live()) return;
           await loadOnboardingState(true);
           finish(m||d?`本次新增 ${fmtNum(m)} 条记忆、${fmtNum(d)} 条决定。`:"整理完成，本次没有新增记忆或决定。");
+        } else if (data.status==="skipped_unconnected" || data.status==="runner_missing") {
+          finish("尚未连接整理助手。返回上一步连接本机助手，或在工作台配置模型后再试。");
         } else if (data.status==="skipped_empty") {
           finish("本轮没有适合提取的新记录。");
         } else {
@@ -908,9 +898,9 @@ function _obRenderStep4Html(sum, totalEvCnt) {
           }).join("")}
         </div>
         <div class="ob-cold-foot">
-          <span role="status" class="ob-status-txt">${esc(ONBOARDING_STATE.extractStatusText || (hasUnimportedExternal ? "点击右侧按钮即可在几秒内导入首批真实记忆" : "发现的外部记忆已全部同步到 Raw Memory"))}</span>
+          <span role="status" class="ob-status-txt">${esc(ONBOARDING_STATE.extractStatusText || (hasUnimportedExternal ? "勾选想导入的来源。原文件会保留，重复内容自动跳过。" : "发现的外部记忆已全部同步到 Raw Memory"))}</span>
           <button type="button" class="md-btn ${hasMemories ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact" data-ob-action="import-agent-memories" ${(!selectedKeys.length || ai.importing) ? "disabled" : ""}>
-            ${ai.importing ? "正在导入…" : (selectedNewCount > 0 ? `一键导入所选记忆（${fmtNum(selectedNewCount)} 条）` : `导入所选来源（${fmtNum(selectedKeys.length)} 份）`)}
+            ${ai.importing ? "正在导入…" : (selectedNewCount > 0 ? `导入所选记忆（${fmtNum(selectedNewCount)} 条）` : `导入所选来源（${fmtNum(selectedKeys.length)} 份）`)}
           </button>
         </div>
       </div>
@@ -948,7 +938,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
         <div class="ob-cold-foot">
           <span class="ob-status-txt">${esc(ONBOARDING_STATE.extractStatusText || `提取结束后，可在「记忆全景」查看结果。`)}</span>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            ${ai.loading ? `<span class="chip">正在检查其他 AI 旧记忆…</span>` : `<button type="button" class="md-btn md-btn--text md-btn--compact" data-ob-action="rescan-agent-memories">${hasImportError ? "重试扫描其他 AI 记忆" : "再扫其他 AI 记忆"}</button>`}
+            ${ai.loading ? `<span class="chip">正在查找助手记忆…</span>` : !ai.loaded ? "" : `<button type="button" class="md-btn md-btn--text md-btn--compact" data-ob-action="rescan-agent-memories">${hasImportError ? "重试扫描其他 AI 记忆" : "重新查找助手记忆"}</button>`}
             <button type="button" class="md-btn ${extractBtnCls} md-btn--compact" data-ob-action="run-first-extract" ${ONBOARDING_STATE.extractRunning ? "disabled" : ""}>
               ${ONBOARDING_STATE.extractRunning ? "提炼中…" : "开始提取"}
             </button>
@@ -994,10 +984,10 @@ function _obRenderStep4Html(sum, totalEvCnt) {
             <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ob-action="copy-test-prompt">一键复制测试句</button>
           </div>
         </div>
-        <div class="ob-ready-foot">
-          <span class="ob-status-txt">刚在其他工具里生成了记录？随时可再扫描一次</span>
-          <button type="button" class="md-btn md-btn--text md-btn--compact" data-ob-action="rescan-step4">重新扫描本机</button>
-        </div>
+        ${ai.loaded ? `<div class="ob-ready-foot">
+          <span class="ob-status-txt">没有找到可导入的助手记忆。</span>
+          <button type="button" class="md-btn md-btn--text md-btn--compact" data-ob-action="rescan-step4">重新查找</button>
+        </div>` : ""}
       </div>
     `;
   } else {
@@ -1103,6 +1093,10 @@ function _obRenderStep4Html(sum, totalEvCnt) {
       <h1 class="ob-h1">${isBlankEnvironment ? "从下一段对话开始" : "选择怎样准备记忆"}</h1>
       <p class="ob-lead">${isBlankEnvironment ? "接入助手并开启数据源后，就可以在工作台查看收集到的原文。" : "可以从已有助手导入记忆，也可以先查看本机的记录，再决定是否提取。"}</p>
       ${mainFlowHtml}
+      ${!ai.loaded && !ai.loading ? `<div class="ob-ready-foot" data-testid="onboarding-import-choice">
+        <span class="ob-status-txt">已有助手记忆？点击后只读查找本机助手的记忆文件，导入前可逐项选择。</span>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ob-action="rescan-agent-memories">查找可导入的记忆</button>
+      </div>` : ""}
       ${previewHtml}
       ${autostartHtml}
       ${telemetryHtml}

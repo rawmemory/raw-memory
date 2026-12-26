@@ -652,7 +652,9 @@ function _startDreamPoll(opts) {
         if (last.status === "succeeded") {
           showToast("记忆整理完成，已同步最新变化");
         } else if (last.status === "skipped_empty") {
-          showToast("本次无新增高信号待沉淀片段");
+          showToast("没有需要整理的新记录。");
+        } else if (last.status === "skipped_unconnected") {
+          showToast("请先在「接入 AI」中连接助手，再整理记忆。");
         } else if (last.message || last.error_message) {
           showToast("整理结束：" + String(last.message || last.error_message));
         }
@@ -1228,7 +1230,8 @@ function renderDreamStatusHtml() {
              failed: "失败",
              timeout: "超时",
              auth_required: "需登录",
-             runner_missing: "未找到 AI",
+             runner_missing: "助手不可用",
+             skipped_unconnected: "未连接助手",
              rate_limited: "限流",
            };
            const stLbl = stMap[r.status] || r.status;
@@ -1311,7 +1314,7 @@ function renderDreamStatusHtml() {
          <div class="dc-field">
            <label for="dc_runner_mode">整理使用的 AI 工具</label>
            <select id="dc_runner_mode" data-dc-select="runner">
-             <option value="auto" ${cfg.runner_mode === "auto" ? "selected" : ""}>自动选择本机已登录的 AI（当前：${esc(recommendedRunnerLabel)}）</option>
+             <option value="auto" ${cfg.runner_mode === "auto" ? "selected" : ""}>自动选择已连接的本机助手（当前：${esc(recommendedRunnerLabel)}）</option>
              ${runners.map((r) => `<option value="${esc(r.kind)}" ${cfg.runner_mode === r.kind ? "selected" : ""}>${esc(_sanitizeDreamRunText(r.label || _humanizeDreamRunnerLabel(r.kind)))}${r.ready ? " ✓" : "（未就绪）"}</option>`).join("")}
            </select>
          </div>
