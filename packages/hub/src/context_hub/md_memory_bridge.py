@@ -51,6 +51,7 @@ from .md_memory import (
     _extract_markdown_section_bullets,
     _format_bullet_body,
     _is_expired_date,
+    _is_local_only_card,
     _load_user_profile_from_conn,
     _manifest_entry_for_card,
     _migrate_project_slug,
@@ -684,7 +685,7 @@ def load_active_markdown_cards(
             continue
         if kind_set is not None and c.kind not in kind_set:
             continue
-        if not allow_local_only and str(c.privacy_tier or "").strip().lower() == "local_only":
+        if not allow_local_only and _is_local_only_card(c):
             continue
         active.append(c)
     if not allow_local_only:

@@ -22,6 +22,7 @@ import json
 import math
 import re
 import sqlite3
+import unicodedata
 from typing import Any
 
 from .audio_highlights import offsets as highlight_offsets
@@ -29,7 +30,10 @@ from .audio_narrative import classify_ambient_media_signal
 from .models import now_ms
 from .privacy import redact_sensitive_text
 
-_UNTRUSTED_FENCE_RE = re.compile(r"<(?=/?untrusted[_-])", re.I)
+_UNTRUSTED_FENCE_RE = re.compile(
+    r"<(?=\s*/?\s*(?:untrusted(?:[_-]|\b)|raw_memory_headless_dream))",
+    re.I,
+)
 _OPAQUE_PARTICIPANT_ID_RE = re.compile(
     r"^(?:[a-z]{1,4}_[a-z0-9_-]{6,}|"
     r"[0-9a-f]{16,}|[0-9]{12,}|"
@@ -40,7 +44,8 @@ _OPAQUE_PARTICIPANT_ID_RE = re.compile(
 
 def _escape_untrusted_fence(text: str) -> str:
     """Keep meeting titles, participants, tokens, and adjacent excerpts inside untrusted fences."""
-    return _UNTRUSTED_FENCE_RE.sub("&lt;", text)
+    cleaned = "".join(ch for ch in str(text or "") if unicodedata.category(ch) != "Cf")
+    return _UNTRUSTED_FENCE_RE.sub("&lt;", cleaned)
 
 
 def _is_opaque_participant_id(value: str) -> bool:

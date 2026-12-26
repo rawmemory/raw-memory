@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -32,7 +33,7 @@ from typing import Any, Protocol
 from context_hub.atomic_io import atomic_write_text, exclusive_file_lock
 from context_hub.intake_boundary import masked_identity, protect_capture
 from context_hub.models import CollectorStatusIn, RawEventIn, now_ms
-from context_hub.store import HubStore, HubStoreError
+from context_hub.store import HubStore
 
 from .registry import is_builtin_module_enabled
 
@@ -302,6 +303,28 @@ def _stats_from_full_checkpoints(full: dict[str, dict[str, Any]]) -> dict[str, d
     return out
 
 
+def _delete_stale_checkpoints(
+    conn: sqlite3.Connection, collector: str, candidates: dict[str, int],
+) -> int:
+    """A fresh acknowledgement or a pending/private cursor must survive a stale probe."""
+    cursor = conn.executemany(
+        """DELETE FROM collector_checkpoints
+             WHERE collector=? AND source_key=? AND updated_at=?
+               AND byte_offset=file_size
+               AND CASE WHEN json_valid(cursor_json) THEN
+                    json_type(cursor_json)='object'
+                    AND COALESCE(json_extract(cursor_json,'$.malformed'),0)=0
+                    AND COALESCE(json_extract(cursor_json,'$.budget_paused'),0)=0
+                    AND COALESCE(json_extract(cursor_json,'$.visibility_through_line'),0)=0
+                    AND COALESCE(json_extract(cursor_json,'$.state.private_session'),0)=0
+                    AND COALESCE(json_extract(cursor_json,'$.state.handoff_turn'),0)=0
+                    AND COALESCE(json_array_length(cursor_json,'$.state.handoff_sessions'),0)=0
+                   ELSE 0 END""",
+        ((collector, key, updated) for key, updated in candidates.items()),
+    )
+    return max(0, cursor.rowcount)
+
+
 class HubCheckpointStore:
     """Stores collector checkpoints directly inside `HubStore`'s WAL SQLite DB."""
 
@@ -346,6 +369,12 @@ class HubCheckpointStore:
             content_sha256=content_sha256,
             cursor=cursor,
         )
+
+    def delete_many(self, collector: str, candidates: dict[str, int]) -> int:
+        if not candidates or getattr(self.store, "read_only", False):
+            return 0
+        with self.store._tx(True) as conn:
+            return _delete_stale_checkpoints(conn, collector, candidates)
 
 
 class StandaloneCheckpointStore:
@@ -472,6 +501,16 @@ class StandaloneCheckpointStore:
             out = dict(row)
             out["cursor"] = json.loads(out.pop("cursor_json") or "{}")
             return out
+        finally:
+            conn.close()
+
+    def delete_many(self, collector: str, candidates: dict[str, int]) -> int:
+        if not candidates or self.db_path.is_symlink() or not self.db_path.is_file():
+            return 0
+        conn = sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=rw", uri=True, timeout=0.1)
+        try:
+            with conn:
+                return _delete_stale_checkpoints(conn, collector, candidates)
         finally:
             conn.close()
 
@@ -938,6 +977,11 @@ class Collector(Protocol):
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport: ...
 
 
+_REPORT_STATUS_ERROR_LAST_LOG: dict[str, float] = {}
+_REPORT_STATUS_ERROR_COOLDOWN_SECONDS = 300.0
+WATCH_HISTORY_MAXLEN = 64
+
+
 def run_collector(
     collector: Collector,
     sink: HubSink,
@@ -977,7 +1021,7 @@ def run_collector(
             report.status = "degraded"
             detail = f"spooled {report.spooled} events offline" if report.spooled else "offline delivery pending"
             report.message = f"{report.message}; {detail}".strip("; ")
-    except (OSError, ValueError, HTTPException, HubStoreError, sqlite3.Error) as exc:
+    except Exception as exc:  # noqa: BLE001
         from context_hub.diagnostics_log import compact_traceback_frames
 
         report = SyncReport(
@@ -986,21 +1030,34 @@ def run_collector(
             status="error",
             spool_drained=drained,
             duration_ms=round((time.perf_counter() - started) * 1000),
-            message=f"{type(exc).__name__}: {exc}",
-            errors=[f"{type(exc).__name__}: {exc}"],
+            # Exception strings can contain an entire source row, path or token.
+            message=f"collector_sync_failed ({type(exc).__name__})",
+            errors=[type(exc).__name__],
             error_frames=compact_traceback_frames(exc, max_frames=16, scrub=True),
         )
 
-    sink.report_status(
-        CollectorStatusIn(
-            collector=collector.name,
-            source=collector.source,  # type: ignore[arg-type]
-            status=report.status,  # type: ignore[arg-type]
-            items_synced=report.created + report.updated,
-            watermark=report.watermark,
-            message=report.message or f"created={report.created}, updated={report.updated}, existing={report.existing}, errors={report.skipped_errors}",
+    try:
+        sink.report_status(
+            CollectorStatusIn(
+                collector=collector.name,
+                source=collector.source,  # type: ignore[arg-type]
+                status=report.status,  # type: ignore[arg-type]
+                items_synced=report.created + report.updated,
+                watermark=report.watermark,
+                message=report.message or f"created={report.created}, updated={report.updated}, existing={report.existing}, errors={report.skipped_errors}",
+            )
         )
-    )
+    except Exception as exc:  # noqa: BLE001
+        now_mono = time.monotonic()
+        last_logged = _REPORT_STATUS_ERROR_LAST_LOG.get(collector.name)
+        if last_logged is None or (now_mono - last_logged) >= _REPORT_STATUS_ERROR_COOLDOWN_SECONDS:
+            _REPORT_STATUS_ERROR_LAST_LOG[collector.name] = now_mono
+            with suppress(OSError, ValueError):
+                print(
+                    f"[collector:{collector.name}] report_status skipped ({type(exc).__name__})",
+                    file=sys.stderr,
+                    flush=True,
+                )
     return report
 
 
@@ -1040,7 +1097,11 @@ def watch_collectors(
         # Running inside a non-main thread (e.g. test harness)
         old_int = old_term = None
 
-    history: list[list[SyncReport]] = []
+    # Bound in-memory tick history in continuous daemon mode (`max_ticks is None`) so
+    # long-lived watchers never accumulate unbounded SyncReport/traceback objects in RAM.
+    history: list[list[SyncReport]] | deque[list[SyncReport]] = (
+        [] if max_ticks is not None else deque(maxlen=WATCH_HISTORY_MAXLEN)
+    )
     ticks = 0
     fast_step = max(1.0, fast_interval_seconds)
     try:
@@ -1100,4 +1161,4 @@ def watch_collectors(
             signal.signal(signal.SIGINT, old_int)
         if old_term is not None:
             signal.signal(signal.SIGTERM, old_term)
-    return history
+    return list(history)

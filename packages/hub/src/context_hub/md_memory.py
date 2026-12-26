@@ -38,6 +38,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, unquote
 
 import yaml
 
@@ -348,9 +349,49 @@ def _one_line(text: str, max_len: int = 100) -> str:
     return _strip_unclosed_backtick(fallback) + "…"
 
 
+def _strip_html_comments(text: str) -> str:
+    """Remove HTML comments (including unclosed `<!--` and stray `-->`) in strict O(N) time."""
+    if "<!--" not in text and "-->" not in text:
+        return text
+    parts: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        start = text.find("<!--", pos)
+        if start == -1:
+            parts.append(text[pos:])
+            break
+        if start > pos:
+            parts.append(text[pos:start])
+        # Emit a space separator so adjacent fragments like `<!<!--x-->--` can never re-form `<!--`.
+        parts.append(" ")
+        end = text.find("-->", start + 4)
+        if end == -1:
+            break
+        pos = end + 3
+    return "".join(parts).replace("<!--", "").replace("-->", "")
+
+
+def _encode_toc_link_path(rel_path: str) -> str:
+    """Percent-encode parentheses, brackets, angle brackets, `%`, and whitespace in TOC link URLs."""
+    out: list[str] = []
+    for ch in rel_path:
+        if ch in {"%", "(", ")", "<", ">", "[", "]"} or ch.isspace():
+            out.append(quote(ch, safe=""))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _is_local_only_card(card: MarkdownCard) -> bool:
+    """Return True when a card is restricted (`local_only` or any non-shareable privacy tier)."""
+    return str(card.privacy_tier or "").strip().lower() not in {"shareable", "redacted"}
+
+
 def _toc_safe_text(text: str, max_len: int) -> str:
-    """Sanitize card title/summary for `MEMORY.md` so embedded links/secrets/ev_IDs never break lint."""
-    cleaned = _RAW_EV_ID_RE.sub("", str(text or ""))
+    """Sanitize card title/summary for `MEMORY.md` so embedded links/comments/secrets/ev_IDs never break lint."""
+    cleaned = _strip_html_comments(str(text or ""))
+    cleaned = _RAW_EV_ID_RE.sub("", cleaned)
     cleaned, _ = redact_sensitive_text(cleaned)
     # Collapse fenced code markers (```+) into single inline backtick so a TOC line never opens a fence
     cleaned = re.sub(r"`{3,}", "`", cleaned)
@@ -361,6 +402,7 @@ def _toc_safe_text(text: str, max_len: int) -> str:
             break
         cleaned = updated
     cleaned = cleaned.replace("[", "(").replace("]", ")")
+    cleaned = _strip_html_comments(cleaned)
     return _one_line(cleaned, max_len)
 
 
@@ -901,6 +943,7 @@ class MarkdownMemoryStore:
         limit: int = 10,
         include_archived: bool = False,
         cross_language: bool = False,
+        allow_local_only: bool = False,
     ) -> list[MarkdownSearchHit]:
         """Stopword-aware EN/CJK salience-ranked search across pure Markdown cards."""
         q_raw = (query or "").strip()
@@ -921,6 +964,7 @@ class MarkdownMemoryStore:
             project=project,
             include_archived=include_archived,
             include_expired=False,
+            allow_local_only=allow_local_only,
         )
         hits: list[MarkdownSearchHit] = []
         for card in candidates:
@@ -1618,6 +1662,7 @@ class MarkdownMemoryStore:
         max_lines: int = MEMORY_TOC_MAX_LINES,
         manifest: dict[str, Any] | None = None,
         project: str | None = None,
+        allow_local_only: bool = False,
     ) -> str:
         """Render Prompt-Cache-stable `MEMORY.md` strictly capped at `<= max_lines` (default 200)."""
         cap = max(20, min(int(max_lines), 200))
@@ -1634,7 +1679,7 @@ class MarkdownMemoryStore:
         for card in all_cards:
             current = card.current_focus()
             c = current.for_project(project) if current else None
-            if c is None:
+            if c is None or (not allow_local_only and _is_local_only_card(c)):
                 continue
             if c.rel_path.startswith(f"{ARCHIVE_DIR}/") or c.status in INACTIVE_STATUSES:
                 archived_count += 1
@@ -1642,7 +1687,7 @@ class MarkdownMemoryStore:
             if c.status == "needs_review":
                 pending_count += 1
                 continue
-            if c.status != "active" or not c.available(today=today):
+            if c.status != "active" or not c.available(today=today, allow_local_only=allow_local_only):
                 continue
             if not c.preload_in_toc:
                 lookup_only_count += 1
@@ -1718,9 +1763,10 @@ class MarkdownMemoryStore:
                 continue
             body_lines.extend(["", heading])
             for c in items[:take]:
-                desc = _toc_safe_text(c.summary or c.title, 76)
-                label = _toc_safe_text(c.title, 48)
-                body_lines.append(f"- [{label}]({c.rel_path}) — {desc}")
+                label = _toc_safe_text(c.title, 48) or _toc_safe_text(Path(c.rel_path).stem, 48) or "card"
+                desc = _toc_safe_text(c.summary or c.title, 76) or label
+                safe_rel = _encode_toc_link_path(c.rel_path)
+                body_lines.append(f"- [{label}]({safe_rel}) — {desc}")
             overflow += max(0, len(items) - take)
 
         lines = [*header, *body_lines]
@@ -1757,7 +1803,7 @@ class MarkdownMemoryStore:
                 "status": parsed.status,
                 "sha256": parsed.sha256,
                 "evidence_ids": list(prev.get("evidence_ids") or parsed.evidence_ids),
-                "privacy_tier": str(prev.get("privacy_tier") or "shareable"),
+                "privacy_tier": parsed.privacy_tier,
                 "preload_in_toc": bool(
                     prev.get("preload_in_toc") if "preload_in_toc" in prev else parsed.preload_in_toc
                 ),
@@ -1841,8 +1887,9 @@ class MarkdownMemoryStore:
             for _, target_rel in _MD_LINK_RE.findall(toc_text):
                 if target_rel.startswith(("http://", "https://", "#")):
                     continue
+                decoded_rel = unquote(target_rel) if "%" in target_rel else target_rel
                 try:
-                    norm_rel, target_file = self._resolve_safe_rel(target_rel)
+                    norm_rel, target_file = self._resolve_safe_rel(decoded_rel)
                 except ValueError as exc:
                     errors.append(f"Unsafe link in MEMORY.md: {exc}")
                     continue
@@ -1855,15 +1902,19 @@ class MarkdownMemoryStore:
         active_cards = 0
         archived_cards = 0
         if manifest is not None:
+            manifest_tier_flagged: set[str] = set()
             for rel, ent in (manifest.get("entries") or {}).items():
                 if isinstance(ent, dict):
                     tier = str(ent.get("privacy_tier") or "shareable").strip().lower()
                     if tier not in {"shareable", "redacted"}:
                         errors.append(f"Forbidden manifest privacy_tier ({tier}) for {rel}")
+                        manifest_tier_flagged.add(rel)
 
             cards = self._scan_all_cards(include_archived=True, manifest=manifest)
             today = _today_iso()
             for card in cards:
+                if _is_local_only_card(card) and card.rel_path not in manifest_tier_flagged:
+                    errors.append(f"Forbidden privacy_tier ({card.privacy_tier}) in {card.rel_path}")
                 in_archive = card.rel_path.startswith(f"{ARCHIVE_DIR}/")
                 if in_archive:
                     archived_cards += 1

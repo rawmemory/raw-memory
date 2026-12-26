@@ -27,7 +27,8 @@ _EXTENSION_ORIGIN_RE = re.compile(r"^(?:chrome-extension://[a-z]{32}|moz-extensi
 # `/api/vault/requests`, `DELETE /api/v2/events/{raw_id}`, and config write endpoints.
 # `/api/v2/events/revoke` is further restricted in the handler to `source=="browser"` and
 # `connector=="browser-mv3"` when called from an extension Origin. `/api/vault/grants/redeem`
-# requires a server-minted, single-use, origin-bound 256-bit `grant_token` approved by the owner.
+# requires a paired browser extension (`Origin` + `X-RawMemory-Extension-Token`) or an
+# authenticated owner session / passphrase header in addition to the single-use `grant_token`.
 _EXTENSION_ALLOWED_ENDPOINTS: frozenset[tuple[str, str]] = frozenset(
     {
         ("GET", "/api/v2/health"),
@@ -87,35 +88,42 @@ class LocalhostSecurityMiddleware(BaseHTTPMiddleware):
 
         origin = request.headers.get("origin")
         path = request.url.path
-        if origin is not None and path.startswith("/api/"):
-            clean_origin = origin.strip()
-            if clean_origin.lower() == "null":
-                return JSONResponse(
-                    status_code=403,
-                    content={"detail": "Forbidden Origin: null on localhost API"},
-                )
-            if _is_loopback_origin(clean_origin):
-                return await call_next(request)
-            if _EXTENSION_ORIGIN_RE.match(clean_origin):
-                method = request.method.upper()
-                if method == "OPTIONS":
-                    req_method = (request.headers.get("access-control-request-method") or "").strip().upper()
-                    if req_method:
-                        if (req_method, path) in _EXTENSION_ALLOWED_ENDPOINTS:
-                            return await call_next(request)
-                    elif path in _EXTENSION_ALLOWED_PATHS:
-                        return await call_next(request)
-                elif (method, path) in _EXTENSION_ALLOWED_ENDPOINTS:
+        if path.startswith("/api/"):
+            sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+            if origin is not None:
+                clean_origin = origin.strip()
+                if clean_origin.lower() == "null":
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Forbidden Origin: null on localhost API"},
+                    )
+                if _is_loopback_origin(clean_origin):
                     return await call_next(request)
+                if _EXTENSION_ORIGIN_RE.match(clean_origin):
+                    method = request.method.upper()
+                    if method == "OPTIONS":
+                        req_method = (request.headers.get("access-control-request-method") or "").strip().upper()
+                        if req_method:
+                            if (req_method, path) in _EXTENSION_ALLOWED_ENDPOINTS:
+                                return await call_next(request)
+                        elif path in _EXTENSION_ALLOWED_PATHS:
+                            return await call_next(request)
+                    elif (method, path) in _EXTENSION_ALLOWED_ENDPOINTS:
+                        return await call_next(request)
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "detail": "Browser extension origin is restricted to minimal MV3 capture endpoints"
+                        },
+                    )
                 return JSONResponse(
                     status_code=403,
-                    content={
-                        "detail": "Browser extension origin is restricted to minimal MV3 capture endpoints"
-                    },
+                    content={"detail": "Forbidden cross-origin request to localhost API"},
                 )
-            return JSONResponse(
-                status_code=403,
-                content={"detail": "Forbidden cross-origin request to localhost API"},
-            )
+            if sec_fetch_site == "cross-site":
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Forbidden cross-site request to localhost API"},
+                )
 
         return await call_next(request)

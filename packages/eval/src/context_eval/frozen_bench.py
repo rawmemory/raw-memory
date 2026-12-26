@@ -4431,11 +4431,17 @@ def _sample_shareable_rows(
     exclude_ids: set[str] | None = None,
     min_t_start: int | None = None,
     at_ms: int | None = None,
+    durable_ttl_days: int = 30,
 ) -> list[dict[str, Any]]:
-    """Sample strictly agent-eligible `deleted=0` shareable rows via `idx_raw_source_time` scans."""
+    """Sample strictly agent-eligible `deleted=0` shareable rows via `idx_raw_source_time` scans.
+
+    Strongly prefers non-expiring (`valid_until IS NULL`) or long-TTL (`valid_until > at_ms + durable_ttl_days`)
+    anchors over short-lived rows (e.g. ephemeral CI runs) so generated benchmarks remain durable.
+    """
     if not sources:
         return []
     eff_now = int(at_ms if at_ms is not None else now_ms())
+    durable_cutoff_ms = eff_now + max(0, int(durable_ttl_days)) * 86_400_000
     has_blob_col = has_raw_blob_col(conn)
     voice_sql = _voice_allowed_sql(conn)
     eff_blobs = blob_store_for_conn(conn)
@@ -4449,13 +4455,12 @@ def _sample_shareable_rows(
             continue
         # Unary `+` suppresses SQLite from preferring 2-col `idx_raw_privacy_time` over
         # `idx_raw_source_time(source, t_start DESC)` on rare channels like `calendar.local`.
-        clauses = [
+        base_clauses = [
             "source = ?",
             "+deleted = 0",
             "+privacy_tier = 'shareable'",
-            "(valid_until IS NULL OR valid_until > ?)",
         ]
-        params: list[Any] = [src_str, eff_now]
+        base_params: list[Any] = [src_str]
         select_cols = [
             "id",
             "source",
@@ -4466,40 +4471,55 @@ def _sample_shareable_rows(
             "body_text",
             "title",
             "t_start",
+            "valid_until",
             "curation_tier",
         ]
         if src_low == "voice":
-            clauses.append(voice_sql)
+            base_clauses.append(voice_sql)
             select_cols.append("event_json")
             if has_blob_col:
                 select_cols.append("body_blob_sha256")
         elif src_low == "ai_chat":
-            clauses.append(f"NOT {mech_sql}")
+            base_clauses.append(f"NOT {mech_sql}")
         if actor:
-            clauses.append("actor = ?")
-            params.append(actor)
+            base_clauses.append("actor = ?")
+            base_params.append(actor)
         if min_t_start is not None:
-            clauses.append("t_start >= ?")
-            params.append(int(min_t_start))
-        raw_rows.extend(
-            conn.execute(
-                f"""SELECT {', '.join(select_cols)}
-                    FROM raw_events
-                    WHERE {' AND '.join(clauses)}
-                    ORDER BY t_start DESC
-                    LIMIT ?""",
-                [*params, per_src_lim],
-            ).fetchall()
-        )
+            base_clauses.append("t_start >= ?")
+            base_params.append(int(min_t_start))
+
+        # Pass 1: fetch non-expiring (`valid_until IS NULL`) or long-TTL (`> now + 30d`) anchors first
+        # so hundreds of recent short-TTL ephemeral records never crowd out durable anchors.
+        durable_clauses = [*base_clauses, "(valid_until IS NULL OR valid_until > ?)"]
+        durable_batch = conn.execute(
+            f"""SELECT {', '.join(select_cols)}
+                FROM raw_events
+                WHERE {' AND '.join(durable_clauses)}
+                ORDER BY t_start DESC
+                LIMIT ?""",
+            [*base_params, durable_cutoff_ms, per_src_lim],
+        ).fetchall()
+        raw_rows.extend(durable_batch)
+
+        # Pass 2: supplement with currently active shorter-TTL rows only when durable rows are scarce.
+        if len(durable_batch) < per_src_lim:
+            rem_lim = per_src_lim - len(durable_batch)
+            short_clauses = [*base_clauses, "valid_until > ? AND valid_until <= ?"]
+            raw_rows.extend(
+                conn.execute(
+                    f"""SELECT {', '.join(select_cols)}
+                        FROM raw_events
+                        WHERE {' AND '.join(short_clauses)}
+                        ORDER BY t_start DESC
+                        LIMIT ?""",
+                    [*base_params, eff_now, durable_cutoff_ms, rem_lim],
+                ).fetchall()
+            )
 
     excluded = exclude_ids or set()
-    # Prefer rich rows (`>= min_chars`) and preferred language in Python without defeating SQLite indexes.
-    tier_buckets: tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]] = (
-        [],
-        [],
-        [],
-        [],
-    )
+    # Prefer durable TTL (`valid_until IS NULL` or `> now + 30d`) first, then rich rows (`>= min_chars`)
+    # and preferred language in Python without defeating SQLite indexes.
+    tier_buckets: tuple[list[dict[str, Any]], ...] = tuple([] for _ in range(8))
     seen_ids: set[str] = set()
     for row in raw_rows:
         eid = str(row["id"])
@@ -4525,6 +4545,8 @@ def _sample_shareable_rows(
             continue
         meta = _row_anonymized_meta(row, has_outbound_sensitive=has_sens)
         char_len = len(body)
+        raw_vu = row["valid_until"]
+        is_durable = raw_vu is None or int(raw_vu) > durable_cutoff_ms
         item = {
             "id": eid,
             "source": str(row["source"] or ""),
@@ -4534,14 +4556,15 @@ def _sample_shareable_rows(
         }
         is_rich = char_len >= int(min_chars)
         lang_ok = (not prefer_lang) or (meta["lang_profile"] == prefer_lang)
+        base_tier = 0 if is_durable else 4
         if is_rich and lang_ok:
-            tier_buckets[0].append(item)
+            tier_buckets[base_tier + 0].append(item)
         elif is_rich:
-            tier_buckets[1].append(item)
+            tier_buckets[base_tier + 1].append(item)
         elif lang_ok:
-            tier_buckets[2].append(item)
+            tier_buckets[base_tier + 2].append(item)
         else:
-            tier_buckets[3].append(item)
+            tier_buckets[base_tier + 3].append(item)
 
     picked: list[dict[str, Any]] = []
     for bucket in tier_buckets:
@@ -4573,6 +4596,7 @@ def _sample_cross_channel_anchors(
     if not _sqlite_table_exists(conn, "event_anchors"):
         return []
     eff_now = int(at_ms if at_ms is not None else now_ms())
+    durable_cutoff_ms = eff_now + 30 * 86_400_000
     has_blob_col = has_raw_blob_col(conn)
     voice_sql_r = _voice_allowed_sql(conn, "r")
     eff_blobs = blob_store_for_conn(conn)
@@ -4630,7 +4654,7 @@ def _sample_cross_channel_anchors(
         ev_rows = list(
             conn.execute(
                 f"""SELECT r.id, r.source, r.kind, r.project, r.privacy_tier,
-                           r.body_text, r.curation_tier,
+                           r.body_text, r.curation_tier, r.valid_until,
                            CASE WHEN r.source = 'voice' THEN r.event_json ELSE NULL END AS event_json
                            {blob_sel}
                     FROM event_anchors ea
@@ -4643,9 +4667,10 @@ def _sample_cross_channel_anchors(
                       AND (r.valid_until IS NULL OR r.valid_until > ?)
                       AND (r.source != 'voice' OR {voice_sql_r})
                       AND NOT {mech_sql_r}
-                    ORDER BY r.t_start DESC
+                    ORDER BY CASE WHEN r.valid_until IS NULL OR r.valid_until > ? THEN 0 ELSE 1 END,
+                             r.t_start DESC
                     LIMIT 24""",
-                (anchor, eff_now),
+                (anchor, eff_now, durable_cutoff_ms),
             ).fetchall()
         )
         # If the newest 24 events on this anchor came from a single dominant channel, pull cross-source siblings.
@@ -4655,7 +4680,7 @@ def _sample_cross_channel_anchors(
             ev_rows.extend(
                 conn.execute(
                     f"""SELECT r.id, r.source, r.kind, r.project, r.privacy_tier,
-                               r.body_text, r.curation_tier,
+                               r.body_text, r.curation_tier, r.valid_until,
                                CASE WHEN r.source = 'voice' THEN r.event_json ELSE NULL END AS event_json
                                {blob_sel}
                         FROM event_anchors ea
@@ -4669,9 +4694,10 @@ def _sample_cross_channel_anchors(
                           AND (r.valid_until IS NULL OR r.valid_until > ?)
                           AND (r.source != 'voice' OR {voice_sql_r})
                           AND NOT {mech_sql_r}
-                        ORDER BY r.t_start DESC
+                        ORDER BY CASE WHEN r.valid_until IS NULL OR r.valid_until > ? THEN 0 ELSE 1 END,
+                                 r.t_start DESC
                         LIMIT 12""",
-                    (anchor, dom_src, eff_now),
+                    (anchor, dom_src, eff_now, durable_cutoff_ms),
                 ).fetchall()
             )
         doc_scoped = needs_document_scope(anchor)
@@ -4733,6 +4759,7 @@ def _sample_multi_source_relation_entities(
         return []
 
     eff_now = int(at_ms if at_ms is not None else now_ms())
+    durable_cutoff_ms = eff_now + 30 * 86_400_000
     has_blob_col = has_raw_blob_col(conn)
     voice_sql_r = _voice_allowed_sql(conn, "r")
     eff_blobs = blob_store_for_conn(conn)
@@ -4801,7 +4828,7 @@ def _sample_multi_source_relation_entities(
         if not etype or not ekey or detect_secrets(ekey) or detect_outbound_sensitive(ekey):
             continue
         ev_rows = conn.execute(
-            f"""SELECT r.id, r.source, r.kind, r.privacy_tier, r.body_text, r.curation_tier,
+            f"""SELECT r.id, r.source, r.kind, r.privacy_tier, r.body_text, r.curation_tier, r.valid_until,
                        CASE WHEN r.source = 'voice' THEN r.event_json ELSE NULL END AS event_json
                        {blob_sel}
                 FROM relation_entities re
@@ -4815,9 +4842,10 @@ def _sample_multi_source_relation_entities(
                   AND (r.valid_until IS NULL OR r.valid_until > ?)
                   AND (r.source != 'voice' OR {voice_sql_r})
                   AND NOT {mech_sql_r}
-                ORDER BY r.t_start DESC
+                ORDER BY CASE WHEN r.valid_until IS NULL OR r.valid_until > ? THEN 0 ELSE 1 END,
+                         r.t_start DESC
                 LIMIT 24""",
-            (etype, ekey, eff_now),
+            (etype, ekey, eff_now, durable_cutoff_ms),
         ).fetchall()
         by_src: dict[str, str] = {}
         for er in ev_rows:
@@ -4914,9 +4942,14 @@ def scaffold_personal_bench_v2(
                 if "valid_until" in m_cols:
                     m_clauses.append("(valid_until IS NULL OR valid_until > ?)")
                     m_params.append(now)
+                    m_order = "CASE WHEN valid_until IS NULL OR valid_until > ? THEN 0 ELSE 1 END, rowid DESC"
+                    m_order_params: list[Any] = [now + 30 * 86_400_000]
+                else:
+                    m_order = "rowid DESC"
+                    m_order_params = []
                 for r in conn.execute(
-                    f"SELECT id FROM memories WHERE {' AND '.join(m_clauses)} ORDER BY rowid DESC LIMIT 6",
-                    m_params,
+                    f"SELECT id FROM memories WHERE {' AND '.join(m_clauses)} ORDER BY {m_order} LIMIT 6",
+                    [*m_params, *m_order_params],
                 ).fetchall():
                     l3_mem_ids.append(str(r[0]))
 

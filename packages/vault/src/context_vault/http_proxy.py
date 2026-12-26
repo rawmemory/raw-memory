@@ -518,10 +518,11 @@ def _expand_redaction_needles(
         if not val:
             continue
         _add(val)
-        if len(val) >= 4:
+        if len(val) >= 3:
             encoded = url_quote(val, safe="")
             if encoded != val and len(encoded) >= 4:
                 _add(encoded)
+        if len(val) >= 4:
             raw_bytes = val.encode("utf-8")
             b64_inputs: list[bytes] = [raw_bytes]
             if len(raw_bytes) >= 6:
@@ -558,17 +559,22 @@ def _expand_redaction_needles(
         parts = clean.split(" ", 1)
         if len(parts) == 2 and parts[0].lower() in {"bearer", "basic", "token", "apikey"}:
             tok = parts[1].strip()
-            if len(tok) >= 4:
+            if len(tok) >= 3:
                 _add(tok)
     return needles
 
 
 def _build_redaction_variants(secrets_values: Sequence[str]) -> list[str]:
-    """Expand raw needles with URL-encoded and card-formatted variants, sorted longest-first."""
+    """Expand raw needles with URL-encoded and card-formatted variants, sorted longest-first.
+
+    Preserves 3-character non-whitespace secrets (e.g. 3-digit CVVs / short PINs); short
+    variants (< 4 chars) are matched with boundary guards in `_find_merged_redaction_spans`
+    so unrelated longer numbers/words (e.g. `12345` for CVV `234`) are never corrupted.
+    """
     variants: set[str] = set()
     for raw in secrets_values:
         val = str(raw or "")
-        if len(val) < 4:
+        if len(val) < 3 or not val.strip():
             continue
         variants.add(val)
         encoded = url_quote(val, safe="")
@@ -582,6 +588,21 @@ def _build_redaction_variants(secrets_values: Sequence[str]) -> list[str]:
             variants.add(" ".join(groups))
             variants.add("-".join(groups))
     return sorted(variants, key=len, reverse=True)
+
+
+def _is_ascii_digit(ch: str) -> bool:
+    return "0" <= ch <= "9"
+
+
+def _short_variant_boundaries_ok(text: str, pos: int, end: int, variant: str) -> bool:
+    """Boundary guard for 3-char secrets so e.g. CVV '234' redacts `cvv=234` / `"234"` without corrupting `12345`."""
+    if variant.isascii() and variant.isdigit():
+        left_ok = pos == 0 or not _is_ascii_digit(text[pos - 1])
+        right_ok = end == len(text) or not _is_ascii_digit(text[end])
+        return left_ok and right_ok
+    left_ok = (not variant[0].isalnum()) or pos == 0 or not text[pos - 1].isalnum()
+    right_ok = (not variant[-1].isalnum()) or end == len(text) or not text[end].isalnum()
+    return left_ok and right_ok
 
 
 def _redaction_overlap_margin(needles: Sequence[str]) -> int:
@@ -651,19 +672,21 @@ def _find_merged_redaction_spans(
     spans: list[tuple[int, int]] = []
     for v in variants:
         v_len = len(v)
+        is_short = v_len < 4
         last_s = -1
         last_e = -1
         pos = text.find(v, 0)
         while pos != -1 and pos < search_end:
             end = pos + v_len
-            if last_e > pos:
-                if end > last_e:
+            if not is_short or _short_variant_boundaries_ok(text, pos, end, v):
+                if last_e > pos:
+                    if end > last_e:
+                        last_e = end
+                else:
+                    if last_s != -1:
+                        spans.append((last_s, last_e))
+                    last_s = pos
                     last_e = end
-            else:
-                if last_s != -1:
-                    spans.append((last_s, last_e))
-                last_s = pos
-                last_e = end
             pos = text.find(v, pos + 1)
         if last_s != -1:
             spans.append((last_s, last_e))
@@ -694,6 +717,33 @@ def _find_merged_redaction_spans(
             cur_s, cur_e = s, e
     merged.append((cur_s, cur_e))
     return merged
+
+
+def redact_text_with_needles(text: str, secrets_values: Sequence[str]) -> str:
+    """Replace all secret variants in `text` (merged spans; boundary-aware for 3-char secrets)."""
+    if not text:
+        return text
+    variants = _build_redaction_variants(secrets_values)
+    if not variants:
+        return text
+    spans = _find_merged_redaction_spans(
+        text,
+        variants,
+        limit_start=None,
+        allow_eof_prefix_for_long_variants=False,
+    )
+    if not spans:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for s, e in spans:
+        if s > cursor:
+            parts.append(text[cursor:s])
+        parts.append(_REDACTION_MARKER)
+        cursor = e
+    if cursor < len(text):
+        parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def redact_and_truncate_bytes(

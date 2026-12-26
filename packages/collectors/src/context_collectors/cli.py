@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -69,6 +70,7 @@ from .service import (
     build_readiness_report,
     install_macos_services,
     macos_services_status,
+    rotate_dream_logs,
     uninstall_macos_services,
 )
 from .window import WindowFocusCollector
@@ -101,6 +103,222 @@ def _parse_collector_selection(selected: str) -> list[str]:
 
 
 _CURATION_LOG_MAX_BYTES = 4 * 1024 * 1024
+LOW_DISK_WARN_BYTES = 5 * 1024 * 1024 * 1024  # 5 GiB
+LOW_DISK_PAUSE_BYTES = 1 * 1024 * 1024 * 1024  # 1 GiB
+_LOW_DISK_WARN_COOLDOWN_SECONDS = 900.0
+_WATCH_HOOK_ERROR_COOLDOWN_SECONDS = 300.0
+_DREAM_LOG_ROTATE_INTERVAL_SECONDS = 300.0
+
+
+def _existing_ancestor(path: Path) -> Path:
+    cur = Path(path).expanduser()
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return cur
+
+
+def check_disk_space(
+    data_dir: Path,
+    *,
+    warn_bytes: int = LOW_DISK_WARN_BYTES,
+    pause_bytes: int = LOW_DISK_PAUSE_BYTES,
+    usage_fn: Callable[[Path], Any] | None = None,
+) -> dict[str, Any]:
+    """Inspect free disk space on the filesystem backing `data_dir`.
+
+    Returns a structured status dict with `level` in `{"ok", "warn", "critical", "unknown"}`
+    and `pause_backfill=True` whenever free space drops below `pause_bytes` (`1 GiB` default).
+    """
+    probe_fn = usage_fn or shutil.disk_usage
+    target = _existing_ancestor(data_dir)
+    try:
+        usage = probe_fn(target)
+        free_bytes = int(usage.free)
+        total_bytes = int(usage.total)
+    except OSError:
+        return {
+            "ok": False,
+            "level": "unknown",
+            "free_bytes": None,
+            "total_bytes": None,
+            "free_gib": None,
+            "warn_bytes": int(warn_bytes),
+            "pause_bytes": int(pause_bytes),
+            "pause_backfill": False,
+        }
+    if free_bytes < pause_bytes:
+        level = "critical"
+        pause_backfill = True
+    elif free_bytes < warn_bytes:
+        level = "warn"
+        pause_backfill = False
+    else:
+        level = "ok"
+        pause_backfill = False
+    return {
+        "ok": True,
+        "level": level,
+        "free_bytes": free_bytes,
+        "total_bytes": total_bytes,
+        "free_gib": round(free_bytes / (1024**3), 2),
+        "warn_bytes": int(warn_bytes),
+        "pause_bytes": int(pause_bytes),
+        "pause_backfill": pause_backfill,
+    }
+
+
+class _DiskSpaceGuard:
+    """Throttled low-disk monitor & backpressure guard for `raw-collectors watch`."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        warn_bytes: int = LOW_DISK_WARN_BYTES,
+        pause_bytes: int = LOW_DISK_PAUSE_BYTES,
+        cooldown_seconds: float = _LOW_DISK_WARN_COOLDOWN_SECONDS,
+        stream: Any = None,
+        usage_fn: Callable[[Path], Any] | None = None,
+    ) -> None:
+        self._data_dir = Path(data_dir).expanduser()
+        self._warn_bytes = max(0, int(warn_bytes))
+        self._pause_bytes = max(0, int(pause_bytes))
+        self._cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self._stream = stream
+        self._usage_fn = usage_fn
+        self._diag = DiagnosticsLogger(self._data_dir, component="collectors")
+        self._last_level: str = "ok"
+        self._last_warn_mono: float | None = None
+        self._suppressed: int = 0
+
+    def check(self) -> dict[str, Any]:
+        status = check_disk_space(
+            self._data_dir,
+            warn_bytes=self._warn_bytes,
+            pause_bytes=self._pause_bytes,
+            usage_fn=self._usage_fn,
+        )
+        level = str(status.get("level") or "unknown")
+        target = self._stream if self._stream is not None else sys.stderr
+        now_mono = time.monotonic()
+
+        if level == "ok":
+            if self._last_level in {"warn", "critical"}:
+                ts_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                free_gib = float(status.get("free_gib") or 0.0)
+                with contextlib.suppress(OSError):
+                    print(
+                        f"{ts_iso} [watch] Disk space recovered ({free_gib:.2f} GiB free); "
+                        "background backfill active.",
+                        file=target,
+                        flush=True,
+                    )
+                self._last_level = "ok"
+                self._last_warn_mono = None
+                self._suppressed = 0
+            return status
+
+        if level not in {"warn", "critical"}:
+            return status
+
+        free_gib = float(status.get("free_gib") or 0.0)
+        threshold_gib = (
+            self._pause_bytes / (1024**3)
+            if level == "critical"
+            else self._warn_bytes / (1024**3)
+        )
+        level_changed = level != self._last_level
+        cooldown_elapsed = (
+            self._last_warn_mono is None
+            or (now_mono - self._last_warn_mono) >= self._cooldown_seconds
+        )
+        if not (level_changed or cooldown_elapsed):
+            self._suppressed += 1
+            return status
+
+        ts_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        suppressed = self._suppressed
+        self._last_level = level
+        self._last_warn_mono = now_mono
+        self._suppressed = 0
+        sup_note = f" [suppressed={suppressed}]" if suppressed > 0 else ""
+
+        if level == "critical":
+            detail = (
+                f"CRITICAL low disk space ({free_gib:.2f} GiB free < {threshold_gib:.2f} GiB): "
+                "pausing background backfill to protect SQLite WAL"
+            )
+        else:
+            detail = f"WARNING low disk space ({free_gib:.2f} GiB free < {threshold_gib:.2f} GiB)"
+
+        with contextlib.suppress(OSError):
+            print(f"{ts_iso} [watch] {detail}{sup_note}", file=target, flush=True)
+        with contextlib.suppress(Exception):
+            sig = make_signature("disk_space", level)
+            self._diag.emit_deduped(
+                sig,
+                "low_disk_space",
+                cooldown_seconds=max(1.0, self._cooldown_seconds),
+                severity="error" if level == "critical" else "warn",
+                signature=sig,
+                detail=detail,
+                extra={
+                    "level": level,
+                    "free_bytes": status.get("free_bytes"),
+                    "free_gib": free_gib,
+                    "pause_backfill": bool(status.get("pause_backfill")),
+                },
+            )
+        return status
+
+
+def make_watch_hook_error_logger(
+    data_dir: Path | None = None,
+    *,
+    stream: Any = None,
+    cooldown_seconds: float = _WATCH_HOOK_ERROR_COOLDOWN_SECONDS,
+) -> Callable[[str, BaseException], None]:
+    """Create a throttled, sanitized logger for isolated `watch` `_on_tick` hook failures."""
+    diag = DiagnosticsLogger(data_dir, component="collectors") if data_dir is not None else None
+    cooldown = max(0.0, float(cooldown_seconds))
+    state: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _log(hook_name: str, exc: BaseException) -> None:
+        with contextlib.suppress(Exception):
+            exc_type = type(exc).__name__
+            key = (str(hook_name), exc_type)
+            now_mono = time.monotonic()
+            rec = state.get(key)
+            if rec is not None and (now_mono - float(rec["last_mono"])) < cooldown:
+                rec["suppressed"] = int(rec["suppressed"]) + 1
+                return
+            suppressed = int(rec["suppressed"]) if rec is not None else 0
+            state[key] = {"last_mono": now_mono, "suppressed": 0}
+            detail = scrub_diagnostic_text(f"{exc_type}: {exc}", max_len=240)
+            ts_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            sup_note = f" [suppressed={suppressed}]" if suppressed > 0 else ""
+            target = stream if stream is not None else sys.stderr
+            print(
+                f"{ts_iso} [watch] hook '{hook_name}' isolated error: {detail}{sup_note}",
+                file=target,
+                flush=True,
+            )
+            if diag is not None:
+                sig = make_signature("watch_hook", hook_name, exc_type)
+                diag.emit_deduped(
+                    sig,
+                    "watch_hook_error",
+                    cooldown_seconds=max(1.0, cooldown),
+                    severity="error",
+                    signature=sig,
+                    detail=detail,
+                    extra={"hook": hook_name, "error_type": exc_type},
+                )
+
+    return _log
 
 
 class _BackgroundCurationDispatcher:
@@ -127,6 +345,14 @@ class _BackgroundCurationDispatcher:
         self._proc: Any = None
         self._active_kind: str | None = None
         self._next_dream_check_mono: float = 0.0
+        self._next_dream_log_rotate_mono: float = 0.0
+
+    def _maybe_rotate_dream_logs(self) -> list[str]:
+        now_mono = time.monotonic()
+        if now_mono < self._next_dream_log_rotate_mono:
+            return []
+        self._next_dream_log_rotate_mono = now_mono + self._dream_check_interval_seconds
+        return rotate_dream_logs(self._store.data_dir)
 
     def _reap_if_done(self) -> bool:
         """Return True if a background curation process is still actively running."""
@@ -202,6 +428,8 @@ class _BackgroundCurationDispatcher:
         return kind
 
     def maybe_dispatch(self) -> str | None:
+        with contextlib.suppress(Exception):
+            self._maybe_rotate_dream_logs()
         if self._reap_if_done():
             return None
 
@@ -346,6 +574,7 @@ def _build_collectors(
         "ai_chat": AIChatCollector(
             max_files_per_provider=max_files_per_provider,
             since_days=since_days,
+            data_dir=data_dir,
         ),
         "clipcontext": ClipContextCollector(workbench_url=workbench_url),
         "audio": AudioCollector(asr_mode=asr_mode, data_dir=data_dir),
@@ -1071,6 +1300,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         log_tick = make_watch_tick_logger(resolved_data_dir, stream=sys.stderr)
         log_mobile_sync = make_mobile_sync_tick_logger(resolved_data_dir, stream=sys.stderr)
+        log_hook_error = make_watch_hook_error_logger(resolved_data_dir, stream=sys.stderr)
+        disk_guard = _DiskSpaceGuard(resolved_data_dir, stream=sys.stderr)
         curation_dispatcher = (
             _BackgroundCurationDispatcher(sink.store)
             if isinstance(sink, DirectHubSink) and args.max_ticks is None
@@ -1081,21 +1312,49 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(sink, DirectHubSink)
             else None
         )
+        dream_log_rotate_state: dict[str, float] = {"next_mono": 0.0}
 
         def _on_tick(reports: list[Any]) -> None:
-            log_tick(reports)
+            try:
+                log_tick(reports)
+            except Exception as exc:  # noqa: BLE001
+                log_hook_error("tick_logger", exc)
+            disk_status: dict[str, Any] = {"pause_backfill": False, "level": "ok"}
+            try:
+                disk_status = disk_guard.check()
+            except Exception as exc:  # noqa: BLE001
+                log_hook_error("disk_space_guard", exc)
             if isinstance(sink, DirectHubSink):
                 try:
                     from context_hub.mobile_sync import sync_if_enabled
 
                     mobile_report = sync_if_enabled(sink.store)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     mobile_report = {"ok": False, "error": type(exc).__name__}
-                log_mobile_sync(mobile_report)
-                if relations_backfill is not None:
-                    relations_backfill.maybe_step()
+                try:
+                    log_mobile_sync(mobile_report)
+                except Exception as exc:  # noqa: BLE001
+                    log_hook_error("mobile_sync_logger", exc)
+                if relations_backfill is not None and not disk_status.get("pause_backfill"):
+                    try:
+                        relations_backfill.maybe_step()
+                    except Exception as exc:  # noqa: BLE001
+                        log_hook_error("relations_backfill", exc)
                 if curation_dispatcher is not None:
-                    curation_dispatcher.maybe_dispatch()
+                    try:
+                        curation_dispatcher.maybe_dispatch()
+                    except Exception as exc:  # noqa: BLE001
+                        log_hook_error("curation_dispatcher", exc)
+            if curation_dispatcher is None:
+                now_mono = time.monotonic()
+                if now_mono >= dream_log_rotate_state["next_mono"]:
+                    dream_log_rotate_state["next_mono"] = (
+                        now_mono + _DREAM_LOG_ROTATE_INTERVAL_SECONDS
+                    )
+                    try:
+                        rotate_dream_logs(resolved_data_dir)
+                    except Exception as exc:  # noqa: BLE001
+                        log_hook_error("dream_log_rotation", exc)
 
         try:
             watch_collectors(

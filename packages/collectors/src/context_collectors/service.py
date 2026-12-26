@@ -10,6 +10,7 @@ import platform
 import plistlib
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,97 @@ WORKBENCH_LABEL = "app.rawmemory.workbench"
 COLLECTORS_LABEL = "app.rawmemory.collectors"
 DREAM_LABEL = "app.rawmemory.dream"
 DEFAULT_WATCH_COLLECTORS = "ai_chat,browser,clipcontext,audio"
+DREAM_LOG_MAX_BYTES = 4 * 1024 * 1024  # 4 MiB (matches dream.catchup.log / voice_fast_path.log)
+DREAM_LOG_FILENAMES: tuple[str, ...] = ("dream.out.log", "dream.err.log")
 _MACOS_TCC_DIRS = ("Downloads", "Desktop", "Documents")
+
+
+def _is_dream_run_active(data_dir: Path) -> bool:
+    """Return True when `<data_dir>/dream.lock` exists and is held by a live process."""
+    lock_path = data_dir / "dream.lock"
+    try:
+        st = os.lstat(lock_path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    try:
+        payload = json.loads(lock_path.read_text(encoding="utf-8"))
+        pid = int(payload.get("pid") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return (time.time() - st.st_mtime) < 900.0
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def rotate_log_file_if_oversized(
+    log_path: Path,
+    *,
+    max_bytes: int = DREAM_LOG_MAX_BYTES,
+) -> bool:
+    """Atomically rotate `log_path` to `<log_path>.1` when size > `max_bytes`.
+
+    Refuses symlinks for the logs directory, target log file, and `.1` backup file.
+    """
+    logs_dir = log_path.parent
+    if logs_dir.is_symlink() or not logs_dir.is_dir():
+        return False
+    try:
+        st = os.lstat(log_path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= max_bytes:
+        return False
+    prev = log_path.with_name(f"{log_path.name}.1")
+    try:
+        prev_st = os.lstat(prev)
+        if stat.S_ISLNK(prev_st.st_mode):
+            return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    try:
+        os.replace(log_path, prev)
+    except OSError:
+        return False
+    with contextlib.suppress(OSError):
+        os.chmod(prev, 0o600)
+    return True
+
+
+def rotate_dream_logs(
+    data_dir: Path,
+    *,
+    max_bytes: int = DREAM_LOG_MAX_BYTES,
+    skip_if_active: bool = True,
+) -> list[str]:
+    """Rotate oversized LaunchAgent `dream.out.log` / `dream.err.log` safely when idle.
+
+    `app.rawmemory.dream` is a calendar-scheduled oneshot LaunchAgent (`RunAtLoad=False`),
+    so rotating between runs (while `dream.lock` is inactive) keeps log sizes bounded at
+    `4 MiB + .1` without disrupting any active LaunchAgent file descriptor.
+    """
+    resolved = Path(data_dir).expanduser()
+    if skip_if_active and _is_dream_run_active(resolved):
+        return []
+    logs_dir = resolved / "logs"
+    if logs_dir.is_symlink() or not logs_dir.is_dir():
+        return []
+    rotated: list[str] = []
+    for name in DREAM_LOG_FILENAMES:
+        if rotate_log_file_if_oversized(logs_dir / name, max_bytes=max_bytes):
+            rotated.append(name)
+    return rotated
 
 
 def default_launch_agents_dir() -> Path:
@@ -400,6 +491,8 @@ def sync_dream_launchagent(
     resolved_agents = Path(agents_dir).expanduser() if agents_dir else default_launch_agents_dir()
     log_dir = resolved_data / "logs"
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(OSError):
+        rotate_dream_logs(resolved_data)
     resolved_agents.mkdir(parents=True, exist_ok=True)
 
     cfg = config or load_dream_config(resolved_data)
@@ -511,6 +604,8 @@ def install_macos_services(
     resolved_agents = Path(agents_dir).expanduser() if agents_dir else default_launch_agents_dir()
     log_dir = resolved_data / "logs"
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(OSError):
+        rotate_dream_logs(resolved_data)
     resolved_agents.mkdir(parents=True, exist_ok=True)
 
     # Auto-provision TCC-safe isolated runtime when installing live from ~/Downloads, ~/Desktop, or ~/Documents

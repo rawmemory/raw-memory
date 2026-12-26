@@ -266,7 +266,8 @@ def test_workbench_approval_broker_anti_self_approval_and_origin_bound_blind_gra
     assert r_del2.json()["delivery"] is None
     assert r_del2.json()["expired_or_already_consumed"] is True
 
-    # 4. T3 `blind_grant` for Payment Card: Agent gets ONLY opaque grant_token, NEVER card number or CVV!
+    # 4. T3 `blind_grant` for Payment Card: Agent gets ONLY opaque grant metadata, NEVER card number or CVV!
+    #    Use auto_dispatch=False here to test explicit token-redemption & phishing-burn contracts.
     r_bg = agent_client.post(
         "/api/vault/requests",
         json={
@@ -276,6 +277,7 @@ def test_workbench_approval_broker_anti_self_approval_and_origin_bound_blind_gra
             "fields": ["cardholder_name", "card_number", "expiry_month", "expiry_year", "cvv"],
             "purpose": "Blind-fill checkout payment card",
             "target_origin": "https://vercel.com/team/billing",
+            "auto_dispatch": False,
         },
     )
     assert r_bg.status_code == 200
@@ -311,23 +313,60 @@ def test_workbench_approval_broker_anti_self_approval_and_origin_bound_blind_gra
     assert r_peek.status_code == 200
     assert r_peek.json()["fields"]["card_number"] == "4242424242429876"
 
-    # Phishing Defense: wrong origin is BLOCKED (403) AND permanently revokes the grant!
+    # Unauthenticated agent & unpaired extension MUST be rejected (403) on /api/vault/grants/redeem
     ext_origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert (
+        agent_client.post(
+            "/api/vault/grants/redeem",
+            json={"grant_token": grant_token, "current_origin": "https://vercel.com"},
+        ).status_code
+        == 403
+    )
+    assert (
+        agent_client.post(
+            "/api/vault/grants/redeem",
+            headers={"Origin": ext_origin},
+            json={"grant_token": grant_token, "current_origin": "https://vercel.com"},
+        ).status_code
+        == 403
+    )
+
+    # Pair MV3 browser extension once so paired-extension redeem & phishing defense are verified end-to-end
+    p_start = agent_client.post(
+        "/api/vault/extension/pair/start",
+        headers={"Origin": ext_origin},
+        json={"label": "Read for Agent"},
+    ).json()
+    assert (
+        owner_client.post(
+            "/api/vault/extension/pair/approve",
+            json={"pair_id": p_start["pair_id"], "approve": True, "passphrase": pw},
+        ).status_code
+        == 200
+    )
+    ext_tok = agent_client.post(
+        "/api/vault/extension/pair/claim",
+        headers={"Origin": ext_origin},
+        json={"pair_id": p_start["pair_id"]},
+    ).json()["extension_token"]
+    ext_headers = {"Origin": ext_origin, "X-RawMemory-Extension-Token": ext_tok}
+
+    # Phishing Defense: wrong origin is BLOCKED (403) AND permanently revokes the grant!
     r_phish = agent_client.post(
         "/api/vault/grants/redeem",
-        headers={"Origin": ext_origin},
+        headers=ext_headers,
         json={"grant_token": grant_token, "current_origin": "https://evil-vercel.com"},
     )
     assert r_phish.status_code == 403
     # Subsequent redeem on legitimate origin MUST fail because the grant was burned!
     r_burned = agent_client.post(
         "/api/vault/grants/redeem",
-        headers={"Origin": ext_origin},
+        headers=ext_headers,
         json={"grant_token": grant_token, "current_origin": "https://vercel.com"},
     )
     assert r_burned.status_code == 404
 
-    # Fresh blind_grant redeemed on exact bound origin from MV3 extension succeeds ONCE, then replays 404!
+    # Fresh blind_grant redeemed on exact bound origin from paired MV3 extension succeeds ONCE, then replays 404!
     r_bg2 = agent_client.post(
         "/api/vault/requests",
         json={
@@ -337,6 +376,7 @@ def test_workbench_approval_broker_anti_self_approval_and_origin_bound_blind_gra
             "fields": ["username", "password"],
             "purpose": "Blind-fill login",
             "target_origin": "https://cloud.example.com",
+            "auto_dispatch": False,
         },
     )
     bg2_id = r_bg2.json()["request"]["id"]
@@ -345,7 +385,7 @@ def test_workbench_approval_broker_anti_self_approval_and_origin_bound_blind_gra
 
     r_red = agent_client.post(
         "/api/vault/grants/redeem",
-        headers={"Origin": ext_origin},
+        headers=ext_headers,
         json={"grant_token": tok2, "current_origin": "https://cloud.example.com/signin"},
     )
     assert r_red.status_code == 200
@@ -354,7 +394,7 @@ def test_workbench_approval_broker_anti_self_approval_and_origin_bound_blind_gra
     assert (
         agent_client.post(
             "/api/vault/grants/redeem",
-            headers={"Origin": ext_origin},
+            headers=ext_headers,
             json={"grant_token": tok2, "current_origin": "https://cloud.example.com"},
         ).status_code
         == 404
@@ -391,6 +431,7 @@ def test_workbench_approval_broker_anti_self_approval_and_origin_bound_blind_gra
             "fields": ["card_number"],
             "purpose": "Lock wipe test",
             "target_origin": "https://vercel.com",
+            "auto_dispatch": False,
         },
     )
     bg3_id = r_bg3.json()["request"]["id"]
@@ -402,6 +443,7 @@ def test_workbench_approval_broker_anti_self_approval_and_origin_bound_blind_gra
     assert (
         agent_client.post(
             "/api/vault/grants/redeem",
+            headers=ext_headers,
             json={"grant_token": tok3, "current_origin": "https://vercel.com"},
         ).status_code
         == 404
@@ -463,7 +505,7 @@ def test_unified_and_standalone_vault_mcp_tools(tmp_path: Path) -> None:
         assert v_tools == {"vault_read", "vault_request"}
         _, v_res = await vault_mcp.call_tool("vault_read", {"subject": "self"})
         assert v_res["readable_fields"]["legal_name_en"] == "Sample User"
-        assert v_res["blind_settings"]["blind_approval_mode"] == "natural_language"
+        assert v_res["blind_settings"]["blind_approval_mode"] == "touch_id"
 
     asyncio.run(_run())
 
@@ -505,15 +547,15 @@ def test_locked_blind_delegate_chat_confirm_and_auto_trusted_hosts(tmp_path: Pat
     assert owner.get("/api/vault/autofill/self").status_code == 403
     assert owner.get(f"/api/vault/record/{ids['card']}").status_code == 403
 
-    # MenuBar pulse & status reflect locked UI + armed blind delegate + natural_language default
+    # MenuBar pulse & status reflect locked UI + armed blind delegate + strict touch_id default
     st = agent.get("/api/vault/status").json()
     assert st["unlocked"] is False
     assert st["blind_delegate_armed"] is True
-    assert st["blind_settings"]["blind_approval_mode"] == "natural_language"
+    assert st["blind_settings"]["blind_approval_mode"] == "touch_id"
     pulse = owner.get("/api/menubar/pulse").json()
     assert pulse["vault"]["unlocked"] is False
     assert pulse["vault"]["blind_delegate_armed"] is True
-    assert pulse["vault"]["blind_approval_mode"] == "natural_language"
+    assert pulse["vault"]["blind_approval_mode"] == "touch_id"
 
     # 2. Switch explicitly to strict `touch_id` mode: T3 request stays `pending` and `/confirm-chat` is rejected (403)
     assert (
@@ -619,6 +661,7 @@ def test_locked_blind_delegate_chat_confirm_and_auto_trusted_hosts(tmp_path: Pat
             "fields": ["cardholder_name", "card_number", "expiry_month", "expiry_year", "cvv"],
             "purpose": "Vercel Pro checkout",
             "target_origin": "https://vercel.com/billing",
+            "auto_dispatch": False,
         },
     )
     assert r_cc.status_code == 200
@@ -663,9 +706,17 @@ def test_locked_blind_delegate_chat_confirm_and_auto_trusted_hosts(tmp_path: Pat
     }
     assert "731" not in json.dumps(cc_del_non_ephemeral)
 
-    # Redeem succeeds on exact origin
-    r_red = agent.post(
+    # Unauthenticated agent MUST NOT redeem its own grant token (403); owner-passphrase header succeeds on exact origin
+    assert (
+        agent.post(
+            "/api/vault/grants/redeem",
+            json={"grant_token": cc_del["grant_token"], "current_origin": "https://vercel.com/team/billing"},
+        ).status_code
+        == 403
+    )
+    r_red = owner.post(
         "/api/vault/grants/redeem",
+        headers={"X-Vault-Passphrase": pw},
         json={"grant_token": cc_del["grant_token"], "current_origin": "https://vercel.com/team/billing"},
     )
     assert r_red.status_code == 200
@@ -733,7 +784,9 @@ def test_locked_blind_delegate_chat_confirm_and_auto_trusted_hosts(tmp_path: Pat
     assert auto_json["auto_approved"] is True
     assert auto_json["consumed"] is True
     assert auto_json["delivery"]["plaintext_exposed_to_agent"] is False
-    assert auto_json["delivery"]["grant_token"].startswith("vgr_")
+    assert auto_json["delivery"]["grant_id"].startswith("vgrant_")
+    assert "grant_token" not in auto_json["delivery"]
+    assert auto_json["delivery"]["grant_token_withheld"] is True
     assert "4242424242429876" not in json.dumps(auto_json)
 
     # Unknown origin MUST fail closed to `pending` (never auto-approved!)
@@ -920,7 +973,9 @@ def test_per_record_auto_blind_icon_toggle_preserves_zero_plaintext(tmp_path: Pa
     bg_json = r_bg.json()
     assert bg_json["auto_approved"] is True
     assert bg_json["delivery"]["plaintext_exposed_to_agent"] is False
-    assert bg_json["delivery"]["grant_token"].startswith("vgr_")
+    assert bg_json["delivery"]["grant_id"].startswith("vgrant_")
+    assert "grant_token" not in bg_json["delivery"]
+    assert bg_json["delivery"]["grant_token_withheld"] is True
     assert "4242424242429876" not in json.dumps(bg_json)
     assert "fields" not in bg_json["delivery"]
     assert all(
@@ -968,14 +1023,15 @@ def test_per_record_auto_blind_icon_toggle_preserves_zero_plaintext(tmp_path: Pa
 def test_natural_language_default_intent_chat_fallback_unbound_guard_and_preferences(
     tmp_path: Path,
 ) -> None:
-    """Plan A (Instinct-style natural-language-first UX + fail-closed security floor):
-    1) New/unlocked Vault defaults to `natural_language` and auto-arms non-plaintext blind delegate.
+    """Hardened natural-language blind mode UX + fail-closed security floor:
+    1) New Vault defaults to strict `touch_id`; owner can explicitly opt into `natural_language` mode.
     2) Credentials auto-bind `login_url` origin into `allowed_hosts`.
-    3) Bound target + `user_intent_quote` -> instant auto-approve (zero popup, zero plaintext).
-    4) Bound target WITHOUT `user_intent_quote` -> `awaiting_chat_confirmation` -> `confirm-chat` works without Touch ID.
+    3) Bound target + `user_intent_quote` -> instant auto-approve (zero popup, zero plaintext, `grant_token` withheld on `auto_dispatch=True`).
+    4) Bound target WITHOUT `user_intent_quote` -> `awaiting_chat_confirmation` -> `confirm-chat` works for non-`always_confirm` records.
     5) Unbound / phishing origin EVEN WITH `user_intent_quote` -> fails closed to `pending` AND `confirm-chat` is 403!
     6) Plaintext T2 `scoped_fields` ALWAYS stays `pending` and blocks `confirm-chat` (403).
-    7) Natural-language preference updates (`always_confirm`, `direct_on_bound`, `strict_touch_id`) enforce fail-closed guards.
+    7) Natural-language tightening (`always_confirm`, `strict_touch_id`) succeeds; `always_confirm` fails closed to out-of-band `pending`
+       (never `confirm-chat`); relaxing `direct_on_bound` (`auto_blind=True`) requires explicit owner auth, never agent delegation!
     """
     hub_dir = tmp_path / "hub_nl_default"
     HubStore(hub_dir)
@@ -991,15 +1047,23 @@ def test_natural_language_default_intent_chat_fallback_unbound_guard_and_prefere
     owner = TestClient(app)
     agent = TestClient(app)
 
-    # Unlock once -> automatically arms RAM-only blind delegate in default `natural_language` mode,
-    # then soft-lock UI (`full_lock=False`) so plaintext UI is locked (403) while blind use works seamlessly.
+    # New Vault starts in strict `touch_id` mode (soft-lock keeps blind_delegate_armed=False);
+    # owner explicitly opts into `natural_language` with passphrase, then soft-locks UI (`full_lock=False`)
+    # so plaintext UI is locked (403) while blind use works seamlessly.
+    assert owner.get("/api/vault/status").json()["blind_settings"]["blind_approval_mode"] == "touch_id"
     r_un = owner.post("/api/vault/unlock", json={"passphrase": pw})
     assert r_un.status_code == 200
-    assert r_un.json()["blind_delegate_armed"] is True
+    assert owner.post("/api/vault/lock", json={"full_lock": False}).json()["blind_delegate_armed"] is False
+    r_opt_nl = owner.post(
+        "/api/vault/blind-settings",
+        json={"blind_approval_mode": "natural_language", "passphrase": pw},
+    )
+    assert r_opt_nl.status_code == 200
+    assert r_opt_nl.json()["blind_delegate_armed"] is True
     assert owner.post("/api/vault/lock", json={"full_lock": False}).json()["blind_delegate_armed"] is True
     assert owner.get("/api/vault/autofill/self").status_code == 403
 
-    # 1. Bound origin + explicit user natural-language intent -> instant zero-popup auto-approve!
+    # 1. Bound origin + explicit user natural-language intent -> instant zero-popup auto-approve (grant_token withheld)!
     r_nl = agent.post(
         "/api/vault/requests",
         json={
@@ -1017,7 +1081,9 @@ def test_natural_language_default_intent_chat_fallback_unbound_guard_and_prefere
     assert nl_body["auto_approved"] is True
     assert nl_body["consumed"] is True
     assert nl_body["delivery"]["plaintext_exposed_to_agent"] is False
-    assert nl_body["delivery"]["grant_token"].startswith("vgr_")
+    assert nl_body["delivery"]["grant_id"].startswith("vgrant_")
+    assert "grant_token" not in nl_body["delivery"]
+    assert nl_body["delivery"]["grant_token_withheld"] is True
     assert "UltraSecret!2026" not in json.dumps(nl_body)
 
     # 2. Bound origin WITHOUT user intent -> 1-step in-chat confirmation (zero Touch ID!)
@@ -1041,7 +1107,8 @@ def test_natural_language_default_intent_chat_fallback_unbound_guard_and_prefere
         json={"user_confirmation_quote": "行，用吧"},
     )
     assert r_confirm.status_code == 200
-    assert r_confirm.json()["delivery"]["grant_token"].startswith("vgr_")
+    assert r_confirm.json()["delivery"]["grant_id"].startswith("vgrant_")
+    assert "grant_token" not in r_confirm.json()["delivery"]
     assert "UltraSecret!2026" not in json.dumps(r_confirm.json())
 
     # 3. Unbound / phishing origin EVEN WITH user_intent_quote -> fails closed to `pending` AND rejects confirm-chat!
@@ -1089,18 +1156,18 @@ def test_natural_language_default_intent_chat_fallback_unbound_guard_and_prefere
         == 403
     )
 
-    # 5. Natural-language rule: "always ask me in chat before using this credential"
+    # 5. Natural-language rule: tightening to `always_confirm` forces out-of-band `pending` owner approval!
     r_pref_ask = agent.post(
         "/api/vault/preferences/natural",
         json={
             "preference": "always_confirm",
             "record_id": ids["cred"],
-            "user_intent_quote": "以后 Cloud Example 登录每次都要在聊天里先问我",
+            "user_intent_quote": "以后 Cloud Example 登录每次都要先由我本人确认",
         },
     )
     assert r_pref_ask.status_code == 200
     assert r_pref_ask.json()["record"]["always_confirm"] is True
-    # Now even WITH `user_intent_quote`, it asks in chat first!
+    # Now even WITH `user_intent_quote`, `always_confirm` fails closed to `pending` (and blocks confirm-chat 403)!
     r_ask2 = agent.post(
         "/api/vault/requests",
         json={
@@ -1114,11 +1181,19 @@ def test_natural_language_default_intent_chat_fallback_unbound_guard_and_prefere
         },
     )
     assert r_ask2.status_code == 200
-    assert r_ask2.json()["awaiting_chat_confirmation"] is True
+    assert r_ask2.json()["request"]["status"] == "pending"
+    assert not r_ask2.json().get("awaiting_chat_confirmation")
+    assert (
+        agent.post(
+            f"/api/vault/requests/{r_ask2.json()['request']['id']}/confirm-chat",
+            json={"user_confirmation_quote": "允许"},
+        ).status_code
+        == 403
+    )
 
-    # 6. Natural-language rule: `direct_on_bound` is REFUSED on unbound payment card (empty allowed_hosts -> 403),
-    #    AND REFUSED while `always_confirm=True` is set without owner auth (403); once owner clears `always_confirm`,
-    #    `direct_on_bound` succeeds on bound credential (`allowed_hosts=['https://cloud.example.com']`) while STILL blocking phishing!
+    # 6. Natural-language rule: unauthenticated agent MUST NEVER relax `direct_on_bound` (`auto_blind=True`)!
+    #    Even after owner clears `always_confirm`, `/api/vault/preferences/natural` with `direct_on_bound` stays 403;
+    #    owner must authenticate out-of-band via `/api/vault/record/{id}/auto-blind` (while STILL blocking phishing!).
     r_pref_unbound = agent.post(
         "/api/vault/preferences/natural",
         json={
@@ -1139,7 +1214,7 @@ def test_natural_language_default_intent_chat_fallback_unbound_guard_and_prefere
     )
     assert r_pref_blocked_by_ac.status_code == 403
 
-    # Owner explicitly clears `always_confirm` with passphrase before allowing direct_on_bound
+    # Owner clears `always_confirm`, then verifies agent STILL cannot self-relax via `/preferences/natural` (403)
     assert (
         owner.post(
             f"/api/vault/record/{ids['cred']}/always-confirm",
@@ -1147,7 +1222,7 @@ def test_natural_language_default_intent_chat_fallback_unbound_guard_and_prefere
         ).status_code
         == 200
     )
-    r_pref_bound = agent.post(
+    r_pref_agent_blocked = agent.post(
         "/api/vault/preferences/natural",
         json={
             "preference": "direct_on_bound",
@@ -1155,9 +1230,17 @@ def test_natural_language_default_intent_chat_fallback_unbound_guard_and_prefere
             "user_intent_quote": "以后 Cloud Example 官网直接用，别每次问我",
         },
     )
-    assert r_pref_bound.status_code == 200
-    assert r_pref_bound.json()["record"]["auto_blind"] is True
-    assert r_pref_bound.json()["record"]["always_confirm"] is False
+    assert r_pref_agent_blocked.status_code == 403
+    assert vault.are_records_auto_blind([ids["cred"]]) is False
+
+    # Owner explicitly enables `auto_blind=True` via owner-authenticated endpoint
+    r_owner_auto = owner.post(
+        f"/api/vault/record/{ids['cred']}/auto-blind",
+        json={"enabled": True, "passphrase": pw},
+    )
+    assert r_owner_auto.status_code == 200
+    assert r_owner_auto.json()["record"]["auto_blind"] is True
+    assert r_owner_auto.json()["record"]["always_confirm"] is False
 
     # Bound origin auto-approves even without user_intent_quote
     r_direct = agent.post(

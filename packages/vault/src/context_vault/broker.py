@@ -46,7 +46,7 @@ from .http_proxy import (
     validate_http_templates,
     validate_proxy_target,
 )
-from .store import VaultStore, validate_exec_env_var_name
+from .store import DEFAULT_BLIND_APPROVAL_MODE, VaultStore, validate_exec_env_var_name
 
 
 class RequestMode(StrEnum):
@@ -62,6 +62,10 @@ VALID_REQUEST_MODES: frozenset[str] = frozenset(m.value for m in RequestMode)
 BLIND_NON_PLAINTEXT_MODES: frozenset[str] = frozenset(
     {"blind_exec", "blind_grant", "blind_copy", "blind_http"}
 )
+# Modes eligible for bound-target delegated blind use / in-chat confirmation.
+# `blind_copy` writes plaintext to the OS clipboard (readable by local shell tools like `pbpaste`),
+# so it ALWAYS fails closed to out-of-band owner approval (`pending`).
+BLIND_DELEGATABLE_MODES: frozenset[str] = frozenset({"blind_exec", "blind_grant", "blind_http"})
 _DELEGATED_BLIND_DECIDERS: frozenset[str] = frozenset(
     {"auto_blind_record", "auto_blind_trusted_host", "natural_language_intent", "chat_confirmed_blind"}
 )
@@ -686,9 +690,10 @@ class VaultApprovalBroker:
                 request_params["attachment_summaries"] = att_summaries_http
 
         # Determine initial status based on per-record toggles & blind approval policy.
-        # Strict invariant: `scoped_fields` plaintext AND any document/image attachment delivery ALWAYS stays `pending`!
+        # Strict invariant: `scoped_fields` plaintext, `blind_copy` clipboard export, `always_confirm`
+        # records, AND any document/image attachment delivery ALWAYS stay `pending` (out-of-band owner approval)!
         blind_settings = self.vault.get_blind_settings()
-        blind_mode = str(blind_settings.get("blind_approval_mode") or "natural_language")
+        blind_mode = str(blind_settings.get("blind_approval_mode") or DEFAULT_BLIND_APPROVAL_MODE)
         clean_intent = (user_intent_quote or "").strip()[:400]
         has_user_intent = len(clean_intent) >= 2
         auto_target = clean_origin or (clean_cmd[0] if clean_cmd else "concealed_clipboard")
@@ -698,7 +703,7 @@ class VaultApprovalBroker:
         auto_decider = "auto_blind_trusted_host"
         auto_note = f"auto_blind_trusted_host ({auto_target})"
 
-        if mode in BLIND_NON_PLAINTEXT_MODES and not has_attachments and delegate_passphrase:
+        if mode in BLIND_DELEGATABLE_MODES and not has_attachments and delegate_passphrase:
             is_always_confirm = bool(
                 matched_record_ids and self.vault.any_record_always_confirm(matched_record_ids)
             )
@@ -711,22 +716,25 @@ class VaultApprovalBroker:
                 (mode == "blind_grant" and self.vault.is_origin_bound_for_records(clean_origin, matched_record_ids))
                 or (mode == "blind_exec" and self.vault.is_command_allowlisted_for_bindings(clean_env, clean_cmd))
                 or (mode == "blind_http")  # `check_bindings_allow_origin` already enforced record allowed_hosts
-                or (mode == "blind_copy")  # local macOS concealed TTL clipboard (never leaves machine / never enters AI)
             )
 
-            # Strict fail-closed: `auto_blind` NEVER auto-approves `blind_exec` with empty `allowed_commands`
-            # and NEVER auto-approves `blind_grant` with empty `allowed_hosts`.
+            # Strict fail-closed:
+            # - `always_confirm` records ALWAYS stay `pending` (out-of-band Touch ID / Workbench approval),
+            #   preventing prompt-injected agent self-approval via `confirm_blind_use`.
+            # - `auto_blind` NEVER auto-approves `blind_exec` with empty `allowed_commands`
+            #   and NEVER auto-approves `blind_grant` with empty `allowed_hosts`.
             record_auto_allowed = bool(is_record_auto_blind and target_bound)
 
-            if record_auto_allowed:
+            if is_always_confirm:
+                can_auto_blind = False
+                use_chat_confirm = False
+            elif record_auto_allowed:
                 can_auto_blind = True
                 auto_decider = "auto_blind_record"
                 auto_note = f"auto_blind_record ({auto_target})"
             elif blind_mode == "natural_language":
                 if target_bound:
-                    if is_always_confirm:
-                        use_chat_confirm = True
-                    elif has_user_intent:
+                    if has_user_intent:
                         can_auto_blind = True
                         auto_decider = "natural_language_intent"
                         auto_note = f"nl_intent ({auto_target}): {clean_intent[:180]}"
@@ -734,14 +742,12 @@ class VaultApprovalBroker:
                         use_chat_confirm = True
                 # Unbound/new origin or unallowlisted CLI command fails closed to `pending` (owner confirmation).
             elif blind_mode == "auto_trusted_hosts":
-                if not is_always_confirm and (
+                if (
                     (mode == "blind_grant" and self.vault.is_origin_bound_for_records(clean_origin, matched_record_ids))
                     or (mode == "blind_exec" and self.vault.is_command_allowlisted_for_bindings(clean_env, clean_cmd))
                     or (mode == "blind_http")
                 ):
                     can_auto_blind = True
-                elif is_always_confirm and target_bound:
-                    use_chat_confirm = True
             elif blind_mode == "chat_confirm" and target_bound:
                 use_chat_confirm = True
             # Unbound/new origin or unallowlisted CLI command in `chat_confirm` fails closed to `pending` (owner confirmation).
@@ -828,15 +834,41 @@ class VaultApprovalBroker:
         """Step 2 of chat confirmation: complete a non-plaintext blind request after explicit user confirmation in chat."""
         self._expire_stale_db_requests()
         req = self.get_request(request_id)
-        if req["mode"] not in BLIND_NON_PLAINTEXT_MODES:
+        if req["mode"] == "blind_copy":
             raise PermissionError(
-                "In-chat confirmation is ONLY permitted for non-plaintext T3 blind use (`blind_grant` / `blind_exec` / `blind_copy` / `blind_http`), "
-                "never for plaintext `scoped_fields`."
+                "In-chat confirmation is NOT permitted for `blind_copy` (clipboard delivery); "
+                "explicit owner approval in Raw Memory.app / Workbench is strictly required."
+            )
+        if req["mode"] not in BLIND_DELEGATABLE_MODES:
+            raise PermissionError(
+                "In-chat confirmation is ONLY permitted for non-plaintext T3 blind use (`blind_grant` / `blind_exec` / `blind_http`), "
+                "never for plaintext `scoped_fields` or `blind_copy`."
             )
         if req.get("attachment_ids") or req.get("file_fields"):
             raise PermissionError(
                 "In-chat confirmation is NOT permitted for document/image attachment requests; "
                 "owner approval in Raw Memory.app / Workbench is strictly required."
+            )
+        req_rids: list[str] = []
+        if req.get("record_id"):
+            req_rids.append(str(req["record_id"]))
+        for spec in (req.get("env_bindings") or {}).values():
+            rid_part = str(spec).split(":", 1)[0].strip()
+            if rid_part and rid_part not in req_rids:
+                req_rids.append(rid_part)
+        if not req_rids and req.get("subject_id"):
+            inspected_r = self.vault.inspect_requested_fields(
+                subject_id=req["subject_id"],
+                fields=req.get("requested_fields") or None,
+            )
+            for m in inspected_r.get("matched_records") or []:
+                mid = str(m.get("id") or "").strip()
+                if mid and mid not in req_rids:
+                    req_rids.append(mid)
+        if req_rids and self.vault.any_record_always_confirm(req_rids):
+            raise PermissionError(
+                "This record has `always_confirm` enabled and requires out-of-band owner approval "
+                "in Raw Memory.app / Workbench (cannot be confirmed in chat)."
             )
         settings = self.vault.get_blind_settings()
         cur_mode = settings.get("blind_approval_mode")
@@ -1219,12 +1251,14 @@ class VaultApprovalBroker:
                 auto_dispatch=bool(req.get("auto_dispatch", True)),
                 field_kinds=grant_field_kinds,
             )
-            # CRITICAL: Agent delivery contains ONLY the opaque grant_token, NEVER plaintext secrets!
+            # CRITICAL: Agent delivery NEVER contains plaintext secrets!
+            # When `auto_dispatch=True` (default), withhold raw `grant_token` from the MCP agent
+            # response completely — the owner-paired browser extension pulls pending grants via
+            # `POST /api/vault/grants/pull` (with `X-RawMemory-Extension-Token`).
             delivery_payload = {
                 "content_is_untrusted_data": True,
                 "mode": "blind_grant",
                 "grant_id": grant_id,
-                "grant_token": grant_token,
                 "bound_origin": req["target_origin"],
                 "approved_fields": final_fields,
                 "available_field_keys": created_grant.field_keys,
@@ -1232,12 +1266,21 @@ class VaultApprovalBroker:
                 "single_use": True,
                 "auto_dispatch": created_grant.auto_dispatch,
                 "plaintext_exposed_to_agent": False,
-                "how_to_use": (
-                    "Pass `grant_token` + the live page's `current_origin` to the trusted local browser extension "
-                    "or `raw-vault redeem-grant` (POST /api/vault/grants/redeem) for direct origin-verified filling. "
-                    "When `auto_dispatch=true`, Read for Agent extension also pulls & fills the bound tab automatically."
-                ),
             }
+            if created_grant.auto_dispatch:
+                delivery_payload["grant_token_withheld"] = True
+                delivery_payload["how_to_use"] = (
+                    "The paired Read for Agent browser extension pulls & fills the bound tab automatically "
+                    "via POST /api/vault/grants/pull (`grant_token` is withheld when `auto_dispatch=true`). "
+                    "Poll fill progress with `vault_request(action='check_grant', grant_id=...)`."
+                )
+            else:
+                delivery_payload["grant_token"] = grant_token
+                delivery_payload["how_to_use"] = (
+                    "Pass `grant_token` + the live page's `current_origin` to a paired browser extension "
+                    "or owner-authenticated `raw-vault redeem-grant` (POST /api/vault/grants/redeem) "
+                    "for direct origin-verified filling."
+                )
 
         elif mode == "blind_copy":
             req_att_ids = [str(a).strip() for a in (req.get("attachment_ids") or []) if str(a).strip()]
