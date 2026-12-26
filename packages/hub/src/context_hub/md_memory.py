@@ -28,11 +28,14 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import errno
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -45,9 +48,10 @@ import yaml
 from .atomic_io import (
     atomic_write_json,
     atomic_write_text,
+    backup_corrupt_file,
     exclusive_file_lock,
-    read_json_dict_safe,
 )
+from .cloud_files import is_placeholder
 from .evidence_visibility import (
     evidence_sql,
     hide_withheld_successors,
@@ -62,6 +66,8 @@ from .project_resolver import normalize_project_slug
 from .tokenizer import extract_salient_query_units, normalize_text, score_query_salience
 
 MEMORY_TOC_MAX_LINES = 200
+MAX_MARKDOWN_CARD_BYTES = 1 * 1024 * 1024
+MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 MANIFEST_FILENAME = ".raw-memory-manifest.json"
 LOCK_FILENAME = ".md_memory.lock"
 MANIFEST_SCHEMA_VERSION = 1
@@ -101,6 +107,217 @@ class MarkdownConflictError(RuntimeError):
     """Raised when a card on disk changed since the caller read `expected_sha256`."""
 
     status_code = 409
+
+
+class MarkdownFileReadError(ValueError):
+    """Raised when a bounded O_NOFOLLOW + S_ISREG read refuses a symlink, FIFO, or oversized file."""
+
+    def __init__(self, message: str, *, reason: str = "os_error") -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _map_open_oserror(exc: OSError, name: str) -> Exception:
+    if exc.errno == errno.ENOENT:
+        return exc
+    symlink_errnos = {errno.ELOOP}
+    if hasattr(errno, "EMLINK"):
+        symlink_errnos.add(errno.EMLINK)
+    if exc.errno in symlink_errnos:
+        return MarkdownFileReadError(f"Symlink refused while reading {name}", reason="symlink")
+    if exc.errno in {errno.EISDIR, errno.ENOTDIR, getattr(errno, "EOPNOTSUPP", -1)}:
+        return MarkdownFileReadError(f"Non-regular file refused: {name}", reason="non_regular")
+    return MarkdownFileReadError(f"Unable to safely read {name}: {exc.strerror or exc}", reason="os_error")
+
+
+def read_regular_bytes_bounded(
+    path: Path,
+    *,
+    max_bytes: int = MAX_MARKDOWN_CARD_BYTES,
+    root: Path | None = None,
+    reject_placeholder: bool = False,
+) -> bytes:
+    """Atomically read a regular non-symlink file with O_NOFOLLOW, O_NONBLOCK, S_ISREG, and a hard byte cap.
+
+    When ``root`` is provided, traverses each path segment from ``root`` using ``dir_fd`` with
+    ``O_DIRECTORY | O_NOFOLLOW`` so neither intermediate directories nor the leaf can be swapped
+    via symlink TOCTOU. Never blocks on FIFOs and never allocates more than ``max_bytes + 1`` bytes.
+    """
+    cap = max(0, int(max_bytes))
+    target = Path(path)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    dir_flags = os.O_RDONLY | o_directory | o_nofollow | o_cloexec
+    file_flags = os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec
+
+    dir_fd: int | None = None
+    fd = -1
+    try:
+        if root is not None:
+            root_path = Path(root)
+            try:
+                rel = target.relative_to(root_path)
+            except ValueError as exc:
+                raise MarkdownFileReadError(
+                    f"Path escapes allowed root directory: {target.name}",
+                    reason="path_escape",
+                ) from exc
+            if not rel.parts or any(part in {"", ".", ".."} for part in rel.parts):
+                raise MarkdownFileReadError(
+                    f"Invalid relative path: {target.name}",
+                    reason="path_escape",
+                )
+            try:
+                cur_fd = os.open(str(root_path), dir_flags)
+            except OSError as exc:
+                if exc.errno == errno.ENOTDIR:
+                    with contextlib.suppress(OSError):
+                        if stat.S_ISLNK(root_path.lstat().st_mode):
+                            raise MarkdownFileReadError(
+                                f"Symlink refused while reading {root_path.name or root_path}",
+                                reason="symlink",
+                            ) from exc
+                mapped = _map_open_oserror(exc, root_path.name or str(root_path))
+                if mapped is exc:
+                    raise
+                raise mapped from exc
+            dir_fd = cur_fd
+            for part in rel.parts[:-1]:
+                try:
+                    next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ENOTDIR:
+                        with contextlib.suppress(OSError):
+                            if stat.S_ISLNK(
+                                os.stat(part, dir_fd=dir_fd, follow_symlinks=False).st_mode
+                            ):
+                                raise MarkdownFileReadError(
+                                    f"Symlink refused while reading {part}",
+                                    reason="symlink",
+                                ) from exc
+                    mapped = _map_open_oserror(exc, part)
+                    if mapped is exc:
+                        raise
+                    raise mapped from exc
+                os.close(dir_fd)
+                dir_fd = next_fd
+            leaf = rel.parts[-1]
+            if reject_placeholder:
+                if leaf.endswith(".icloud"):
+                    raise MarkdownFileReadError(
+                        f"Cloud placeholder refused: {leaf}", reason="placeholder"
+                    )
+                try:
+                    pre_st = os.stat(leaf, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError as exc:
+                    mapped = _map_open_oserror(exc, leaf)
+                    if mapped is exc:
+                        raise
+                    raise mapped from exc
+                if not stat.S_ISREG(pre_st.st_mode):
+                    reason = "symlink" if stat.S_ISLNK(pre_st.st_mode) else "non_regular"
+                    raise MarkdownFileReadError(f"Non-regular file refused: {leaf}", reason=reason)
+                if is_placeholder(target, pre_st):
+                    raise MarkdownFileReadError(
+                        f"Cloud placeholder refused: {leaf}", reason="placeholder"
+                    )
+            try:
+                fd = os.open(leaf, file_flags, dir_fd=dir_fd)
+            except OSError as exc:
+                mapped = _map_open_oserror(exc, leaf)
+                if mapped is exc:
+                    raise
+                raise mapped from exc
+        else:
+            if reject_placeholder:
+                if target.name.endswith(".icloud"):
+                    raise MarkdownFileReadError(
+                        f"Cloud placeholder refused: {target.name}", reason="placeholder"
+                    )
+                try:
+                    pre_st = target.stat(follow_symlinks=False)
+                except OSError as exc:
+                    mapped = _map_open_oserror(exc, target.name)
+                    if mapped is exc:
+                        raise
+                    raise mapped from exc
+                if not stat.S_ISREG(pre_st.st_mode):
+                    reason = "symlink" if stat.S_ISLNK(pre_st.st_mode) else "non_regular"
+                    raise MarkdownFileReadError(
+                        f"Non-regular file refused: {target.name}", reason=reason
+                    )
+                if is_placeholder(target, pre_st):
+                    raise MarkdownFileReadError(
+                        f"Cloud placeholder refused: {target.name}", reason="placeholder"
+                    )
+            try:
+                fd = os.open(str(target), file_flags)
+            except OSError as exc:
+                mapped = _map_open_oserror(exc, target.name)
+                if mapped is exc:
+                    raise
+                raise mapped from exc
+
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MarkdownFileReadError(
+                f"Non-regular file refused: {target.name}", reason="non_regular"
+            )
+        if reject_placeholder and is_placeholder(target, st):
+            raise MarkdownFileReadError(
+                f"Cloud placeholder refused: {target.name}", reason="placeholder"
+            )
+        if st.st_size > cap:
+            raise MarkdownFileReadError(
+                f"File exceeds {cap}-byte limit: {target.name}", reason="oversized"
+            )
+
+        chunks: list[bytes] = []
+        total = 0
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            while True:
+                remaining = (cap + 1) - total
+                if remaining <= 0:
+                    raise MarkdownFileReadError(
+                        f"File exceeds {cap}-byte limit: {target.name}", reason="oversized"
+                    )
+                chunk = fh.read(min(65536, remaining))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > cap:
+                    raise MarkdownFileReadError(
+                        f"File exceeds {cap}-byte limit: {target.name}", reason="oversized"
+                    )
+                chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+def read_regular_text_bounded(
+    path: Path,
+    *,
+    max_bytes: int = MAX_MARKDOWN_CARD_BYTES,
+    root: Path | None = None,
+    reject_placeholder: bool = False,
+    encoding: str = "utf-8",
+    errors: str = "replace",
+) -> str:
+    """Decode bytes returned by ``read_regular_bytes_bounded`` as text."""
+    raw = read_regular_bytes_bounded(
+        path,
+        max_bytes=max_bytes,
+        root=root,
+        reject_placeholder=reject_placeholder,
+    )
+    return raw.decode(encoding, errors=errors)
 
 
 @dataclass(slots=True)
@@ -702,20 +919,42 @@ class MarkdownMemoryStore:
 
     def load_manifest(self) -> dict[str, Any]:
         """Load `.raw-memory-manifest.json` fail-closed (never silently reset corrupt JSON)."""
-        if self.manifest_path.is_symlink():
-            raise ValueError("Symlinked memory manifest is forbidden")
-        data, is_corrupt = read_json_dict_safe(self.manifest_path)
-        if is_corrupt:
-            raise ValueError(
-                f"Corrupt memory manifest backed up beside {self.manifest_path}; inspect before mutating."
+        try:
+            raw_text = read_regular_text_bounded(
+                self.manifest_path,
+                root=self.root,
+                max_bytes=MAX_MANIFEST_BYTES,
+                errors="strict",
             )
-        if data is None:
+        except FileNotFoundError:
             return {
                 "schema_version": MANIFEST_SCHEMA_VERSION,
                 "layout": LAYOUT_VERSION,
                 "updated_at": _now_iso(),
                 "entries": {},
             }
+        except MarkdownFileReadError as exc:
+            if exc.reason == "symlink":
+                raise ValueError("Symlinked memory manifest is forbidden") from exc
+            raise ValueError(f"Unreadable memory manifest: {exc}") from exc
+        except UnicodeDecodeError as exc:
+            backup_corrupt_file(self.manifest_path)
+            raise ValueError(
+                f"Corrupt memory manifest backed up beside {self.manifest_path}; inspect before mutating."
+            ) from exc
+
+        try:
+            data = json.loads(raw_text)
+        except (ValueError, RecursionError) as exc:
+            backup_corrupt_file(self.manifest_path)
+            raise ValueError(
+                f"Corrupt memory manifest backed up beside {self.manifest_path}; inspect before mutating."
+            ) from exc
+        if not isinstance(data, dict):
+            backup_corrupt_file(self.manifest_path)
+            raise ValueError(
+                f"Corrupt memory manifest backed up beside {self.manifest_path}; inspect before mutating."
+            )
         entries = data.get("entries")
         if not isinstance(entries, dict):
             raise ValueError("Malformed memory manifest: 'entries' must be an object")
@@ -786,7 +1025,14 @@ class MarkdownMemoryStore:
         entries = man.get("entries") or {}
         cards: list[MarkdownCard] = []
         for rel, path in self._iter_card_files(include_archived=include_archived):
-            raw_text = path.read_text(encoding="utf-8", errors="replace")
+            try:
+                raw_text = read_regular_text_bounded(
+                    path,
+                    root=self.root,
+                    max_bytes=MAX_MARKDOWN_CARD_BYTES,
+                )
+            except (MarkdownFileReadError, OSError):
+                continue
             cards.append(
                 _parse_markdown_document(
                     raw_text,
@@ -802,10 +1048,15 @@ class MarkdownMemoryStore:
             return None
         if "/" in key or "\\" in key or ".." in key or key.endswith(".md"):
             rel, target = self._resolve_safe_rel(key)
-            if not target.is_file():
-                return None
             man = self.load_manifest()
-            raw_text = target.read_text(encoding="utf-8", errors="replace")
+            try:
+                raw_text = read_regular_text_bounded(
+                    target,
+                    root=self.root,
+                    max_bytes=MAX_MARKDOWN_CARD_BYTES,
+                )
+            except FileNotFoundError:
+                return None
             return _parse_markdown_document(
                 raw_text,
                 rel_path=rel,
@@ -961,12 +1212,20 @@ class MarkdownMemoryStore:
             base = f"user/{slug}.md"
 
         norm_base, target = self._resolve_safe_rel(base)
-        if not target.exists() and not target.is_symlink():
-            return norm_base
-        if target.is_file() and not target.is_symlink():
-            existing = _parse_markdown_document(
-                target.read_text(encoding="utf-8", errors="replace"), rel_path=norm_base
+        try:
+            existing_raw = read_regular_text_bounded(
+                target,
+                root=self.root,
+                max_bytes=MAX_MARKDOWN_CARD_BYTES,
             )
+        except FileNotFoundError:
+            return norm_base
+        except MarkdownFileReadError as exc:
+            if exc.reason == "symlink":
+                raise
+            existing_raw = None
+        if existing_raw is not None:
+            existing = _parse_markdown_document(existing_raw, rel_path=norm_base)
             if existing_id and existing.id == existing_id:
                 return norm_base
         stem = Path(norm_base).stem
@@ -1187,9 +1446,17 @@ class MarkdownMemoryStore:
                     lookup_rel = f"projects/{norm_proj}/README.md"
             if lookup_rel is not None:
                 safe_r, target_p = self._resolve_safe_rel(lookup_rel)
-                if target_p.is_file() and not target_p.is_symlink():
+                try:
+                    existing_raw = read_regular_text_bounded(
+                        target_p,
+                        root=self.root,
+                        max_bytes=MAX_MARKDOWN_CARD_BYTES,
+                    )
+                except FileNotFoundError:
+                    existing_raw = None
+                if existing_raw is not None:
                     by_path = _parse_markdown_document(
-                        target_p.read_text(encoding="utf-8", errors="replace"),
+                        existing_raw,
                         rel_path=safe_r,
                         manifest_entry=(manifest.get("entries") or {}).get(safe_r),
                     )
@@ -1635,8 +1902,15 @@ class MarkdownMemoryStore:
         entries = manifest.setdefault("entries", {})
         present_rels: set[str] = set()
         for rel, path in self._iter_card_files(include_archived=True):
+            try:
+                raw_text = read_regular_text_bounded(
+                    path,
+                    root=self.root,
+                    max_bytes=MAX_MARKDOWN_CARD_BYTES,
+                )
+            except (MarkdownFileReadError, OSError):
+                continue
             present_rels.add(rel)
-            raw_text = path.read_text(encoding="utf-8", errors="replace")
             parsed = _parse_markdown_document(raw_text, rel_path=rel, manifest_entry=entries.get(rel))
             prev = entries.get(rel) if isinstance(entries.get(rel), dict) else {}
             new_entry: dict[str, Any] = {
@@ -1689,10 +1963,27 @@ class MarkdownMemoryStore:
         if not self.root.is_dir():
             return {"ok": False, "errors": [f"Missing memory directory: {self.root}"], "warnings": []}
 
-        # 1. Symlink scan across entire memory/ tree (including root control files)
+        # 1. Symlink, non-regular file & size scan across entire memory/ tree (including root control files)
         for p in self.root.rglob("*"):
+            rel_p = p.relative_to(self.root)
             if p.is_symlink():
-                errors.append(f"Forbidden symlink inside memory/: {p.relative_to(self.root)}")
+                errors.append(f"Forbidden symlink inside memory/: {rel_p}")
+                continue
+            try:
+                st = p.lstat()
+            except OSError as exc:
+                errors.append(f"Unreadable entry inside memory/: {rel_p} ({exc})")
+                continue
+            if not stat.S_ISDIR(st.st_mode) and not stat.S_ISREG(st.st_mode):
+                errors.append(f"Forbidden non-regular file inside memory/: {rel_p}")
+            elif (
+                stat.S_ISREG(st.st_mode)
+                and p.suffix.lower() == ".md"
+                and st.st_size > MAX_MARKDOWN_CARD_BYTES
+            ):
+                errors.append(
+                    f"Markdown file exceeds {MAX_MARKDOWN_CARD_BYTES}-byte limit: {rel_p}"
+                )
         if self.lock_path.is_symlink():
             errors.append(f"Forbidden symlink lock file: {LOCK_FILENAME}")
 
@@ -1707,33 +1998,42 @@ class MarkdownMemoryStore:
         toc_lines_count = 0
         if self.toc_path.is_symlink():
             errors.append("Forbidden symlink MEMORY.md")
-        elif not self.toc_path.is_file():
-            errors.append("Missing MEMORY.md")
         else:
-            toc_text = self.toc_path.read_text(encoding="utf-8", errors="replace")
-            toc_lines = toc_text.splitlines()
-            toc_lines_count = len(toc_lines)
-            if toc_lines_count > MEMORY_TOC_MAX_LINES:
-                errors.append(
-                    f"MEMORY.md exceeds {MEMORY_TOC_MAX_LINES}-line cap ({toc_lines_count} lines)"
+            toc_text: str | None = None
+            try:
+                toc_text = read_regular_text_bounded(
+                    self.toc_path,
+                    root=self.root,
+                    max_bytes=MAX_MARKDOWN_CARD_BYTES,
                 )
-            if _RAW_EV_ID_RE.search(toc_text):
-                errors.append("Raw evidence ID (ev_...) leaked into MEMORY.md")
-            if detect_outbound_sensitive(toc_text):
-                errors.append("Sensitive/secret token detected in MEMORY.md")
-            for _, target_rel in _MD_LINK_RE.findall(toc_text):
-                if target_rel.startswith(("http://", "https://", "#")):
-                    continue
-                decoded_rel = unquote(target_rel) if "%" in target_rel else target_rel
-                try:
-                    norm_rel, target_file = self._resolve_safe_rel(decoded_rel)
-                except ValueError as exc:
-                    errors.append(f"Unsafe link in MEMORY.md: {exc}")
-                    continue
-                if not target_file.is_file():
-                    errors.append(f"Broken link in MEMORY.md: {norm_rel}")
-                elif norm_rel.startswith(f"{ARCHIVE_DIR}/"):
-                    errors.append(f"Archived card linked in MEMORY.md: {norm_rel}")
+            except FileNotFoundError:
+                errors.append("Missing MEMORY.md")
+            except (MarkdownFileReadError, OSError) as exc:
+                errors.append(f"Unreadable MEMORY.md: {exc}")
+            if toc_text is not None:
+                toc_lines = toc_text.splitlines()
+                toc_lines_count = len(toc_lines)
+                if toc_lines_count > MEMORY_TOC_MAX_LINES:
+                    errors.append(
+                        f"MEMORY.md exceeds {MEMORY_TOC_MAX_LINES}-line cap ({toc_lines_count} lines)"
+                    )
+                if _RAW_EV_ID_RE.search(toc_text):
+                    errors.append("Raw evidence ID (ev_...) leaked into MEMORY.md")
+                if detect_outbound_sensitive(toc_text):
+                    errors.append("Sensitive/secret token detected in MEMORY.md")
+                for _, target_rel in _MD_LINK_RE.findall(toc_text):
+                    if target_rel.startswith(("http://", "https://", "#")):
+                        continue
+                    decoded_rel = unquote(target_rel) if "%" in target_rel else target_rel
+                    try:
+                        norm_rel, target_file = self._resolve_safe_rel(decoded_rel)
+                    except ValueError as exc:
+                        errors.append(f"Unsafe link in MEMORY.md: {exc}")
+                        continue
+                    if not target_file.is_file():
+                        errors.append(f"Broken link in MEMORY.md: {norm_rel}")
+                    elif norm_rel.startswith(f"{ARCHIVE_DIR}/"):
+                        errors.append(f"Archived card linked in MEMORY.md: {norm_rel}")
 
         # 4. Card-level bi-temporal, raw ev_... ID & secret hygiene
         active_cards = 0
@@ -1763,7 +2063,15 @@ class MarkdownMemoryStore:
                         )
                     if card.status == "active" and _is_expired_date(card.expires_at, today=today):
                         warnings.append(f"Expired active card pending cleanup: {card.rel_path}")
-                raw_txt = (self.root / card.rel_path).read_text(encoding="utf-8", errors="replace")
+                try:
+                    raw_txt = read_regular_text_bounded(
+                        self.root / card.rel_path,
+                        root=self.root,
+                        max_bytes=MAX_MARKDOWN_CARD_BYTES,
+                    )
+                except (MarkdownFileReadError, OSError) as exc:
+                    errors.append(f"Unreadable memory card {card.rel_path}: {exc}")
+                    continue
                 if detect_outbound_sensitive(raw_txt):
                     errors.append(f"Sensitive/secret token detected in {card.rel_path}")
                 if _RAW_EV_ID_RE.search(raw_txt):

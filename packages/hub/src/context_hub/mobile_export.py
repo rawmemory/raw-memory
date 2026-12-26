@@ -30,19 +30,27 @@ import re
 import sqlite3
 import stat
 import tempfile
-from contextlib import closing, nullcontext
+import threading
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 from typing import Any
 
-from .atomic_io import atomic_write_json, atomic_write_text, ensure_valid_tempdir
+from .atomic_io import (
+    atomic_write_json,
+    atomic_write_text,
+    ensure_valid_tempdir,
+    exclusive_file_lock,
+)
 from .audio_curation import transcript_hash
 from .audio_highlights import marked_turns, matches_reviewed_turn
 from .audio_narrative import build_fallback_timeline_days, validate_and_filter_timeline_day
 from .cloud_files import is_placeholder, local_file_stat, safe_directory
+from .conversation_signals import agent_episode_title
 from .evidence_visibility import (
     evidence_sql,
+    has_raw_blob_col,
     lookup_only_ids,
     safe_text,
     visible_profiles,
@@ -51,18 +59,44 @@ from .evidence_visibility import (
 )
 from .evidence_visibility import has_private_evidence as _has_private_evidence
 from .markdown_sync import cap_markdown_index
+from .md_memory import MAX_MARKDOWN_CARD_BYTES, read_regular_text_bounded
 from .mobile_feedback import process_mobile_feedback_queues as process_mobile_feedback_queues
 from .mobile_grounding import commitment_versions, snapshot_index
 from .mobile_publish import assert_no_symlink as _assert_not_symlink
 from .mobile_publish import prewarm_owned_cloud_files, publish_snapshot
 from .models import now_ms
 from .privacy import redact_sensitive_text
-from .store import HubStore, HubStoreError
+from .project_resolver import is_noise_project_slug
+from .store import HubStore, HubStoreError, _is_calendar_name_project
 from .voice_calendar import closing_dates_match, moment_dates_match
 
 MOBILE_SNAPSHOT_SCHEMA_VERSION = 1
+MAX_NARRATIVE_JSON_BYTES = MAX_MARKDOWN_CARD_BYTES
 _SLUG_RE = re.compile(r"[^\w\u4e00-\u9fff-]+", re.UNICODE)
 _CONFLICT_MSG = "Raw Memory changed while preparing mobile snapshot. Retry sync."
+_DEFAULT_PUBLISH_SNAPSHOT = publish_snapshot
+_PUBLISH_THREAD_LOCKS_GUARD = threading.Lock()
+_PUBLISH_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+@contextmanager
+def _mobile_publish_lock(data_dir: Path, resolved_out: Path):
+    """Serialize concurrent mobile publishes per destination across threads and processes without locking SQLite."""
+    key = hashlib.sha256(str(resolved_out).encode()).hexdigest()
+    exports_dir = Path(data_dir).expanduser() / "mobile_exports"
+    lock_path = exports_dir / f"{key}.lock"
+    _assert_not_symlink(lock_path)
+    exports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_key = str(lock_path.resolve(strict=False))
+    with _PUBLISH_THREAD_LOCKS_GUARD:
+        tlock = _PUBLISH_THREAD_LOCKS.get(lock_key)
+        if tlock is None:
+            tlock = threading.Lock()
+            _PUBLISH_THREAD_LOCKS[lock_key] = tlock
+    with tlock:
+        _assert_not_symlink(lock_path)
+        with exclusive_file_lock(lock_path):
+            yield
 
 
 def _stat_token(path: Path) -> tuple[Any, ...]:
@@ -105,9 +139,13 @@ def _fetch_raw_guard_rows(
     for start in range(0, len(ordered), 250):
         chunk = ordered[start : start + 250]
         rows = conn.execute(
-            """SELECT r.id, r.source, r.source_id, r.t_start, r.t_end, r.body_text,
-                      r.body_blob_sha256, r.deleted, r.privacy_tier, r.valid_until,
+            """SELECT r.id, r.source, r.deleted, r.privacy_tier, r.valid_until,
                       r.revision, r.content_hash, r.updated_at,
+                      CASE WHEN r.source='voice' THEN r.source_id END AS source_id,
+                      CASE WHEN r.source='voice' THEN r.t_start END AS t_start,
+                      CASE WHEN r.source='voice' THEN r.t_end END AS t_end,
+                      CASE WHEN r.source='voice' THEN r.body_text END AS body_text,
+                      CASE WHEN r.source='voice' THEN r.body_blob_sha256 END AS body_blob_sha256,
                       CASE WHEN r.source='voice' THEN r.event_json END AS event_json
                FROM json_each(?) refs
                CROSS JOIN raw_events r ON r.id = refs.value""",
@@ -126,6 +164,180 @@ def _fetch_raw_guard_rows(
             )
             fetched[rid] = (row, sig)
     return fetched
+
+
+def _shareable_candidate_projects(
+    conn: sqlite3.Connection,
+    store: HubStore,
+    candidates: set[str],
+    *,
+    at_ms: int,
+) -> set[str]:
+    """Check which candidate project slugs are agent-visible without scanning all raw_events."""
+    clean = {c for c in candidates if c and c not in {"unassigned", "vault"}}
+    if not clean:
+        return set()
+    dec_matched = {
+        str(r[0])
+        for r in conn.execute(
+            f"""SELECT DISTINCT project FROM decisions
+                WHERE project IN (SELECT value FROM json_each(?))
+                  AND privacy_tier != 'local_only'
+                  AND {evidence_sql("decision", at_ms=at_ms)}""",
+            (json.dumps(sorted(clean)),),
+        ).fetchall()
+    }
+    matched = set(dec_matched)
+    remaining = sorted(clean - dec_matched)
+    if not remaining:
+        return matched
+    has_blob = has_raw_blob_col(conn)
+    voice_ok_sql = (
+        "rm_voice_allowed(event_json, body_text, privacy_tier, body_blob_sha256) >= 1"
+        if has_blob
+        else "rm_voice_allowed(event_json, body_text, privacy_tier) >= 1"
+    )
+    mem_sql: str | None = None
+    for proj in remaining:
+        found = (
+            conn.execute(
+                """SELECT 1 FROM raw_events
+                   WHERE deleted = 0 AND project = ? AND privacy_tier != 'local_only'
+                     AND source != 'vault' COLLATE NOCASE AND source NOT LIKE 'vault.%'
+                     AND source NOT IN ('voice', 'calendar.local')
+                     AND (valid_until IS NULL OR valid_until > ?)
+                   LIMIT 1""",
+                (proj, at_ms),
+            ).fetchone()
+            is not None
+        )
+        if not found:
+            found = (
+                conn.execute(
+                    f"""SELECT 1 FROM raw_events
+                        WHERE deleted = 0 AND project = ? AND privacy_tier != 'local_only'
+                          AND source = 'voice'
+                          AND (valid_until IS NULL OR valid_until > ?)
+                          AND {voice_ok_sql}
+                        LIMIT 1""",
+                    (proj, at_ms),
+                ).fetchone()
+                is not None
+            )
+        if not found:
+            for cr in conn.execute(
+                """SELECT DISTINCT
+                          json_extract(event_json, '$.context.calendar'),
+                          json_extract(event_json, '$.context.list')
+                   FROM raw_events
+                   WHERE deleted = 0 AND project = ? AND privacy_tier != 'local_only'
+                     AND source = 'calendar.local'
+                     AND (valid_until IS NULL OR valid_until > ?)""",
+                (proj, at_ms),
+            ).fetchall():
+                if not _is_calendar_name_project(proj, cr[0], cr[1]):
+                    found = True
+                    break
+        if not found:
+            continue
+        if is_noise_project_slug(proj):
+            if mem_sql is None:
+                mem_sql = store._active_memory_sql(conn, at_ms=at_ms)
+            in_curated = (
+                conn.execute(
+                    "SELECT 1 FROM project_profiles WHERE project=? LIMIT 1", (proj,)
+                ).fetchone()
+                is not None
+                or conn.execute(
+                    f"SELECT 1 FROM memories WHERE deleted=0 AND project=? AND {mem_sql} LIMIT 1",
+                    (proj,),
+                ).fetchone()
+                is not None
+            )
+            if not in_curated:
+                continue
+        matched.add(proj)
+    return matched
+
+
+def _export_episode_records(
+    conn: sqlite3.Connection,
+    store: HubStore,
+    ep_rows: list[sqlite3.Row],
+) -> list[dict[str, Any]]:
+    """Build lightweight mobile-export episode records (only up to 16 earliest visible event_ids)."""
+    voice_filter = store._voice_child_filter_sql(conn, "r")
+    records: list[dict[str, Any]] = []
+    for row in ep_rows:
+        if (
+            row["primary_source"] == "voice"
+            and not (row["summary"] or "").strip()
+            and not (row["overview"] or "").strip()
+        ):
+            full_ep = store._episode_dict(conn, row, agent=True)
+            full_ep["event_ids"] = list(full_ep.get("event_ids") or [])[:16]
+            records.append(full_ep)
+            continue
+        eid = str(row["id"])
+        ev_ids: list[str] | None = None
+        ee_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM episode_events WHERE episode_id=?", (eid,)
+            ).fetchone()[0]
+            or 0
+        )
+        if ee_count > 64:
+            raw_ep_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM raw_events WHERE episode_id=?", (eid,)
+                ).fetchone()[0]
+                or 0
+            )
+            if ee_count == raw_ep_count:
+                fast_rows = conn.execute(
+                    f"""SELECT r.id, r.t_start FROM raw_events r
+                        WHERE r.episode_id = ? AND r.deleted = 0 AND {voice_filter}
+                          AND EXISTS (
+                              SELECT 1 FROM episode_events ee
+                              WHERE ee.episode_id = ? AND ee.raw_id = r.id
+                          )
+                        ORDER BY r.t_start ASC LIMIT 32""",
+                    (eid, eid),
+                ).fetchall()
+                if len(fast_rows) >= 16 and (
+                    len(fast_rows) < 32 or fast_rows[15]["t_start"] != fast_rows[-1]["t_start"]
+                ):
+                    cutoff_t = int(fast_rows[15]["t_start"] or 0)
+                    candidates = [
+                        (int(x["t_start"] or 0), str(x["id"]))
+                        for x in fast_rows
+                        if int(x["t_start"] or 0) <= cutoff_t
+                    ]
+                    candidates.sort()
+                    ev_ids = [cid for _, cid in candidates[:16]]
+        if ev_ids is None:
+            member_rows = conn.execute(
+                f"""SELECT ee.raw_id FROM episode_events ee
+                    CROSS JOIN raw_events r ON r.id = ee.raw_id
+                    WHERE ee.episode_id = ? AND r.deleted = 0 AND {voice_filter}
+                    ORDER BY r.t_start ASC, r.id LIMIT 16""",
+                (eid,),
+            ).fetchall()
+            ev_ids = [str(x[0]) for x in member_rows]
+        records.append(
+            {
+                "id": eid,
+                "title": agent_episode_title(row["title"], row["primary_source"]),
+                "summary": row["summary"],
+                "overview": row["overview"],
+                "project": row["project"],
+                "primary_source": row["primary_source"],
+                "t_end": row["t_end"],
+                "updated_at": row["updated_at"],
+                "event_ids": ev_ids,
+            }
+        )
+    return records
 
 
 def _hash_rows(rows: list[tuple[Any, ...]]) -> str:
@@ -319,6 +531,10 @@ class _SnapshotGuard:
     watched_file_stats: dict[Path, tuple[Any, ...]]
     missing_cited_at_capture: bool = False
     markdown_memory_active: bool = False
+    earliest_expiry_ms: int | None = None
+
+    def watched_files_unchanged(self) -> bool:
+        return all(_stat_token(path) == expected for path, expected in self.watched_file_stats.items())
 
     def verify(self, conn: sqlite3.Connection, store: HubStore) -> None:
         publish_now = now_ms()
@@ -559,13 +775,28 @@ def _slug(text: str, max_len: int = 48) -> str:
 
 
 def _sha256_file(path: Path) -> tuple[str, int]:
-    h = hashlib.sha256()
-    total = 0
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(128 * 1024), b""):
-            h.update(chunk)
-            total += len(chunk)
-    return h.hexdigest(), total
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise HubStoreError("Refusing to hash non-regular file in mobile snapshot", 400)
+        h = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            for chunk in iter(lambda: fh.read(128 * 1024), b""):
+                h.update(chunk)
+                total += len(chunk)
+        return h.hexdigest(), total
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def discover_default_mobile_export_dir(home: Path | None = None) -> Path | None:
@@ -821,6 +1052,24 @@ def _build_mobile_fts_sqlite(
         raise
 
 
+def _verify_snapshot_ro(
+    store: HubStore,
+    snapshot_guard: _SnapshotGuard | None,
+    watcher: sqlite3.Connection | None,
+    initial_version: Any,
+) -> Any:
+    """Verify snapshot consistency strictly on a read-only SQLite connection (never BEGIN IMMEDIATE)."""
+    verified_version = (
+        watcher.execute("PRAGMA data_version").fetchone()[0] if watcher is not None else None
+    )
+    if isinstance(snapshot_guard, _SnapshotGuard):
+        with store._tx(False) as conn:
+            snapshot_guard.verify(conn, store)
+    elif watcher is not None and initial_version != verified_version:
+        raise HubStoreError(_CONFLICT_MSG, 409)
+    return verified_version
+
+
 def export_mobile_snapshot(
     store: HubStore,
     output_dir: Path | str,
@@ -841,8 +1090,9 @@ def export_mobile_snapshot(
                 "Refusing to export mobile snapshot over live markdown directory", 400
             )
 
-    # Build off-cloud. If the hub changes underneath the staging read (including
-    # privacy revocation), discard the generation and let the next sync retry.
+    # Build off-cloud without ever holding a SQLite write lock across guard verification or iCloud I/O.
+    # Concurrent publishes to the same destination serialize via the dedicated publish file lock, while
+    # read-only MVCC guard verification + PRAGMA data_version checks fail closed (409) on any revocation.
     guard = (
         nullcontext(None)
         if store.in_memory
@@ -856,13 +1106,49 @@ def export_mobile_snapshot(
         stage = Path(tmp).resolve()
         result = _render_snapshot(store, stage, max_days=max_days)
         snapshot_guard = result.pop("_snapshot_guard", None)
-        prewarm_owned_cloud_files(store.data_dir, stage, resolved_out)
-        with store._tx(not store.read_only) as conn:
-            if isinstance(snapshot_guard, _SnapshotGuard):
-                snapshot_guard.verify(conn, store)
-            elif watcher and version != watcher.execute("PRAGMA data_version").fetchone()[0]:
-                raise HubStoreError(_CONFLICT_MSG, 409)
-            result.update(publish_snapshot(store.data_dir, stage, resolved_out, allow_hydrate=False))
+        with _mobile_publish_lock(store.data_dir, resolved_out):
+            prewarm_owned_cloud_files(store.data_dir, stage, resolved_out)
+            last_verified_version = _verify_snapshot_ro(store, snapshot_guard, watcher, version)
+
+            def _reverify_if_needed() -> None:
+                nonlocal last_verified_version
+                if isinstance(snapshot_guard, _SnapshotGuard):
+                    expiry_crossed = (
+                        snapshot_guard.earliest_expiry_ms is not None
+                        and now_ms() >= snapshot_guard.earliest_expiry_ms
+                    )
+                    if watcher is not None:
+                        cur_ver = watcher.execute("PRAGMA data_version").fetchone()[0]
+                        if (
+                            not expiry_crossed
+                            and cur_ver == last_verified_version
+                            and snapshot_guard.watched_files_unchanged()
+                        ):
+                            return
+                        last_verified_version = _verify_snapshot_ro(
+                            store, snapshot_guard, watcher, version
+                        )
+                    else:
+                        _verify_snapshot_ro(store, snapshot_guard, None, version)
+                elif watcher is not None:
+                    cur_ver = watcher.execute("PRAGMA data_version").fetchone()[0]
+                    if cur_ver != version:
+                        raise HubStoreError(_CONFLICT_MSG, 409)
+
+            if publish_snapshot is _DEFAULT_PUBLISH_SNAPSHOT:
+                pub_result = publish_snapshot(
+                    store.data_dir,
+                    stage,
+                    resolved_out,
+                    allow_hydrate=True,
+                    before_publish=_reverify_if_needed,
+                    before_manifest=_reverify_if_needed,
+                )
+            else:
+                pub_result = publish_snapshot(
+                    store.data_dir, stage, resolved_out, allow_hydrate=True
+                )
+            result.update(pub_result)
         return result
 
 
@@ -897,14 +1183,10 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
 
         md_active = is_markdown_memory_active(store.data_dir)
         check_profiles = not md_active
-        shareable_projects = [
-            p
-            for p in store.list_projects(agent=True)
-            if str(p.get("project") or "").strip() not in {"", "unassigned", "vault"}
-        ]
-        shareable_proj_names = {str(p["project"]) for p in shareable_projects}
+        shareable_proj_names: set[str] = set()
         raw_project_profiles: list[dict[str, Any]] = []
         raw_user_profile: dict[str, Any] | None = None
+        earliest_expiry_ms: int | None = None
 
         if md_active:
             ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
@@ -1016,6 +1298,13 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                     ORDER BY updated_at DESC, id LIMIT 600""",
                 mem_params,
             ).fetchall()
+            if "expires_at" in m_cols:
+                for mr in mem_rows:
+                    exp_val = mr["expires_at"]
+                    if exp_val is not None:
+                        exp_int = int(exp_val)
+                        if earliest_expiry_ms is None or exp_int < earliest_expiry_ms:
+                            earliest_expiry_ms = exp_int
             safe_memories = [store._memory_dict(conn, r) for r in mem_rows]
             exported_memories_digest = _memory_rows_digest(mem_rows)
             task_versions = commitment_versions(conn, safe_memories)
@@ -1035,7 +1324,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                   AND (trim(title)!='' OR trim(summary)!='' OR trim(overview)!='')
                 ORDER BY t_end DESC, id LIMIT 150"""
         ).fetchall()
-        safe_episodes = [store._episode_dict(conn, r, agent=True) for r in ep_rows]
+        safe_episodes = _export_episode_records(conn, store, ep_rows)
         exported_episodes_guard = {
             str(r["id"]): (
                 r["title"],
@@ -1072,6 +1361,13 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
             if profile_project_candidates
             else set()
         )
+        if not md_active and profile_project_candidates:
+            shareable_proj_names = _shareable_candidate_projects(
+                conn,
+                store,
+                profile_project_candidates - withheld_profile_projects,
+                at_ms=now,
+            )
         if withheld_profile_projects:
             shareable_proj_names -= withheld_profile_projects
 
@@ -1195,7 +1491,14 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                     continue
                 watched_file_stats[p] = _stat_token(p)
                 try:
-                    raw_doc = json.loads(p.read_text(encoding="utf-8"))
+                    raw_text = read_regular_text_bounded(
+                        p,
+                        root=narratives_dir,
+                        max_bytes=MAX_NARRATIVE_JSON_BYTES,
+                        reject_placeholder=True,
+                        errors="strict",
+                    )
+                    raw_doc = json.loads(raw_text)
                     if not isinstance(raw_doc, dict) or raw_doc.get("date") != day_key:
                         continue
                     validated, stats = validate_and_filter_timeline_day(raw_doc, l0_voice_texts)
@@ -1424,7 +1727,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
             raw_proj = str(ep.get("project") or "").strip()
             if raw_proj:
                 all_exported_project_slugs.add(raw_proj)
-            ep_ev_ids = list(ep.get("event_ids") or ep.get("evidence_ids") or [])
+            ep_ev_ids = list(ep.get("event_ids") or ep.get("evidence_ids") or [])[:16]
             cited_raw_ids.update(str(eid) for eid in ep_ev_ids if eid)
             ep_title, _ = redact_sensitive_text(str(ep.get("title") or "").strip())
             ep_sum, _ = redact_sensitive_text(
@@ -1462,6 +1765,12 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         index = snapshot_index(conn, {d["id"]: d for d in fts_docs if d.get("id")}.values())
 
         raw_fetched = _fetch_raw_guard_rows(conn, cited_raw_ids) if cited_raw_ids else {}
+        for _row, sig in raw_fetched.values():
+            vu = sig[2]
+            if vu is not None:
+                vu_int = int(vu)
+                if earliest_expiry_ms is None or vu_int < earliest_expiry_ms:
+                    earliest_expiry_ms = vu_int
         initial_withheld_projects = (
             withheld_project_refs(
                 conn, all_exported_project_slugs, check_profiles=check_profiles
@@ -1486,6 +1795,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
             watched_file_stats=watched_file_stats,
             missing_cited_at_capture=len(raw_fetched) != len(cited_raw_ids),
             markdown_memory_active=md_active,
+            earliest_expiry_ms=earliest_expiry_ms,
         )
 
     # All SQLite reads complete and WAL read snapshot released; materialize staged files.
