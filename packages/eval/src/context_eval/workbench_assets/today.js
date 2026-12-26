@@ -3086,7 +3086,7 @@ function _computeTodaySourceHealthSummary(topoModel) {
     : {};
   const failingSourceSet = new Set();
   const permMissingSourceSet = new Set();
-  const badRunStatuses = new Set(["failed", "error", "auth_required", "cli_missing", "timeout", "degraded", "exec_error"]);
+  const badRunStatuses = new Set(["failed", "error", "auth_required", "cli_missing", "not_configured", "timeout", "degraded", "exec_error"]);
   const nonOkActionStatuses = new Set([...badRunStatuses, "permission_denied"]);
   const badDaemonStatuses = new Set(["failed", "error", "degraded"]);
   const diagnosticProbeActions = new Set(["check_permissions", "request_permissions"]);

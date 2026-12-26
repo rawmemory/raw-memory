@@ -6358,6 +6358,9 @@ def build_channels_and_vault_router(
         plugin_run_status_labels = {
             "auth_required": "需登录授权",
             "cli_missing": "缺少本地工具",
+            "not_configured": "需完成连接器设置",
+            "interrupted": "同步已中断",
+            "exec_error": "无法启动连接器",
             "permission_denied": "缺少系统权限",
             "timeout": "同步超时",
             "waiting_download": "待下载",

@@ -102,6 +102,7 @@ NON_OK_ACTION_STATUSES = frozenset(
         "failed",
         "auth_required",
         "cli_missing",
+        "not_configured",
         "permission_denied",
         "timeout",
         "degraded",
@@ -1003,6 +1004,17 @@ class PluginManager:
                 return {**default, "_corrupt": True}
             runs = dict(obj.get("last_runs") or {})
             syncs = dict(obj.get("last_syncs") or {})
+            # Older hosts treated a clean process exit with no configured
+            # source as a successful delivery. Correct the view on read.
+            for history in (runs, syncs):
+                for record in history.values():
+                    if (isinstance(record, dict) and record.get("status") == "not_configured"
+                            and record.get("ok") is True):
+                        record["ok"] = False
+                        if record.get("action") in DELIVERY_ACTION_IDS:
+                            record["consecutive_failures"] = max(1, self._nonneg_int(record.get("consecutive_failures")))
+                            if record.get("last_success_at_ms") == record.get("at_ms"):
+                                record.pop("last_success_at_ms", None)
             # Retain the most recent real sync from pre-v2. A settings check
             # must not move the delivery clock or clear a failure.
             for plugin_id, record in runs.items():

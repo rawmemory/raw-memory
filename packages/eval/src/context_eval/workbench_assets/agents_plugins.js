@@ -3219,6 +3219,9 @@ function _pluginRunStatusLabel(status, ok = true, hint = "") {
   if (!s || s === "ok" || s === "success") return ok === false ? "同步异常" : "正常";
   if (s === "auth_required") return "需登录授权";
   if (s === "cli_missing") return "缺少本地工具";
+  if (s === "not_configured") return "需完成连接器设置";
+  if (s === "interrupted") return "同步已中断";
+  if (s === "exec_error") return "无法启动连接器";
   if (s === "permission_denied") return "缺少系统权限";
   if (s === "timeout") return "同步超时";
   if (s === "busy") return "同步进行中";

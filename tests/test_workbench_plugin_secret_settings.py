@@ -142,7 +142,7 @@ def test_catalog_does_not_disclose_credential_defaults_or_runtime_fields(tmp_pat
     assert json.loads(catalog.read_text())["plugins"][0] == item
 
 
-@pytest.mark.parametrize("outcome", ["success", "error", "timeout", "invalid_command", "interrupted"])
+@pytest.mark.parametrize("outcome", ["success", "not_configured", "error", "timeout", "invalid_command", "interrupted"])
 def test_credential_plugin_action_output_keeps_only_safe_counters(tmp_path, monkeypatch, outcome):
     mgr = PluginManager(tmp_path / "hub")
     mgr.install_from_local_dir(_fixture_plugin(tmp_path))
@@ -157,7 +157,7 @@ def test_credential_plugin_action_output_keeps_only_safe_counters(tmp_path, monk
         if outcome == "interrupted":
             return subprocess.CompletedProcess(command, -15, OLD, OLD)
         report = {
-            "status": "ok" if outcome == "success" else "error", "notes": [OLD],
+            "status": "ok" if outcome == "success" else outcome, "notes": [OLD],
             "ingest": {"created": 2, "details": OLD}, "message": OLD,
         }
         return subprocess.CompletedProcess(command, int(outcome == "error"), json.dumps(report), OLD)
@@ -169,6 +169,9 @@ def test_credential_plugin_action_output_keeps_only_safe_counters(tmp_path, monk
     assert result["ok"] is (outcome == "success")
     if outcome == "success":
         assert result["created"] == 2
+    if outcome == "not_configured":
+        assert result["status"] == result["last_run"]["status"] == outcome
+        assert not result["notes"] and not result["stdout"] and not result["stderr"]
     if outcome == "interrupted":
         assert result["interrupted"] and result["last_run"]["at_ms"] == 5
 

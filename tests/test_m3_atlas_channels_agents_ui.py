@@ -961,6 +961,11 @@ async function run() {
   const failedToasts = [...w.__toasts];
 
   w.__toasts = [];
+  w.__actionResp = { ok: false, status: 'not_configured', notes: ['选择要同步的文件夹'] };
+  await w.runPluginAction('verified-demo', 'sync', '立即同步');
+  const setupToasts = [...w.__toasts];
+
+  w.__toasts = [];
   w.__actionResp = { ok: true, status: 'ok', ingest: { created: 3 }, notes: [] };
   await w.runPluginAction('verified-demo', 'sync', '立即同步');
   const okToasts = [...w.__toasts];
@@ -992,6 +997,7 @@ async function run() {
     mismatchFalselyVerified: mismatchDetailText.includes('SHA-256 已校验') || mismatchDetailText.includes('SHA-256 校验通过'),
     mismatchHasWarnStrip: Boolean(plTab.querySelector('.pl-warn-strip')),
     failedToasts,
+    setupToasts,
     okToasts,
     selOpts,
     scalarHasArrayAttr: Boolean(scalarTa && scalarTa.getAttribute('data-pl-array') === '1'),
@@ -1021,6 +1027,8 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["mismatchHasWarnStrip"] is True
     assert any("需登录授权" in t and "CLI token expired" in t for t in out["failedToasts"])
     assert not any("执行完成" in t for t in out["failedToasts"])
+    assert any("需完成连接器设置" in t and "选择要同步的文件夹" in t for t in out["setupToasts"])
+    assert not any("执行完成" in t for t in out["setupToasts"])
     assert any("新增 3 条" in t for t in out["okToasts"])
     assert out["retiredFieldHidden"] is True
     assert out["selOpts"] == [
