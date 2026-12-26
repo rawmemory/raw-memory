@@ -21,10 +21,10 @@ Help the user install or reuse **Raw Memory** on their computer. Start with a sa
 
 - Keep raw logs and the SQLite search index on disk. Curated memories are editable Markdown files. Credentials use the separate encrypted Vault. Search runs on the computer. Folder sync follows the user’s storage settings.
 - The user selects sources, then manually connects each local assistant. Enabling capture never connects an assistant or uploads the archive. After connection, the assistant can request collected context and may send retrieved excerpts to a hosted model. Explain how to pause capture, exclude a site or conversation, and withdraw stored records. Previously restricted history remains protected. Keep recall output out of chat unless the user wants it shared.
-- Optional AutoDream curation can send a brief to a cloud-lightweight model through a user-configured runner. The [default configuration](../packages/hub/src/context_hub/dream_runner.py) enables scheduling with `auto` runner selection, which can discover an existing cloud-backed CLI. The [macOS installer](../scripts/install-beta.sh) can register the nightly job. Check the settings before syncing and explain the manual-only option in Step 8.
-- [Remote MCP](../packages/hub/src/context_hub/remote_mcp.py) requires separate authorization. Device-bound records, restricted history and encrypted Vault secrets stay out of Remote MCP. A client with `knowledge:read` can still request Markdown summaries.
+- Optional AutoDream curation can send a brief to a cloud-lightweight model through a user-configured runner. The [default configuration](https://github.com/rawmemory/raw-memory/blob/main/packages/hub/src/context_hub/dream_runner.py) enables scheduling with `auto` runner selection, which can discover an existing cloud-backed CLI. The [macOS installer](https://github.com/rawmemory/raw-memory/blob/main/scripts/install-beta.sh) can register the nightly job. Check the settings before syncing and explain the manual-only option in Step 8.
+- [Remote MCP](https://github.com/rawmemory/raw-memory/blob/main/packages/hub/src/context_hub/remote_mcp.py) requires separate authorization. Device-bound records, restricted history and encrypted Vault secrets stay out of Remote MCP. A client with `knowledge:read` can still request Markdown summaries.
 
-The optional [edge bridge](context-brief.md) accepts cited reads only when both endpoints
+The optional [edge bridge](https://github.com/rawmemory/raw-memory/blob/main/docs/context-brief.md) accepts cited reads only when both endpoints
 are compatible and explicitly connected. Confirm the advertised tool schemas before
 sending any query. A direct local HTTP connection takes `id` for pinned evidence.
 The edge uses `record_id`. Both require the matching `stamp`. Missing or unreachable
@@ -136,7 +136,7 @@ Confirm the source and date range **before** running a collector or inspecting p
 
 If `"$RM_BIN/raw-memory" dream --help` succeeds, inspect `"$RM_BIN/raw-memory" dream config` and `"$RM_BIN/raw-memory" dream detect`. Explain the runner and data flow before sync. For manual-only maintenance, use the setting in Step 8 before collecting history.
 
-The [AI chat collector](../channels/ai-chat/README.md) supports incremental local providers and separate file imports. Choose only the authorized example and replace the lookback with the agreed range. Keep the resulting record counts local unless the user wants them shared.
+The [AI chat collector](https://github.com/rawmemory/raw-memory/blob/main/channels/ai-chat/README.md) supports incremental local providers and separate file imports. Choose only the authorized example and replace the lookback with the agreed range. Keep the resulting record counts local unless the user wants them shared.
 
 ```bash
 "$RM_BIN/raw-collectors" sync --collector ai_chat --since-days 30
@@ -153,7 +153,7 @@ If a sync yields zero records, report that result. Widening the range to `--sinc
 
 Show the user **Workbench → Connect Agents**. Ask them to select the local assistant they want to connect and confirm that change. If the user prefers to do this in the app, skip the installation commands below. Do not connect every detected client. Only use the commands for the client and setup method the user explicitly chose.
 
-Check `"$RM_BIN/raw-memory" agent audit` first. Preserve an existing connection, its profile and any paused state. Ask before changing client files or enabling Compact MCP. On `main`, the [11 agent integration presets](../packages/eval/src/context_eval/agent_connect.py) default to **9 CLI Skill** and **2 Lite MCP** installs. **9 support automatic MCP configuration**. DeepSeek Harness and WorkBuddy support automatic Skill installation and manual MCP configuration. Check the installed version's client list before choosing a `client_id`, as older packages may offer fewer presets.
+Check `"$RM_BIN/raw-memory" agent audit` first. Preserve an existing connection, its profile and any paused state. Ask before changing client files or enabling Compact MCP. On `main`, the [11 agent integration presets](https://github.com/rawmemory/raw-memory/blob/main/packages/eval/src/context_eval/agent_connect.py) default to **9 CLI Skill** and **2 Lite MCP** installs. **9 support automatic MCP configuration**. DeepSeek Harness and WorkBuddy support automatic Skill installation and manual MCP configuration. Check the installed version's client list before choosing a `client_id`, as older packages may offer fewer presets.
 
 | Host AI Client | `client_id` | Default Channel Mode |
 | :--- | :--- | :--- |
@@ -242,7 +242,7 @@ them in a task or pass them to the CLI. Every new brief replaces this session's
 citations. Refresh after a refusal. This profile exposes neither
 mutation tools nor resources. Keep the default installation mode unless asked to change it.
 Treat `availability: unknown` as a reminder to verify the original calendar before scheduling.
-For a one-off read use `raw-memory brief --budget 1000`. See the [brief guide](context-brief.md).
+For a one-off read use `raw-memory brief --budget 1000`. See the [brief guide](https://github.com/rawmemory/raw-memory/blob/main/docs/context-brief.md).
 
 ### Option 4D · On-Demand CLI Consumption & Transparent Audit / Clean-Room Pause
 

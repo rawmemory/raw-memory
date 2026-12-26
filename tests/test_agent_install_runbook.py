@@ -24,6 +24,15 @@ def test_agent_install_runbook_matches_real_clients_and_compact_tools() -> None:
     # Canonical endpoints & non-destructive guardrails
     assert "https://rawmemory.app/agent-install.md" in runbook
     assert "https://rawmemory.app/install" in runbook
+    # A byte-identical copy is served at the site root, outside this repository.
+    # Relative doc and source paths break when the assistant follows that copy.
+    links = re.findall(r"\]\(([^)]+)\)", runbook)
+    repo_prefix = "https://github.com/rawmemory/raw-memory/blob/main/"
+    assert repo_prefix + "docs/context-brief.md" in links
+    for link in links:
+        assert link.startswith("https://"), link
+        if link.startswith(repo_prefix):
+            assert (REPO_ROOT / link.removeprefix(repo_prefix)).is_file(), link
     assert "http://127.0.0.1:8765/api/v2/health" in runbook
     assert "http://127.0.0.1:8765/api/agents/install" in runbook
     assert "http://127.0.0.1:8765/api/agents/test" in runbook
