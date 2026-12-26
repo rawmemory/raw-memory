@@ -39,7 +39,17 @@ def _driver(slug: str, data: bytes) -> bytes:
     if slug == "apple-calendar":
         text = _replace(text, 'ics_roots = [rt.data_dir / "inbox" / "calendar"]', "ics_roots = []")
         text = _replace(text, "if i and (root.is_symlink()", "if (root.is_symlink()")
+    if slug == "lark-calendar":
+        # A user-selected list replaces the implicit primary calendar.
+        text = _trim(
+            text,
+            '        cal_ids = ["primary"]',
+            "        completed_cals:",
+            '        cal_ids = parse_csv_list(cfg.get("calendar_ids")) or ["primary"]\n\n',
+        )
     if slug == "mail":
+        text = _trim(text, "  - Optional read-only Apple Mail", "\n")
+        text = _replace(text, '            "read_apple_mail_emlx": False,\n', "")
         text = _replace(text, 'roots = [rt.data_dir / "inbox" / "mail"]', "roots = []")
         text = _trim(text, "def _collect_apple_mail_records(", "def _collect_remote_page(")
         text = _trim(
@@ -51,6 +61,8 @@ def _driver(slug: str, data: bytes) -> bytes:
             text, "nonlocal local_files_cache, emlx_files_cache", "nonlocal local_files_cache"
         )
     if slug == "things":
+        text = _trim(text, "across JXA, read-only SQLite", "  - Emits", "via JXA.\n")
+        text = _replace(text, '            "sqlite_db_path": "",\n', "")
         text = _trim(text, "def _snapshot_files(", "def build_task_event(")
         text = _trim(text, "        # 1. JSON inbox drop folder", "        known_list = ")
         text = _trim(text, "        if explicit_db:", 'cfg.get("use_jxa", True)', "        if ")
@@ -59,14 +71,31 @@ def _driver(slug: str, data: bytes) -> bytes:
             text, "打开 Things 3 或在插件设置中指定 sqlite_db_path 后重试", "打开 Things 3 后重试"
         )
     if slug == "git-local":
+        text = _trim(text, "  - Optionally enriches worktrees", '"""')
         text = _trim(text, "def query_orca_worktrees(", "def _detect_default_branch(")
         text = _trim(
             text, '    if cfg.get("sync_orca_worktrees")', "    checkpoint = rt.load_checkpoint()"
         )
         text = _replace(text, '            "sync_orca_worktrees": True,\n', "")
+        text = _trim(text, "    orca_by_path: Optional", "\n")
+        text = _trim(text, "    orca_map = orca_by_path", "\n")
+        text = _trim(
+            text, "            try:\n                wt_resolved", "            worktrees.append("
+        )
+        text = _trim(
+            text, '                    "workspace_status": str(orca_info', "                }\n"
+        )
+        text = _trim(text, "    orca_by_path: Dict", "\n")
+        text = _trim(text, "            orca_by_path=orca_by_path,", "\n")
     if slug in {"linear", "releases"}:
         text = _trim(text, "    default_inbox = rt.data_dir", "\n\n")
     if slug == "linear":
+        text = _trim(
+            text,
+            "  - Zero hardcoded tokens",
+            "  - Preserves",
+            "  - Uses an authenticated Linear CLI or local JSON exports.\n",
+        )
         text = _trim(text, "def _query_orca_linear(", "def _load_export_dirs(")
         text = _trim(
             text, "        # In auto mode, if linear CLI", '    elif auth_mode == "export_only":'
@@ -86,9 +115,9 @@ def _driver(slug: str, data: bytes) -> bytes:
         "\ndef main() -> int:",
         """
 from bundled_scope import guarded_runtime
-from rm_plugin_sdk import ConnectorPolicyError, read_state
+from rm_plugin_sdk import ConnectorPolicyError, _read_regular
 
-PluginRuntime = guarded_runtime(PluginRuntime, read_state, ConnectorPolicyError)
+PluginRuntime = guarded_runtime(PluginRuntime, _read_regular, ConnectorPolicyError)
 
 
 def main() -> int:""",

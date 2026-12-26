@@ -3,7 +3,7 @@
 
 Supports:
   - Local RFC 5322 `.eml` / `.mbox` archives (default `{data_dir}/inbox/mail` + configured `mail_dirs`)
-  - Optional read-only Apple Mail `.emlx` mailboxes (`read_apple_mail_emlx: true`)
+
   - Optional read-only official `gmail` CLI (`enable_gmail_cli: true`, zero hardcoded credentials)
   - Optional read-only official `lark-cli mail` (`enable_lark_mail_cli: true`, zero hardcoded credentials)
 
@@ -1532,9 +1532,9 @@ def _collect_remote_page(
 
 
 from bundled_scope import guarded_runtime
-from rm_plugin_sdk import ConnectorPolicyError, read_state
+from rm_plugin_sdk import ConnectorPolicyError, _read_regular
 
-PluginRuntime = guarded_runtime(PluginRuntime, read_state, ConnectorPolicyError)
+PluginRuntime = guarded_runtime(PluginRuntime, _read_regular, ConnectorPolicyError)
 
 
 def main() -> int:
@@ -1543,7 +1543,6 @@ def main() -> int:
         {
             "mail_dirs": [],
             "self_emails": [],
-            "read_apple_mail_emlx": False,
             "enable_gmail_cli": False,
             "gmail_cli_path": "",
             "gmail_query": "newer_than:14d -in:trash -in:spam",

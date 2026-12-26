@@ -7,6 +7,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -195,7 +196,10 @@ def _asset(name: str, lock: dict) -> bytes:
 
 def _lock() -> dict:
     try:
-        lock = json.loads((ASSETS / "lock.json").read_bytes())
+        path = ASSETS / "lock.json"
+        if ASSETS.is_symlink() or path.is_symlink() or SCOPE_SOURCE.is_symlink():
+            raise BundleError("bundle_invalid", 503)
+        lock = json.loads(path.read_bytes())
         if set(lock["packages"]) != set(_LABELS) or lock["scope_sha256"] != _digest(
             SCOPE_SOURCE.read_bytes()
         ):
@@ -215,10 +219,10 @@ def _archive(slug: str, lock: dict) -> tuple[bytes, str]:
     return blob, digest
 
 
-def _installed(manager: PluginManager) -> dict[str, str]:
-    sources = {}
+def _installed(manager: PluginManager) -> dict[str, set[str]]:
+    sources: dict[str, set[str]] = {}
     root = manager.plugins_dir
-    if root.is_symlink():
+    if root.is_symlink() or manager.state_path.is_symlink():
         raise BundleError("invalid_plugin_state")
     if root.is_dir():
         for path in root.iterdir():
@@ -231,7 +235,7 @@ def _installed(manager: PluginManager) -> dict[str, str]:
                 m = manager._load_manifest(path)
             except (ValueError, OSError):
                 continue
-            sources[m.source_namespace] = m.id
+            sources.setdefault(m.source_namespace, set()).add(path.name)
     return sources
 
 
@@ -256,9 +260,10 @@ def list_bundled(manager: PluginManager) -> list[dict[str, Any]]:
             or module.get("enabled") is False
             or module.get("privacy_tier") not in (None, "shareable")
         )
-        installed = already.get(source) == pid
+        registered = already.get(source, set())
+        installed = pid in registered
         occupied = manager.plugins_dir / pid
-        conflict = already.get(source) not in (None, pid) or (
+        conflict = bool(registered - {pid}) or (
             not installed and (occupied.exists() or occupied.is_symlink())
         )
         paused = overrides.get(pid) not in (None, "shareable")
@@ -294,6 +299,27 @@ def list_bundled(manager: PluginManager) -> list[dict[str, Any]]:
     return sorted(items, key=lambda item: not item["installed"])
 
 
+def _save_scope(path: Path, data: bytes) -> bool:
+    """Persist a complete scope before enabling. Never replace an existing owner file."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".bundled-") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+        try:
+            os.link(handle.name, path)
+        except FileExistsError as exc:
+            # An uninstall retains user data. A fresh confirmation may reuse the
+            # identical settings, but cannot erase an exclusion or a legacy override.
+            if path.is_symlink() or not path.is_file():
+                raise BundleError("existing_config") from exc
+            saved, corrupt = read_json_dict_safe(path, backup_invalid=False)
+            if corrupt or json.dumps(saved, ensure_ascii=False, sort_keys=True).encode() != data:
+                raise BundleError("existing_config") from exc
+            return False
+    return True
+
+
 def connect_bundled(manager: PluginManager, plugin_id: str, config: dict) -> dict:
     if (
         not plugin_id.startswith(scope.PREFIX)
@@ -318,23 +344,15 @@ def connect_bundled(manager: PluginManager, plugin_id: str, config: dict) -> dic
         except scope.ScopeError as exc:
             raise BundleError("invalid_scope", 422, exc.key) from exc
         path = manager.resolve_config_path(manifest)
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         data = json.dumps(approved, ensure_ascii=False, sort_keys=True).encode()
+        created = _save_scope(path, data)
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError as exc:
-            raise BundleError("existing_config") from exc
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
             manager.install_from_zip_bytes(
                 raw, origin=f"bundled:{manifest.version}", expected_sha256=digest
             )
         except Exception:
             # Never overwrite an owner's pre-existing scope or erase concurrent changes.
-            if not path.is_symlink() and path.is_file() and path.read_bytes() == data:
+            if created and not path.is_symlink() and path.is_file() and path.read_bytes() == data:
                 path.unlink()
             raise
     return {

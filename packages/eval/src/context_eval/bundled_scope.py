@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -128,13 +129,13 @@ FIELDS = {
 
 # These values are applied at every run even if the settings file was edited outside Workbench.
 FIXED = {
-    "git-local": {"sync_orca_worktrees": False, "scan_roots": []},
+    "git-local": {"scan_roots": []},
     "linear": {"sync_issues": True},
     "lark-calendar": {"include_related_tasks": False, "include_declined_events": False},
     "lark-docs": {"include_my_library": False},
     "lark-im": {"include_reactions": False},
-    "things": {"use_jxa": True, "sqlite_db_path": ""},
-    "mail": {"read_apple_mail_emlx": False, "gmail_cli_path": ""},
+    "things": {"use_jxa": True},
+    "mail": {"gmail_cli_path": ""},
 }
 ANY_OF = {
     "apple-calendar": ("use_apple_calendar_jxa", "include_reminders", "ics_dirs"),
@@ -172,6 +173,10 @@ def _directory(value: str, key: str, data_dir: Path) -> str:
     home = Path.home().resolve()
     try:
         if ".." in path.parts or path.is_symlink():
+            raise ScopeError(key)
+        if any(
+            part.is_symlink() and part not in (Path("/tmp"), Path("/var")) for part in path.parents
+        ):
             raise ScopeError(key)
         path = path.resolve(strict=True)
         protected = [home, data_dir.resolve()]
@@ -260,6 +265,8 @@ def normalize_scope(slug: str, raw: dict[str, Any], data_dir: Path) -> dict:
         raise ScopeError("export_dirs")
     if slug == "lark-im" and not set(out["allow_chat_ids"]) - set(out["exclude_chat_ids"]):
         raise ScopeError("allow_chat_ids")
+    if slug == "lark-calendar" and out["calendar_ids"] and not out["sync_calendar"]:
+        raise ScopeError("calendar_ids")
     if slug == "lark-meetings" and out["include_transcript"] and not out["include_minutes"]:
         raise ScopeError("include_minutes")
     if slug == "things" and sys.platform != "darwin":
@@ -293,7 +300,37 @@ def runtime_options(slug: str, approved: dict, defaults: dict) -> dict:
     return cfg
 
 
-def guarded_runtime(base, read_state, error):
+def _controls(read_regular, path: Path, *, optional=False) -> dict:
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ScopeError("config")
+    data = read_regular(path)
+    if data is None and optional:
+        return {}
+    parsed = json.loads(data)
+    if not isinstance(parsed, dict):
+        raise ScopeError("config")
+    return parsed
+
+
+def _require_enabled(read_regular, data_dir: Path, plugin_id: str, source: str) -> None:
+    state = _controls(read_regular, data_dir / "plugins" / "plugins_state.json")
+    overrides = state.get("privacy_overrides", {})
+    if state["enabled"].get(plugin_id) is not True or overrides.get(plugin_id) not in (
+        None,
+        "shareable",
+    ):
+        raise ScopeError("config")
+    if source in {"calendar.local", "dev.github", "notes.obsidian"}:
+        modules = _controls(read_regular, data_dir / "builtin_modules_config.json", optional=True)
+        current = modules.get("modules", {}).get(source, {})
+        if current.get("enabled", True) is not True or current.get("privacy_tier") not in (
+            None,
+            "shareable",
+        ):
+            raise ScopeError("config")
+
+
+def guarded_runtime(base, read_regular, error):
     """Installed next to the connector SDK, with no imports from the desktop application."""
 
     class ScopedRuntime(base):
@@ -303,13 +340,14 @@ def guarded_runtime(base, read_state, error):
             super().ensure_active()
             slug = self.plugin_id.removeprefix(PREFIX)
             try:
-                raw = read_state(self.config_path)
+                _require_enabled(read_regular, self.data_dir, self.plugin_id, self.source_namespace)
+                raw = _controls(read_regular, self.config_path)
                 if set(raw) != {f["key"] for f in FIELDS[slug]}:
                     raise ScopeError("config")
                 checked = normalize_scope(slug, raw, self.data_dir)
                 if self._approved is not None and self._approved != checked:
                     raise ScopeError("config")
-            except (KeyError, OSError, RuntimeError, ValueError):
+            except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
                 raise error("privacy_review_required") from None
             self._approved = checked
 

@@ -2,9 +2,7 @@
 """Linear issue, project & milestone connector (`dev.linear`).
 
 v2 Context Contract (`consumption_mode: hybrid`, `default_ttl_hours: 336`):
-  - Zero hardcoded tokens: uses locally authenticated `linear` CLI (OAuth/keyring),
-    optional `orca linear` CLI, optional env-var-referenced GraphQL API (env var NAME
-    only, never persisted), or offline JSON exports.
+  - Uses an authenticated Linear CLI or local JSON exports.
   - Preserves Linear issue `identifier` (e.g. `REC-308`, `SYN-101`) as deterministic
     `provenance.source_id` (`linear:issue:<IDENTIFIER>`) and cross-source anchor
     (`issue:<IDENTIFIER>`).
@@ -732,9 +730,9 @@ def _load_export_dirs(dirs: Sequence[Path]) -> Tuple[List[Dict[str, Any]], List[
 
 
 from bundled_scope import guarded_runtime
-from rm_plugin_sdk import ConnectorPolicyError, read_state
+from rm_plugin_sdk import ConnectorPolicyError, _read_regular
 
-PluginRuntime = guarded_runtime(PluginRuntime, read_state, ConnectorPolicyError)
+PluginRuntime = guarded_runtime(PluginRuntime, _read_regular, ConnectorPolicyError)
 
 
 def main() -> int:

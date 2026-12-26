@@ -1342,9 +1342,9 @@ def _resolve_watch_roots(configured_paths: Sequence[str]) -> List[Tuple[str, Pat
 
 
 from bundled_scope import guarded_runtime
-from rm_plugin_sdk import ConnectorPolicyError, read_state
+from rm_plugin_sdk import ConnectorPolicyError, _read_regular
 
-PluginRuntime = guarded_runtime(PluginRuntime, read_state, ConnectorPolicyError)
+PluginRuntime = guarded_runtime(PluginRuntime, _read_regular, ConnectorPolicyError)
 
 
 def main() -> int:

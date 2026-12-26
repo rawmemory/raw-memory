@@ -7,8 +7,6 @@ v2 Context Contract (`consumption_mode: hybrid`, `default_ttl_hours: 168`):
   - Scans ONLY explicitly configured `repo_paths` / `scan_roots` (skipping symlinks,
     `$HOME/.git`, and toolchain directories).
   - Never leaks raw personal `/Users/<name>/` home paths into event payloads or checkpoints.
-  - Optionally enriches worktrees with read-only `orca worktree list --json` links
-    (`linkedLinearIssue`, `linkedPR`, `workspaceStatus`) to bridge Local Git <-> Linear <-> GitHub.
 """
 
 from __future__ import annotations
@@ -274,7 +272,7 @@ def inspect_local_repo(
     sync_worktrees: bool = True,
     sync_commits: bool = True,
     sync_tags: bool = True,
-    orca_by_path: Optional[Dict[str, Dict[str, Any]]] = None,
+
 ) -> Optional[Dict[str, Any]]:
     """Inspect a single local Git repository strictly read-only."""
     rc_top, top_out, _ = _git(repo_dir, ["rev-parse", "--show-toplevel"])
@@ -289,7 +287,7 @@ def inspect_local_repo(
     remote_repo = normalize_remote_repo(rem_out.strip()) if rc_rem == 0 else ""
     default_branch = _detect_default_branch(top_path)
 
-    orca_map = orca_by_path or {}
+
     worktrees: List[Dict[str, Any]] = []
     if sync_worktrees:
         rc_wt, wt_out, _ = _git(top_path, ["worktree", "list", "--porcelain"])
@@ -338,18 +336,6 @@ def inspect_local_repo(
             head_subject = ""
             if rc_sub == 0 and "\x1f" in sub_out:
                 head_date, head_subject = sub_out.strip().split("\x1f", 1)
-            try:
-                wt_resolved = str(wt_path.resolve())
-            except OSError:
-                wt_resolved = str(wt_path)
-            orca_info = orca_map.get(wt_resolved) or {}
-            linked_linear = ""
-            raw_lin = orca_info.get("linkedLinearIssue")
-            if isinstance(raw_lin, dict):
-                linked_linear = str(raw_lin.get("identifier") or raw_lin.get("key") or "").strip()
-            elif isinstance(raw_lin, str):
-                linked_linear = raw_lin.strip()
-            linked_pr = orca_info.get("linkedPR") if isinstance(orca_info.get("linkedPR"), dict) else None
             worktrees.append(
                 {
                     "worktree_name": wt_path.name,
@@ -365,11 +351,6 @@ def inspect_local_repo(
                     "ahead": ahead,
                     "behind": behind,
                     "upstream_ref": upstream_ref,
-                    "workspace_status": str(orca_info.get("workspaceStatus") or "").strip(),
-                    "is_archived": bool(orca_info.get("isArchived")),
-                    "linked_linear_issue": linked_linear,
-                    "linked_pr_number": linked_pr.get("number") if linked_pr else None,
-                    "linked_pr_url": str(linked_pr.get("url") or "").strip() if linked_pr else "",
                 }
             )
 
@@ -837,9 +818,9 @@ def build_closed_worktree_event(
 
 
 from bundled_scope import guarded_runtime
-from rm_plugin_sdk import ConnectorPolicyError, read_state
+from rm_plugin_sdk import ConnectorPolicyError, _read_regular
 
-PluginRuntime = guarded_runtime(PluginRuntime, read_state, ConnectorPolicyError)
+PluginRuntime = guarded_runtime(PluginRuntime, _read_regular, ConnectorPolicyError)
 
 
 def main() -> int:
@@ -914,7 +895,7 @@ def main() -> int:
         )
         return 0
 
-    orca_by_path: Dict[str, Dict[str, Any]] = {}
+
     checkpoint = rt.load_checkpoint()
     raw_prev_wt = checkpoint.get("active_worktrees")
     next_active_wt: Dict[str, Dict[str, Dict[str, Any]]] = (
@@ -942,7 +923,7 @@ def main() -> int:
             sync_worktrees=want_worktrees,
             sync_commits=cfg.get("sync_commits") is True,
             sync_tags=cfg.get("sync_tags") is True,
-            orca_by_path=orca_by_path,
+
         )
         if snap is None:
             notes.append("repo_inspect_failed")
