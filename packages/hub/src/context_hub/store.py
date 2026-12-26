@@ -17072,9 +17072,11 @@ class HubStore:
                 )
             named_title = False
             if overview:
-                if not overview.accepts(source):
+                # Calendar descriptions can repeat the entire (neighbouring)
+                # title. Do not let that echo defeat subject disambiguation.
+                if not overview.accepts(source) or overview.different_heading(title):
                     continue
-                named_title = overview.matches_title(title)
+                named_title = overview.mentions(title)
                 if not named_title and not overview.mentions(body):
                     continue
                 if (
@@ -17082,7 +17084,9 @@ class HubStore:
                     and score_query_salience(topic_units, title=title, body=body)[0] == 0
                 ):
                     continue
-                named_title = named_title and not overview.topic
+                named_title = named_title and (
+                    not overview.topic or overview.matches_field(f"{title} {body}")
+                )
             matched_score, total_weight, coverage, exact_hits = score_query_salience(
                 units, title=title, body=body
             )
@@ -17457,8 +17461,9 @@ class HubStore:
             episodes = [
                 ep for ep in episodes
                 if overview.accepts(str(ep.get("primary_source") or ""))
+                and not overview.different_heading(ep.get("title") or "")
                 and (
-                    overview.matches_title(ep.get("title") or "")
+                    overview.mentions(ep.get("title") or "")
                     or overview.mentions(ep.get("summary") or "")
                 )
             ]

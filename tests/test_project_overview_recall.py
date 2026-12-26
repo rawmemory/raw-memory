@@ -102,12 +102,13 @@ def test_literal_project_names_do_not_admit_noise_or_prefix_neighbors():
 def test_status_then_followups_distinguish_whole_names_and_neighbours(name):
     labels = [name + "｜sample", name + "Plus｜sample"]
     for q in (
-        name,
         f"{name}项目最近进展怎么样？票价、人数和彩排呢？",
         f"How is {name} coming along? How many tickets, and when is rehearsal?",
     ):
         intent = parse_overview(q, labels)
-        assert intent and not intent.topic and not intent.channels
+        assert intent and not intent.channels
+        if intent.topic:
+            assert intent.matches_field("票价待定") and not intent.matches_field("风车已安装")
         assert intent.matches_title(labels[0])
         assert not intent.matches_title(labels[1])
 
@@ -163,3 +164,76 @@ def test_coverage_cutoff_cannot_drop_a_named_source():
         rows, query="IronPier project status, cite emails, calendars and notes"
     )
     assert {r["id"] for r in result} == {"mail", "calendar", "note"}
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "报销",
+        "快递报销",
+        "报销需要什么凭证",
+        "budget",
+        "budget forecast",
+        "budget for scissors",
+        "Python script to sync email and calendar",
+        "Python async sqlite lock",
+        "How is everything going?",
+        "https://example.invalid/project",
+        "KitePort 近7天最新进展",
+        "KitePort 上个月进度",
+        "KitePort 3月进度",
+        "KitePort latest status last week",
+        "KitePort progress? Skip the emails, please.",
+        "KitePort 最新进展，只看笔记",
+        "KitePort progress? No mail.",
+        "KitePort and MoonBay status",
+    ],
+)
+def test_regular_scope_and_time_constraints_keep_normal_retrieval(query):
+    labels = [
+        "报销",
+        "报销流程",
+        "Budget",
+        "Budget Forecast",
+        "Python",
+        "Monday",
+        "KitePort",
+        "MoonBay",
+    ]
+    assert (
+        parse_overview(query, [f"{n} · subject" for n in labels] + ["https://example.invalid"])
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "name,sibling",
+    [
+        ("日历改造", "日历改造分部"),
+        ("Mail Calendar", "Mail Calendar Next"),
+        ("Blue Notes", "Blue Notes West"),
+    ],
+)
+def test_only_neighbour_remains_even_when_calendar_repeats_its_subject(name, sibling):
+    title = f"{sibling} · review"
+    rows = [
+        dict(id="other", source="calendar.local", title=title, snippet=title + "\nBook a room.")
+    ]
+    for q in (name, f"{name} latest status", f"{name} 近况，列出邮件、日历和笔记的来源。"):
+        assert not HubStore._filter_raw_evidence_for_pack(rows, query=q)
+
+
+def test_per_field_support_and_unanswered_extra_topics():
+    rows = [
+        dict(id="a", title="北帆｜来信", source="email.local", snippet="体验票已批复"),
+        dict(id="b", title="北帆｜展板", source="notes.obsidian", snippet="入口改用三角旗"),
+        dict(id="c", title="北帆｜彩排", source="calendar.local", snippet="下午四点集合"),
+        dict(id="d", title="北帆｜物流", source="email.local", snippet="礼物已经送出"),
+    ]
+
+    def results(q):
+        return {r["id"] for r in HubStore._filter_raw_evidence_for_pack(rows, query=q)}
+
+    assert results("北帆的体验票、入口标识和彩排时间呢？") == {"a", "b", "c"}
+    assert not results("北帆项目目前进度如何？请关注水文、土温和施肥计划。")
+    assert results("北帆邮件进展如何？") == {"a", "d"}

@@ -29,44 +29,27 @@ _STATUS = re.compile(
 )
 # Match complete label fields, never a stem or a shared prefix. A first
 # identifier is also common in subjects with no explicit field separator.
-_FIELD = re.compile(r"^([^|·/:—\n]{2,64})\s*[|·/:—]")
+_FIELD = re.compile(r"^([^|·/:—\n]{2,64})\s*(?:[|·—]|:\s|\s/ )")
 _IDENTIFIER = re.compile(r"^([a-zA-Z][a-zA-Z0-9_.-]{2,63})(?:\s|$)")
+_CODE = re.compile(r"[a-z][A-Z]|[A-Za-z][0-9]|[a-zA-Z][-_.][a-zA-Z0-9]|[A-Z][a-z]+ [A-Z][a-z]+")
 _NAME = re.compile(r"[\w.-]+(?: [\w.-]+){0,3}")
-_RESERVED = frozenset(
-    [
-        "project",
-        "status",
-        "progress",
-        "latest",
-        "update",
-        "updates",
-        "notes",
-        "calendar",
-        "email",
-        "today",
-        "yesterday",
-        "tomorrow",
-        "current",
-        "week",
-        "year",
-        "month",
-        "work",
-        "team",
-        "everything",
-        "项目",
-        "邮件",
-        "日历",
-        "笔记",
-        "最近",
-        "工作",
-        "今天",
-        "昨天",
-        "上周",
-        "本周",
-        "团队",
-    ]
+_RESERVED = re.compile(
+    r"project|status|progress|latest|updates?|notes?|calendar|email|http[s]?|current|work|team|"
+    r"everything|项目|邮件|日历|笔记|最近|工作|团队"
 )
-_EXCLUDE = re.compile(r"仅|只看|不要|排除|除了|\b(?:not|exclude|without|only|except)\b", re.ASCII)
+# Defer to the normal temporal and scope handling. A literal title must
+# never bypass a request to narrow, exclude or compare evidence.
+_CONSTRAINT = re.compile(
+    r"仅|只|不要|排除|除了|忽略|跳过|不含|去掉|不包括|不看|对比|比较|"
+    r"(?:上|下|本|这|本个|这个|上个|下个)(?:周|月|季度|星期)|[今明昨前后]天|"
+    r"周[一二三四五六日天]|[一二三四五六七八九十两\d]+(?:天|月|日|周|年|小时|分钟)|"
+    r"\b(?:skip|excluding|exclude|without|not|no|only|except|omit|ignore|avoid|minus|"
+    r"compare|versus|vs|before|after|since|today|yesterday|tomorrow|last|next|"
+    r"(?:mon|tues|wednes|thurs|fri|satur|sun)day|"
+    r"january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"days?|weeks?|months?|years?|hours?)\b|\b(?:19|20)\d{2}\b|://",
+    re.ASCII,
+)
 
 
 def _heading(title: str) -> str:
@@ -82,7 +65,7 @@ def _heading(title: str) -> str:
 def _valid(name: str) -> bool:
     return (
         2 <= len(name) <= 64
-        and name not in _RESERVED
+        and not _RESERVED.fullmatch(name)
         and not name.isnumeric()
         and bool(_NAME.fullmatch(name))
         and (not name.isascii() or (len(name) >= 4 and bool(re.search("[a-z]", name))))
@@ -107,75 +90,113 @@ class Overview:
     def accepts(self, source: str) -> bool:
         return not self.channels or source.partition(".")[0] in self.channels
 
+    def different_heading(self, title: str) -> bool:
+        heading = _heading(title)
+        return bool(heading and heading != self.name and heading.startswith(self.name))
+
     def matches_title(self, title: str) -> bool:
-        head = _heading(title)
-        if head and head != self.name and head.startswith(self.name):
+        return not self.different_heading(title) and self.mentions(title)
+
+    def matches_field(self, text: str) -> bool:
+        # One record can supply just one field of an enumerated request.
+        # Match a meaningful leading bigram, not an arbitrary shared character.
+        if not re.search(r"[,、]", self.topic):
             return False
-        return self.mentions(title)
+        doc = normalize_text(text)
+        return any(
+            term[:2] in doc and _has_topic(term[:2])
+            for term in re.findall(r"[\u3400-\u9fff]{2,}", _strip_request(self.topic))
+        )
+
+
+def _subject(text: str, labels: set[str]) -> str:
+    names = {label for label in labels if label in text}
+    # Prefer the longest name unless the shorter one was also requested.
+    if names:
+        name = max(names, key=len)
+        if any(other != name and other in text.replace(name, " ") for other in names):
+            return ""
+        return name
+    # The requested heading can disappear on withdrawal. Match its exact
+    # prefix before interpreting channel nouns that may be part of the name.
+    for label in sorted(labels, key=lambda n: (-len(n), n)):
+        for n in range(len(label) - 1, 1, -1):
+            prefix = label[:n]
+            if prefix in text and _valid(prefix):
+                return prefix
+    return ""
 
 
 def parse_overview(query: str, titles: Iterable[str] = ()) -> Overview | None:
-    """Identify a single literal subject, never infer a project filter or issue a new search."""
+    """Match a user's named overview to visible subjects. Do not issue a new search."""
     if not 2 <= len(query) <= 300:
         return None
     text = " ".join(normalize_text(query).split()).strip(".")
-    if _EXCLUDE.search(text):
-        return None
-    labels = {name for t in titles if (name := _heading(t)) and _valid(name)}
-    if not labels:
-        return None
-    names = {label for label in labels if label in text}
-    # A longer heading wins only when the shorter name isn't also requested.
-    names = {
-        n
-        for n in names
-        if not any(n != m and n in m and n not in text.replace(m, "") for m in names)
-    }
-    if len(names) > 1:
-        return None
-    name = names.pop() if names else ""
-    # After withdrawal, only a prefix neighbour may remain in FTS. Recover
-    # the literal subject from the request, never from the neighbouring data.
+    headings = [_heading(t) for t in titles]
+    labels = {n for n in headings if _valid(n)}
+    name = _subject(text, labels)
     if not name:
-        residue = _REQUEST.sub(" ", _STATUS.sub(" ", _SOURCE.sub(" ", text)))
-        name = " ".join(re.findall(r"[a-z0-9_.-]+|[\u3400-\u9fff]+", residue))
-        if not _valid(name) or not any(label.startswith(name) for label in labels):
-            return None
-    # Reject identifier continuations, but allow Chinese question particles.
+        return None
     anchor = re.compile(rf"(?<![a-z0-9_.-]){re.escape(name)}(?![a-z0-9_-]|\.[a-z0-9])")
     if not anchor.search(text):
         return None
     rest = anchor.sub(" ", text).strip()
+    if _CONSTRAINT.search(rest) or _CONSTRAINT.fullmatch(name):
+        return None
     sources = tuple(dict.fromkeys(m.lastgroup for m in _SOURCE.finditer(rest) if m.lastgroup))
-    # Multiple channel nouns (or explicit provenance wording) distinguish
-    # citation requests from ordinary topics such as "email migration".
-    if len(sources) == 1 and not re.search(
-        r"根据|来自|原文|依据|\b(?:cite|from|evidence)\b", rest, re.ASCII
-    ):
-        sources = ()
-    subject = _literal(name)
-    if not rest or not rest.strip(" ?!。，,"):
-        return Overview(name, subject, sources)
     framing = _SOURCE.sub(" ", rest)
     main, _, followup = framing.partition("?")
-    overview = bool(_STATUS.search(main) or len(sources) >= 2)
-    # A full overview may be followed by a list of specific questions.
-    # Never promote the title alone for requests about an extra topic.
-    if (
-        overview
-        and not _has_topic(main)
+    status = bool(_STATUS.search(main))
+    spelling = re.search(re.escape(name), query, re.IGNORECASE)
+    repeated = headings.count(name) >= 2
+    clear_name = bool(spelling and _CODE.search(spelling[0])) or (
+        not name.isascii()
         and (
-            not followup
-            or not _has_topic(followup)
-            or (not sources and re.search("[,、]", followup))
+            f"{name}项目" in text
+            or (len(name) >= 3 and (repeated or (not rest and name not in labels)))
         )
+    )
+    field_list = repeated and "、" in rest
+    if (
+        rest
+        and not name.isascii()
+        and repeated
+        and name in labels
+        and any(h != name and h.startswith(name) for h in labels)
     ):
-        return Overview(name, subject, sources)
-    return Overview(name, subject, sources, rest)
+        # Keep competing short names distinct for topic-specific questions too.
+        clear_name = True
+    if not status and len(sources) < 2:
+        # A single ordinary search word or noun in a heading isn't a project.
+        # Preserve the regular stem, substring, and body-only retrieval path.
+        if not clear_name and not field_list:
+            return None
+        if not rest:
+            return Overview(name, _literal(name), ())
+    if _has_topic(main) or (followup and _has_topic(followup)):
+        # Do not promote all the project rows for an additional topic. Keep a
+        # stand-alone status question when followed by several new questions.
+        interrogatives = re.findall(
+            r"\b(?:who|what|when|where|how)\b|多少|几点|哪里|什么", followup
+        )
+        if not (status and not _has_topic(main) and not sources and len(interrogatives) >= 2):
+            if not clear_name and not field_list:
+                return None
+            topic = _strip_request(_SOURCE.sub(" ", rest)).strip()
+            if not topic:
+                return None
+            return Overview(name, _literal(name), (), topic)
+    if not (status or len(sources) >= 2):
+        return None
+    return Overview(name, _literal(name), sources)
+
+
+def _strip_request(fragment: str) -> str:
+    return _REQUEST.sub(" ", _STATUS.sub(" ", fragment))
 
 
 def _has_topic(fragment: str) -> bool:
-    return bool(_TOPIC.search(_REQUEST.sub(" ", _STATUS.sub(" ", fragment))))
+    return bool(_TOPIC.search(_strip_request(fragment)))
 
 
 _REQUEST = re.compile(
@@ -183,7 +204,7 @@ _REQUEST = re.compile(
     r"最近|目前|当前|现在|有什么|还有|哪些|什么|推进|进行得|结合|对照|相关|看下|"
     r"原始|原文|证据|依据|出处|来源|引用|标明|附上|参考|根据|给出|提供|列出|说明|"
     r"分别|来自|信息|内容|总结|摘要|综合|安排|关于|一并|汇总|同步|梳理|查看|简要|简单|"
-    r"整理|整合|注明|标出|一份|每条|对应|同时|需要|注意|关注|变化|给我|"
+    r"整理|整合|注明|标出|一份|每条|对应|同时|需要|注意|关注|变化|给我|列举|列明|列一下|"
     r"[的了和与及请用从吗呢能是啊在有查做把跟都里下中还并我给新]|"
     r"\b(?:what['’]s|how['’]s|what|how|where|is|are|do|you|we|the|of|for|on|in|and|with|"
     r"from|my|this|at|to|by|a|an|any|can|could|please|right now|now|quick|project|current|"

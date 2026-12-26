@@ -19,6 +19,7 @@ from .models import (
     ProjectProfileIn,
     UserProfileIn,
 )
+from .overview_query import parse_overview
 from .paths import default_data_dir as default_data_dir
 from .privacy import redact_agent_payload, redact_sensitive_text
 from .store import HubStore, HubStoreError
@@ -1485,6 +1486,21 @@ def execute_recall(
             project=p_str or None,
             agent=True,
         )
+        # Supplemental calendar items must not restore a prefix neighbour
+        # discarded by the raw evidence and episode selection.
+        if q_str and live_items:
+            candidates = [*live_items, *(pack.get("raw_evidence") or [])]
+            overview = parse_overview(q_str, (row.get("title") or "" for row in candidates))
+            if overview:
+                live_items = [
+                    row for row in live_items
+                    if overview.accepts(row.get("source") or "")
+                    and not overview.different_heading(row.get("title") or "")
+                    and (
+                        overview.mentions(row.get("title") or "")
+                        or overview.mentions(row.get("snippet") or "")
+                    )
+                ]
         trimmed_live = _trim_live_context_to_budget(live_items, rem_cap)
         pack["live_context"] = trimmed_live
         live_tokens = _json_tokens(trimmed_live) if trimmed_live else 0
