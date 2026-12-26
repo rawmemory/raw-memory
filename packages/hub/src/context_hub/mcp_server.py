@@ -1521,6 +1521,17 @@ def execute_recall(
                         row.get("source") or "", row.get("title") or "", row.get("snippet") or ""
                     )
                 ]
+                if overview.topic:
+                    # A matched record may carry the topic beyond its short live
+                    # excerpt. State-only questions can also match structured fields.
+                    matched = {r["id"] for r in pack.get("raw_evidence") or ()}
+                    live_items = [
+                        row for row in live_items
+                        if row["id"] in matched or overview.supports_topic(
+                            row.get("source") or "", row.get("title") or "", row.get("snippet") or "",
+                            state=" ".join(row.get(k) or "" for k in ("kind", "state", "work_lifecycle")),
+                        )
+                    ]
         trimmed_live = _trim_live_context_to_budget(live_items, rem_cap)
         pack["live_context"] = trimmed_live
         live_tokens = _json_tokens(trimmed_live) if trimmed_live else 0

@@ -6,9 +6,11 @@ import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import cached_property
 
 from .anchors import is_valid_issue_tracker_key
-from .tokenizer import normalize_text
+from .bilingual import bilingual_concept_ids
+from .tokenizer import extract_salient_query_units, normalize_text, score_query_salience
 
 # A citation request names the provenance. An email need not say "email"
 # and a project label can itself contain a channel name.
@@ -109,6 +111,16 @@ _ACTIVITY = re.compile(
     r"notes?|memos?|reports?|kick-?off|planning|launch|onboarding|follow-ups?|action items?)\b|"
     r"评审|例会|会议|纪要|周会|日报|周报|上线|需求|测试|排期|方案|验收|待办|部署|联调|通知|计划书"
 )
+_MEETING = re.compile(
+    r"\b(?:meetings?|agendas?|schedules?|syncs?|stand-?ups?|check-ins?|calls?)\b|"
+    r"会议|例会|周会|议程|行程|开会",
+    re.ASCII,
+)
+# The general request parser can already have removed 下 or 什么.
+_MEETING_TIME = re.compile(
+    r"\b(?:upcoming|when|time|have|will|soon|scheduled)\b|接\s*下?\s*来|近期|下?次|时候|几点|时间|何时",
+    re.ASCII,
+)
 _BRANCH = re.compile(
     r"分部|分公司|分支|[东南西北]区|(?:升级|国际|海外|移动|国内|企业|校园)版|"
     r" (?:east|west|north|south|next|plus|pro|international)\b",
@@ -187,6 +199,45 @@ class Overview:
             self.accepts(source)
             and not self.different_heading(title)
             and (self.mentions(title) or self.mentions(snippet))
+        )
+
+    @cached_property
+    def _meeting_topic(self) -> str | None:
+        """None for another request, empty for a general meeting request."""
+        rest, count = _MEETING.subn(" ", self.topic)
+        if not count:
+            return None
+        return _MEETING_TIME.sub(" ", rest).strip(" ？?。.,，!！")
+
+    @cached_property
+    def topic_units(self) -> list[tuple[str, str, str | tuple[str, ...]]]:
+        # A meeting label alone cannot answer a question about a particular subject.
+        return extract_salient_query_units(self._meeting_topic or self.topic)
+
+    @cached_property
+    def _translation(self) -> tuple[bool, set[str]]:
+        zh = any(unit[0] == "zh" for unit in self.topic_units)
+        return zh, bilingual_concept_ids(self._meeting_topic or self.topic, language="zh" if zh else "en")
+
+    def supports_topic(self, source: str, title: str, text: str, *, state: str = "") -> bool:
+        """Additional check for background rows without an accepted raw match."""
+        units = self.topic_units
+        if not units:
+            return True
+        # A general request for meetings names an activity, not a specific
+        # topic. Its calendar label and description can be in any language.
+        if self._meeting_topic == "" and source.startswith(("calendar.", "meetings.")):
+            return True
+        content = self.subject.sub(" ", normalize_text(f"{title}\n{text}"))
+        if score_query_salience(units, body=content)[0] > 0:
+            return True
+        if state and score_query_salience(units, body=state)[2] == 1:
+            return True
+        # Match the Markdown reader's cross-language rule. A single generic
+        # concept or a project slug cannot validate an unrelated background row.
+        zh, concepts = self._translation
+        return len(concepts) >= 2 and concepts <= bilingual_concept_ids(
+            content, language="en" if zh else "zh"
         )
 
     def matches_field(self, text: str) -> bool:
@@ -351,7 +402,9 @@ def parse_overview(query: str, titles: Iterable[str] = ()) -> Overview | None:
             topic = _strip_request(_SOURCE.sub(" ", rest)).strip()
             if not topic:
                 return None
-            return Overview(name, _literal(name, normalized), (), topic)
+            # Keep requested evidence sources for agenda and meeting questions.
+            channels = sources if _MEETING.search(topic) else ()
+            return Overview(name, _literal(name, normalized), channels, topic)
     if not (status or len(sources) >= 2):
         return None
     return Overview(name, _literal(name, normalized), sources)

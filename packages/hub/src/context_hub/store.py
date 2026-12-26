@@ -17289,7 +17289,7 @@ class HubStore:
 
         q_norm = normalize_text(query)
         overview = overview or parse_overview(query, (r.get("title") or "" for r in raw_snippets))
-        topic_units = extract_salient_query_units(overview.topic) if overview and overview.topic else []
+        topic_units = overview.topic_units if overview and overview.topic else []
         and_set = and_raw_ids or set()
         sem_map = sem_raw_scores or {}
         low_sig_ids = low_signal_raw_ids or set()
@@ -17738,6 +17738,20 @@ class HubStore:
                     ep.get("primary_source") or "", ep.get("title") or "", ep.get("summary") or ""
                 ) and (normalized_project or not names_other_project(overview, ep))
             ]
+            if overview.topic:
+                # Let a matching body support its heading across languages.
+                # One episode can group several tickets or even sources.
+                matched = {
+                    (r["episode_id"], r["source"], r["title"])
+                    for r in raw_snippets if r.get("episode_id") and r.get("title")
+                }
+                episodes = [
+                    ep for ep in episodes
+                    if (ep["id"], ep.get("primary_source"), ep.get("title")) in matched
+                    or overview.supports_topic(
+                        ep.get("primary_source") or "", ep.get("title") or "", ep.get("summary") or ""
+                    )
+                ]
 
         # Suppress redundant `notes.manual` supporting episodes whose backing events are already
         # represented by active memories/decisions in this pack (prevents 3x manual-memory echoes).
