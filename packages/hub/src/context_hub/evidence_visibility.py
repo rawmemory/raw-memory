@@ -315,7 +315,11 @@ class Withheld(IntEnum):
 
 
 def citation_reason_sql(
-    at_ms: int, *, for_index: bool = False, dialogue_fact_owner: str | None = None
+    at_ms: int,
+    *,
+    for_index: bool = False,
+    dialogue_fact_owner: str | None = None,
+    voice_episode_owner: str | None = None,
 ) -> str:
     """Requires a LEFT JOIN on raw_events AS premise. Missing is restricted."""
     if for_index:
@@ -331,6 +335,19 @@ def citation_reason_sql(
             f"(CASE WHEN {dialogue_fact_owner}.kind='fact' AND {dialogue_fact_owner}.needs_review=0 "
             f"AND {dialogue_fact_owner}.origin='manual' "
             f"AND LOWER(COALESCE({dialogue_fact_owner}.curated_by,''))='owner' THEN 1 ELSE 2 END)"
+        )
+    elif voice_episode_owner:
+        if not voice_episode_owner.isidentifier():
+            raise ValueError("Invalid SQL alias")
+        # Summary-free primary_source='voice' episodes cannot leak suppressed clips through a
+        # free-form summary/overview; their non-voice privacy/deletion/vault/expiry checks still
+        # apply across every child while voice eligibility is enforced via an EXISTS(va>=1) gate
+        # and per-child filtering on outbound reads.
+        voice_ok = (
+            f"({voice_episode_owner}.primary_source='voice' "
+            f"AND TRIM(COALESCE({voice_episode_owner}.summary,''))='' "
+            f"AND TRIM(COALESCE({voice_episode_owner}.overview,''))='') "
+            "OR rm_voice_allowed(premise.event_json,premise.body_text,premise.privacy_tier)>=2"
         )
     else:
         voice_ok = "rm_voice_allowed(premise.event_json,premise.body_text,premise.privacy_tier)>=2"
@@ -388,13 +405,27 @@ def evidence_sql(
         now,
         for_index=for_index,
         dialogue_fact_owner=owner if (kind == "memory" and not for_index) else None,
+        voice_episode_owner=owner if (kind == "episode" and not for_index) else None,
     )
+    voice_ep_exists = ""
+    if kind == "episode" and not for_index:
+        voice_ep_exists = (
+            f" AND (NOT ({owner}.primary_source='voice' "
+            f"AND TRIM(COALESCE({owner}.summary,''))='' "
+            f"AND TRIM(COALESCE({owner}.overview,''))='') "
+            f"OR EXISTS ("
+            f"SELECT 1 FROM {links} citation "
+            f"JOIN raw_events premise ON premise.id=citation.raw_id AND premise.deleted=0 "
+            f"WHERE {link} AND premise.source='voice' "
+            f"AND rm_voice_allowed(premise.event_json,premise.body_text,premise.privacy_tier)>=1"
+            f"))"
+        )
     return f"""({retained} AND EXISTS (SELECT 1 FROM {links} citation WHERE {link})
         AND NOT EXISTS (
             SELECT 1 FROM {links} citation
             LEFT JOIN raw_events premise ON premise.id=citation.raw_id AND premise.deleted=0
             WHERE {link} AND ({reason_sql})!=0
-        ))"""
+        ){voice_ep_exists})"""
 
 
 def hide_withheld_successors(conn: sqlite3.Connection, items: list[dict[str, Any]]) -> None:
