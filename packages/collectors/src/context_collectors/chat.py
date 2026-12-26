@@ -899,7 +899,8 @@ def parse_pasted_chat_text(
     source_timezone: str | None = None,
     connector: str = "chat-for-agent/chat-paste",
     import_filename: str = "pasted_chat.txt",
-    detected_platform: str = "wechat",
+    detected_platform: str | None = None,
+    manual_import: bool = False,
 ) -> list[RawEventIn]:
     """Parse copy-pasted or merged-forward plain text chat threads into `RawEventIn`."""
     policy = allowlist or load_chat_allowlist(None)
@@ -1078,7 +1079,8 @@ def parse_pasted_chat_text(
 
     return _records_to_raw_events(
         records,
-        detected_platform=detected_platform,
+        detected_platform=detected_platform or "wechat",
+        unspecified_platform=manual_import and not detected_platform,
         default_session_id=final_sid,
         default_session_name=final_name,
         default_is_group=bool(detected_group),
@@ -1153,6 +1155,7 @@ def _records_to_raw_events(
     import_filename: str,
     connector_override: str | None = None,
     require_complete: bool = False,
+    unspecified_platform: bool = False,
 ) -> list[RawEventIn]:
     events: list[RawEventIn] = []
     source_name = "wechat" if detected_platform == "wechat" else f"im.{detected_platform}"
@@ -1251,6 +1254,12 @@ def _records_to_raw_events(
             "import_filename": import_filename,
             "record_index": record_index,
         }
+        # Keep the historical namespace for native IDs, ACLs, references and
+        # tombstones. It is not evidence that the user imported from WeChat.
+        locator_scheme = detected_platform
+        if unspecified_platform and detected_platform == "wechat" and not rec.get("platform_declared"):
+            context["platform_declared"] = False
+            locator_scheme = "chat-import"
         if rec.get("source_time"):
             context["source_time"] = rec["source_time"]
         if recall:
@@ -1283,7 +1292,7 @@ def _records_to_raw_events(
                     "connector": connector,
                     "source_id": source_id,
                     "source_hash": batch_sha256,
-                    "locator": f"{detected_platform}://{sid}#{locator_anchor}",
+                    "locator": f"{locator_scheme}://{sid}#{locator_anchor}",
                     "extra": {
                         "batch_sha256": batch_sha256,
                         "record_index": record_index,
@@ -1310,6 +1319,7 @@ def _parse_chat_bytes(
     project: str | None = None,
     self_names: set[str] | None = None,
     require_complete: bool = False,
+    manual_import: bool = False,
 ) -> list[RawEventIn]:
     policy = allowlist or load_chat_allowlist(None)
     self_low = {s.casefold() for s in (self_names or {"self", "me", "我"})}
@@ -1368,6 +1378,7 @@ def _parse_chat_bytes(
                             project=project,
                             self_names=self_names,
                             require_complete=require_complete,
+                            manual_import=manual_import,
                         )
                     )
                 except (ValueError, KeyError, UnicodeDecodeError):
@@ -1387,7 +1398,8 @@ def _parse_chat_bytes(
             self_names=self_names,
             connector="chat-for-agent/chat-text",
             import_filename=filename,
-            detected_platform=platform_hint if platform_hint != "auto" else "wechat",
+            detected_platform=platform_hint if platform_hint != "auto" else None,
+            manual_import=manual_import,
         )
 
     if suffix in {".html", ".htm"}:
@@ -1401,7 +1413,8 @@ def _parse_chat_bytes(
             self_names=self_names,
             connector="chat-for-agent/chat-html",
             import_filename=filename,
-            detected_platform=platform_hint if platform_hint != "auto" else "wechat",
+            detected_platform=platform_hint if platform_hint != "auto" else None,
+            manual_import=manual_import,
         )
 
     raw_records: list[dict[str, Any]] = []
@@ -1409,6 +1422,7 @@ def _parse_chat_bytes(
     session_name = stem
     is_group = False
     detected_platform = platform_hint if platform_hint != "auto" else "wechat"
+    unspecified_platform = manual_import and platform_hint == "auto"
 
     if suffix == ".csv":
         for idx, row in enumerate(csv.DictReader(io.StringIO(text_content), strict=require_complete), 1):
@@ -1431,6 +1445,7 @@ def _parse_chat_bytes(
                 {
                     "platform_id": pid or None,
                     "local_id": row.get("localId") or row.get("local_id") or f"row_{idx}",
+                    "platform_declared": row.get("platform"),
                     "record_index": idx,
                     "ts": (
                         row.get("timestamp")
@@ -1503,6 +1518,7 @@ def _parse_chat_bytes(
                     {
                         "platform_id": pid or None,
                         "local_id": str(pl.get("local_id") or f"wa_{idx}"),
+                        "platform_declared": obj.get("schema") == "wechat-archive-delta/v1",
                         "record_index": idx,
                         "ts": pl.get("create_time"),
                         "sender": send_u,
@@ -1530,6 +1546,7 @@ def _parse_chat_bytes(
                 {
                     "platform_id": pid or None,
                     "local_id": obj.get("localId") or obj.get("local_id") or f"line_{idx}",
+                    "platform_declared": obj.get("platform"),
                     "record_index": idx,
                     "ts": obj.get("createTime") or obj.get("create_time") or obj.get("timestamp") or obj.get("time") or obj.get("t_start"),
                     "sender": (
@@ -1552,6 +1569,7 @@ def _parse_chat_bytes(
                 }
             )
         if archive_meta is not None and archive_msgs:
+            unspecified_platform = False
             detected_platform, session_id, session_name, is_group, cl_recs = _extract_standard_chat_records(
                 {"meta": archive_meta, "members": archive_members, "messages": archive_msgs},
                 default_sid=session_id,
@@ -1569,6 +1587,7 @@ def _parse_chat_bytes(
             if isinstance(payload.get("chatlab"), dict) or (
                 isinstance(payload.get("meta"), dict) and isinstance(payload.get("members"), list)
             ):
+                unspecified_platform = False
                 detected_platform, session_id, session_name, is_group, raw_records = _extract_standard_chat_records(
                     payload,
                     default_sid=session_id,
@@ -1580,6 +1599,8 @@ def _parse_chat_bytes(
                 explicit_plat = str(payload.get("platform") or sess.get("platform") or "").strip().casefold()
                 detected_platform = explicit_plat or (platform_hint if platform_hint != "auto" else "wechat")
                 session_id = str(sess.get("accountId") or sess.get("wxid") or sess.get("id") or stem)
+                if explicit_plat or sess.get("wxid") or session_id.endswith("@chatroom"):
+                    unspecified_platform = False
                 session_name = str(
                     sess.get("displayName")
                     or sess.get("name")
@@ -1701,6 +1722,7 @@ def _parse_chat_bytes(
                     {
                         "platform_id": pid or None,
                         "local_id": msg.get("localId") or f"item_{idx}",
+                        "platform_declared": msg.get("platform"),
                         "record_index": idx,
                         "ts": msg.get("createTime") or msg.get("timestamp") or msg.get("date"),
                         "sender": msg.get("senderName") or msg.get("sender") or msg.get("from") or "unknown",
@@ -1728,6 +1750,7 @@ def _parse_chat_bytes(
         batch_sha256=batch_sha,
         require_complete=require_complete,
         import_filename=filename,
+        unspecified_platform=unspecified_platform,
     )
 
 
@@ -1739,6 +1762,7 @@ def parse_chat_export_file(
     project: str | None = None,
     self_names: set[str] | None = None,
     require_complete: bool = False,
+    manual_import: bool = False,
 ) -> list[RawEventIn]:
     """Parse a structured chat JSON, JSONL, TXT/MD, HTML, ZIP, or CSV archive safely."""
     return _parse_chat_bytes(
@@ -1749,6 +1773,7 @@ def parse_chat_export_file(
         project=project,
         self_names=self_names,
         require_complete=require_complete,
+        manual_import=manual_import,
     )
 
 

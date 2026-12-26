@@ -1416,6 +1416,7 @@ def main(argv: list[str] | None = None) -> int:
                 events = parse_chat_export_file(
                     path,
                     platform_hint=args.platform,
+                    manual_import=True,
                     allowlist=allowlist,
                     project=args.project,
                 )
@@ -1446,6 +1447,7 @@ def main(argv: list[str] | None = None) -> int:
         events = parse_pasted_chat_text(
             raw_text,
             session_name=args.session_name,
+            manual_import=True,
             allowlist=allowlist,
             project=args.project,
         )

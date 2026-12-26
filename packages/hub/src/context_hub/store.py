@@ -4631,6 +4631,8 @@ class HubStore:
             payload["transcript_verification"] = tv
         if agent and payload.get("links"):
             payload["links"] = visible_event_links(conn, row["id"], payload["links"])
+        if agent and str(payload.get("source")).partition(".")[0] in DEVICE_BOUND_CHANNELS:
+            return archive_references.agent_record(payload)
         return agent_voice_record(payload) if agent else payload
 
     def get_raw(self, raw_id: str, *, agent: bool = False) -> dict[str, Any]:
@@ -8172,14 +8174,26 @@ class HubStore:
         heading = ",r.title,r.source,r.body_text" if check_voice_title else (
             ",r.title,r.source" if refresh_browser_title else ""
         )
+        primary_source = row["primary_source"]
+        check_import = agent and str(primary_source).partition(".")[0] in DEVICE_BOUND_CHANNELS
+        if check_import:
+            # Only fetch a flag for the episode heading, never every message body.
+            heading = """,CASE WHEN r.source=? AND r.locator GLOB 'chat-import://*'
+                AND r.kind IN ('message','message_recall')
+                AND r.connector GLOB 'chat-for-agent/*' AND json_valid(r.event_json)
+                THEN json_type(r.event_json,'$.context.platform_declared')='false'
+                AND r.source IN (json_extract(r.event_json,'$.context.platform'),
+                                 'im.' || json_extract(r.event_json,'$.context.platform')) END AS unattributed"""
         members = conn.execute(
             f"""SELECT ee.raw_id{heading} FROM episode_events ee
                 CROSS JOIN raw_events r ON r.id=ee.raw_id
                 WHERE ee.episode_id=? AND r.deleted=0{scope}
                 ORDER BY r.t_start ASC, r.id""",
-            (row["id"],),
+            (primary_source, row["id"]) if check_import else (row["id"],),
         ).fetchall()
         ev_ids = [r[0] for r in members]
+        if check_import and any(r["unattributed"] for r in members):
+            primary_source = "im.chat"
         title = agent_episode_title(row["title"], row["primary_source"]) if agent else row["title"]
         if refresh_browser_title:
             # The auto-heading may have come from an excluded first visit.
@@ -8229,7 +8243,7 @@ class HubStore:
             "summary": row["summary"],
             "overview": row["overview"],
             "project": row["project"],
-            "primary_source": row["primary_source"],
+            "primary_source": primary_source,
             "t_start": row["t_start"],
             "t_end": row["t_end"],
             "status": row["status"],
@@ -8652,7 +8666,7 @@ class HubStore:
                     ev_ctx = ev_payload.get("context") or {}
                     ev_item: dict[str, Any] = {
                         "id": er["id"],
-                        "source": er["source"],
+                        "source": archive_references.evidence_source(er),
                         "kind": er["kind"],
                         "actor": er["actor"] or "unknown",
                         "t_start": er["t_start"],
@@ -12604,7 +12618,7 @@ class HubStore:
                     "role": role,
                     "raw_id": r["id"],
                     "actor": str(r["actor"] or "unknown"),
-                    "source": str(r["source"]),
+                    "source": archive_references.evidence_source(r),
                     "t_start": int(r["t_start"]),
                     "title": title,
                     "quote": body[:eff_max_chars],
@@ -20403,7 +20417,7 @@ class HubStore:
                 candidate_items.append(
                     {
                         "id": row["id"],
-                        "source": row["source"],
+                        "source": archive_references.evidence_source(row),
                         "project": row["project"],
                         "episode_id": row["episode_id"],
                         "t_start": row["t_start"],
@@ -20812,7 +20826,7 @@ class HubStore:
                         {
                             "id": rid,
                             "evidence_id": rid,
-                            "source": row["source"],
+                            "source": archive_references.evidence_source(row),
                             "kind": row["kind"],
                             "project": row["project"],
                             "episode_id": row["episode_id"],

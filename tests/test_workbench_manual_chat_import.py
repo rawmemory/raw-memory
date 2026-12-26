@@ -3,6 +3,7 @@
 import base64
 import json
 import subprocess
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,8 @@ from context_collectors.chat import (
     save_chat_allowlist,
 )
 from context_eval import workbench_channels_vault as channels
+from context_hub import mcp_server
+from context_hub.models import PrivacyRuleIn
 from context_hub.store import HubStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -156,6 +159,110 @@ def test_cursor_and_paste_are_reviewable_without_a_plugin(wb):
     assert len({r["id"] for r in page["items"] + next_page["items"]}) == 42
     assert next_page["next"] is None
     assert client.get(HISTORY, params={"before": -1}).status_code == 422
+
+
+def test_manual_paste_attributes_evidence_without_rekeying_the_owner_record(wb):
+    client, store, _ = wb
+    data = {"text": "Ada 2026/11/27 18:00\nPineDock rehearsal at Maple Hall.", "source_timezone": "UTC"}
+    legacy, = parse_pasted_chat_text(data["text"], source_timezone="UTC")
+    assert client.post(PASTE, json=data).json()["created"] == 1
+    [item] = client.get(HISTORY).json()["items"]
+    rid = item["id"]
+    saved = store.get_raw(rid)
+    assert saved["source"] == legacy.source
+    assert saved["episode_id"] == legacy.episode_id
+    assert saved["provenance"]["source_id"] == legacy.provenance.source_id
+    assert saved["provenance"]["connector"] == legacy.provenance.connector
+    assert saved["context"]["platform_declared"] is False
+    assert store.ingest_event(legacy)["status"] == "existing"
+    record = store.expand(rid, level="raw", agent=True)["record"]
+    assert record["source"] == "im.chat" and record["context"]["platform"] == "chat"
+    assert record["locator"] == record["provenance"]["locator"]
+    assert record["locator"].startswith("chat-import://")
+    assert record["privacy"]["device_bound"] and record["context"]["manual_import"]
+    assert record["content_hash"] == saved["content_hash"]
+    assert "wechat" not in json.dumps(record)
+    assert store.get_episode(legacy.episode_id, agent=True)["primary_source"] == "im.chat"
+    assert store.get_evidence_context_window(rid)["turns"][0]["source"] == "im.chat"
+    assert store.query_relations(item_id=rid)["timeline"][0]["source"] == "im.chat"
+    for obj in (
+        store.get_context_pack(query="PineDock", record_usage=False),
+        mcp_server.execute_recall(store, query="PineDock", scope="auto", max_tokens=1600),
+    ):
+        dumped = json.dumps(obj)
+        assert rid in dumped and "im.chat" in dumped and "wechat" not in dumped
+    assert store.get_raw(rid) == saved
+    store.delete_raw_by_source(legacy.source, legacy.provenance.connector, legacy.provenance.source_id)
+    assert client.post(PASTE, json=data).json()["deleted_skipped"] == 1
+    assert not store.list_raw(agent=True)
+
+
+def test_generic_archive_labels_are_per_member_and_do_not_override_known_platforms(wb, tmp_path):
+    client, store, _ = wb
+    row = {"timestamp": 1791111111111, "id": "123", "sender": "Ada", "text": "PineDock", "session_id": "red"}
+    bundle = tmp_path / "mixed.zip"
+    with zipfile.ZipFile(bundle, "w") as archive:
+        for suffix in ("md", "txt", "html"):
+            archive.writestr(f"sample-{suffix}.{suffix}", "Ada 2026/11/27 18:00\nPineDock sample")
+        archive.writestr("table.csv", "timestamp,sender,text\n1791111111111,Ada,PineDock")
+        archive.writestr("lines.jsonl", json.dumps(row))
+        archive.writestr("array.json", json.dumps([{**row, "session_id": "blue"}]))
+        for platform in ("", "wechat", "slack"):
+            archive.writestr(f"room-{platform}.json", json.dumps({
+                "session": {"id": f"room-{platform}", "platform": platform},
+                "messages": [{"timestamp": row["timestamp"], "id": "42", "content": "PineDock"}],
+            }))
+    posted = {"filename": bundle.name, "content_b64": base64.b64encode(bundle.read_bytes()).decode()}
+    assert client.post(UPLOAD, json=posted).json()["report"]["created"] == 9
+    rows = {r["context"]["import_filename"]: r for r in store.list_raw(agent=True)}
+    assert len(rows) == 9
+    for platform, source in (("wechat", "wechat"), ("slack", "im.slack")):
+        event = rows.pop(f"room-{platform}.json")
+        assert event["source"] == source and event["context"]["platform"] == platform
+        assert event["provenance"]["source_id"].startswith(f"{platform}:")
+        assert event["locator"].startswith(f"{platform}://")
+    assert all(e["source"] == "im.chat" and e["context"]["platform"] == "chat" for e in rows.values())
+    assert "wechat" not in json.dumps(rows)
+    assert client.post(UPLOAD, json=posted).json()["report"]["existing"] == 9
+
+
+def test_manual_hint_never_overrides_an_explicit_platform_or_another_connector(wb):
+    _, store, _ = wb
+    event, = parse_pasted_chat_text(
+        "Ada 2026/11/27 18:00\nExplicit source", detected_platform="wechat", manual_import=True,
+    )
+    assert event.provenance.locator.startswith("wechat://") and "platform_declared" not in event.context
+    event.provenance.locator = "chat-import://custom"
+    event.provenance.connector = "another-importer"
+    rid = store.ingest_event(event)["event"]["id"]
+    assert store.get_raw(rid, agent=True)["source"] == "wechat"
+    assert store.get_episode(event.episode_id, agent=True)["primary_source"] == "wechat"
+    assert store.query_relations(item_id=rid)["timeline"][0]["source"] == "wechat"
+
+
+@pytest.mark.parametrize("notice_first", [True, False])
+def test_unattributed_file_keeps_existing_scoped_withdrawal_and_source_policy(wb, tmp_path, notice_first):
+    client, store, _ = wb
+    base = {"timestamp": 1791111111111, "sender": "Ada", "session_id": "red"}
+    message = {**base, "id": "123", "text": "WithdrawnMarker"}
+    notice = {**base, "timestamp": base["timestamp"] + 1, "id": "124",
+              "text": "<sysmsg><revokemsg><messageId>123</messageId></revokemsg></sysmsg>"}
+    legacy = tmp_path / "before.jsonl"
+    legacy.write_text(json.dumps(notice if notice_first else message))
+    store.ingest_event(parse_chat_export_file(legacy)[0])
+    rows = [message if notice_first else notice, {**message, "session_id": "blue", "text": "OtherMarker"}]
+    body = {"filename": "after.jsonl", "content": "\n".join(map(json.dumps, rows))}
+    assert client.post(UPLOAD, json=body).json()["report"]["created"] == 2
+    for _ in range(2):
+        assert len(store.list_raw(agent=False, q="WithdrawnMarker")) == 1
+        assert not store.list_raw(agent=True, q="WithdrawnMarker")
+        assert store.list_raw(agent=True, q="OtherMarker")[0]["source"] == "im.chat"
+        assert client.post(UPLOAD, json=body).json()["report"]["existing"] == 2
+        store.rebuild_from_l0()
+    store.upsert_privacy_rule(PrivacyRuleIn(scope="source", match_value="wechat", default_tier="local_only", priority=1))
+    assert client.post(PASTE, json={"text": "Sam 2026/11/27 17:00\nPrivateMarker"}).json()["created"] == 1
+    assert len(store.list_raw(agent=False, q="PrivateMarker")) == 1
+    assert not store.list_raw(agent=True, q="PrivateMarker")
 
 
 def test_malformed_input_never_reaches_storage_or_returns_private_text(wb, monkeypatch):

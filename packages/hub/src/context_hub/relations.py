@@ -26,7 +26,7 @@ from collections import defaultdict
 from email.utils import parseaddr
 from typing import TYPE_CHECKING, Any
 
-from . import browser_ingest
+from . import archive_references, browser_ingest
 from .agent_pause import paused as _agent_paused
 from .anchors import is_generic_doc_basename, is_valid_issue_tracker_key
 from .entity_registry import (
@@ -3530,7 +3530,7 @@ def query_cross_channel_relations(
                 {
                     "stage": wk_stage or "linked",
                     "event_id": rid,
-                    "source": row["source"],
+                    "source": archive_references.evidence_source(row),
                     "kind": row["kind"],
                     "t_start": int(row["t_start"] or 0),
                     "title": row_title,
@@ -3556,7 +3556,7 @@ def query_cross_channel_relations(
         tl_item: dict[str, Any] = {
             "id": rid,
             "evidence_id": rid,
-            "source": row["source"],
+            "source": archive_references.evidence_source(row),
             "kind": row["kind"],
             "project": row_project,
             "episode_id": row["episode_id"],

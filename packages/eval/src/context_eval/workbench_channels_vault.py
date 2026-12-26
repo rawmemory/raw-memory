@@ -7618,7 +7618,7 @@ def build_channels_and_vault_router(
                 with tempfile.TemporaryDirectory(prefix="rm-chat-") as temp:
                     path = Path(temp) / f"{stem}_{digest}{suffix}"
                     path.write_bytes(data)
-                    events = parse_chat_export_file(path, allowlist=config, require_complete=True)
+                    events = parse_chat_export_file(path, allowlist=config, require_complete=True, manual_import=True)
             except OSError:
                 raise HTTPException(503, "临时文件不可用，请检查本机存储空间后重试。") from None
             except (ValueError, KeyError, TypeError, OverflowError, RuntimeError, csv.Error, zipfile.BadZipFile):
@@ -7635,7 +7635,7 @@ def build_channels_and_vault_router(
             try:
                 events = parse_pasted_chat_text(
                     body.text, session_name=body.session_name, allowlist=config, project=body.project,
-                    source_timezone=body.source_timezone,
+                    source_timezone=body.source_timezone, manual_import=True,
                 )
             except (TypeError, ValueError, KeyError, OverflowError, OSError):
                 raise HTTPException(
