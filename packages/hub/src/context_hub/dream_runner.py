@@ -2324,6 +2324,8 @@ def _build_cli_invocation(
     effort: str | None = None,
     _include_codex_effort: bool = True,
     _include_codex_json: bool = True,
+    _include_codex_ignore_user_config: bool = True,
+    _include_codex_skip_git_check: bool = True,
 ) -> tuple[list[str], str | None]:
     del mcp_config_path  # Pure tool-free structured JSON synthesis needs zero external MCP wiring
     mdl = _safe_model_token(model)
@@ -2350,6 +2352,16 @@ def _build_cli_invocation(
             "--sandbox",
             "read-only",
         ]
+        if _include_codex_ignore_user_config:
+            # Pure tool-free JSON synthesis must not boot external user MCP servers/hooks/plugins
+            # from `$CODEX_HOME/config.toml` (`-c mcp_servers={}` merges into TOML tables rather
+            # than clearing them); `--ignore-user-config` skips `config.toml` while keeping
+            # `$CODEX_HOME` authentication intact.
+            argv.append("--ignore-user-config")
+        if _include_codex_skip_git_check:
+            # Required when `run_dir` is outside a trusted Git repo (especially with
+            # `--ignore-user-config`, which skips `[projects]` trust entries in `config.toml`).
+            argv.append("--skip-git-repo-check")
         if _include_codex_json:
             argv.append("--json")
         if mdl:
@@ -2371,9 +2383,14 @@ def _build_cli_invocation(
             argv.extend(["-m", mdl])
         return argv, prompt_text
     if runner_kind == "agy":
+        # `agy` parses `-p`/`--print`/`--prompt` as a string-valued flag (`-p=<prompt>`): passing
+        # `-p` immediately before `--sandbox` makes `agy 1.6.4` swallow `"--sandbox"` as the prompt
+        # and exit 2, while trailing `-p` fails with `flag needs an argument: -p` and `-p=` fails
+        # with `empty prompt`. Omitting `-p` with piped `stdin_text` enters headless print mode
+        # directly, honors `--sandbox`/`--disable-slash-commands`/`--output-format json`, and keeps
+        # personal briefs off process `argv` (preventing `ps` leakage and `E2BIG`).
         argv = [
             executable,
-            "-p",
             "--sandbox",
             "--disable-slash-commands",
             "--output-format",
@@ -2418,6 +2435,7 @@ def _is_model_flag_error(stderr: str, stdout: str) -> bool:
             "model not found",
             "not a valid model",
             "unsupported model",
+            "model is not supported",
             "does not exist",
             "unknown flag",
             "unknown option",
@@ -2429,7 +2447,7 @@ def _is_model_flag_error(stderr: str, stdout: str) -> bool:
         )
     ):
         return True
-    if _flag_rejected(blob, "--json", "-c", "--config"):
+    if _flag_rejected(blob, "--json", "-c", "--config", "--ignore-user-config", "--skip-git-repo-check"):
         return True
     return any(
         tok in blob
@@ -2451,6 +2469,7 @@ def _analyze_codex_flag_rejection(
         for tok in ("model_reasoning_effort", "reasoning_effort", "reasoning.effort", "reasoning effort")
     )
     reject_json = _flag_rejected(blob, "--json")
+    reject_other_flag = _flag_rejected(blob, "--ignore-user-config", "--skip-git-repo-check")
     reject_model = any(
         tok in blob
         for tok in (
@@ -2459,12 +2478,13 @@ def _analyze_codex_flag_rejection(
             "model not found",
             "not a valid model",
             "unsupported model",
+            "model is not supported",
             "does not exist",
         )
     )
     next_model = _safe_model_token(current_model)
     next_effort = _safe_effort_token("codex", current_effort)
-    if reject_model or (not reject_effort and not reject_json):
+    if reject_model or (not reject_effort and not reject_json and not reject_other_flag):
         next_model = ""
         next_effort = "" if reject_effort else "medium"
     elif reject_effort:
@@ -2514,6 +2534,7 @@ def _extract_cli_usage(runner_kind: str, stdout: str, stderr: str = "") -> dict[
         cached = _int_nonneg(
             u_obj.get("cached_input_tokens")
             or u_obj.get("cache_read_input_tokens")
+            or u_obj.get("cache_read_tokens")
             or u_obj.get("cached_tokens")
         )
         if not cached and isinstance(u_obj.get("input_tokens_details"), dict):
@@ -2627,6 +2648,9 @@ def _run_cli_with_model_fallback(
     can_retry_flags = bool(used_model or used_effort or runner_kind == "codex")
     if not timed_out and rc != 0 and can_retry_flags and _is_model_flag_error(err, out):
         if runner_kind == "codex":
+            blob_err = f"{err or ''}\n{out or ''}".lower()
+            inc_ignore_cfg = not _flag_rejected(blob_err, "--ignore-user-config")
+            inc_skip_git = not _flag_rejected(blob_err, "--skip-git-repo-check")
             used_model, used_effort, inc_eff, inc_json = _analyze_codex_flag_rejection(
                 err,
                 out,
@@ -2643,6 +2667,8 @@ def _run_cli_with_model_fallback(
                 effort=used_effort or None,
                 _include_codex_effort=inc_eff,
                 _include_codex_json=inc_json,
+                _include_codex_ignore_user_config=inc_ignore_cfg,
+                _include_codex_skip_git_check=inc_skip_git,
             )
         else:
             used_model = ""
