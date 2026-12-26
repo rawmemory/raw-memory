@@ -510,6 +510,8 @@ def check_app_ticket(app):
 
 def prepare_final(source, final, tag):
     """Preserve the first notarized image and staple only its detached, verified app copy."""
+    check(final.resolve() == final and (not final.exists() or final.is_file()),
+          "Unsafe final image or symlink")
     submission = final.with_suffix(".submission.json")
     check(
         not submission.is_symlink() and (not submission.exists() or final.is_file()),
@@ -624,13 +626,24 @@ def main(argv=None):
         prepare(dmg, tag)
         print("Private signed candidate only. No submission or website approval.")
         return 0
+    source = dmg
     if args.action in ("verify", "site-receipt") and final.parent.exists():
         dmg = final
-    check(dmg.is_file() and not dmg.is_symlink(), "Missing private candidate")
+    check(dmg.is_file() and not dmg.is_symlink() and dmg.stat().st_nlink == 1,
+          "Missing private candidate or unsafe link")
     if args.action == "site-receipt":
         check(args.approve_download, "Explicit --approve-download required after release approval")
     initial = args.action == "notarize"
     binary = None
+    if dmg == final:
+        # A later verification is a new process. Recover the original binary
+        # identity from the first notarized image before executing the final app.
+        check(source.is_file() and source.resolve() == source and source.stat().st_nlink == 1,
+              "Missing signed source or unsafe link")
+        original = sha256(source)
+        with relocated_app(source, tag, notarized=True) as app:
+            binary = sha256(app / "Contents/MacOS/RawMemoryApp")
+        check(sha256(source) == original, "Source changed during verification")
     if initial or args.action == "finalize":
         check(args.submit_to_apple, "Explicit --submit-to-apple required for external upload")
         pins()
@@ -640,7 +653,8 @@ def main(argv=None):
             if binary:
                 dmg = final
         if initial or binary:
-            check(dmg.is_file() and dmg.stat().st_nlink == 1, "Unsafe candidate for notarization")
+            check(dmg.resolve() == dmg and dmg.is_file() and dmg.stat().st_nlink == 1,
+                  "Unsafe candidate for notarization")
             digest = sha256(dmg)
             verify_image(dmg, tag, notarized=False, initial=initial, expected_binary=binary)
             check(digest == sha256(dmg), "Candidate changed before notarization")

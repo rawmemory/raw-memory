@@ -502,7 +502,9 @@ def test_two_explicit_uploads_preserve_first_image_and_publish_only_final(releas
     calls.clear()
     assert release.main(["verify"]) == 0
     assert any("distribution" in cmd for cmd in calls)
-    assert all(cmd[-1] == final for cmd in calls if "attach" in cmd)
+    # Read the source signature first. Only the verified final receives the distribution check.
+    assert [cmd[-1] for cmd in calls if "attach" in cmd] == [source, final]
+    assert sum("distribution" in cmd for cmd in calls) == 1
     assert release.main(["site-receipt", "--approve-download"]) == 0
     record = json.loads((final.parent / "standalone-release.json").read_text())
     assert record["sha256"] == release.sha256(final)
@@ -570,8 +572,22 @@ def test_final_notary_timeout_resumes_record_without_repack(release, images, mon
     assert sum("submit" in cmd for cmd in calls) == 1
 
 
+@pytest.mark.parametrize("command", [["verify"], ["site-receipt", "--approve-download"]])
+def test_new_process_rechecks_identity_before_executing_or_approving(release, images, command, monkeypatch):
+    source, final, calls = images
+    source.write_text("original outer")
+    final.parent.mkdir()
+    final.write_text("other inner outer")
+    monkeypatch.setattr(release, "check_engine", lambda *args: pytest.fail("unverified application ran"))
+    with pytest.raises(RuntimeError, match="original signed"):
+        release.main(command)
+    assert not any("curl" in cmd[0] or "submit" in cmd for cmd in calls)
+    assert not (final.parent / "standalone-release.json").exists()
+
+
 def test_distribution_failure_blocks_receipt_even_with_both_tickets(release, images, monkeypatch):
     source, final, calls = images
+    source.write_text("original outer")
     final.parent.mkdir()
     final.write_text("original inner outer")
     run = release.run
