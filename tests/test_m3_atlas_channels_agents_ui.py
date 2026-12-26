@@ -775,6 +775,8 @@ const dom = new JSDOM(data.html, {
         win.__configPosts.push(JSON.parse(String(opts.body || '{}')));
         return ok({ ok: true });
       }
+      // This fixture covers independent registry plugins on a Hub with a healthy catalog.
+      if (u === '/api/plugins/bundled') return ok({ items: [] });
       if (u.startsWith('/api/plugins/registries/catalog')) {
         if (u.includes('bad.example')) {
           return fail(502, { detail: 'Upstream registry unreachable' });
