@@ -576,6 +576,19 @@
     return { svg, width: W, height: H, nodeCount };
   }
 
+  function _sanitizeSvgColor(raw, fallback) {
+    const fb = fallback || "Canvas";
+    const v = String(raw ?? "").trim();
+    if (!v || v.length > 120) return fb;
+    if (/[<>"'&;\\`\r\n]/.test(v) || /\b(?:url|expression|javascript)\s*\(/i.test(v)) return fb;
+    if (/^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(v)) return v;
+    if (/^[a-zA-Z]{3,32}$/.test(v)) return v;
+    if (/^(?:rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color|color-mix)\([0-9a-zA-Z\s.,%\/+-]+\)$/.test(v)) {
+      return v;
+    }
+    return fb;
+  }
+
   /**
    * Resolve CSS custom properties into standalone SVG XML for clean SVG & 2x PNG export.
    */
@@ -593,22 +606,26 @@
     if (cs) {
       tokenNames.forEach((tok) => {
         const val = (cs.getPropertyValue(tok) || "").trim();
-        if (val) xml = xml.split(`var(${tok})`).join(val);
+        if (val) xml = xml.split(`var(${tok})`).join(_esc(val));
       });
     }
-    const bgVal = (cs && (cs.getPropertyValue("--card") || "").trim()) || "Canvas";
+    const rawBg = cs ? (cs.getPropertyValue("--card") || "").trim() : "";
+    const safeBg = _esc(_sanitizeSvgColor(rawBg, "Canvas"));
     const fontVal = (cs && (cs.getPropertyValue("--font") || "").trim()) ||
       "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', sans-serif";
-    const safeFont = fontVal.replace(/"/g, "'");
-    const w = Number(svgEl.getAttribute("width") || 940);
-    const h = Number(svgEl.getAttribute("height") || 420);
-    xml = xml.replace(/(<svg[^>]*)>/, `$1 font-family="${safeFont}"><rect width="${w}" height="${h}" fill="${bgVal}" />`);
+    const safeFont = _esc(fontVal.replace(/"/g, "'"));
+    const rawW = Number(svgEl.getAttribute("width"));
+    const rawH = Number(svgEl.getAttribute("height"));
+    const w = Number.isFinite(rawW) && rawW > 0 ? rawW : 940;
+    const h = Number.isFinite(rawH) && rawH > 0 ? rawH : 420;
+    xml = xml.replace(/(<svg[^>]*)>/, `$1 font-family="${safeFont}"><rect width="${w}" height="${h}" fill="${safeBg}" />`);
     return { xml, width: w, height: h };
   }
 
-  function exportDiagram(svgEl, format, baseName) {
+  function exportDiagram(svgEl, format, baseName, opts) {
     const resolved = serializeResolvedSvg(svgEl);
     if (!resolved) return false;
+    const options = opts && typeof opts === "object" ? opts : {};
     const safeName = String(baseName || "knowledge-map").replace(/[^\w\u4e00-\u9fff-]+/g, "-").slice(0, 60) || "knowledge-map";
     if (format === "svg") {
       const blob = new Blob([resolved.xml], { type: "image/svg+xml;charset=utf-8" });
@@ -617,34 +634,63 @@
       a.href = url;
       a.download = `${safeName}.svg`;
       a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setTimeout(() => {
+        try { URL.revokeObjectURL(url); } catch (_) {}
+      }, 1000);
       return true;
     }
     const img = new Image();
     const svgBlob = new Blob([resolved.xml], { type: "image/svg+xml;charset=utf-8" });
-    const url = URL.createObjectURL(svgBlob);
-    img.onload = function () {
-      const scale = 2;
-      const canvas = document.createElement("canvas");
-      canvas.width = resolved.width * scale;
-      canvas.height = resolved.height * scale;
-      const ctx = canvas.getContext("2d");
-      if (ctx) {
-        ctx.scale(scale, scale);
-        ctx.drawImage(img, 0, 0);
-      }
-      URL.revokeObjectURL(url);
-      canvas.toBlob((pngBlob) => {
-        if (!pngBlob) return;
-        const pUrl = URL.createObjectURL(pngBlob);
-        const a = document.createElement("a");
-        a.href = pUrl;
-        a.download = `${safeName}.png`;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(pUrl), 1000);
-      }, "image/png");
+    const svgUrl = URL.createObjectURL(svgBlob);
+    let svgRevoked = false;
+    const revokeSvgUrl = () => {
+      if (svgRevoked) return;
+      svgRevoked = true;
+      try { URL.revokeObjectURL(svgUrl); } catch (_) {}
     };
-    img.src = url;
+    const reportPngFailure = (reason) => {
+      revokeSvgUrl();
+      if (typeof options.onError === "function") {
+        try { options.onError(reason); } catch (_) {}
+      }
+      if (typeof globalScope.showToast === "function") {
+        globalScope.showToast("PNG 导出失败，请重试或改用 SVG 导出");
+      }
+    };
+    img.onload = function () {
+      try {
+        const scale = 2;
+        const canvas = document.createElement("canvas");
+        canvas.width = resolved.width * scale;
+        canvas.height = resolved.height * scale;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.scale(scale, scale);
+          ctx.drawImage(img, 0, 0);
+        }
+        revokeSvgUrl();
+        canvas.toBlob((pngBlob) => {
+          if (!pngBlob) {
+            reportPngFailure(new Error("canvas.toBlob returned empty"));
+            return;
+          }
+          const pUrl = URL.createObjectURL(pngBlob);
+          const a = document.createElement("a");
+          a.href = pUrl;
+          a.download = `${safeName}.png`;
+          a.click();
+          setTimeout(() => {
+            try { URL.revokeObjectURL(pUrl); } catch (_) {}
+          }, 1000);
+        }, "image/png");
+      } catch (err) {
+        reportPngFailure(err);
+      }
+    };
+    img.onerror = function (ev) {
+      reportPngFailure(ev || new Error("svg image decode failed"));
+    };
+    img.src = svgUrl;
     return true;
   }
 

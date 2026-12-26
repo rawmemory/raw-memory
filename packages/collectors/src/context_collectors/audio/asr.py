@@ -10,16 +10,22 @@ Design goals:
 
 from __future__ import annotations
 
+import gc
 import hashlib
+import ipaddress
 import math
 import os
 import shutil
+import socket
 import subprocess
 import tarfile
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 import wave
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -40,6 +46,126 @@ SENSEVOICE_ARCHIVE_URL = (
 SILERO_VAD_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
 )
+
+DEFAULT_MODEL_DOWNLOAD_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB
+_SENSEVOICE_ARCHIVE_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB
+_SILERO_VAD_MAX_BYTES = 32 * 1024 * 1024  # 32 MiB
+_SPEAKER_MODEL_MAX_BYTES = 128 * 1024 * 1024  # 128 MiB
+_DOWNLOAD_CHUNK_BYTES = 256 * 1024
+
+DEFAULT_MAX_AUDIO_INPUT_BYTES = 256 * 1024 * 1024  # 256 MiB input file cap
+DEFAULT_MAX_DECODED_WAV_BYTES = 128 * 1024 * 1024  # 128 MiB (~69 min @ 16kHz 16-bit mono)
+DEFAULT_MAX_AUDIO_DURATION_SECONDS = 3600.0  # 1 hour max per single recording segment
+DEFAULT_MIN_FREE_DISK_BYTES = 512 * 1024 * 1024  # 512 MiB minimum free disk headroom
+DEFAULT_MODEL_IDLE_UNLOAD_SECONDS = 900.0  # 15 minutes idle ONNX unload
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_ALIBABA_METADATA_IP = ipaddress.ip_address("100.100.100.200")
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "localhost",
+        "localhost.",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+        "instance-data",
+    }
+)
+_SENSITIVE_REDIRECT_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _is_unsafe_model_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if (
+        isinstance(ip_obj, ipaddress.IPv6Address)
+        and ip_obj.ipv4_mapped is not None
+        and _is_unsafe_model_ip(ip_obj.ipv4_mapped)
+    ):
+        return True
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return True
+    return isinstance(ip_obj, ipaddress.IPv4Address) and (
+        ip_obj in _CGNAT_NET or ip_obj == _ALIBABA_METADATA_IP
+    )
+
+
+def _validate_model_download_url(url: str, *, resolve_dns: bool = False) -> str:
+    """Enforce HTTPS-only, non-private/non-loopback model download URLs."""
+    if not isinstance(url, str) or not url:
+        raise ValueError("Model download URL must be a non-empty string")
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        raise ValueError("Model download URL contains whitespace or control characters")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"Model download requires https:// scheme (got {parsed.scheme or 'none'})")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Model download URL must not contain userinfo credentials")
+    host = (parsed.hostname or "").strip().lower()
+    if not host or "%" in host:
+        raise ValueError("Model download URL has invalid host")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Model download URL has invalid port") from exc
+    if host in _BLOCKED_METADATA_HOSTS or host.endswith(".localhost"):
+        raise ValueError(f"Blocked untrusted model download host: {host}")
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        if _is_unsafe_model_ip(literal_ip):
+            raise ValueError(f"Blocked private/loopback/link-local model download IP: {host}")
+    elif resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for info in infos:
+            addr = info[4][0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr.split("%", 1)[0])
+            except ValueError:
+                continue
+            if _is_unsafe_model_ip(resolved_ip):
+                raise ValueError(f"Blocked model download host resolving to unsafe IP: {host}")
+    return url
+
+
+class _ModelDownloadRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP downgrade, non-HTTPS schemes, private/loopback/link-local targets, and auth leaks."""
+
+    max_redirections = 5
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_model_download_url(resolved, resolve_dns=True)
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if new_req is not None:
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdr_map.keys()):
+                    if key.lower() in _SENSITIVE_REDIRECT_HEADERS:
+                        hdr_map.pop(key, None)
+        return new_req
+
+
+def _build_model_download_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_ModelDownloadRedirectHandler())
 
 
 def default_models_dir() -> Path:
@@ -126,19 +252,61 @@ def sensevoice_model_status(models_dir: Path | None = None) -> dict[str, Any]:
     }
 
 
-def _download_file(url: str, dest: Path, *, sha256: str) -> None:
+def _download_file(
+    url: str,
+    dest: Path,
+    *,
+    sha256: str,
+    max_bytes: int = DEFAULT_MODEL_DOWNLOAD_MAX_BYTES,
+) -> None:
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    validated_url = _validate_model_download_url(url, resolve_dns=urllib.request.urlopen is _ORIG_URLOPEN)
     dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".dl-", delete=False) as tmp:
         tmp_path = Path(tmp.name)
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "context-hub-v2/0.2"})
-        with urllib.request.urlopen(req, timeout=180) as resp, tmp_path.open("wb") as out:
-            shutil.copyfileobj(resp, out, length=1024 * 256)
+        req = urllib.request.Request(validated_url, headers={"User-Agent": "context-hub-v2/0.2"})
+        if urllib.request.urlopen is _ORIG_URLOPEN:
+            ctx_resp = _build_model_download_opener().open(req, timeout=180)
+        else:
+            ctx_resp = urllib.request.urlopen(req, timeout=180)
+        hasher = hashlib.sha256()
+        total = 0
+        with ctx_resp as resp, tmp_path.open("wb") as out:
+            geturl = getattr(resp, "geturl", None)
+            if callable(geturl):
+                final_url = geturl()
+                if isinstance(final_url, str) and final_url:
+                    _validate_model_download_url(final_url)
+            headers = getattr(resp, "headers", None)
+            if headers is not None:
+                raw_cl = headers.get("Content-Length")
+                if raw_cl:
+                    try:
+                        if int(raw_cl) > max_bytes:
+                            raise ValueError(
+                                f"Model download exceeds maximum allowed size ({max_bytes} bytes)"
+                            )
+                    except ValueError as exc:
+                        if "exceeds maximum allowed size" in str(exc):
+                            raise
+            while True:
+                to_read = min(_DOWNLOAD_CHUNK_BYTES, max_bytes - total + 1)
+                chunk = resp.read(to_read)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(
+                        f"Model download exceeded maximum allowed size ({max_bytes} bytes)"
+                    )
+                hasher.update(chunk)
+                out.write(chunk)
             out.flush()
             os.fsync(out.fileno())
-        with tmp_path.open("rb") as received:
-            if hashlib.file_digest(received, "sha256").hexdigest() != sha256:
-                raise ValueError("Unexpected model digest")
+        if hasher.hexdigest() != sha256.lower():
+            raise ValueError("Unexpected model digest")
         os.replace(tmp_path, dest)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -153,8 +321,12 @@ def ensure_sensevoice_models(models_dir: Path | None = None, *, speaker_model: b
 
     if not status["sensevoice_ready"]:
         archive_path = root / f"{SENSEVOICE_DIR_NAME}.tar.bz2"
-        _download_file(SENSEVOICE_ARCHIVE_URL, archive_path,
-                       sha256="7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e")
+        _download_file(
+            SENSEVOICE_ARCHIVE_URL,
+            archive_path,
+            sha256="7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e",
+            max_bytes=_SENSEVOICE_ARCHIVE_MAX_BYTES,
+        )
         try:
             with tarfile.open(archive_path, "r:bz2") as tar:
                 # Safe extraction confined strictly under `root`
@@ -171,40 +343,99 @@ def ensure_sensevoice_models(models_dir: Path | None = None, *, speaker_model: b
 
     vad_path = root / "silero_vad.onnx"
     if not vad_path.is_file():
-        _download_file(SILERO_VAD_URL, vad_path,
-                       sha256="9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6")
+        _download_file(
+            SILERO_VAD_URL,
+            vad_path,
+            sha256="9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+            max_bytes=_SILERO_VAD_MAX_BYTES,
+        )
     if speaker_model and not speaker_turns.model_verified(root):
         dest = root / speaker_turns.MODEL_NAME
         if dest.exists() or dest.is_symlink():
             raise ValueError("Existing speaker model does not match its pinned SHA-256")
-        _download_file(speaker_turns.MODEL_URL, dest, sha256=speaker_turns.MODEL_SHA256)
+        _download_file(
+            speaker_turns.MODEL_URL,
+            dest,
+            sha256=speaker_turns.MODEL_SHA256,
+            max_bytes=_SPEAKER_MODEL_MAX_BYTES,
+        )
 
     return sensevoice_model_status(root)
 
 
-def decode_audio_to_pcm16k(audio_path: Path) -> tuple[Any, int]:
+def decode_audio_to_pcm16k(
+    audio_path: Path,
+    *,
+    max_input_bytes: int = DEFAULT_MAX_AUDIO_INPUT_BYTES,
+    max_decoded_wav_bytes: int = DEFAULT_MAX_DECODED_WAV_BYTES,
+    max_duration_seconds: float = DEFAULT_MAX_AUDIO_DURATION_SECONDS,
+    min_free_disk_bytes: int = DEFAULT_MIN_FREE_DISK_BYTES,
+) -> tuple[Any, int]:
     """Decode any supported audio file (`.caf`, `.m4a`, `.wav`, `.opus`, ...) to 16 kHz mono float32 numpy array."""
     import numpy as np
 
     if not audio_path.is_file():
         raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
+    input_size = audio_path.stat().st_size
+    if input_size <= 0:
+        raise ValueError(f"Audio file is empty: {audio_path}")
+    if max_input_bytes > 0 and input_size > max_input_bytes:
+        raise ValueError(
+            f"Audio file size ({input_size} bytes) exceeds cap ({max_input_bytes} bytes)"
+        )
+
     # Fast path if already 16kHz 16-bit mono WAV
     if audio_path.suffix.lower() == ".wav":
         try:
             with wave.open(str(audio_path), "rb") as wf:
-                if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 16000:
-                    raw = wf.readframes(wf.getnframes())
-                    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                nch = wf.getnchannels()
+                sw = wf.getsampwidth()
+                sr = wf.getframerate()
+                if nch == 1 and sw == 2 and sr == 16000:
+                    nframes = wf.getnframes()
+                    dur_s = nframes / float(sr)
+                    pcm_bytes = nframes * sw
+                    if max_duration_seconds > 0 and dur_s > max_duration_seconds:
+                        raise ValueError(
+                            f"Audio duration ({dur_s:.1f}s) exceeds cap ({max_duration_seconds:.1f}s)"
+                        )
+                    if max_decoded_wav_bytes > 0 and pcm_bytes > max_decoded_wav_bytes:
+                        raise ValueError(
+                            f"Decoded audio size ({pcm_bytes} bytes) exceeds cap ({max_decoded_wav_bytes} bytes)"
+                        )
+                    raw = wf.readframes(nframes)
+                    if max_decoded_wav_bytes > 0 and len(raw) > max_decoded_wav_bytes:
+                        raise ValueError(
+                            f"Decoded audio size ({len(raw)} bytes) exceeds cap ({max_decoded_wav_bytes} bytes)"
+                        )
+                    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+                    del raw
+                    samples /= 32768.0
                     return samples, 16000
         except wave.Error:
             pass
 
-    ensure_valid_tempdir()
-    with tempfile.NamedTemporaryFile(suffix=".wav", prefix="ctx-pcm-", delete=False) as tmp:
-        wav_path = Path(tmp.name)
+    tmp_dir = Path(ensure_valid_tempdir())
+    if min_free_disk_bytes > 0:
+        free_bytes = shutil.disk_usage(tmp_dir).free
+        est_wav_bytes = max(input_size * 12, 1024 * 1024)
+        if max_decoded_wav_bytes > 0:
+            est_wav_bytes = min(max_decoded_wav_bytes, est_wav_bytes)
+        if free_bytes < min_free_disk_bytes or (free_bytes - est_wav_bytes) < min_free_disk_bytes:
+            raise OSError(
+                f"Insufficient free disk space for audio decode "
+                f"(free={free_bytes} bytes, estimated_wav={est_wav_bytes} bytes, "
+                f"required_headroom={min_free_disk_bytes} bytes)"
+            )
 
+    wav_path: Path | None = None
     try:
+        with tempfile.NamedTemporaryFile(
+            dir=tmp_dir, suffix=".wav", prefix="ctx-pcm-", delete=False
+        ) as tmp:
+            wav_path = Path(tmp.name)
+
         afconvert = shutil.which("afconvert")
         ffmpeg = shutil.which("ffmpeg")
         if afconvert:
@@ -233,8 +464,10 @@ def decode_audio_to_pcm16k(audio_path: Path) -> tuple[Any, int]:
                 "1",
                 "-f",
                 "wav",
-                str(wav_path),
             ]
+            if max_decoded_wav_bytes > 0:
+                cmd.extend(["-fs", str(max_decoded_wav_bytes + 4096)])
+            cmd.append(str(wav_path))
         else:
             raise RuntimeError("Neither macOS `afconvert` nor `ffmpeg` is available to decode audio.")
 
@@ -242,13 +475,39 @@ def decode_audio_to_pcm16k(audio_path: Path) -> tuple[Any, int]:
         if proc.returncode != 0:
             raise RuntimeError(f"Audio decode failed ({proc.returncode}): {proc.stderr.strip()[:240]}")
 
+        wav_size = wav_path.stat().st_size
+        if max_decoded_wav_bytes > 0 and wav_size > max_decoded_wav_bytes:
+            raise ValueError(
+                f"Decoded WAV size ({wav_size} bytes) exceeds cap ({max_decoded_wav_bytes} bytes)"
+            )
+
         with wave.open(str(wav_path), "rb") as wf:
             sr = wf.getframerate()
-            raw = wf.readframes(wf.getnframes())
-            samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            if sr <= 0:
+                raise ValueError("Decoded WAV has invalid sample rate")
+            nframes = wf.getnframes()
+            dur_s = nframes / float(sr)
+            if max_duration_seconds > 0 and dur_s > max_duration_seconds:
+                raise ValueError(
+                    f"Decoded audio duration ({dur_s:.1f}s) exceeds cap ({max_duration_seconds:.1f}s)"
+                )
+            pcm_bytes = nframes * wf.getnchannels() * wf.getsampwidth()
+            if max_decoded_wav_bytes > 0 and pcm_bytes > max_decoded_wav_bytes:
+                raise ValueError(
+                    f"Decoded PCM size ({pcm_bytes} bytes) exceeds cap ({max_decoded_wav_bytes} bytes)"
+                )
+            raw = wf.readframes(nframes)
+            if max_decoded_wav_bytes > 0 and len(raw) > max_decoded_wav_bytes:
+                raise ValueError(
+                    f"Decoded PCM size ({len(raw)} bytes) exceeds cap ({max_decoded_wav_bytes} bytes)"
+                )
+            samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+            del raw
+            samples /= 32768.0
             return samples, sr
     finally:
-        wav_path.unlink(missing_ok=True)
+        if wav_path is not None:
+            wav_path.unlink(missing_ok=True)
 
 
 def estimate_snr_db(samples: Any, sr: int, speech: list[tuple[float, float, Any]]) -> float | None:
@@ -305,6 +564,7 @@ class SenseVoiceASR:
         min_silence_duration: float = 0.45,
         min_speech_duration: float = 0.25,
         max_speech_duration: float = 22.0,
+        monotonic_fn: Callable[[], float] | None = None,
     ):
         self.models_dir = Path(models_dir) if models_dir else default_models_dir()
         self.num_threads = max(1, num_threads)
@@ -317,9 +577,40 @@ class SenseVoiceASR:
         self._recognizer: Any = None
         self._vad_config: Any = None
         self._speaker_extractor: Any = None
+        self._monotonic: Callable[[], float] = monotonic_fn or time.monotonic
+        self._last_used_monotonic: float | None = None
+
+    @property
+    def is_loaded(self) -> bool:
+        return (
+            self._recognizer is not None
+            or self._vad_config is not None
+            or self._speaker_extractor is not None
+        )
+
+    def unload_models(self) -> bool:
+        """Release loaded ONNX ASR, VAD, and speaker embedding sessions from RAM."""
+        if not self.is_loaded:
+            return False
+        self._recognizer = None
+        self._vad_config = None
+        self._speaker_extractor = None
+        self._last_used_monotonic = None
+        gc.collect()
+        return True
+
+    def unload_idle_models(self, idle_s: float = DEFAULT_MODEL_IDLE_UNLOAD_SECONDS) -> bool:
+        """Unload ONNX models if they have been idle for at least `idle_s` seconds."""
+        if not self.is_loaded or idle_s < 0:
+            return False
+        last = self._last_used_monotonic
+        if last is None or (float(self._monotonic()) - last) >= float(idle_s):
+            return self.unload_models()
+        return False
 
     def _ensure_loaded(self) -> None:
         if self._recognizer is not None:
+            self._last_used_monotonic = float(self._monotonic())
             return
         import sherpa_onnx
 
@@ -350,6 +641,7 @@ class SenseVoiceASR:
             cfg.num_threads = 1
             self._vad_config = cfg
             self._speaker_extractor = speaker_turns.load_extractor(self.models_dir, self.num_threads)
+        self._last_used_monotonic = float(self._monotonic())
 
     def _segment_with_vad(self, samples: Any, sr: int) -> list[tuple[float, float, Any]]:
         """Slice waveform into speech chunks via Silero-VAD, or fixed 20s windows if VAD absent."""
@@ -398,50 +690,63 @@ class SenseVoiceASR:
     def transcribe_file(self, audio_path: Path) -> ASRResult:
         t0 = time.perf_counter()
         self._ensure_loaded()
-        samples, sr = decode_audio_to_pcm16k(audio_path)
-        audio_seconds = len(samples) / float(sr) if sr > 0 else 0.0
+        try:
+            samples, sr = decode_audio_to_pcm16k(audio_path)
+            audio_seconds = len(samples) / float(sr) if sr > 0 else 0.0
 
-        # Skip near-zero digital silence immediately
-        if len(samples) < sr // 5 or float(max(abs(samples.min()), abs(samples.max()))) < 1e-4:
+            # Skip near-zero digital silence immediately
+            if len(samples) < sr // 5 or float(max(abs(samples.min()), abs(samples.max()))) < 1e-4:
+                del samples
+                return ASRResult(
+                    text="",
+                    spans=[],
+                    engine=self.engine_name,
+                    audio_seconds=round(audio_seconds, 2),
+                    speech_seconds=0.0,
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000),
+                )
+
+            vad_segments = self._segment_with_vad(samples, sr)
+            snr_db = estimate_snr_db(samples, sr, vad_segments) if self._vad_config is not None else None
+            # Release the full raw float32 waveform immediately once VAD slices and SNR are computed.
+            del samples
+            vad_queue: deque[tuple[float, float, Any]] = deque(vad_segments)
+            del vad_segments
+
+            spans: list[ASRSpan] = []
+            speech_seconds = 0.0
+            detected_langs: set[str] = set()
+            turns = speaker_turns.AnonymousTurns(self._speaker_extractor)
+
+            while vad_queue:
+                start_s, end_s, seg_samples = vad_queue.popleft()
+                dur = max(0.0, end_s - start_s)
+                speech_seconds += dur
+                stream = self._recognizer.create_stream()
+                stream.accept_waveform(sr, seg_samples)
+                self._recognizer.decode_stream(stream)
+                res = stream.result
+                txt = str(getattr(res, "text", "") or "").strip()
+                lang = str(getattr(res, "lang", "") or "").strip()
+                if lang:
+                    detected_langs.add(lang.strip("<>|"))
+                if txt:
+                    slot = turns.identify(seg_samples, sr)
+                    spans.append(ASRSpan(start=start_s, end=end_s, text=txt, speaker_slot=slot))
+                del seg_samples
+
+            full_text = " ".join(s.text for s in spans).strip()
+            locale = ",".join(sorted(detected_langs)) if detected_langs else (self.language or "auto")
             return ASRResult(
-                text="",
-                spans=[],
+                text=full_text,
+                spans=spans,
                 engine=self.engine_name,
+                locale=locale,
                 audio_seconds=round(audio_seconds, 2),
-                speech_seconds=0.0,
+                speech_seconds=round(speech_seconds, 2),
+                snr_db=snr_db,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000),
             )
-
-        vad_segments = self._segment_with_vad(samples, sr)
-        spans: list[ASRSpan] = []
-        speech_seconds = 0.0
-        detected_langs: set[str] = set()
-        turns = speaker_turns.AnonymousTurns(self._speaker_extractor)
-
-        for start_s, end_s, seg_samples in vad_segments:
-            dur = max(0.0, end_s - start_s)
-            speech_seconds += dur
-            stream = self._recognizer.create_stream()
-            stream.accept_waveform(sr, seg_samples)
-            self._recognizer.decode_stream(stream)
-            res = stream.result
-            txt = str(getattr(res, "text", "") or "").strip()
-            lang = str(getattr(res, "lang", "") or "").strip()
-            if lang:
-                detected_langs.add(lang.strip("<>|"))
-            if txt:
-                slot = turns.identify(seg_samples, sr)
-                spans.append(ASRSpan(start=start_s, end=end_s, text=txt, speaker_slot=slot))
-
-        full_text = " ".join(s.text for s in spans).strip()
-        locale = ",".join(sorted(detected_langs)) if detected_langs else (self.language or "auto")
-        return ASRResult(
-            text=full_text,
-            spans=spans,
-            engine=self.engine_name,
-            locale=locale,
-            audio_seconds=round(audio_seconds, 2),
-            speech_seconds=round(speech_seconds, 2),
-            snr_db=estimate_snr_db(samples, sr, vad_segments) if self._vad_config is not None else None,
-            elapsed_ms=round((time.perf_counter() - t0) * 1000),
-        )
+        finally:
+            if self.is_loaded:
+                self._last_used_monotonic = float(self._monotonic())

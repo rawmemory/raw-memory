@@ -9899,6 +9899,17 @@
     color: var(--muted);
     letter-spacing: 0.02em;
   }
+  .kn-atlas-overflow-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: var(--md-sys-shape-corner-full);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    background: color-mix(in srgb, var(--md-sys-color-surface-card) 86%, transparent);
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.4;
+  }
   .kn-atlas-dock-wrap {
     position: absolute;
     bottom: 16px;
@@ -10610,6 +10621,40 @@
     }
     .rm-pillars-bar {
       grid-template-columns: 1fr;
+    }
+  }
+  @media (max-width: 860px) {
+    .kn-shell {
+      min-height: calc(100dvh - 54px);
+    }
+    .kn-atlas-stage {
+      min-height: max(460px, calc(100dvh - 150px));
+      height: max(460px, calc(100dvh - 150px));
+      margin: 8px 12px 12px;
+    }
+    .kn-atlas-title-hud {
+      top: 12px;
+      left: 14px;
+      right: 14px;
+    }
+    .kn-atlas-name {
+      font-size: 16px;
+    }
+    .kn-atlas-dock-wrap {
+      bottom: 12px;
+      max-width: calc(100% - 20px);
+    }
+    .kn-atlas-inspector {
+      top: 10px;
+      right: 10px;
+      left: 10px;
+      bottom: 64px;
+      width: auto;
+      max-width: none;
+    }
+    .kn-atlas-list-stage.has-inspector,
+    .kn-atlas-stage:has(.kn-atlas-inspector) .kn-atlas-list-stage {
+      padding-right: 20px;
     }
   }
 
