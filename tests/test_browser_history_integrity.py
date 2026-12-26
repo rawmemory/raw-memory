@@ -418,7 +418,7 @@ def test_no_bookmark_change_grant_after_restriction(tmp_path: Path) -> None:
     assert not store.list_raw(agent=True)
 
 
-@pytest.mark.parametrize("mode", ["withdraw", "restrict", "rebuild_policy", "keep"])
+@pytest.mark.parametrize("mode", ["withdraw", "restrict", "reopen_parent", "rebuild_policy", "keep"])
 def test_bookmark_delta_requires_live_original_after_ingest_and_rebuild(tmp_path, mode):
     src = _source(tmp_path)
     store = HubStore(tmp_path / "hub")
@@ -434,8 +434,11 @@ def test_bookmark_delta_requires_live_original_after_ingest_and_rebuild(tmp_path
     child = rows["bookmark_change"]["id"]
     if mode == "withdraw":
         store.delete_raw(parent)
-    elif mode == "restrict":
+    elif mode in {"restrict", "reopen_parent"}:
         store.update_raw_privacy(parent, "local_only")
+        if mode == "reopen_parent":
+            store.update_raw_privacy(parent, "shareable")
+            assert [r["id"] for r in store.list_raw(agent=True)] == [parent]
     if mode in {"withdraw", "restrict"}:
         assert not store.list_raw(agent=True)
         assert store.get_raw(child, agent=False)["privacy"]["locked"]
@@ -446,7 +449,8 @@ def test_bookmark_delta_requires_live_original_after_ingest_and_rebuild(tmp_path
             scope="domain", match_value="docs.example.org", default_tier="local_only", priority=10
         ))
     copy.rebuild_from_l0()
-    assert {r["id"] for r in copy.list_raw(agent=True)} == ({parent, child} if mode == "keep" else set())
+    expected = {"keep": {parent, child}, "reopen_parent": {parent}}.get(mode, set())
+    assert {r["id"] for r in copy.list_raw(agent=True)} == expected
     assert copy.get_raw(child, agent=False)["privacy"]["locked"]
 
 

@@ -3100,8 +3100,9 @@ class HubStore:
                     )
                 if old_tier != tier:
                     self._propagate_evidence_privacy(conn, raw_id, now)
-                    if event["source"] == "browser" and event["kind"] == "bookmark" and tier != "shareable":
-                        self._restrict_bookmark_receipts(conn, now, [raw_id])
+                if (event["source"] == "browser" and event["kind"] == "bookmark"
+                        and (old_tier != tier or existing["valid_until"] != valid_until)):
+                    self._restrict_bookmark_receipts(conn, now, [raw_id], record=write_l0)
                 if write_l0 and (
                     old_tier != tier or privacy_is_locked(event.get("privacy")) != old_lock
                 ):
@@ -7198,7 +7199,7 @@ class HubStore:
                 )
         self._propagate_evidence_privacy(conn, raw_id, now)
         if row["source"] == "browser" and row["kind"] == "bookmark" and new_tier != "shareable":
-            self._restrict_bookmark_receipts(conn, now, [raw_id])
+            self._restrict_bookmark_receipts(conn, now, [raw_id], record=record_override)
         if record_override:
             withdrawal.plan_privacy_override(self, conn, raw_id, now)
         updated = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
@@ -22044,27 +22045,34 @@ class HubStore:
         }
 
     def _restrict_bookmark_receipts(
-        self, conn: sqlite3.Connection, now: int, parents: list[str] | None = None,
+        self, conn: sqlite3.Connection, now: int, parents: list[str] | None = None, *, record: bool = False,
     ) -> None:
         """Recheck URL-free deltas on withdrawal or after all L0 revisions have arrived."""
         # The current page can have changed since a recorded edit. The
         # connector and stable bookmark identity survive those revisions.
+        # Live changes use the source/kind/connector index. Only recovery
+        # needs to check every connector, including missing parents.
+        scope = "" if parents is None else """
+               AND (c.connector, json_extract(c.event_json, '$.context.bookmark_ref')) IN (
+                   SELECT connector,source_id FROM raw_events WHERE id IN (SELECT value FROM json_each(:ids))
+               )"""
         rows = conn.execute(
-            """SELECT c.id FROM raw_events c LEFT JOIN raw_events p
+            f"""SELECT c.id FROM raw_events c LEFT JOIN raw_events p
                ON p.source='browser' AND p.connector=c.connector
                AND p.source_id=json_extract(c.event_json, '$.context.bookmark_ref')
                WHERE c.source='browser' AND c.kind IN ('bookmark_change', 'bookmark_reconcile')
                AND c.deleted=0 AND c.privacy_tier!='local_only'
-               AND (?1 IS NULL OR p.id IN (SELECT value FROM json_each(?1)))
+               {scope}
                AND (p.id IS NULL OR p.deleted=1 OR p.kind!='bookmark' OR p.privacy_tier!='shareable'
-                    OR p.valid_until<=?2 OR p.device_id IS NOT c.device_id
+                    OR p.valid_until<=:now OR p.device_id IS NOT c.device_id
+                    OR (p.valid_until IS NOT NULL AND (c.valid_until IS NULL OR c.valid_until>p.valid_until))
                     OR json_extract(p.event_json, '$.context.profile_ref') IS NULL
                     OR json_extract(p.event_json, '$.context.profile_ref')
                        IS NOT json_extract(c.event_json, '$.context.profile_ref'))""",
-            (None if parents is None else json.dumps(parents), now),
+            {"ids": json.dumps(parents), "now": now},
         ).fetchall()
         for (child,) in rows:
-            self._update_raw_privacy_tx(conn, child, "local_only", now, lock=True, record_override=False)
+            self._update_raw_privacy_tx(conn, child, "local_only", now, lock=True, record_override=record)
 
     def _restore_daily_search_controls(self, conn: sqlite3.Connection) -> int:
         """Enforce daily restrictions on both restored and previously indexed history visits."""

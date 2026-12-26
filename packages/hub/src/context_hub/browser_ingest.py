@@ -518,7 +518,7 @@ def restrict_bookmark_observation(conn: sqlite3.Connection, event: dict[str, Any
     profile = ctx.get("profile_ref")
     if isinstance(bookmark, str) and bookmark and isinstance(profile, str) and profile:
         parent = conn.execute(
-            """SELECT 1 FROM raw_events WHERE source='browser' AND kind='bookmark'
+            """SELECT valid_until FROM raw_events WHERE source='browser' AND kind='bookmark'
             AND connector=? AND source_id=? AND device_id=? AND deleted=0
             AND (valid_until IS NULL OR valid_until>?) AND privacy_tier='shareable'
             AND json_extract(event_json, '$.context.profile_ref')=?
@@ -526,6 +526,9 @@ def restrict_bookmark_observation(conn: sqlite3.Connection, event: dict[str, Any
             (event["provenance"]["connector"], bookmark, event.get("device_id"), now, profile, ctx.get("page_ref")),
         ).fetchone()
         if parent:
+            if parent[0] is not None:
+                current = event.get("valid_until") or ctx.get("valid_until")
+                event["valid_until"] = min(current, parent[0]) if isinstance(current, int) and current > 0 else parent[0]
             return
     event["privacy"].update(tier="local_only", locked=True)
 
