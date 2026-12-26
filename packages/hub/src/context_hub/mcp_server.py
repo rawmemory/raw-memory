@@ -1969,8 +1969,7 @@ def build_mcp_server(
 
         if is_markdown_memory_active(store.data_dir):
             hot_md = render_markdown_hook_context(store.data_dir)
-            if hot_md:
-                return hot_md
+            return hot_md or "# Raw Memory · Personal Memory Index\n\n_No readable Markdown index._\n"
         hot = store.render_hot_memory_index(agent=True, include_dream_hint=True)
         if hot:
             return redact_sensitive_text(hot)[0]

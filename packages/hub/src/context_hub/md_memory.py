@@ -457,6 +457,21 @@ def _assert_shareable_tier(privacy_tier: str | None) -> str:
     return tier
 
 
+class InvalidMarkdownCitations(ValueError):
+    """A broken source binding must never be interpreted as a new uncited note."""
+
+
+def _validated_citations(entry: Any) -> list[str]:
+    if not isinstance(entry, dict):
+        raise InvalidMarkdownCitations("Malformed Markdown card entry")
+    if "evidence_ids" not in entry and any(key in entry for key in ("sha256", "file_native", "sqlite_mirror")):
+        raise InvalidMarkdownCitations("Missing Markdown evidence binding")
+    refs = entry.get("evidence_ids", [])
+    if not isinstance(refs, list) or any(not isinstance(ref, str) or not ref.strip() for ref in refs):
+        raise InvalidMarkdownCitations("Malformed Markdown evidence binding")
+    return [ref.strip() for ref in refs]
+
+
 def _parse_markdown_document(
     raw_text: str,
     *,
@@ -592,11 +607,7 @@ def _parse_markdown_document(
         if author_raw is not None and not isinstance(author_raw, bool) and str(author_raw).strip()
         else ("owner" if has_fm else "external")
     )
-    evidence_ids = [
-        str(e).strip()
-        for e in (m_entry.get("evidence_ids") or [])
-        if isinstance(e, str) and e.strip()
-    ]
+    evidence_ids = _validated_citations(m_entry)
     # Either declaration can restrict access. Missing fields on legacy/plain
     # Markdown remain shareable, while unknown explicit tiers fail closed.
     tiers = {
@@ -807,6 +818,8 @@ class MarkdownMemoryStore:
         entries = data.get("entries")
         if not isinstance(entries, dict):
             raise ValueError("Malformed memory manifest: 'entries' must be an object")
+        for entry in entries.values():
+            _validated_citations(entry)
         out: dict[str, Any] = {
             "schema_version": int(data.get("schema_version") or MANIFEST_SCHEMA_VERSION),
             "layout": str(data.get("layout") or LAYOUT_VERSION),

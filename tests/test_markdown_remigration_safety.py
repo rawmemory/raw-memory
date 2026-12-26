@@ -196,7 +196,8 @@ def test_force_never_replaces_the_first_destination_or_its_subdirectories(legacy
 
 def test_force_cannot_send_the_previous_export_through_a_backup_symlink(legacy):
     export = legacy.parent / "selected"
-    export.mkdir()
+    with closing(HubStore(legacy, read_only=True)) as store:
+        assert migrate(store, output_dir=export)["ok"]
     original = export / "document.md"
     original.write_text("Selected archive")
     elsewhere = legacy.parent / "unselected"
@@ -354,3 +355,27 @@ def test_alias_of_hub_ancestor_cannot_turn_a_protected_path_into_an_export(legac
             with pytest.raises(REFUSED):
                 migrate(store, output_dir=target)
             assert not target.exists()
+
+
+@pytest.mark.parametrize("refs", [[{"id": "bad"}], ["valid", 4], "", None, [""], "absent"])
+def test_damaged_citation_is_never_interpreted_as_an_uncited_card(legacy, refs):
+    from context_hub.md_memory_bridge import (
+        load_active_markdown_cards,
+        render_markdown_hook_context,
+    )
+
+    ms, card = _cutover(legacy)
+    assert TITLE in render_markdown_hook_context(legacy)
+    manifest = ms.load_manifest()
+    entry = manifest["entries"][card.rel_path]
+    if refs == "absent":
+        entry.pop("evidence_ids")
+    else:
+        entry["evidence_ids"] = refs
+    ms.manifest_path.write_text(json.dumps(manifest))
+    before = _files(ms.root)
+    assert not load_active_markdown_cards(legacy)
+    assert TITLE not in render_markdown_hook_context(legacy)
+    with pytest.raises(ValueError, match="evidence binding"):
+        ms.reindex_toc()
+    assert _files(ms.root) == before

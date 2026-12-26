@@ -344,7 +344,7 @@ def flush_updates(store: HubStore) -> None:
     md_withdraw_ids = {key for kind, key in pending if kind == "md_memory"}
     deferred = False
     if md_withdraw_ids:
-        from .md_memory import MarkdownMemoryStore, WithdrawalDeferred
+        from .md_memory import InvalidMarkdownCitations, MarkdownMemoryStore, WithdrawalDeferred
         from .memory_layout import memory_root_dir
 
         root = memory_root_dir(store.data_dir)
@@ -353,7 +353,7 @@ def flush_updates(store: HubStore) -> None:
         else:
             try:
                 MarkdownMemoryStore(root, _withdrawal_worker=True).withdraw_evidence(md_withdraw_ids)
-            except WithdrawalDeferred:
+            except (InvalidMarkdownCitations, WithdrawalDeferred):
                 deferred = True
             except (ValueError, OSError):
                 if not markdown_memory_unavailable(store.data_dir):
