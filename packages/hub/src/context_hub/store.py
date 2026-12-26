@@ -7958,12 +7958,11 @@ class HubStore:
         status: str | None = None, include_expired: bool = False,
     ) -> list[dict[str, Any]]:
         """Expose the legacy result shape without consulting or filling legacy L3 tables."""
-        from .md_curation import protected
         from .md_memory import MarkdownMemoryStore, _norm_project_key
         from .md_memory_bridge import (
             _filter_l0_visible_cards,
             _map_sqlite_memory_kind,
-            _parse_iso_to_ms,
+            _markdown_inventory_items,
         )
 
         draft = self._batch.md_draft
@@ -7990,35 +7989,7 @@ class HubStore:
             candidates.append(c)
         with self._tx(False) as conn:
             cards = _filter_l0_visible_cards(self.data_dir, candidates, conn=conn)
-        valid_ids = {c.id for c in cards}
-        items = []
-        for c in cards:
-            entry = entries.get(c.rel_path, {})
-            updated = _parse_iso_to_ms(c.updated_at) or _parse_iso_to_ms(c.as_of) or 0
-            created = c.valid_at_ms or _parse_iso_to_ms(c.as_of) or updated
-            manual = protected(c, entry)
-            item = {
-                **c.to_dict(), "updated_at": updated, "created_at": created,
-                "revision": entry.get("revision") or entry.get("sqlite_revision") or 1,
-                "curated_by": c.author, "needs_review": c.status == "needs_review",
-                "manual_edited": manual, "origin": "manual" if manual else "curated",
-                "expires_at": c.expires_at_ms or _parse_iso_to_ms(c.expires_at),
-                "trust_level": "user_direct" if manual else "curated_verified",
-            }
-            if decisions:
-                authority = next((t for t in c.tags if t in {
-                    "assistant_suggested", "user_confirmed", "observed",
-                }), "observed")
-                item.update(
-                    topic=c.title, statement=c.body, valid_at=created, invalid_at=None, authority=authority,
-                    superseded_by=c.superseded_by if c.superseded_by in valid_ids else None,
-                )
-            else:
-                item.update(
-                    usage_count=0, last_used_at=None, decayed=False, decay_reason="", decayed_at=None,
-                    procedural=c.kind == "workflow", procedural_promoted_at=None,
-                )
-            items.append(item)
+        items = _markdown_inventory_items(cards, entries)
         items.sort(key=lambda item: (item.get("valid_at", item["updated_at"]), item["id"]), reverse=True)
         start = max(0, offset)
         return items[start:start + max(1, min(limit, 200))]
@@ -10070,7 +10041,8 @@ class HubStore:
             ).fetchone()[0]
             or 0
         )
-        indexed_mem = int(
+        # Retired SQL memory vectors must neither load a model nor qualify a search.
+        indexed_mem = 0 if self.markdown_authority else int(
             conn.execute(
                 "SELECT COUNT(*) FROM semantic_vectors WHERE item_kind='memory' AND model=?",
                 (model,),
@@ -13033,8 +13005,8 @@ class HubStore:
     def record_memory_usage(
         self, memory_ids: list[str], *, used_at_ms: int | None = None, agent: bool = False
     ) -> int:
-        """Count one use per active memory. Recheck Agent access in the writer transaction."""
-        if self.read_only:
+        """Count one use per active SQL memory. File-only reads never mutate the retired mirror."""
+        if self.read_only or self.markdown_authority:
             return 0
         clean_ids = [str(m).strip() for m in memory_ids if str(m).strip()]
         if not clean_ids:
@@ -16574,7 +16546,15 @@ class HubStore:
             if raw_snippets:
                 with self._tx(False) as conn:
                     cand_ids = [r["id"] for r in raw_snippets if r.get("id")]
-                    if cand_ids:
+                    if cand_ids and self.markdown_authority:
+                        from .md_memory import MarkdownMemoryStore
+                        from .md_memory_bridge import inactive_decision_evidence
+
+                        draft = self._batch.md_draft
+                        ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
+                        inactive = inactive_decision_evidence(ms, self.data_dir, conn, set(cand_ids))
+                        raw_snippets = [r for r in raw_snippets if r.get("id") not in inactive]
+                    elif cand_ids:
                         ph = ",".join("?" for _ in cand_ids)
                         sup_only = {
                             row[0]
@@ -17663,9 +17643,21 @@ class HubStore:
             return out
 
         now_ts = now_ms()
+        file_memory = self.markdown_authority
         with self._tx(False) as conn:
-            # 1. Decisions (highest signal; two-stage AND -> BM25 OR backfill)
-            if fts_q:
+            # After migration the legacy index may still contain an active copy
+            # of an archived or edited card. Never mix its results with files.
+            if file_memory and query.strip():
+                from .md_memory import MarkdownMemoryStore
+                from .md_memory_bridge import search_markdown_inventory
+
+                draft = self._batch.md_draft
+                ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
+                decisions_out, memories_out = search_markdown_inventory(
+                    ms, self.data_dir, conn=conn, query=query, project=project,
+                    limit=limit, since_ms=since_ms, until_ms=until_ms,
+                )
+            elif fts_q and not file_memory:
                 d_where = ["decisions_fts MATCH ?"]
                 d_params: list[Any] = []
                 if agent:
@@ -17726,8 +17718,8 @@ class HubStore:
                 episodes_out = [self._episode_dict(conn, r, agent=agent, discover_titles=True) for r in e_rows]
 
             # 3. Memories (two-stage AND -> BM25 OR backfill; TTL + decay-filtered when agent=True)
-            m_cols_search = self._memory_columns(conn)
-            if fts_q:
+            m_cols_search = self._memory_columns(conn) if not file_memory else set()
+            if fts_q and not file_memory:
                 m_where = ["memories_fts MATCH ?", "m.deleted = 0"]
                 m_params: list[Any] = []
                 if agent:
@@ -17753,7 +17745,7 @@ class HubStore:
             # 3a. Zero-dependency Bilingual EN<->ZH Concept Bridge for active L3 Memories & Decisions
             # Only fires when query triggers >=2 concept groups and lexical recall is sparse (< limit).
             has_ref = cc_relations._QUERY_TRACKER_RE.search(query) or cc_relations._QUERY_PR_RE.search(query)
-            q_concepts = bilingual_concept_ids(query) if query.strip() and not has_ref else set()
+            q_concepts = bilingual_concept_ids(query) if query.strip() and not has_ref and not file_memory else set()
             if len(q_concepts) >= 2:
                 if len(memories_out) < limit:
                     seen_m_ids = {m["id"] for m in memories_out}
@@ -17825,7 +17817,7 @@ class HubStore:
                     for _, _, _, dr in scored_d[: max(0, limit - len(decisions_out))]:
                         decisions_out.append(self._decision_dict(conn, dr))
 
-            if agent:
+            if agent and not file_memory:
                 hide_withheld_successors(conn, decisions_out)
 
             # 3b. Optional Local Semantic Vector RRF + Automatic Soft Temporal Window RRF
@@ -17860,6 +17852,7 @@ class HubStore:
                 )
                 ep_sem_ready, _, ep_sem_w = sem_policy["episode"]
                 mem_sem_ready, _, mem_sem_w = sem_policy["memory"]
+                mem_sem_ready = mem_sem_ready and not file_memory
                 raw_sem_ready, _, raw_sem_w = sem_policy["raw"]
                 if (ep_sem_ready or mem_sem_ready or raw_sem_ready) and semantic_available():
                     q_vec: Any = None

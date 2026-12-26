@@ -372,3 +372,42 @@ def test_review_guard_survives_archive_hard_delete_and_reindex(hub):
         assert store.review_sources(conn, {ref}) == {ref}
     with pytest.raises(HubStoreError):
         store.commit_curation_batch(batch(ref))
+
+
+def test_file_search_ignores_retired_tables_and_dormant_memory_vectors(hub, monkeypatch):
+    from context_hub import semantic
+
+    store, ms, ref = hub
+    saved = store.commit_curation_batch(batch(ref), sync_md=False)["committed"]
+    another = evidence(store, 2)
+    denied = []
+
+    def guard(action, name, col, db, trigger):
+        if name in L3 | {"memories_fts", "decisions_fts"}:
+            denied.append((name, col))
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def unexpected_model_probe():
+        pytest.fail("A retired memory vector triggered model loading")
+
+    monkeypatch.setattr(semantic, "semantic_available", unexpected_model_probe)
+    with store.batch_write():
+        with store._tx(True) as conn:
+            conn.execute(
+                """INSERT INTO semantic_vectors
+                   (item_kind, item_id, model, dim, text_hash, vec_blob, updated_at)
+                   VALUES ('memory','obsolete',?,1,'obsolete',?,?)""",
+                (semantic.DEFAULT_EMBED_MODEL, bytes(4), now_ms()),
+            )
+            conn.set_authorizer(guard)
+        decision = store.search_context("east gate", project="raven", agent=True)
+        assert [d["id"] for d in decision["decisions"]] == saved["decisions"]
+        found = store.search_context("sunrise flights", agent=True)
+        assert [m["id"] for m in found["memories"]] == saved["memories"]
+        direct = store.get_context_pack(query="sunrise flights", agent=True)
+        assert [m["id"] for m in direct["memories"]] == saved["memories"]
+        raw = store.get_context_pack(query="morning flight", project="raven", agent=True)
+        assert another in {item["id"] for item in raw["raw_evidence"]}
+    assert not denied
+    assert ms.get_card(saved["memories"][0]).status == "active"

@@ -686,6 +686,136 @@ def load_active_markdown_cards(
     return active
 
 
+def _markdown_inventory_items(
+    cards: list[MarkdownCard], entries: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Project visible cards into the Hub inventory shape, preserving the caller's order."""
+    from .md_curation import protected
+
+    valid_ids = {c.id for c in cards}
+    items = []
+    for c in cards:
+        entry = entries.get(c.rel_path, {})
+        updated = _parse_iso_to_ms(c.updated_at) or _parse_iso_to_ms(c.as_of) or 0
+        created = c.valid_at_ms or _parse_iso_to_ms(c.as_of) or updated
+        manual = protected(c, entry)
+        item = {
+            **c.to_dict(), "updated_at": updated, "created_at": created,
+            "revision": entry.get("revision") or entry.get("sqlite_revision") or 1,
+            "curated_by": c.author, "needs_review": c.status == "needs_review",
+            "manual_edited": manual, "origin": "manual" if manual else "curated",
+            "expires_at": c.expires_at_ms or _parse_iso_to_ms(c.expires_at),
+            "trust_level": "user_direct" if manual else "curated_verified",
+        }
+        if c.kind == "decision":
+            authority = next((t for t in c.tags if t in {
+                "assistant_suggested", "user_confirmed", "observed",
+            }), "observed")
+            item.update(
+                topic=c.title, statement=c.body, valid_at=created, invalid_at=None, authority=authority,
+                superseded_by=c.superseded_by if c.superseded_by in valid_ids else None,
+            )
+        else:
+            item.update(
+                usage_count=0, last_used_at=None, decayed=False, decay_reason="", decayed_at=None,
+                procedural=c.kind == "workflow", procedural_promoted_at=None,
+            )
+        items.append(item)
+    return items
+
+
+def _rank_markdown_query(
+    ms: MarkdownMemoryStore, q_str: str, p_str: str | None, fetch_cap: int, *, include_global: bool,
+) -> list[tuple[MarkdownCard, float | None, float | None, bool | None]]:
+    """Share lexical admission, issue scoping and bilingual ranking across search and recall."""
+    raw_cards: list[tuple[MarkdownCard, float | None, float | None, bool | None]] = []
+    md_q_profile = _prepare_md_query_profile(q_str, p_str)
+    # An explicit issue/PR reference must match by its own identifier.
+    translate = not md_q_profile["cues"]
+    hits = ms.search(q_str, project=p_str, limit=fetch_cap, cross_language=translate)
+    cand_hits = list(hits)
+    if include_global and p_str and len(cand_hits) < fetch_cap:
+        seen_ids = {h.card.id for h in cand_hits}
+        for h in ms.search(q_str, project=None, limit=fetch_cap, cross_language=translate):
+            if (
+                h.card.project is None and h.card.scope == "global"
+                and h.card.kind != "user_profile" and h.card.id not in seen_ids
+            ):
+                cand_hits.append(h)
+                seen_ids.add(h.card.id)
+                if len(cand_hits) >= fetch_cap:
+                    break
+    for h in cand_hits:
+        admitted, rel_sc, is_strong = _evaluate_md_card_salience(
+            md_q_profile,
+            h.card,
+            raw_score=h.score,
+        )
+        if admitted:
+            raw_cards.append((h.card, h.score, rel_sc, is_strong))
+        elif h.cross_language_match:
+            # Secondary candidates never reserve space ahead of lexical matches.
+            raw_cards.append((h.card, h.score, 0.0, False))
+    raw_cards.sort(
+        key=lambda row: (
+            -(1 if row[3] else 0),
+            -float(row[2] or 0.0),
+            -float(row[1] or 0.0),
+            row[0].rel_path,
+        )
+    )
+    return raw_cards
+
+
+def inactive_decision_evidence(
+    ms: MarkdownMemoryStore, data_dir: Path, conn: sqlite3.Connection, candidates: set[str],
+) -> set[str]:
+    """Hide citations used only by superseded, withheld or not-yet-active decisions."""
+    cited: set[str] = set()
+    active = []
+    for rel, entry in ms.load_manifest()["entries"].items():
+        if entry.get("kind") != "decision":
+            continue
+        refs = candidates.intersection(entry.get("evidence_ids") or ())
+        if not refs:
+            continue
+        cited.update(refs)
+        if rel.startswith("archive/") or entry.get("status", "active") != "active":
+            continue
+        card = ms.get_card(rel)
+        if card and card.status == "active" and card.available() and not card.superseded_by:
+            active.append(card)
+    for card in _filter_l0_visible_cards(data_dir, active, conn=conn):
+        cited.difference_update(card.evidence_ids)
+    return cited
+
+
+def search_markdown_inventory(
+    ms: MarkdownMemoryStore,
+    data_dir: Path,
+    *,
+    conn: sqlite3.Connection,
+    query: str,
+    project: str | None,
+    limit: int,
+    since_ms: int | None,
+    until_ms: int | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Search active files with the Hub's read transaction enforcing evidence visibility."""
+    ranked = _rank_markdown_query(ms, query.strip(), project, limit * 4, include_global=False)
+    candidates = [card for card, *_ in ranked if card.kind not in {"project", "user_profile"}]
+    cards = _filter_l0_visible_cards(data_dir, candidates, conn=conn)
+    items = _markdown_inventory_items(cards, ms.load_manifest()["entries"])
+    decisions = [
+        item for item in items
+        if item["kind"] == "decision"
+        and (since_ms is None or item["valid_at"] >= since_ms)
+        and (until_ms is None or item["valid_at"] <= until_ms)
+    ]
+    memories = [item for item in items if item["kind"] != "decision"]
+    return decisions[:limit], memories[:limit]
+
+
 def recall_markdown_memory(
     data_dir: Path | str,
     *,
@@ -729,41 +859,7 @@ def recall_markdown_memory(
 
     raw_cards: list[tuple[MarkdownCard, float | None, float | None, bool | None]] = []
     if q_str:
-        md_q_profile = _prepare_md_query_profile(q_str, p_str)
-        # An explicit issue/PR reference must match by its own identifier.
-        translate = not md_q_profile["cues"]
-        hits = ms.search(q_str, project=p_str, limit=fetch_cap, cross_language=translate)
-        cand_hits = list(hits)
-        if p_str and len(cand_hits) < fetch_cap:
-            seen_ids = {h.card.id for h in cand_hits}
-            for h in ms.search(q_str, project=None, limit=fetch_cap, cross_language=translate):
-                if (
-                    h.card.project is None and h.card.scope == "global"
-                    and h.card.kind != "user_profile" and h.card.id not in seen_ids
-                ):
-                    cand_hits.append(h)
-                    seen_ids.add(h.card.id)
-                    if len(cand_hits) >= fetch_cap:
-                        break
-        for h in cand_hits:
-            admitted, rel_sc, is_strong = _evaluate_md_card_salience(
-                md_q_profile,
-                h.card,
-                raw_score=h.score,
-            )
-            if admitted:
-                raw_cards.append((h.card, h.score, rel_sc, is_strong))
-            elif h.cross_language_match:
-                # Secondary candidates never reserve space ahead of lexical matches.
-                raw_cards.append((h.card, h.score, 0.0, False))
-        raw_cards.sort(
-            key=lambda row: (
-                -(1 if row[3] else 0),
-                -float(row[2] or 0.0),
-                -float(row[1] or 0.0),
-                row[0].rel_path,
-            )
-        )
+        raw_cards = _rank_markdown_query(ms, q_str, p_str, fetch_cap, include_global=True)
     elif p_str or scope == "project":
         raw_cards = [(c, None, None, None) for c in ms.list_cards(project=p_str)[:fetch_cap]]
     else:

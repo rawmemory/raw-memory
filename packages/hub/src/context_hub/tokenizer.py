@@ -378,16 +378,16 @@ def normalize_text(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold()
 
 
-_EN_DERIVATION = re.compile(r"^([a-z]{3,}i[zs])(?:e|ers?|ations?)$")
+_EN_DERIVATION = re.compile(r"^([a-z]{3,}i[zs])(?:ers?|ations?)$")
 
 
 def _en_stem(word: str) -> str:
     """Lightweight deterministic English morphological stemmer for FTS5 query/index alignment."""
     if len(word) < 5 or not word.isalpha():
         return word
-    # Keep the distinctive -iz/-is stem shared by a verb, its agent and its
-    # process (e.g. normalize, normalizer, normalization). Prefix queries
-    # still find full words in existing indexes; don't strip arbitrary -er.
+    # Match a process and its agent (e.g. normalization and normalizer).
+    # Bare -ise/-ize can be part of a noun. Keep the whole prefix in that
+    # case to avoid treating unrelated words as inflections.
     if derived := _EN_DERIVATION.fullmatch(word):
         return derived[1]
     if word.endswith("ies") and len(word) >= 5:

@@ -22,6 +22,7 @@ from context_hub.md_memory_bridge import (
 from context_hub.models import now_ms
 from context_hub.remote_mcp import build_portable_context_brief
 from context_hub.store import HubStore, HubStoreError
+from context_hub.tokenizer import fts_match_query, index_tokens
 from context_hub.voice_calendar import MemoryDateClaim, date_conflicts, draft_date_conflicts
 
 
@@ -76,23 +77,31 @@ def _mcp(hub, query):
     return json.loads("".join(block.text for block in result))
 
 
+@pytest.mark.parametrize("migrate_before_revision", [True, False])
 @pytest.mark.parametrize(("query", "statement", "expected"), [
     ("录音工具改名后叫什么？", "The voice recorder is now named Soundprint.", "Soundprint"),
     ("Which name was chosen for the browser extension?", "浏览器扩展正式命名为云舟。", "云舟"),
     ("指纹解锁需要授权吗？", "Fingerprint access requires explicit permission.", "permission"),
 ])
-def test_bilingual_topics_use_active_grounded_decisions(hub, query, statement, expected):
+def test_bilingual_topics_use_active_grounded_decisions(hub, query, statement, expected, migrate_before_revision):
     old = _decision(hub, "old", "Voice browser extension formerly named OLD_LABEL. 指纹授权。")
-    ms = _markdown(hub)
+    ms = _markdown(hub) if migrate_before_revision else None
     active = _decision(hub, "new", statement, previous=old)
     _decision(hub, "unrelated", "The podcast directory was renamed ONE_CONCEPT.")
     _decision(hub, "elsewhere", statement + " FOREIGN_LABEL", project="oriole")
     _decision(hub, "future", statement + " FUTURE_LABEL", future=True)
-    sync_sqlite_to_markdown_memory(hub)
-    assert ms.get_card(old).rel_path.startswith("archive/")
+    if ms is None:
+        # The SQL-only installation must produce the same choice before migration.
+        sql = hub.search_context(query=query, project="lumen", agent=True)
+        assert [d["id"] for d in sql["decisions"] if d["status"] == "active"] == [active]
+        ms = _markdown(hub)
+        assert ms.get_card(old) is None  # Superseded rows are not imported on first sync.
+    else:
+        sync_sqlite_to_markdown_memory(hub)
+        assert ms.get_card(old).rel_path.startswith("archive/")
     # No project-state fallback: the decision must be found by the query itself.
-    sql = hub.search_context(query=query, project="lumen", agent=True)
-    assert [d["id"] for d in sql["decisions"] if d["status"] == "active"] == [active]
+    found = hub.search_context(query=query, project="lumen", agent=True)
+    assert [d["id"] for d in found["decisions"]] == [active]
     md = recall_markdown_memory(hub.data_dir, query=query, project="lumen")
     assert [c["id"] for c in md["cards"]] == [active]
     assert md["cards"][0]["evidence_ids"] == ["ev_new"]
@@ -101,6 +110,7 @@ def test_bilingual_topics_use_active_grounded_decisions(hub, query, statement, e
     assert expected in payload
     assert all(name not in payload for name in ("OLD_LABEL", "FOREIGN_LABEL", "FUTURE_LABEL"))
     hub.update_raw_privacy("ev_new", "local_only")
+    assert not hub.search_context(query=query, project="lumen", agent=True)["decisions"]
     assert expected not in json.dumps(_mcp(hub, query), ensure_ascii=False)
     assert expected not in json.dumps(
         recall_markdown_memory(hub.data_dir, query=query, project="lumen"), ensure_ascii=False,
@@ -174,6 +184,84 @@ def test_english_derivations_recall_in_both_directions(hub, query, noun):
     for prompt in [query, noun]:
         cards = recall_markdown_memory(hub.data_dir, query=prompt)["cards"]
         assert {c["title"] for c in cards} == {query, noun}
+
+
+@pytest.mark.parametrize("word", ["enterprise", "promise", "sunrise", "surprise", "resize"])
+def test_full_english_prefix_survives_ambiguous_word_endings(word):
+    assert fts_match_query(word) == f'"{word}"*'
+    assert index_tokens(word) == word
+
+
+def test_search_respects_live_file_edits_and_withdrawal_after_migration(hub):
+    ref = _event(hub, "edit", "The shipping team agreed on a new route.")
+    saved = hub.save_manual_memory(
+        dict(title="Routing", body="Send parcels via Holborn.", project="lumen", kind="workflow", evidence_ids=[ref]),
+        sync_md=False,
+    )
+    assert hub.search_context("Holborn", project="lumen")["memories"][0]["id"] == saved["id"]
+    ms = _markdown(hub)
+    path = ms.root / ms.get_card(saved["id"]).rel_path
+    path.write_text(path.read_text().replace("Holborn", "Rainham"))
+    content = path.read_bytes()
+    assert not hub.search_context("Holborn", project="lumen")["memories"]
+    assert hub.search_context("Rainham", project="lumen")["memories"][0]["id"] == saved["id"]
+    assert "Rainham" in json.dumps(_mcp(hub, "Rainham"))
+    assert path.read_bytes() == content
+    ms.retract_card(saved["id"])
+    for query in ("Holborn", "Rainham"):
+        assert not hub.search_context(query, project="lumen")["memories"]
+        assert not hub.get_context_pack(query=query, project="lumen")["memories"]
+        assert query not in json.dumps(_mcp(hub, "Routing"))
+
+
+def test_file_search_excludes_unavailable_evidence_and_future_claims(hub):
+    ms = _markdown(hub)
+    ref = _event(hub, "harbor", "The survey is complete.")
+    now = now_ms()
+    cases = {
+        "review": {"status": "needs_review"}, "missing": {"evidence_ids": ["ev_unknown"]},
+        "scheduled": {"valid_at_ms": now + 300_000}, "expired": {"expires_at_ms": now - 1},
+        "outside": {"project": "oriole"},
+    }
+    for label, options in cases.items():
+        ms.upsert_card(
+            title=f"Breakwater {label}", body=f"BLOCK_{label}", kind="decision",
+            **({"project": "lumen", "evidence_ids": [ref]} | options),
+        )
+    current = ms.upsert_card(
+        title="Breakwater", body="Use dark granite.", kind="decision",
+        project="lumen", evidence_ids=[ref], valid_at_ms=now - 10_000,
+    )
+    found = hub.search_context("Breakwater", project="lumen", agent=True)
+    assert [d["id"] for d in found["decisions"]] == [current.id]
+    assert not hub.search_context("Breakwater", project="lumen", since_ms=now)["decisions"]
+    assert not hub.search_context("Breakwater", project="lumen", until_ms=now - 20_000)["decisions"]
+    for payload in (
+        found, _mcp(hub, "Breakwater"), hub.get_context_pack(query="Breakwater", project="lumen"),
+        recall_markdown_memory(hub.data_dir, query="Breakwater", project="lumen"),
+    ):
+        text = json.dumps(payload)
+        assert "dark granite" in text
+        assert "BLOCK_" not in text
+
+
+def test_pack_withholds_archived_decision_evidence_unless_still_cited(hub):
+    ms = _markdown(hub)
+    ref = _event(hub, "signal", "Azimuth beacon must clear the dock.")
+
+    def raw_ids():
+        return {item["id"] for item in hub.get_context_pack(query="Azimuth beacon")["raw_evidence"]}
+
+    assert ref in raw_ids()
+    old = ms.upsert_card(
+        title="Harbor", body="Close the west entrance.", kind="decision", project="lumen", evidence_ids=[ref],
+    )
+    ms.retract_card(old.id)
+    assert ref not in raw_ids()
+    ms.upsert_card(
+        title="Safety", body="Request a tugboat.", kind="decision", project="lumen", evidence_ids=[ref],
+    )
+    assert ref in raw_ids()
 
 
 _WHEN = "2028-04-17 09:45 UTC"
