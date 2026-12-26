@@ -63,6 +63,8 @@ it('builds a reader with only optional web access and no desktop pairing or auto
     expect(() => validateReader(dist, output)).not.toThrow();
     expect(output.content_scripts).toBeUndefined();
     expect(output.permissions).not.toContain('tabs');
+    expect(output.background).toEqual({ service_worker: 'background.js' });
+    expect(output.background.type).toBeUndefined();
     // P1-21: Verify compiled store worker refuses fallback context-menu clip on an unloaded pre-consent tab
     const workerCode = readFileSync(join(dist, 'background.js'), 'utf8');
     let menuClickHandler;
@@ -156,6 +158,9 @@ it('builds a reader with only optional web access and no desktop pairing or auto
     ]) {
       expect(() => validateReader(dist, { ...output, ...change })).toThrow(/permissions/);
     }
+    expect(() =>
+      validateReader(dist, { ...output, background: { service_worker: 'background.js', type: 'module' } }),
+    ).toThrow(/background format/);
     writeFileSync(join(dist, 'content.js'), 'READER_STATE APPLY_BLIND_FILL');
     expect(() => validateReader(dist, output)).toThrow(/desktop/);
     for (const marker of [

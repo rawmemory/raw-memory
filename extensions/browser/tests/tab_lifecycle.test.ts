@@ -37,12 +37,17 @@ for (const type of ['VAULT_BLIND_FILL', 'VAULT_POLL_PENDING_FILL']) {
     const sendMessage = vi.fn().mockResolvedValue({ filledFields: ['city'] });
     const get = vi.fn().mockResolvedValueOnce(tab).mockResolvedValue(target);
     const config = { context_hub_settings_v1: { vaultExtensionToken: 'fixture' } };
-    vi.stubGlobal('chrome', { tabs: { get, sendMessage }, storage: { local: { get: async () => config } } });
+    vi.stubGlobal('chrome', {
+      runtime: { id: 'test-ext-id', getURL: (p: string) => `chrome-extension://test-ext-id/${p}` },
+      tabs: { get, sendMessage },
+      storage: { local: { get: async () => config } },
+    });
     vi.stubGlobal('fetch', async () => Response.json({
       ok: true, fields: { city: 'Sample' }, bound_origin: bound, has_pending: true,
     }));
     const reply = vi.fn();
-    await desktopMessage({ type, grantToken: 'fixture', tabId: 3, pageUrl: tab.url }, {}, reply);
+    const popupSender = { id: 'test-ext-id', url: 'chrome-extension://test-ext-id/popup.html' };
+    await desktopMessage({ type, grantToken: 'fixture', tabId: 3, pageUrl: tab.url }, popupSender, reply);
     if (target === tab && bound === origin) {
       expect(sendMessage).toHaveBeenCalledWith(3, expect.objectContaining({ boundOrigin: origin }), { frameId: 0 });
       expect(reply).toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
@@ -109,11 +114,16 @@ it.each(['focus', 'idle'])('recovers the missing signal after a cold %s event', 
 
 it('rejects a popup fill if the page changed before the initial tab lookup', async () => {
   const get = vi.fn().mockResolvedValue(tab);
-  vi.stubGlobal('chrome', { tabs: { get }, storage: { local: { get: async () => ({}) } } });
+  vi.stubGlobal('chrome', {
+    runtime: { id: 'test-ext-id', getURL: (p: string) => `chrome-extension://test-ext-id/${p}` },
+    tabs: { get },
+    storage: { local: { get: async () => ({}) } },
+  });
   const request = vi.fn(async () => Response.json({ ok: false }));
   vi.stubGlobal('fetch', request);
   const reply = vi.fn();
-  await desktopMessage({ type: 'VAULT_BLIND_FILL', grantToken: 'fixture', tabId: 3, pageUrl: origin + '/old' }, {}, reply);
+  const popupSender = { id: 'test-ext-id', url: 'chrome-extension://test-ext-id/popup.html' };
+  await desktopMessage({ type: 'VAULT_BLIND_FILL', grantToken: 'fixture', tabId: 3, pageUrl: origin + '/old' }, popupSender, reply);
   expect(request).not.toHaveBeenCalled();
   expect(reply).toHaveBeenCalledWith(expect.objectContaining({ ok: false }));
 });
