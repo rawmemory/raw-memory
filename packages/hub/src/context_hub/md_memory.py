@@ -61,9 +61,9 @@ from .evidence_visibility import (
 from .memory_layout import (
     ACTIVE_DIRS,
     MANIFEST_FILENAME,
+    is_markdown_memory_active,
     markdown_memory_unavailable,
     markdown_withdrawal_pending,
-    memory_root_dir,
     publishing_markdown_owner,
 )
 from .models import new_ulid, now_ms
@@ -2288,6 +2288,36 @@ def _load_user_profile_from_conn(conn: sqlite3.Connection) -> dict[str, Any] | N
     }
 
 
+def _migration_location(data_dir: Path, target: Path, *, force: bool) -> tuple[bool, tuple[int, int] | None]:
+    """Pin an empty cutover location or an independent export. Never replace authoritative files."""
+    base = data_dir.resolve()
+    resolved = target.resolve()
+    if target.is_symlink():
+        raise ValueError("Symlinked migration targets are forbidden")
+    if resolved == base or resolved in base.parents:
+        raise ValueError("The migration target cannot contain the source library")
+    rel = resolved.relative_to(base).parts if resolved.is_relative_to(base) else ()
+    owner = resolved == base / "memory"
+    if rel and rel[0].casefold() in {
+        "memory", "raw", "blobs", "backups", "markdown", "vault", "dream_runs", "hub.sqlite3",
+    } and not owner:
+        raise ValueError("The target overlaps a protected library directory")
+    if markdown_memory_unavailable(base) or markdown_withdrawal_pending(base):
+        raise ValueError("Cannot migrate again while the active Markdown library is offline")
+    if is_markdown_memory_active(base):
+        raise FileExistsError("Markdown already owns this library. The retired database cannot be reimported.")
+    if force and owner:
+        raise ValueError("--force is only available for an independent export directory")
+    if force and (base / "backups").is_symlink():
+        raise ValueError("Symlinked backup directories are forbidden")
+    if not target.exists():
+        return owner, None
+    if not target.is_dir():
+        raise ValueError("The migration target is not a directory")
+    stat_result = target.lstat()
+    return owner, (stat_result.st_dev, stat_result.st_ino)
+
+
 def migrate_sqlite_to_markdown_memory(
     store: Any,
     *,
@@ -2311,19 +2341,16 @@ def migrate_sqlite_to_markdown_memory(
         if output_dir is not None
         else Path(store.data_dir).expanduser() / "memory"
     )
-    if target_dir.is_symlink():
-        raise ValueError(f"Symlinked target directory is forbidden: {target_dir}")
-    owner_target = target_dir.resolve() == memory_root_dir(store.data_dir).resolve()
-    if owner_target and markdown_memory_unavailable(store.data_dir):
-        raise ValueError("Cannot migrate again while the active Markdown library is offline")
-    if target_dir.exists() and not target_dir.is_dir():
-        raise ValueError(f"Target memory path exists and is not a directory: {target_dir}")
+    source_root = Path(store.data_dir).expanduser()
+    initial = _migration_location(source_root, target_dir, force=force)
+    owner_target, _ = initial
+    destination = target_dir.resolve()
 
     backup_dir: Path | None = None
     if not dry_run and not force and target_dir.exists() and any(target_dir.iterdir()):
         raise FileExistsError(
             f"Target memory directory already exists and is non-empty: {target_dir}. "
-            "Pass --force to back it up and rebuild."
+            "Choose a new directory for an independent export."
         )
 
     at_ms = now_ms()
@@ -2949,6 +2976,11 @@ def migrate_sqlite_to_markdown_memory(
             raise RuntimeError(f"Migrated Markdown memory failed strict lint: {lint_res['errors']}")
 
         # Coordinate lock and rollback-safe swap when replacing an existing directory.
+        def _verify_location() -> None:
+            if (target_dir.resolve() != destination
+                    or _migration_location(source_root, target_dir, force=force) != initial):
+                raise FileExistsError("Target changed during migration")
+
         def _swap_into_place() -> None:
             nonlocal backup_dir
             if target_dir.is_symlink() or (target_dir.exists() and not target_dir.is_dir()):
@@ -2966,13 +2998,18 @@ def migrate_sqlite_to_markdown_memory(
             if non_lock_items:
                 stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
                 b_root = Path(store.data_dir).expanduser() / "backups"
+                if b_root.is_symlink():
+                    raise ValueError("Symlinked backup directories are forbidden")
                 b_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if b_root.is_symlink() or b_root.stat().st_dev != target_dir.stat().st_dev:
+                    raise ValueError("Backup and export must be on the same local volume")
                 cand = b_root / f"memory-pre-migrate-{stamp}"
                 n = 2
-                while cand.exists():
+                while cand.exists() or cand.is_symlink():
                     cand = b_root / f"memory-pre-migrate-{stamp}-{n}"
                     n += 1
-                shutil.move(str(target_dir), str(cand))
+                _verify_location()
+                target_dir.rename(cand)
                 backup_dir = cand
             elif target_dir.exists():
                 lock_f = target_dir / LOCK_FILENAME
@@ -2981,19 +3018,40 @@ def migrate_sqlite_to_markdown_memory(
                         lock_f.unlink()
                 target_dir.rmdir()
             try:
-                shutil.move(str(stage_dir), str(target_dir))
+                stage_dir.rename(target_dir)
             except Exception:
                 if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
                     with contextlib.suppress(Exception):
                         shutil.move(str(backup_dir), str(target_dir))
                 raise
 
-        with publishing_markdown_owner(store.data_dir) if owner_target else contextlib.nullcontext():
+        with contextlib.ExitStack() as stack:
+            # Serialize cutover with writers in other processes. A legacy edit
+            # during staging invalidates the preview instead of being lost.
+            if owner_target and not getattr(store, "in_memory", False):
+                db = Path(store.db_path).absolute()
+                if db.is_symlink() or not db.is_file():
+                    raise ValueError("The original library database is unavailable")
+                fence = stack.enter_context(contextlib.closing(sqlite3.connect(
+                    db.as_uri() + "?mode=rw", uri=True, timeout=1, isolation_level=None,
+                )))
+                try:
+                    fence.execute("BEGIN IMMEDIATE")
+                except sqlite3.Error as exc:
+                    raise MarkdownConflictError("Library busy, retry migration") from exc
+                if preserve_card_ids:
+                    fresh = migrate_sqlite_to_markdown_memory(store, dry_run=True, preserve_card_ids=True)
+                    if fresh["plan_sha256"] != plan["plan_sha256"]:
+                        raise MarkdownConflictError("Library changed during migration")
+            _verify_location()
+            if owner_target:
+                stack.enter_context(publishing_markdown_owner(store.data_dir))
             if force and target_dir.is_dir():
                 t_lock = target_dir / LOCK_FILENAME
                 if t_lock.is_symlink():
                     raise ValueError(f"Symlinked lock file inside target memory directory: {t_lock}")
                 with exclusive_file_lock(t_lock):
+                    _verify_location()
                     _swap_into_place()
             else:
                 _swap_into_place()

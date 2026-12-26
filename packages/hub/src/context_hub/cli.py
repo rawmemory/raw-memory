@@ -1180,7 +1180,7 @@ def main(argv: list[str] | None = None) -> int:
     migrate_md.add_argument(
         "--force",
         action="store_true",
-        help="Back up existing memory/ directory before rebuilding",
+        help="Back up and replace an independent export before cutover. Never replaces the active library",
     )
     migrate_md.add_argument(
         "--aggregate-only",
@@ -2257,7 +2257,10 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0 if result.get("ok") else 1
 
     if args.command == "migrate-markdown-first":
+        import sqlite3
+
         from .md_memory import migrate_sqlite_to_markdown_memory
+        from .memory_layout import memory_root_dir
 
         data_dir = Path(args.data_dir).expanduser()
         try:
@@ -2268,10 +2271,13 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     output_dir=args.output_dir,
                     dry_run=bool(args.dry_run),
                     force=bool(args.force),
+                    preserve_card_ids=(
+                        args.output_dir is None or args.output_dir.resolve() == memory_root_dir(data_dir).resolve()
+                    ),
                 )
             finally:
                 ro_store.close()
-        except (FileExistsError, FileNotFoundError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
             return 1
         if args.aggregate_only:

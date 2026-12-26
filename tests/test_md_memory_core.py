@@ -468,7 +468,7 @@ def test_lossless_sqlite_migration_dry_run_privacy_dedup_and_cli(tmp_path: Path,
         )
 
         # 1. Dry-run creates zero files.
-        out_dir = hub_dir / "memory"
+        out_dir = hub_dir / "independent-export"
         dry = migrate_sqlite_to_markdown_memory(store, output_dir=out_dir, dry_run=True)
         assert dry["ok"] and dry["dry_run"]
         assert not out_dir.exists()
@@ -481,6 +481,8 @@ def test_lossless_sqlite_migration_dry_run_privacy_dedup_and_cli(tmp_path: Path,
                 "migrate-markdown-first",
                 "--data-dir",
                 str(hub_dir),
+                "--output-dir",
+                str(out_dir),
                 "--aggregate-only",
             ]
         )
@@ -513,13 +515,16 @@ def test_lossless_sqlite_migration_dry_run_privacy_dedup_and_cli(tmp_path: Path,
         assert "Tentative Draft Observation" not in (out_dir / "MEMORY.md").read_text(encoding="utf-8")
         assert any(c.title == "Tentative Draft Observation" for c in ms.list_cards(status="needs_review"))
 
-        # Re-running without --force fails closed; with --force backs up previous memory/ first!
+        # Standalone exports can still be explicitly backed up and replaced before cutover.
         with pytest.raises(FileExistsError):
             migrate_sqlite_to_markdown_memory(store, output_dir=out_dir, force=False)
+        previous_index = (out_dir / "MEMORY.md").read_bytes()
         res_force = migrate_sqlite_to_markdown_memory(store, output_dir=out_dir, force=True)
         assert res_force["ok"]
         assert res_force["backup_dir"] is not None
         assert Path(res_force["backup_dir"]).is_dir()
+        assert not (hub_dir / "memory").exists()
+        assert (Path(res_force["backup_dir"]) / "MEMORY.md").read_bytes() == previous_index
     finally:
         store.close()
 
