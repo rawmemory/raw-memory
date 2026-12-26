@@ -10,6 +10,7 @@ never blocks on network I/O.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import os
 import re
@@ -17,7 +18,9 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +34,8 @@ DEFAULT_RELEASE_PAGE_URL = "https://rawmemory.app/beta"
 DEFAULT_INSTALL_COMMAND = "curl -fsSL https://rawmemory.app/install | bash"
 CACHE_TTL_MS = 6 * 3600 * 1000  # 6 hours
 CACHE_FILENAME = "update_check_cache.json"
+MAX_VERSION_LEN = 64
+MAX_UPDATE_RESPONSE_BYTES = 256 * 1024
 
 _STAGE_RANK = {
     "dev": -1,
@@ -49,9 +54,35 @@ _VERSION_RE = re.compile(
     r"(?:\+.*)?\s*$",
     re.IGNORECASE,
 )
+_SAFE_VERSION_RE = re.compile(
+    r"^[vV]?\d+\.\d+(?:\.\d+)?"
+    r"(?:[-._]?(?:alpha|beta|rc|dev|a|b)[-._]?\d+)?"
+    r"(?:\+[A-Za-z0-9.-]+)?\Z"
+)
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1"})
+_GITHUB_CDN_HOSTS = frozenset(
+    {
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+_SAFE_FRAGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+\Z")
 
 _REFRESH_LOCK = threading.Lock()
 _IN_FLIGHT_KEYS: set[str] = set()
+
+
+def _is_valid_version(raw: Any) -> bool:
+    """Validate strict SemVer/PEP 440 version string (<= 64 chars, zero control chars)."""
+    if not isinstance(raw, str):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return False
+    text = raw.strip(" ")
+    if not text or len(text) > MAX_VERSION_LEN:
+        return False
+    return bool(_SAFE_VERSION_RE.fullmatch(text)) and parse_version_tuple(text) is not None
 
 
 def parse_version_tuple(raw: str | None) -> tuple[int, int, int, int, int] | None:
@@ -119,9 +150,179 @@ def _write_cache_atomic(data_dir: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def _http_get_json(url: str, timeout_s: float = 5.0) -> dict[str, Any] | None:
-    if not url or not (url.startswith("https://") or url.startswith("http://127.0.0.1") or url.startswith("http://localhost")):
+def _parse_safe_url(url: Any) -> tuple[urllib.parse.ParseResult, str, int | None] | None:
+    """Parse and pre-validate a URL, rejecting control chars, whitespace, backslashes, userinfo, and invalid ports."""
+    if not isinstance(url, str):
         return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return None
+    raw = url.strip(" ")
+    if not raw or len(raw) > 2048:
+        return None
+    if "\\" in raw or any(ch.isspace() for ch in raw):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        return None
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return None
+    return parsed, host, port
+
+
+def _has_safe_path_segments(
+    path: str,
+    *,
+    required_prefix: tuple[str, ...] = (),
+    min_segments: int = 0,
+) -> bool:
+    """Ensure a URL path has no traversal (`..`/`.`), backslashes, or control chars even after repeated unquoting."""
+    if not path or not path.startswith("/"):
+        return False
+    current = path
+    for _ in range(3):
+        if "\\" in current or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in current):
+            return False
+        trimmed = current.lstrip("/")
+        if trimmed.endswith("/"):
+            trimmed = trimmed[:-1]
+        segments = trimmed.split("/") if trimmed else []
+        if len(segments) < max(len(required_prefix), min_segments):
+            return False
+        if required_prefix and tuple(segments[: len(required_prefix)]) != required_prefix:
+            return False
+        if any(not seg or seg in (".", "..") for seg in segments):
+            return False
+        decoded = urllib.parse.unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    else:
+        return False
+    return True
+
+
+def _is_loopback_url(url: str) -> bool:
+    info = _parse_safe_url(url)
+    if info is None:
+        return False
+    parsed, host, _ = info
+    return parsed.scheme in ("http", "https") and host in _LOOPBACK_HOSTS and not parsed.fragment
+
+
+def _is_rawmemory_github_url(url: str) -> bool:
+    info = _parse_safe_url(url)
+    if info is None:
+        return False
+    parsed, host, port = info
+    return (
+        parsed.scheme == "https"
+        and port in (None, 443)
+        and host == "github.com"
+        and not parsed.fragment
+        and _has_safe_path_segments(parsed.path, required_prefix=("rawmemory",), min_segments=2)
+    )
+
+
+def _is_github_cdn_url(url: str) -> bool:
+    info = _parse_safe_url(url)
+    if info is None:
+        return False
+    parsed, host, port = info
+    return (
+        parsed.scheme == "https"
+        and port in (None, 443)
+        and host in _GITHUB_CDN_HOSTS
+        and not parsed.fragment
+        and _has_safe_path_segments(parsed.path, min_segments=1)
+    )
+
+
+def _is_allowed_update_url(url: str, *, allow_loopback: bool = True) -> bool:
+    """Validate that an update-check URL targets official HTTPS release hosts (or explicit loopback)."""
+    info = _parse_safe_url(url)
+    if info is None:
+        return False
+    parsed, host, port = info
+    if parsed.fragment:
+        return False
+    if host in _LOOPBACK_HOSTS:
+        return allow_loopback and parsed.scheme in ("http", "https")
+    if parsed.scheme != "https" or port not in (None, 443):
+        return False
+    if host == "rawmemory.app":
+        return _has_safe_path_segments(parsed.path, min_segments=1)
+    if host == "api.github.com":
+        return _has_safe_path_segments(
+            parsed.path,
+            required_prefix=("repos", "rawmemory"),
+            min_segments=3,
+        )
+    if host in ("github.com", "raw.githubusercontent.com"):
+        return _has_safe_path_segments(
+            parsed.path,
+            required_prefix=("rawmemory",),
+            min_segments=2,
+        )
+    return False
+
+
+class _ValidatedUpdateRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler blocking scheme downgrades and untrusted hosts."""
+
+    def __init__(self, validator: Callable[[str, str], bool]) -> None:
+        super().__init__()
+        self._validator = validator
+
+    def redirect_request(  # noqa: D102
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not self._validator(req.full_url, resolved):
+            raise urllib.error.URLError("Blocked untrusted redirect")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _http_get_json(url: str, timeout_s: float = 5.0) -> dict[str, Any] | None:
+    if not _is_allowed_update_url(url, allow_loopback=True):
+        return None
+    allow_loopback = _is_loopback_url(url)
+    saw_github_hop = [_is_rawmemory_github_url(url)]
+
+    def _redirect_allowed(from_url: str, to_url: str) -> bool:
+        src_info = _parse_safe_url(from_url)
+        dst_info = _parse_safe_url(to_url)
+        if src_info is None or dst_info is None:
+            return False
+        # Never allow HTTPS -> HTTP scheme downgrade.
+        if src_info[0].scheme == "https" and dst_info[0].scheme != "https":
+            return False
+        if _is_rawmemory_github_url(from_url):
+            saw_github_hop[0] = True
+        if _is_allowed_update_url(to_url, allow_loopback=allow_loopback):
+            if _is_rawmemory_github_url(to_url):
+                saw_github_hop[0] = True
+            return True
+        return (
+            saw_github_hop[0]
+            and (_is_rawmemory_github_url(from_url) or _is_github_cdn_url(from_url))
+            and _is_github_cdn_url(to_url)
+        )
+
+    handlers: list[Any] = [_ValidatedUpdateRedirectHandler(_redirect_allowed)]
+    if allow_loopback:
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     req = urllib.request.Request(
         url,
         headers={
@@ -131,13 +332,16 @@ def _http_get_json(url: str, timeout_s: float = 5.0) -> dict[str, Any] | None:
         method="GET",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with opener.open(req, timeout=timeout_s) as resp:
             if getattr(resp, "status", 200) >= 400:
                 return None
-            raw = resp.read(256 * 1024).decode("utf-8", errors="replace")
+            raw_bytes = resp.read(MAX_UPDATE_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > MAX_UPDATE_RESPONSE_BYTES:
+                return None
+            raw = raw_bytes.decode("utf-8", errors="replace")
             data = json.loads(raw)
             return data if isinstance(data, dict) else None
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError, OSError):
         return None
 
 
@@ -167,32 +371,53 @@ def _summarize_release_notes(text: str, max_chars: int = 240) -> str:
 
 
 _SAFE_INSTALL_CMD_RE = re.compile(
-    r"^curl\s+-[A-Za-z]+\s+https://rawmemory\.app/[A-Za-z0-9._/-]+\s*\|\s*bash$"
+    r"^curl -fsSL (?P<url>https://rawmemory\.app/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*(?:\.sh)?) \| bash\Z"
 )
-_SAFE_RELEASE_URL_PREFIXES = (
-    "https://rawmemory.app/",
-    "https://github.com/rawmemory/",
-)
+_UNSAFE_URL_CHARS = frozenset("@<>\"'`\\")
 
 
 def _sanitize_release_url(raw: Any) -> str:
-    url = str(raw or "").strip()
-    if any(url.startswith(prefix) for prefix in _SAFE_RELEASE_URL_PREFIXES):
+    if not isinstance(raw, str):
+        return DEFAULT_RELEASE_PAGE_URL
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _UNSAFE_URL_CHARS for ch in raw):
+        return DEFAULT_RELEASE_PAGE_URL
+    url = raw.strip(" ")
+    info = _parse_safe_url(url)
+    if info is None:
+        return DEFAULT_RELEASE_PAGE_URL
+    parsed, host, port = info
+    if parsed.scheme != "https" or port not in (None, 443) or parsed.query:
+        return DEFAULT_RELEASE_PAGE_URL
+    if parsed.fragment and not _SAFE_FRAGMENT_RE.fullmatch(parsed.fragment):
+        return DEFAULT_RELEASE_PAGE_URL
+    if host == "rawmemory.app" and _has_safe_path_segments(parsed.path, min_segments=1):
+        return url
+    if host == "github.com" and _has_safe_path_segments(
+        parsed.path,
+        required_prefix=("rawmemory",),
+        min_segments=2,
+    ):
         return url
     return DEFAULT_RELEASE_PAGE_URL
 
 
 def _sanitize_install_command(raw: Any) -> str:
-    cmd = str(raw or "").strip()
-    if _SAFE_INSTALL_CMD_RE.match(cmd):
+    if not isinstance(raw, str):
+        return DEFAULT_INSTALL_COMMAND
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return DEFAULT_INSTALL_COMMAND
+    cmd = raw.strip(" ")
+    m = _SAFE_INSTALL_CMD_RE.fullmatch(cmd)
+    if m and _sanitize_release_url(m.group("url")) == m.group("url"):
         return cmd
     return DEFAULT_INSTALL_COMMAND
 
 
 def _extract_from_manifest(doc: dict[str, Any]) -> dict[str, Any] | None:
-    tag = str(doc.get("release_tag") or doc.get("latest_version") or "").strip()
-    if not tag or parse_version_tuple(tag) is None:
+    raw_tag = doc.get("release_tag") or doc.get("latest_version")
+    if not _is_valid_version(raw_tag):
         return None
+    tag = str(raw_tag).strip(" ")
     notes = str(doc.get("release_notes") or doc.get("summary") or "").strip()
     if not notes and isinstance(doc.get("assets"), list):
         for asset in doc["assets"]:
@@ -209,9 +434,10 @@ def _extract_from_manifest(doc: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _extract_from_github(doc: dict[str, Any]) -> dict[str, Any] | None:
-    tag = str(doc.get("tag_name") or "").strip()
-    if not tag or parse_version_tuple(tag) is None:
+    raw_tag = doc.get("tag_name")
+    if not _is_valid_version(raw_tag):
         return None
+    tag = str(raw_tag).strip(" ")
     return {
         "latest_version": tag,
         "release_notes": _summarize_release_notes(str(doc.get("body") or doc.get("name") or "")),
@@ -256,9 +482,14 @@ def _build_response(
     *,
     offline: bool = False,
 ) -> dict[str, Any]:
-    latest = str(cache.get("latest_version") or "").strip()
-    dismissed_ver = str(cache.get("dismissed_version") or "").strip()
-    checked_at_ms = int(cache.get("checked_at_ms") or 0)
+    raw_latest = cache.get("latest_version")
+    latest = raw_latest.strip(" ") if _is_valid_version(raw_latest) else ""
+    raw_dismissed = cache.get("dismissed_version")
+    dismissed_ver = raw_dismissed.strip(" ") if _is_valid_version(raw_dismissed) else ""
+    try:
+        checked_at_ms = int(cache.get("checked_at_ms") or 0)
+    except (TypeError, ValueError):
+        checked_at_ms = 0
     avail = is_newer_version(current_version, latest) if latest else False
     is_dismissed = bool(
         avail
@@ -273,8 +504,8 @@ def _build_response(
         "dismissed": is_dismissed,
         "dismissed_version": dismissed_ver,
         "release_notes": str(cache.get("release_notes") or ""),
-        "release_url": str(cache.get("release_url") or DEFAULT_RELEASE_PAGE_URL),
-        "install_command": str(cache.get("install_command") or DEFAULT_INSTALL_COMMAND),
+        "release_url": _sanitize_release_url(cache.get("release_url")),
+        "install_command": _sanitize_install_command(cache.get("install_command")),
         "checked_at_ms": checked_at_ms,
         "checked": checked_at_ms > 0,
         "source": str(cache.get("source") or ""),
@@ -398,8 +629,8 @@ def dismiss_app_update(
 ) -> dict[str, Any]:
     """Persist dismissal for a specific release version (re-alerts on newer versions)."""
     cache = _read_cache(data_dir)
-    target = str(version or cache.get("latest_version") or "").strip()
-    if target:
-        cache["dismissed_version"] = target
+    raw_target: Any = version if (version is not None and version != "") else cache.get("latest_version")
+    if _is_valid_version(raw_target):
+        cache["dismissed_version"] = str(raw_target).strip(" ")
         _write_cache_atomic(data_dir, cache)
     return _build_response(current_version, cache, offline=False)

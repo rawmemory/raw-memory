@@ -12,6 +12,7 @@ RELEASE_REPO="${RAWMEMORY_RELEASE_REPO:-rawmemory/raw-memory}"
 DEFAULT_RELEASE_TAG="v0.5.0-beta.9"
 RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-${DEFAULT_RELEASE_TAG}}"
 BASE_URL="${RAWMEMORY_BASE_URL:-https://github.com/${RELEASE_REPO}/releases/download/${RELEASE_TAG}}"
+BASE_URL_CLI=0
 FALLBACK_EXPLICIT=0
 if [ -n "${RAWMEMORY_FALLBACK_BASE_URL+x}" ]; then FALLBACK_EXPLICIT=1; fi
 FALLBACK_BASE_URL="${RAWMEMORY_FALLBACK_BASE_URL:-https://rawmemory.app/install-assets}"
@@ -116,40 +117,48 @@ EOF
 while [ $# -gt 0 ]; do
   case "$1" in
     --tag)
+      [ $# -ge 2 ] || { echo "[error] Option $1 requires a value" >&2; usage >&2; exit 1; }
       RELEASE_TAG="$2"
-      BASE_URL="https://github.com/${RELEASE_REPO}/releases/download/${RELEASE_TAG}"
+      if [ "$BASE_URL_CLI" -eq 0 ]; then
+        BASE_URL="https://github.com/${RELEASE_REPO}/releases/download/${RELEASE_TAG}"
+      fi
       if [ "$FALLBACK_EXPLICIT" -eq 0 ]; then
         FALLBACK_BASE_URL=""
       fi
-      derive_release_filenames "$RELEASE_TAG"
       shift 2
       ;;
     --base-url)
+      [ $# -ge 2 ] || { echo "[error] Option $1 requires a value" >&2; usage >&2; exit 1; }
       BASE_URL="${2%/}"
+      BASE_URL_CLI=1
       if [ "$FALLBACK_EXPLICIT" -eq 0 ]; then
         FALLBACK_BASE_URL=""
       fi
       shift 2
       ;;
     --local-dir)
+      [ $# -ge 2 ] || { echo "[error] Option $1 requires a value" >&2; usage >&2; exit 1; }
       LOCAL_DIR="$2"
-      derive_mv3_from_local_manifest "$LOCAL_DIR"
       shift 2
       ;;
     --wheelhouse)
+      [ $# -ge 2 ] || { echo "[error] Option $1 requires a value" >&2; usage >&2; exit 1; }
       WHEELHOUSE="${2:?--wheelhouse expects a directory}"
       shift 2
       ;;
     --data-dir)
+      [ $# -ge 2 ] || { echo "[error] Option $1 requires a value" >&2; usage >&2; exit 1; }
       DATA_DIR="$2"
       shift 2
       ;;
     --apps-dir)
+      [ $# -ge 2 ] || { echo "[error] Option $1 requires a value" >&2; usage >&2; exit 1; }
       APPS_DIR="$2"
       APPS_DIR_CUSTOM=1
       shift 2
       ;;
     --bin-dir)
+      [ $# -ge 2 ] || { echo "[error] Option $1 requires a value" >&2; usage >&2; exit 1; }
       BIN_DIR="$2"
       shift 2
       ;;
@@ -198,8 +207,42 @@ fail() {
   exit 1
 }
 
-if ! [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+validate_base_url() {
+  local label="$1"
+  local url="$2"
+  case "$url" in
+    ""|*$'\n'*|*$'\r'*|*$'\t'*|*" "*|*"@"*|*"\\"*|*"/../"*|*"/..")
+      fail "Invalid ${label}: must be a clean https:// URL without whitespace, userinfo, or traversal"
+      ;;
+  esac
+  if [[ "$url" =~ ^https://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)(:[0-9]+)?(/.*)?$ ]]; then
+    local host="${BASH_REMATCH[1]}"
+    case "$host" in
+      *..*) fail "Invalid ${label}: malformed hostname" ;;
+    esac
+    return 0
+  fi
+  if [[ "$url" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/.*)?$ ]]; then
+    return 0
+  fi
+  fail "Invalid ${label}: must use https:// (or loopback http://127.0.0.1 / http://localhost)"
+}
+
+if ! [[ "$RELEASE_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ "$RELEASE_REPO" == *".."* ]]; then
+  fail "Invalid release repository"
+fi
+if ! [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || [[ "$RELEASE_TAG" == *".."* ]]; then
   fail "Invalid release tag"
+fi
+validate_base_url "base URL" "$BASE_URL"
+if [ -n "${FALLBACK_BASE_URL:-}" ]; then
+  validate_base_url "fallback base URL" "$FALLBACK_BASE_URL"
+fi
+# Derive release filenames from final --tag first, then let --local-dir MANIFEST.json override MV3_FILE
+# regardless of CLI flag ordering (--local-dir before or after --tag).
+derive_release_filenames "$RELEASE_TAG"
+if [ -n "$LOCAL_DIR" ]; then
+  derive_mv3_from_local_manifest "$LOCAL_DIR"
 fi
 if [ -n "$WHEELHOUSE" ]; then
   [ -n "$LOCAL_DIR" ] && [ -d "$LOCAL_DIR" ] && [ -d "$WHEELHOUSE" ] || fail "Offline installation requires both --local-dir and --wheelhouse directories"
@@ -297,7 +340,7 @@ cleanup() {
     hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || hdiutil detach "$MOUNT_DIR" -force -quiet 2>/dev/null || true
   fi
   if [ -n "$INSTALL_LOCK" ]; then
-    rm -f "$INSTALL_LOCK/pid"
+    rm -f "$INSTALL_LOCK/pid" "$INSTALL_LOCK/.pid.$$"
     rmdir "$INSTALL_LOCK" || warn "Inspect install lock: $INSTALL_LOCK"
   fi
   rm -rf "$WORK_DIR"
@@ -333,9 +376,9 @@ ensure_uv() {
   fi
   log "Installing uv (manages isolated Python 3.12 runtime cleanly without Homebrew)..."
   # Prefer GitHub Releases directly to avoid Cloudflare 403 on shared VPN/proxy IPs; fall back to astral.sh or Homebrew.
-  if curl --http1.1 -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 "https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh" | sh >/dev/null 2>&1; then
+  if curl --proto '=https' --proto-redir '=https' --tlsv1.2 --http1.1 -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 "https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh" | sh >/dev/null 2>&1; then
     :
-  elif curl --http1.1 -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 "https://astral.sh/uv/install.sh" | sh >/dev/null 2>&1; then
+  elif curl --proto '=https' --proto-redir '=https' --tlsv1.2 --http1.1 -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 "https://astral.sh/uv/install.sh" | sh >/dev/null 2>&1; then
     :
   elif command -v brew >/dev/null 2>&1; then
     log "Installer download blocked; installing uv via Homebrew..."
@@ -361,6 +404,141 @@ verify_sha256() {
     fail "SHA-256 mismatch for $(basename "$file_path")! expected=${expected} actual=${actual}"
   fi
   ok "Verified SHA-256: $(basename "$file_path") (${actual:0:12}...)"
+}
+
+curl_fetch_asset() {
+  local url="$1"
+  local dst="$2"
+  if [[ "$url" == https://* ]]; then
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "$url"
+  else
+    curl --noproxy '*' --proto '=http,https' --proto-redir '=http,https' --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "$url"
+  fi
+}
+
+curl_fetch_sha256() {
+  local url="$1"
+  local dst="$2"
+  if [[ "$url" == https://* ]]; then
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 --http1.1 -fsL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 20 -o "$dst" "$url" 2>/dev/null
+  else
+    curl --noproxy '*' --proto '=http,https' --proto-redir '=http,https' --http1.1 -fsL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 20 -o "$dst" "$url" 2>/dev/null
+  fi
+}
+
+inspect_zip_archive() {
+  local zip_path="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$zip_path" <<'PY'
+import posixpath
+import stat
+import sys
+import zipfile
+
+MAX_MEMBERS = 4096
+MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+
+zip_path = sys.argv[1]
+try:
+    with zipfile.ZipFile(zip_path) as zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_MEMBERS:
+            sys.exit(1)
+        total_size = 0
+        for info in infos:
+            name = info.filename
+            if not name or "\\" in name or name.startswith("/"):
+                sys.exit(1)
+            parts = name.split("/")
+            if any(part == ".." for part in parts):
+                sys.exit(1)
+            norm = posixpath.normpath(name)
+            if norm == ".." or norm.startswith("../") or norm.startswith("/"):
+                sys.exit(1)
+            file_type = stat.S_IFMT(info.external_attr >> 16)
+            if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                sys.exit(1)
+            total_size += max(0, int(info.file_size))
+            if total_size > MAX_UNCOMPRESSED_BYTES:
+                sys.exit(1)
+except Exception:
+    sys.exit(1)
+PY
+    return $?
+  fi
+
+  local entries modes entry mode_line
+  entries="$(unzip -Z -1 "$zip_path" 2>/dev/null)" || return 1
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    case "$entry" in
+      /*|*\\*|..|../*|*/..|*/../*) return 1 ;;
+    esac
+  done <<EOF
+$entries
+EOF
+  modes="$(unzip -Z "$zip_path" 2>/dev/null)" || return 1
+  while IFS= read -r mode_line; do
+    case "$mode_line" in
+      [lcbps][rwx-][rwx-][rwxstST-]*) return 1 ;;
+    esac
+  done <<EOF
+$modes
+EOF
+  return 0
+}
+
+safe_unzip() {
+  local zip_path="$1"
+  local dest_dir="$2"
+  inspect_zip_archive "$zip_path" || return 1
+  unzip -q -o "$zip_path" -d "$dest_dir" || return 1
+  if [ -n "$(find "$dest_dir" -type l -print 2>/dev/null)" ]; then
+    return 1
+  fi
+  return 0
+}
+
+pid_is_alive() {
+  local pid="$1"
+  if kill -0 "$pid" 2>/dev/null; then
+    return 0
+  fi
+  if ps -p "$pid" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+acquire_install_lock() {
+  local lock_dir="$DATA_DIR/.rawmemory-install.lock"
+  local recover_dir="$DATA_DIR/.rawmemory-install.lock.recover"
+  if ! mkdir "$lock_dir" 2>/dev/null; then
+    if [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] && mkdir "$recover_dir" 2>/dev/null; then
+      local lock_pid=""
+      if [ -f "$lock_dir/pid" ] && [ ! -L "$lock_dir/pid" ]; then
+        lock_pid="$(tr -d '[:space:]' < "$lock_dir/pid" 2>/dev/null || true)"
+      fi
+      if [ -z "$lock_pid" ]; then
+        sleep 0.2
+        if [ -f "$lock_dir/pid" ] && [ ! -L "$lock_dir/pid" ]; then
+          lock_pid="$(tr -d '[:space:]' < "$lock_dir/pid" 2>/dev/null || true)"
+        fi
+      fi
+      if [[ "$lock_pid" =~ ^[1-9][0-9]*$ ]] && ! pid_is_alive "$lock_pid"; then
+        warn "Recovering stale install lock left by dead PID ${lock_pid}: ${lock_dir}"
+        rm -f "$lock_dir/pid"
+        rmdir "$lock_dir" 2>/dev/null || true
+      fi
+      rmdir "$recover_dir" 2>/dev/null || true
+    fi
+    if ! mkdir "$lock_dir" 2>/dev/null; then
+      fail "Cannot lock $lock_dir. Check the installer PID and previous run before retrying."
+    fi
+  fi
+  INSTALL_LOCK="$lock_dir"
+  printf '%s\n' "$$" > "$INSTALL_LOCK/.pid.$$"
+  mv "$INSTALL_LOCK/.pid.$$" "$INSTALL_LOCK/pid"
 }
 
 fetch_asset() {
@@ -389,11 +567,11 @@ fetch_asset() {
 
   log "Downloading ${filename}..."
   local asset_source_url="$BASE_URL"
-  if ! curl --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "${BASE_URL}/${filename}"; then
+  if ! curl_fetch_asset "${BASE_URL}/${filename}" "$dst"; then
     if [ -n "${FALLBACK_BASE_URL:-}" ] && [ "$FALLBACK_BASE_URL" != "$BASE_URL" ]; then
       warn "Primary download failed for ${filename}; retrying via rawmemory.app edge mirror..."
       asset_source_url="$FALLBACK_BASE_URL"
-      if ! curl --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "${FALLBACK_BASE_URL}/${filename}"; then
+      if ! curl_fetch_asset "${FALLBACK_BASE_URL}/${filename}" "$dst"; then
         if [ "$required" -eq 1 ]; then
           fail "Failed to download required asset: ${filename}"
         fi
@@ -406,7 +584,7 @@ fetch_asset() {
       return 1
     fi
   fi
-  if curl --http1.1 -fsL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 20 -o "$sha_dst" "${asset_source_url}/${filename}.sha256" 2>/dev/null; then
+  if curl_fetch_sha256 "${asset_source_url}/${filename}.sha256" "$sha_dst"; then
     verify_sha256 "$dst" "$sha_dst"
   else
     fail "No SHA-256 for downloaded asset: $filename"
@@ -429,11 +607,7 @@ ok "Using uv: $UV_BIN ($("$UV_BIN" --version))"
 mkdir -p "$DATA_DIR" "$BIN_DIR" "$APPS_DIR"
 chmod 700 "$DATA_DIR" 2>/dev/null || true
 
-if ! mkdir "$DATA_DIR/.rawmemory-install.lock" 2>/dev/null; then
-  fail "Cannot lock $DATA_DIR/.rawmemory-install.lock. Check the installer PID and previous run before retrying."
-fi
-INSTALL_LOCK="$DATA_DIR/.rawmemory-install.lock"
-printf '%s\n' "$$" > "$INSTALL_LOCK/pid"
+acquire_install_lock
 
 # Operator-selected roots may be on external volumes. Never follow unexpected
 # links *inside* managed subdirectories to a different installation or project.
@@ -460,7 +634,7 @@ EXT_DST="$DATA_DIR/extensions/browser/dist"
 prepare_slot "$EXT_DST"
 EXT_SLOT="$SLOT"
 mkdir -p "$EXT_SLOT/next"
-unzip -q -o "$MV3_ZIP" -d "$EXT_SLOT/next"
+safe_unzip "$MV3_ZIP" "$EXT_SLOT/next" || fail "Refused unsafe or invalid MV3 archive"
 [ -f "$EXT_SLOT/next/manifest.json" ] && [ ! -L "$EXT_SLOT/next/manifest.json" ] || fail "Missing MV3 manifest"
 if [ "$ARCH" = "arm64" ]; then
   DMG_PATH="$(fetch_asset "$DMG_FILE" 1)"
@@ -501,15 +675,15 @@ log "Installing Raw Memory engine wheel into isolated runtime..."
 PIP_INDEX_ARGS=""
 if [ -z "${UV_DEFAULT_INDEX:-}" ] && [ -z "${UV_INDEX_URL:-}" ] && [ -z "${UV_OFFLINE:-}" ]; then
   # Fast mirror detection for users on direct China networks (auto-falls back to official PyPI on any error)
-  PYPI_MS="$(LC_ALL=C curl -fsSI -o /dev/null -w '%{time_total}' --max-time 3 https://pypi.org/simple/pip/ 2>/dev/null)" || PYPI_MS="9.0"
-  ALIYUN_MS="$(LC_ALL=C curl -fsSI -o /dev/null -w '%{time_total}' --max-time 2 https://mirrors.aliyun.com/pypi/simple/pip/ 2>/dev/null)" || ALIYUN_MS="9.0"
+  PYPI_MS="$(LC_ALL=C curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSI -o /dev/null -w '%{time_total}' --max-time 3 https://pypi.org/simple/pip/ 2>/dev/null)" || PYPI_MS="9.0"
+  ALIYUN_MS="$(LC_ALL=C curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSI -o /dev/null -w '%{time_total}' --max-time 2 https://mirrors.aliyun.com/pypi/simple/pip/ 2>/dev/null)" || ALIYUN_MS="9.0"
   [ -n "$PYPI_MS" ] || PYPI_MS="9.0"
   [ -n "$ALIYUN_MS" ] || ALIYUN_MS="9.0"
   if LC_ALL=C awk -v a="$ALIYUN_MS" -v p="$PYPI_MS" 'BEGIN{exit !(((a + 0) * 1.5) < (p + 0) && (p + 0) > 0.35 && (a + 0) < 2.0)}' 2>/dev/null; then
     log "Detected faster regional PyPI mirror (Aliyun); accelerating dependency install..."
     PIP_INDEX_ARGS="--default-index https://mirrors.aliyun.com/pypi/simple"
   else
-    TUNA_MS="$(LC_ALL=C curl -fsSI -o /dev/null -w '%{time_total}' --max-time 2 https://pypi.tuna.tsinghua.edu.cn/simple/pip/ 2>/dev/null)" || TUNA_MS="9.0"
+    TUNA_MS="$(LC_ALL=C curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSI -o /dev/null -w '%{time_total}' --max-time 2 https://pypi.tuna.tsinghua.edu.cn/simple/pip/ 2>/dev/null)" || TUNA_MS="9.0"
     [ -n "$TUNA_MS" ] || TUNA_MS="9.0"
     if LC_ALL=C awk -v t="$TUNA_MS" -v p="$PYPI_MS" 'BEGIN{exit !((t + 0) < (p + 0) && (p + 0) > 0.5 && (t + 0) < 2.5)}' 2>/dev/null; then
       log "Detected faster regional PyPI mirror (Tsinghua); accelerating dependency install..."
@@ -577,7 +751,7 @@ if [ "$SKIP_CLIP" -eq 0 ] && [ "$ARCH" = "arm64" ]; then
       prepare_slot "$CLIP_APP_DST"
       CLIP_STAGE="$SLOT/extracted"
       mkdir -p "$CLIP_STAGE"
-      if unzip -q -o "$CLIP_ZIP" -d "$CLIP_STAGE" \
+      if safe_unzip "$CLIP_ZIP" "$CLIP_STAGE" \
         && [ -d "$CLIP_STAGE/Clip for Agent.app" ] && [ ! -L "$CLIP_STAGE/Clip for Agent.app" ] \
         && ditto --noextattr --norsrc "$CLIP_STAGE/Clip for Agent.app" "$SLOT/Clip for Agent.app" \
         && codesign --verify --deep --strict "$SLOT/Clip for Agent.app"; then
@@ -631,7 +805,7 @@ if [ "$SKIP_SKILL" -eq 0 ]; then
     SKILL_BASE="$DATA_DIR/skills"
     prepare_slot "$SKILL_BASE/record-for-agent"
     SKILL_STAGE="$SLOT/extracted/record-for-agent"
-    if unzip -q -o "$SKILL_ZIP" -d "$SLOT/extracted" \
+    if safe_unzip "$SKILL_ZIP" "$SLOT/extracted" \
       && [ -f "$SKILL_STAGE/SKILL.md" ] && [ ! -L "$SKILL_STAGE" ] && [ ! -L "$SKILL_STAGE/SKILL.md" ]; then
       if ! skill_is_managed "$SKILL_BASE/record-for-agent"; then
         warn "Local or modified Record for Agent skill retained at $SKILL_BASE/record-for-agent"
