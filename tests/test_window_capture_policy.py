@@ -1,0 +1,160 @@
+"""Synthetic focus samples, retry receipts and device-only evidence reads."""
+
+from contextlib import closing
+
+import pytest
+from test_capture_audience import _cloud
+
+from context_collectors.runtime import DirectHubSink, HttpHubSink, HubCheckpointStore
+from context_collectors.window import (
+    WindowFocusCollector,
+    WindowSample,
+    coalesce_window_samples,
+    is_blocked_window,
+    sample_to_raw_event,
+)
+from context_hub.delivery import external_delivery
+from context_hub.mobile_export import export_mobile_snapshot
+from context_hub.models import PrivacyRuleIn, now_ms
+from context_hub.store import HubStore
+
+
+def _sample(name="Mail", title="SyntheticSorrel", *, at=None, legacy=False):
+    start = at or now_ms() - 100_000
+    return WindowSample(
+        name, "org.example." + name.casefold(), title, start, start + 22_000,
+        legacy_capture=legacy,
+    )
+
+
+def _event(*args, **kwargs):
+    return sample_to_raw_event(_sample(*args, **kwargs), device_id="synthetic")
+
+
+def test_selected_windows_are_citable_on_device_after_replay_but_never_exported(tmp_path):
+    with closing(HubStore(tmp_path / "db")) as store:
+        for app in ("Mail", "Messages", "TeamChat", "Messenger", "Outlook", "Editor"):
+            event = _event(app, "SyntheticSorrel" + app)
+            assert event.privacy.tier == "shareable"
+            assert event.privacy.locked and event.privacy.device_bound
+            store.ingest_event(event)
+        store.rebuild_from_l0()
+        rows = store.list_raw(agent=True)
+        assert len(rows) == 6
+        for row in rows:
+            assert row["privacy"]["locked"] and row["privacy"]["device_bound"]
+            assert "SyntheticSorrel" in store.get_raw(row["id"], agent=True)["title"]
+            response, error, _, _ = _cloud(store, "expand_evidence", id=row["id"])
+            assert error and "SyntheticSorrel" not in str(response)
+        with external_delivery():
+            assert not store.list_raw(agent=True)
+        folder = tmp_path / "export"
+        export_mobile_snapshot(store, folder)
+        assert all(b"SyntheticSorrel" not in f.read_bytes() for f in folder.rglob("*") if f.is_file())
+
+
+def test_focus_rule_and_historical_grants_are_not_replaced(tmp_path):
+    at = now_ms() - 90_000
+    with closing(HubStore(tmp_path)) as store:
+        restricted = store.ingest_event(_event(at=at, legacy=True))["event"]
+        shared = store.ingest_event(_event("Editor", at=at, legacy=True))["event"]
+        store.ingest_event(_event(at=at))
+        store.ingest_event(_event("Editor", at=at))
+        assert store.get_raw(restricted["id"])["privacy"]["tier"] == "local_only"
+        assert not store.get_raw(shared["id"])["privacy"].get("device_bound")
+        store.upsert_privacy_rule(PrivacyRuleIn(
+            scope="source", match_value="window", default_tier="local_only", priority=10,
+        ))
+        blocked = store.ingest_event(_event("TeamChat", at=at + 44_000))["event"]
+        assert blocked["privacy"]["tier"] == "local_only"
+        assert blocked["privacy"]["locked"] and blocked["privacy"]["device_bound"]
+        with external_delivery():
+            assert store.get_raw(shared["id"], agent=True)["title"] == shared["title"]
+
+
+def test_bridge_and_native_focus_apply_the_same_gate(tmp_path, monkeypatch):
+    collector = WindowFocusCollector()
+    monkeypatch.setattr(collector, "_activitywatch_available", lambda: True)
+    windows = [
+        _sample("Mail"), _sample("TeamChat"), _sample("Wallet"),
+        _sample("Messages", "Verification code 000000"),
+    ]
+    for sample in windows:
+        sample.source_kind = "activitywatch"
+    monkeypatch.setattr("context_collectors.window.fetch_activitywatch_window_samples", lambda **_: windows)
+    with closing(HubStore(tmp_path)) as store:
+        result = collector.sync(DirectHubSink(store), HubCheckpointStore(store))
+        assert result.created == 2
+        rows = store.list_raw(agent=True)
+        assert {r["context"]["app_name"] for r in rows} == {"Mail", "TeamChat"}
+        assert all(r["privacy"]["locked"] and r["privacy"]["device_bound"] for r in rows)
+        assert len(store.list_raw(agent=False)) == 2
+
+
+@pytest.mark.parametrize(("app", "title"), [
+    ("Wallet", "Balance"), ("ExampleBank", "Account"), ("钱包", "余额"),
+    ("Keychain Access", "Login"), ("Passwords", "Account"), ("SecurityAgent", "Login"),
+    ("Mail", "密码"), ("TeamChat", "Password"), ("Browser", "Private Browsing"),
+    ("Mail", "Verification code 123456"), ("Messages", "otp 654321"),
+    ("Mail", "验证码"), ("TeamChat", "api_key=example"), ("Editor", "ghp_" + "X" * 36),
+    ("Browser", "Incognito"), ("Editor", "seed phrase"), ("Editor", "Passkey"),
+])
+def test_focus_blocked_before_coalescing_or_direct_conversion(app, title):
+    sample = _sample(app, title)
+    assert is_blocked_window(app, sample.app_bundle, title)
+    assert not coalesce_window_samples([sample])
+    with pytest.raises(ValueError, match="excluded"):
+        sample_to_raw_event(sample, device_id="synthetic")
+
+
+def test_unversioned_open_focus_is_closed_before_new_collection(tmp_path, monkeypatch):
+    monkeypatch.setattr("context_collectors.window.platform.system", lambda: "Darwin")
+    at = now_ms() - 190_000
+    old = _sample(at=at)
+    samples = iter([_sample(at=at + 30_000), None])
+    collector = WindowFocusCollector(
+        native_sampler=lambda: next(samples), screen_lock_checker=lambda: False,
+    )
+    monkeypatch.setattr(collector, "_activitywatch_available", lambda: False)
+    with closing(HubStore(tmp_path)) as store:
+        cp, sink = HubCheckpointStore(store), DirectHubSink(store)
+        cp.put("window", "macos_native:active", cursor={"open_session": {
+            "app_name": old.app_name, "app_bundle": old.app_bundle, "window_title": old.window_title,
+            "t_start": old.t_start, "t_end": old.t_end,
+        }})
+        assert collector.sync(sink, cp).created == 1
+        assert not store.list_raw(agent=True)
+        assert collector.sync(sink, cp).created == 1
+        assert len(store.list_raw(agent=False)) == 2
+        new, = store.list_raw(agent=True)
+        assert new["t_start"] == at + 30_000 and new["privacy"]["device_bound"]
+
+
+def test_window_spool_waits_for_capable_local_engine_and_preserves_old_scope(tmp_path, monkeypatch):
+    sink = HttpHubSink("http://127.0.0.1:8765", spool_dir=tmp_path)
+    receipts, calls = [], []
+    support = {}
+
+    def request(method, path, body):
+        calls.append(method)
+        if method == "GET":
+            return support
+        receipts.extend(body["events"])
+        return {"created": len(body["events"])}
+
+    monkeypatch.setattr(sink, "_request_json", request)
+    assert sink.emit_batch("window", [_event(), _event("Editor")])["spooled"] == 2
+    assert sink.emit_batch("window", [_event("Messages", legacy=True)])["spooled"] == 1
+    for unavailable in (1, False, "true", None):
+        support.update(device_bound_supported=unavailable)
+        assert sink.drain_spool("window") == 0
+    assert calls == ["GET"] * 5 and not receipts
+    support.update(device_bound_supported=True)
+    assert sink.drain_spool("window") == 3
+    assert sink.drain_spool("window") == 0
+    assert all(r["privacy"]["device_bound"] and r["privacy"]["locked"] for r in receipts[:2])
+    assert receipts[2]["privacy"]["tier"] == "local_only"
+    remote = HttpHubSink("https://example.invalid")
+    monkeypatch.setattr(remote, "_request_json", lambda *_: pytest.fail("must not leave loopback"))
+    with pytest.raises(OSError):
+        remote.emit_batch("window", [_event()])

@@ -4,8 +4,8 @@ Captures focused application & window dwell blocks with strict privacy filtering
   1. ActivityWatch local REST bridge (`http://127.0.0.1:5600`) when installed & running.
   2. Native zero-dependency macOS frontmost-window sampler (`osascript` + `ioreg` HIDIdleTime)
      with session coalescing so rapid Alt-Tab switches never spam Raw Memory.
-  3. Built-in privacy blocklist: drops password managers, lock screens, and Incognito/Private
-     windows completely; marks mail/messaging/banking apps as `local_only`.
+  3. Filter credential, financial and private windows before storing anything.
+     New focus records are for manually connected agents on this device.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from context_hub.models import RawEventIn, now_ms
-from context_hub.privacy import sanitize_origin_path_url
+from context_hub.privacy import detect_secrets, sanitize_origin_path_url
 
 from .runtime import (
     CheckpointBackend,
@@ -40,6 +40,11 @@ _BLOCKED_APP_TOKENS = (
     "bitwarden",
     "keychain",
     "keepass",
+    "lastpass",
+    "dashlane",
+    "keepersecurity",
+    "enpass",
+    "protonpass",
     "passwords",
     "loginwindow",
     "screensaver",
@@ -74,15 +79,27 @@ _BLOCKED_TITLE_TOKENS = (
     "隐私浏览",
     "password",
     "密码",
+    "passkey",
+    "私钥",
+    "助记词",
+    "seed phrase",
+    "验证码",
+    "verification code",
+    "sign-in code",
+    "one-time code",
+    "passcode",
 )
-_LOCAL_ONLY_APPS = (
+_CREDENTIAL_TITLE = re.compile(
+    r"\b(?:(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|authorization)\s*[:=]"
+    r"|bearer\s+[a-z0-9._-]{12,}|otp\b.{0,16}\d{4,8}\b)"
+)
+_FINANCIAL_APPS = ("bank", "wallet", "银行", "钱包", "ledger live", "trezor", "metamask")
+_LEGACY_RESTRICTED_APPS = (
     "mail",
     "outlook",
     "messages",
     "messenger",
     "chat",
-    "bank",
-    "wallet",
 )
 _IDE_APPS = frozenset(
     {
@@ -455,6 +472,8 @@ class WindowSample:
     from_window_title: str = ""
     from_document: str = ""
     accessibility_trusted: bool | None = None
+    # Open sessions and pre-upgrade sample spools must keep their original scope.
+    legacy_capture: bool = False
 
     @property
     def wall_dwell_ms(self) -> int:
@@ -475,17 +494,25 @@ def is_blocked_window(app_name: str, app_bundle: str, title: str) -> bool:
     if app_name.strip().casefold() in _BLOCKED_EXACT_APP_NAMES:
         return True
     app_low = f"{app_name} {app_bundle}".casefold()
-    if any(tok in app_low for tok in _BLOCKED_APP_TOKENS):
+    if any(tok in app_low for tok in _BLOCKED_APP_TOKENS + _FINANCIAL_APPS):
         return True
     title_low = title.casefold()
-    return any(tok in title_low for tok in _BLOCKED_TITLE_TOKENS)
+    return (
+        any(tok in title_low for tok in _BLOCKED_TITLE_TOKENS)
+        or bool(_CREDENTIAL_TITLE.search(title_low))
+        or bool(detect_secrets(title))
+    )
 
 
-def privacy_for_window(app_name: str, app_bundle: str) -> dict[str, Any]:
+def privacy_for_window(app_name: str, app_bundle: str, *, legacy: bool = False) -> dict[str, Any]:
     app_low = f"{app_name} {app_bundle}".casefold()
-    if any(tok in app_low for tok in _LOCAL_ONLY_APPS):
-        return {"tier": "local_only", "pii_tags": ["sensitive_app"]}
-    return {"tier": "shareable", "pii_tags": []}
+    if is_blocked_window(app_name, app_bundle, "") or (
+        legacy and any(tok in app_low for tok in _LEGACY_RESTRICTED_APPS)
+    ):
+        return {"tier": "local_only", "locked": True, "pii_tags": ["sensitive_app"]}
+    if legacy:
+        return {"tier": "shareable", "pii_tags": []}
+    return {"tier": "shareable", "locked": True, "device_bound": True, "pii_tags": []}
 
 
 def infer_project_from_window(
@@ -560,6 +587,11 @@ def sample_macos_active_window() -> WindowSample | None:
         "  end try\n"
         '  set winTitle to ""\n'
         '  set axDoc to ""\n'
+        "  try\n"
+        '    set focusedControl to value of attribute "AXFocusedUIElement" of frontApp\n'
+        '    set controlRole to value of attribute "AXSubrole" of focusedControl\n'
+        '    if controlRole is "AXSecureTextField" then return ""\n'
+        "  end try\n"
         "  try\n"
         "    set fw to front window of frontApp\n"
         "    try\n"
@@ -686,8 +718,8 @@ def fetch_activitywatch_window_samples(
     return samples
 
 
-def _sample_identity(sample: WindowSample) -> tuple[str, str, str]:
-    return (sample.app_name, sample.window_title, sample.document_path)
+def _sample_identity(sample: WindowSample) -> tuple[str, str, str, bool]:
+    return (sample.app_name, sample.window_title, sample.document_path, sample.legacy_capture)
 
 
 def _clone_sample(s: WindowSample) -> WindowSample:
@@ -709,11 +741,13 @@ def _clone_sample(s: WindowSample) -> WindowSample:
         from_window_title=s.from_window_title,
         from_document=s.from_document,
         accessibility_trusted=s.accessibility_trusted,
+        legacy_capture=s.legacy_capture,
     )
 
 
-def _is_shareable_window(sample: WindowSample) -> bool:
-    return privacy_for_window(sample.app_name, sample.app_bundle).get("tier") == "shareable"
+def _can_link_window(app_name: str, app_bundle: str) -> bool:
+    # A new capture grant does not grant cross-window disclosure of mail or chat titles.
+    return privacy_for_window(app_name, app_bundle, legacy=True)["tier"] == "shareable"
 
 
 def coalesce_window_samples(
@@ -810,7 +844,7 @@ def coalesce_window_samples(
             # Fail-closed privacy: never leak a blocked or local_only window into a shareable window event
             if (
                 not is_blocked_window(prev_stable.app_name, prev_stable.app_bundle, prev_stable.window_title)
-                and (_is_shareable_window(prev_stable) or not _is_shareable_window(seg))
+                and _can_link_window(prev_stable.app_name, prev_stable.app_bundle)
             ):
                 seg.from_app = prev_stable.app_name
                 seg.from_window_title = prev_stable.window_title[:240]
@@ -824,6 +858,8 @@ def coalesce_window_samples(
 
 def sample_to_raw_event(sample: WindowSample, *, device_id: str | None = None) -> RawEventIn:
     """Convert a coalesced `WindowSample` into a `RawEventIn` (`source='window'`)."""
+    if is_blocked_window(sample.app_name, sample.app_bundle, sample.window_title):
+        raise ValueError("Window excluded from capture")
     dev = device_id or default_device_id()
     doc_label = sample.document_name.strip()
     if sample.window_title:
@@ -892,7 +928,7 @@ def sample_to_raw_event(sample: WindowSample, *, device_id: str | None = None) -
             "source_id": source_id,
             "locator": f"window://{sample.app_bundle or sample.app_name}#{sample.t_start}",
         },
-        privacy=privacy_for_window(sample.app_name, sample.app_bundle),
+        privacy=privacy_for_window(sample.app_name, sample.app_bundle, legacy=sample.legacy_capture),
     )
 
 
@@ -974,6 +1010,7 @@ class WindowFocusCollector:
             from_window_title=str(prev.get("from_window_title") or ""),
             from_document=str(prev.get("from_document") or ""),
             source_kind="macos_native",
+            legacy_capture=prev.get("device_bound") is not True,
         )
 
     @staticmethod
@@ -997,18 +1034,17 @@ class WindowFocusCollector:
                 and prev_title == cur.window_title
                 and prev_doc == cur.document_name
             )
-            prev_priv = privacy_for_window(prev_app, prev_bundle)
-            cur_priv = privacy_for_window(cur.app_name, cur.app_bundle)
             if (
                 not same_as_prev
                 and not is_blocked_window(prev_app, prev_bundle, prev_title)
-                and (prev_priv.get("tier") == "shareable" or cur_priv.get("tier") != "shareable")
+                and _can_link_window(prev_app, prev_bundle)
             ):
                 from_app = prev_app[:120]
                 from_title = prev_title[:240]
                 from_doc = prev_doc[:160]
         return {
             "app_name": cur.app_name,
+            "device_bound": True,
             "app_bundle": cur.app_bundle,
             "window_title": cur.window_title,
             "document_path": cur.document_path,
@@ -1097,6 +1133,7 @@ class WindowFocusCollector:
                             document_ext=doc_ext,
                             document_project=doc_proj,
                             source_kind=str(obj.get("source_kind") or "macos_native"),
+                            legacy_capture=obj.get("device_bound") is not True,
                         )
                     )
                 except (ValueError, KeyError):
@@ -1112,6 +1149,8 @@ class WindowFocusCollector:
             locked = bool(self._screen_lock_checker())
             cur = None if locked else self._native_sampler()
 
+            if cur and is_blocked_window(cur.app_name, cur.app_bundle, cur.window_title):
+                cur = None
             if locked or cur is None or cur.idle_seconds > self.max_idle_seconds:
                 # Screen lock or AFK threshold reached: flush any open session truncated at last real input
                 # and clear prev_stable so multi-hour sleep/lock breaks do not leak stale trails.
@@ -1142,6 +1181,7 @@ class WindowFocusCollector:
             else:
                 same_window = (
                     isinstance(prev, dict)
+                    and prev.get("device_bound") is True
                     and prev.get("app_name") == cur.app_name
                     and prev.get("window_title") == cur.window_title
                     and str(prev.get("document_path") or "") == cur.document_path

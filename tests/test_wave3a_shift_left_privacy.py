@@ -559,9 +559,16 @@ def test_native_focus_sensor_shift_left_gate_and_security_guards() -> None:
     assert "localOnlyApps" not in swift
     assert '"chat", "messenger"' not in swift
 
-    # Precise sensitive window matching replaces loose substring matching
-    assert "sensitiveWindowBundleIDs" in swift
-    assert "sensitiveWindowExactNames" in swift
+    # Former exclusions apply to old queued captures, never to a fresh grant.
+    assert "legacyExcludedBundleIDs" in swift
+    assert "legacyExcludedAppNames" in swift
+    assert '"privacy": Self.capturePrivacy' in swift
+    assert '"tier": "shareable", "locked": true, "device_bound": true' in swift
+    assert "pendingQueue.prefix(200)" in swift
+    assert "pendingQueue.removeFirst" not in swift and "arr.suffix(200)" not in swift
+    assert swift.index("kAXSecureTextFieldSubrole") < swift.index("kAXTitleAttribute")
+    assert "kAXValueAttribute" not in swift
+    assert swift.count("|| meta.containsSecureInput") == 2
     assert "isSensitiveWindowApp(" in swift
     assert '"com.apple.mail"' in swift
     assert '"com.apple.mobilesms"' in swift

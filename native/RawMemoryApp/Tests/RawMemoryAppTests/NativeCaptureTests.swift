@@ -78,18 +78,48 @@ final class NativeCaptureTests: XCTestCase {
         }
     }
 
+    func testFocusCaptureRequiresDeviceSupportForEveryAttempt() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SyntheticWorkbench.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let engine = EngineManager(dataDir: FileManager.default.temporaryDirectory, port: 0, session: session)
+        let privacy = NativeFocusSensor.capturePrivacy
+        XCTAssertEqual(privacy["tier"] as? String, "shareable")
+        XCTAssertEqual(privacy["locked"] as? Bool, true)
+        XCTAssertEqual(privacy["device_bound"] as? Bool, true)
+        let payload: [String: Any] = ["source": "window", "privacy": privacy]
+        SyntheticWorkbench.reset([false])
+        let unsupported = await engine.ingestBatchWithStats([payload])
+        XCTAssertFalse(unsupported.ok)
+        XCTAssertEqual(SyntheticWorkbench.paths, ["/api/v2/health"])
+        SyntheticWorkbench.reset([true, false])
+        let partial = await engine.ingestBatchWithStats([payload, payload], chunkSize: 1)
+        XCTAssertFalse(partial.ok)
+        XCTAssertEqual(SyntheticWorkbench.paths, ["/api/v2/health", "/api/v2/events/batch", "/api/v2/health"])
+        SyntheticWorkbench.reset([true])
+        let retry = await engine.ingestBatchWithStats([payload])
+        XCTAssertTrue(retry.ok)
+        XCTAssertEqual(SyntheticWorkbench.paths, ["/api/v2/health", "/api/v2/events/batch"])
+    }
+
     func testExclusionsApplyBeforeCaptureAndToQueuedWindows() {
-        for (app, bundle, title, blocked) in [
-            ("Mail", "com.apple.mail", "Inbox", true),
-            ("Localized", "com.microsoft.outlook", "Inbox", true),
-            ("Messages", "com.apple.MobileSMS", "Names", true),
-            ("Banking", "org.example.pay", "Balance", true),
-            ("1Password", "org.example.passwords", "Login", true),
-            ("Browser", "org.example.browser", "Private Browsing", true),
-            ("Browser", "org.example.browser", "演示 · 无痕模式", true),
-            ("Browser", "org.example.browser", "密码", true),
-            ("Chat", "org.example.chat", "Sprint notes", false),
-            ("Editor", "org.example.ide", "Mailing list", false),
+        for (app, bundle, title, blocked, legacyBlocked) in [
+            ("Mail", "com.apple.mail", "Inbox", false, true),
+            ("Localized", "com.microsoft.outlook", "Inbox", false, true),
+            ("Messages", "com.apple.MobileSMS", "Names", false, true),
+            ("Banking", "org.example.pay", "Balance", true, true),
+            ("Wallet", "com.apple.wallet", "Payment", true, true),
+            ("钱包", "org.example.pay", "支付", true, true),
+            ("1Password", "org.example.passwords", "Login", true, true),
+            ("Browser", "org.example.browser", "Private Browsing", true, true),
+            ("Browser", "org.example.browser", "演示 · 无痕模式", true, true),
+            ("Mail", "com.apple.mail", "密码", true, true),
+            ("Mail", "com.apple.mail", "Verification code 123456", true, true),
+            ("Mail", "com.apple.mail", "OTP 654321", true, true),
+            ("Chat", "org.example.chat", "api_key=example", true, true),
+            ("Chat", "org.example.chat", "Sprint notes", false, false),
+            ("Editor", "org.example.ide", "Mailing list", false, false),
         ] {
             XCTAssertEqual(NativeFocusSensor.isBlockedWindow(
                 appName: app, bundleID: bundle, windowTitle: title
@@ -98,12 +128,32 @@ final class NativeCaptureTests: XCTestCase {
                 "source": "window", "kind": "window_focus", "privacy": ["tier": "shareable"],
                 "context": ["app_name": app, "app_bundle": bundle, "window_title": title],
             ]
+            XCTAssertEqual(NativeFocusSensor.canReplay(payload), !legacyBlocked)
+            payload["privacy"] = NativeFocusSensor.capturePrivacy
             XCTAssertEqual(NativeFocusSensor.canReplay(payload), !blocked)
+            for invalid in [false, 1, "true", NSNull()] as [Any] {
+                payload["privacy"] = ["tier": "shareable", "locked": true, "device_bound": invalid]
+                XCTAssertFalse(NativeFocusSensor.canReplay(payload))
+            }
             payload["privacy"] = ["tier": "local_only"]
             XCTAssertFalse(NativeFocusSensor.canReplay(payload))
             payload.removeValue(forKey: "privacy")
             XCTAssertFalse(NativeFocusSensor.canReplay(payload))
         }
         XCTAssertFalse(NativeFocusSensor.canReplay([:]))
+    }
+
+    func testFocusQueueRetainsEveryUnacknowledgedCaptureAcrossRestarts() throws {
+        let original: [[String: Any]] = (0..<245).map { index in
+            [
+                "source": "window", "kind": "window_focus", "privacy": NativeFocusSensor.capturePrivacy,
+                "context": ["app_name": "Mail", "app_bundle": "com.apple.mail", "window_title": "Meeting \(index)"],
+                "t_start": index,
+            ]
+        }
+        let data = try JSONSerialization.data(withJSONObject: original)
+        let rows = try XCTUnwrap(NativeFocusSensor.replayablePayloads(data))
+        XCTAssertEqual(rows.compactMap { $0["t_start"] as? Int }, Array(0..<245))
+        XCTAssertNil(NativeFocusSensor.replayablePayloads(Data("[".utf8)))
     }
 }
