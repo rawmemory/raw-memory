@@ -115,10 +115,14 @@ from .app_update import check_app_update, dismiss_app_update
 from .plugin_conformance import verify_plugin_conformance
 from .plugin_manager import (
     BUILTIN_OFFICIAL_NAMESPACES,
+    SYNC_ACTION_IDS,
     PluginManager,
     RegistryUpstreamError,
     is_builtin_module_enabled,
+    is_daemon_only_plugin,
+    is_plugin_privacy_paused,
     list_builtin_modules_state,
+    resolve_effective_last_run,
     set_builtin_module_config,
 )
 from .telemetry import maybe_send_daily_telemetry, maybe_send_error_telemetry
@@ -3318,7 +3322,8 @@ def build_channels_and_vault_router(
             st_sig = (int(pst.st_mtime_ns), int(pst.st_size)) if pst is not None else (0, 0)
         except OSError:
             st_sig = (0, 0)
-        manifest_sigs: list[tuple[str, int]] = []
+        manifest_sigs: list[tuple[str, int, int, int, int]] = []
+        state_root = plugin_mgr.plugin_state_root
         if pdir.is_dir():
             with contextlib.suppress(OSError):
                 for entry in sorted(pdir.iterdir()):
@@ -3327,7 +3332,24 @@ def build_channels_and_vault_router(
                     mp = entry / "manifest.json"
                     with contextlib.suppress(OSError):
                         if mp.is_file():
-                            manifest_sigs.append((entry.name, int(mp.stat().st_mtime_ns)))
+                            pid_f = entry / ".daemon.pid"
+                            pid_mt = 0
+                            pid_sz = 0
+                            if pid_f.is_file():
+                                pst_pid = pid_f.stat()
+                                pid_mt = int(pst_pid.st_mtime_ns)
+                                pid_sz = int(pst_pid.st_size)
+                            dh_f = state_root / entry.name / "daemon_health.json"
+                            dh_mt = int(dh_f.stat().st_mtime_ns) if dh_f.is_file() else 0
+                            manifest_sigs.append(
+                                (entry.name, int(mp.stat().st_mtime_ns), pid_mt, pid_sz, dh_mt)
+                            )
+        pause_f = root / "privacy_pause.json"
+        try:
+            pause_st = pause_f.stat() if pause_f.is_file() else None
+            pause_sig = (int(pause_st.st_mtime_ns), int(pause_st.st_size)) if pause_st is not None else (0, 0)
+        except OSError:
+            pause_sig = (0, 0)
         md_root = store.markdown.root
         mem_md = md_root / "MEMORY.md"
         mem_dir = md_root / "memories"
@@ -3340,7 +3362,7 @@ def build_channels_and_vault_router(
             mem_dir_sig = int(mem_dir.stat().st_mtime_ns) if mem_dir.is_dir() else 0
         except OSError:
             mem_dir_sig = 0
-        return (pdir_sig, st_sig, tuple(manifest_sigs), mem_md_sig, mem_dir_sig)
+        return (pdir_sig, st_sig, tuple(manifest_sigs), pause_sig, mem_md_sig, mem_dir_sig)
 
     def _invalidate_warehouse_cache(*, hard: bool = False) -> None:
         """Invalidate warehouse cache.
@@ -6215,6 +6237,8 @@ def build_channels_and_vault_router(
                     "actions": pl.get("actions", []),
                     "daemon_status": pl.get("daemon_status", {}),
                     "last_run": pl.get("last_run"),
+                    "installed_at_ms": int(pl.get("installed_at_ms") or 0),
+                    "sync_interval_seconds": pl.get("sync_interval_seconds"),
                     "config": pl.get("config", {}),
                     "counts": counts,
                 }
@@ -6376,7 +6400,11 @@ def build_channels_and_vault_router(
                     "enabled": bool(pl.get("enabled", False)),
                     "category": "plugin",
                     "ui_views": list(pl.get("ui_views") or ["raw_stream"]),
+                    "actions": pl.get("actions", []),
+                    "daemon_status": pl.get("daemon_status", {}),
                     "last_run": pl.get("last_run"),
+                    "installed_at_ms": int(pl.get("installed_at_ms") or 0),
+                    "sync_interval_seconds": pl.get("sync_interval_seconds"),
                     "counts": pl.get("counts") or {},
                 }
             )
@@ -6424,6 +6452,7 @@ def build_channels_and_vault_router(
         total_chars = 0
         effective_chars = 0
         local_only_events = 0
+        privacy_paused = is_plugin_privacy_paused(root)
 
         for ch in candidate_channels:
             src = str(ch.get("source") or "")
@@ -6448,9 +6477,34 @@ def build_channels_and_vault_router(
             c_watermark = str(c_health.get("watermark") or "").strip()
             c_msg = str(c_health.get("message") or "").strip()
             c_updated = int(c_health.get("updated_at") or 0)
-            last_run = ch.get("last_run") if isinstance(ch.get("last_run"), dict) else None
+            raw_last_run = ch.get("last_run") if isinstance(ch.get("last_run"), dict) else None
+            ch_dstat = ch.get("daemon_status") if isinstance(ch.get("daemon_status"), dict) else {}
+            ch_installed_at_ms = int(ch.get("installed_at_ms") or 0)
+            ch_sync_interval = ch.get("sync_interval_seconds")
+            ch_actions = ch.get("actions") if isinstance(ch.get("actions"), list) else []
+            ch_has_sync_action = any(
+                isinstance(a, dict) and a.get("id") in SYNC_ACTION_IDS for a in ch_actions
+            )
+            last_run = resolve_effective_last_run(
+                raw_last_run,
+                installed_at_ms=ch_installed_at_ms,
+                sync_interval_seconds=ch_sync_interval,
+                has_sync_action=ch_has_sync_action,
+                daemon_status=ch_dstat,
+            )
             last_run_failed = bool(last_run is not None and last_run.get("ok") is False)
             last_run_at = int((last_run or {}).get("at_ms") or 0)
+            daemon_only_stopped = bool(
+                ch.get("is_plugin")
+                and enabled
+                and is_daemon_only_plugin(
+                    daemon_configured=bool(ch_dstat.get("configured")),
+                    sync_interval_seconds=ch_sync_interval,
+                    has_sync_action=ch_has_sync_action,
+                )
+                and not bool(ch_dstat.get("running"))
+                and not privacy_paused
+            )
 
             health_state = "ok"
             health_kind = "ok"
@@ -6489,7 +6543,7 @@ def build_channels_and_vault_router(
                 lr_status = str(last_run.get("status") or "").strip().lower()
                 lr_notes = [str(x).strip() for x in (last_run.get("notes") or []) if str(x).strip()]
                 health_state = "warn"
-                health_kind = "error"
+                health_kind = "permission_denied" if lr_status == "permission_denied" else "error"
                 raw_lbl = plugin_run_status_labels.get(lr_status, "同步异常")
                 health_message = lr_notes[0] if lr_notes else "最近一次连接器同步未完成，点击配置排查"
                 health_label, health_display_message = _humanize_warehouse_alert(
@@ -6499,6 +6553,12 @@ def build_channels_and_vault_router(
                     voice_icloud_pending=voice_icloud_pending if src == "voice" else 0,
                     voice_icloud=voice_icloud if src == "voice" else None,
                 )
+            elif daemon_only_stopped:
+                health_state = "warn"
+                health_kind = "error"
+                health_label = "进程未运行"
+                health_message = "后台采集进程未运行，请前往连接器面板启动进程"
+                health_display_message = health_message
             elif src == "window" and bool(window_ax.get("needs_accessibility")):
                 health_state = "warn"
                 health_kind = "permission_denied"

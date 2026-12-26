@@ -9,6 +9,7 @@ import os
 import platform
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +133,23 @@ def _try_sync_launchagent(data_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]
 
 
 _WEEKDAY_LABELS_ZH: tuple[str, ...] = ("一", "二", "三", "四", "五", "六", "日")
+_LINKS_EXACT_INLINE_THRESHOLD = 50_000
+_LINKS_RECONCILE_TTL_SEC = 300.0
+_LINKS_MAX_DELTA_ROWS = 50_000
+_RHYTHM_RECONCILE_TTL_SEC = 600.0
+_RHYTHM_MAX_DELTA_ROWS = 50_000
+
+
+def _is_constant_offset_window(today: datetime.date, tz: datetime.tzinfo | None) -> bool:
+    """Return True if local UTC offset is invariant across the 366-day streak lookback window."""
+    if tz is None or isinstance(tz, datetime.timezone):
+        return True
+    base_off = datetime.datetime(today.year, today.month, today.day, tzinfo=tz).utcoffset()
+    for back in range(15, 367, 15):
+        d = today - datetime.timedelta(days=back)
+        if datetime.datetime(d.year, d.month, d.day, tzinfo=tz).utcoffset() != base_off:
+            return False
+    return True
 
 
 def _local_day_bounds_ms(day: datetime.date, tz: datetime.tzinfo | None) -> tuple[int, int]:
@@ -186,6 +204,10 @@ def compute_today_pulse(
     *,
     now_dt: datetime.datetime | None = None,
     data_dir: Path | None = None,
+    links_total_override: int | None = None,
+    md_cards_override: list[tuple[Any, int]] | None = None,
+    rhythm_override: dict[str, Any] | None = None,
+    _rhythm_meta_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute Homepage pulse payload on a single read-only SQLite connection (zero N+1)."""
     now_local = (now_dt or datetime.datetime.now().astimezone()).astimezone()
@@ -218,13 +240,16 @@ def compute_today_pulse(
     md_recent_feed: list[dict[str, Any]] = []
 
     if md_active and data_dir is not None:
-        ms = MarkdownMemoryStore(memory_root_dir(data_dir))
-        md_cards = ms.list_cards(include_archived=False, include_expired=False)
-        card_entries = sorted(
-            ((c, md_card_timestamp_ms(c, ms.root)) for c in md_cards),
-            key=lambda pair: (pair[1], pair[0].id),
-            reverse=True,
-        )
+        if md_cards_override is not None:
+            card_entries = list(md_cards_override)
+        else:
+            ms = MarkdownMemoryStore(memory_root_dir(data_dir))
+            md_cards = ms.list_cards(include_archived=False, include_expired=False)
+            card_entries = sorted(
+                ((c, md_card_timestamp_ms(c, ms.root)) for c in md_cards),
+                key=lambda pair: (pair[1], pair[0].id),
+                reverse=True,
+            )
         all_ev_ids = sorted({eid for c, _ in card_entries for eid in c.evidence_ids})
         ev_source_by_id: dict[str, str] = {}
         if all_ev_ids and "raw_events" in tables:
@@ -798,53 +823,116 @@ def compute_today_pulse(
     streak_days = 0
     active_sources_count = 0
 
-    if "raw_events" in tables:
+    if rhythm_override is not None:
+        raw_counts = [int(x) for x in rhythm_override["raw_counts"]]
+        streak_days = int(rhythm_override["streak_days"])
+        active_sources_count = int(rhythm_override["active_sources_count"])
+    elif "raw_events" in tables:
         r_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(raw_events)").fetchall()}
         if "t_start" in r_cols:
             del_cond = "deleted = 0 AND " if "deleted" in r_cols else ""
-            for idx, (_, ds, de, _) in enumerate(day_specs):
-                row = conn.execute(
-                    f"SELECT COUNT(*) FROM raw_events WHERE {del_cond}t_start >= ? AND t_start < ?",
-                    (ds, de),
-                ).fetchone()
-                raw_counts[idx] = int(row[0] or 0) if row is not None else 0
+            win7_start_ms = day_specs[0][1]
+            win7_end_ms = day_specs[-1][2]
+            active_sources_set: set[str] = set()
+            sum_exprs = ", ".join(
+                "COALESCE(SUM(CASE WHEN t_start >= ? AND t_start < ? THEN 1 ELSE 0 END), 0)"
+                for _ in day_specs
+            )
+            bounds_params: list[int] = []
+            for _, ds, de, _ in day_specs:
+                bounds_params.extend((ds, de))
 
             if "source" in r_cols:
-                win7_start_ms = day_specs[0][1]
-                win7_end_ms = day_specs[-1][2]
-                src_row = conn.execute(
-                    f"""SELECT COUNT(DISTINCT source)
+                for grp_row in conn.execute(
+                    f"""SELECT source, {sum_exprs}
                         FROM raw_events
                         WHERE {del_cond}t_start >= ? AND t_start < ?
-                          AND source IS NOT NULL AND TRIM(source) != ''""",
-                    (win7_start_ms, win7_end_ms),
+                        GROUP BY source""",
+                    [*bounds_params, win7_start_ms, win7_end_ms],
+                ).fetchall():
+                    src_val = grp_row[0]
+                    if src_val is not None:
+                        src_s = str(src_val).strip()
+                        if src_s:
+                            active_sources_set.add(src_s)
+                    for idx in range(7):
+                        raw_counts[idx] += int(grp_row[idx + 1] or 0)
+                active_sources_count = len(active_sources_set)
+            else:
+                cnt_row = conn.execute(
+                    f"""SELECT {sum_exprs}
+                        FROM raw_events
+                        WHERE {del_cond}t_start >= ? AND t_start < ?""",
+                    [*bounds_params, win7_start_ms, win7_end_ms],
                 ).fetchone()
-                active_sources_count = int(src_row[0] or 0) if src_row is not None else 0
+                if cnt_row is not None:
+                    for idx in range(7):
+                        raw_counts[idx] = int(cnt_row[idx] or 0)
 
             # Compute consecutive local calendar days up through today (with yesterday grace if today == 0)
+            streak_ending_yesterday = 0
             streak_broken = False
-            for back in range(7):
-                cnt = raw_counts[6 - back]
-                if cnt > 0:
-                    streak_days += 1
-                elif back == 0:
-                    continue
+            for back in range(1, 7):
+                if raw_counts[6 - back] > 0:
+                    streak_ending_yesterday += 1
                 else:
                     streak_broken = True
                     break
 
             if not streak_broken:
-                for back in range(7, 366):
-                    d = today - datetime.timedelta(days=back)
-                    ds, de = _local_day_bounds_ms(d, tz)
-                    hit = conn.execute(
-                        f"SELECT 1 FROM raw_events WHERE {del_cond}t_start >= ? AND t_start < ? LIMIT 1",
-                        (ds, de),
+                if _is_constant_offset_window(today, tz):
+                    d7_s, d7_e = _local_day_bounds_ms(today - datetime.timedelta(days=7), tz)
+                    rec_row = conn.execute(
+                        f"""WITH RECURSIVE walk(step, ds, de) AS (
+                                SELECT 0, ?, ?
+                                WHERE EXISTS (
+                                    SELECT 1 FROM raw_events
+                                    WHERE {del_cond}t_start >= ? AND t_start < ?
+                                )
+                                UNION ALL
+                                SELECT step + 1, ds - 86400000, ds
+                                FROM walk
+                                WHERE step < 358
+                                  AND EXISTS (
+                                      SELECT 1 FROM raw_events
+                                      WHERE {del_cond}t_start >= ds - 86400000 AND t_start < ds
+                                  )
+                            )
+                            SELECT COUNT(*) FROM walk""",
+                        (d7_s, d7_e, d7_s, d7_e),
                     ).fetchone()
-                    if hit is not None:
-                        streak_days += 1
-                    else:
-                        break
+                    if rec_row is not None:
+                        streak_ending_yesterday += int(rec_row[0] or 0)
+                else:
+                    for back in range(7, 366):
+                        d = today - datetime.timedelta(days=back)
+                        ds, de = _local_day_bounds_ms(d, tz)
+                        hit = conn.execute(
+                            f"SELECT 1 FROM raw_events WHERE {del_cond}t_start >= ? AND t_start < ? LIMIT 1",
+                            (ds, de),
+                        ).fetchone()
+                        if hit is not None:
+                            streak_ending_yesterday += 1
+                        else:
+                            break
+
+            streak_days = streak_ending_yesterday + (1 if raw_counts[6] > 0 else 0)
+            if _rhythm_meta_out is not None:
+                _rhythm_meta_out.update(
+                    {
+                        "day_key": today.isoformat(),
+                        "tz_offset_sec": int(now_local.utcoffset().total_seconds())
+                        if now_local.utcoffset() is not None
+                        else 0,
+                        "past6_counts": list(raw_counts[:6]),
+                        "today_count": int(raw_counts[6]),
+                        "streak_ending_yesterday": int(streak_ending_yesterday),
+                        "active_sources_set": active_sources_set,
+                        "today_start_ms": int(day_specs[6][1]),
+                        "today_end_ms": int(day_specs[6][2]),
+                        "has_source_col": "source" in r_cols,
+                    }
+                )
 
     max_day_cnt = max(raw_counts) if raw_counts else 0
     days: list[dict[str, Any]] = []
@@ -860,10 +948,13 @@ def compute_today_pulse(
             }
         )
 
-    links_total = 0
-    if "links" in tables:
-        link_row = conn.execute("SELECT COUNT(*) FROM links").fetchone()
-        links_total = int(link_row[0] or 0) if link_row is not None else 0
+    if links_total_override is not None:
+        links_total = int(links_total_override)
+    else:
+        links_total = 0
+        if "links" in tables:
+            link_row = conn.execute("SELECT COUNT(*) FROM links").fetchone()
+            links_total = int(link_row[0] or 0) if link_row is not None else 0
 
     return {
         "recall": {
@@ -900,6 +991,18 @@ def build_dream_router(store: HubStore) -> APIRouter:
         "inode": None,
         "cache_key": None,
         "cache_data": None,
+        "md_sig": None,
+        "md_cards": None,
+        "rhythm_inode": None,
+        "rhythm_max_rowid": 0,
+        "rhythm_reconciled_at": 0.0,
+        "rhythm_meta": None,
+        "links_inode": None,
+        "links_count": None,
+        "links_max_rowid": 0,
+        "links_reconciled_at": 0.0,
+        "links_refreshing": False,
+        "links_refresh_ev": None,
     }
 
     def _close_pulse_ro_locked() -> None:
@@ -908,9 +1011,258 @@ def build_dream_router(store: HubStore) -> APIRouter:
         pulse_ro["inode"] = None
         pulse_ro["cache_key"] = None
         pulse_ro["cache_data"] = None
+        pulse_ro["rhythm_inode"] = None
+        pulse_ro["rhythm_max_rowid"] = 0
+        pulse_ro["rhythm_reconciled_at"] = 0.0
+        pulse_ro["rhythm_meta"] = None
+        pulse_ro["links_inode"] = None
+        pulse_ro["links_count"] = None
+        pulse_ro["links_max_rowid"] = 0
+        pulse_ro["links_reconciled_at"] = 0.0
         if old is not None:
             with contextlib.suppress(Exception):
                 old.close()
+
+    def _spawn_links_reconcile_bg(
+        db_path: Path, expected_inode: tuple[int, int], done_ev: threading.Event | None = None
+    ) -> None:
+        """Compute exact `SELECT COUNT(*) FROM links` on a dedicated RO connection without holding `pulse_ro["lock"]`."""
+        def _worker() -> None:
+            try:
+                st_now = db_path.stat()
+                cur_inode = (int(st_now.st_dev), int(st_now.st_ino))
+                if cur_inode != expected_inode:
+                    return
+                bg_conn = sqlite3.connect(
+                    f"file:{db_path}?mode=ro",
+                    uri=True,
+                    check_same_thread=False,
+                    timeout=2.0,
+                )
+                try:
+                    bg_conn.execute("PRAGMA query_only = ON")
+                    bg_conn.execute("PRAGMA temp_store = MEMORY")
+                    bg_conn.execute("PRAGMA cache_size = -16000")
+                    bg_conn.execute("BEGIN")
+                    try:
+                        has_tbl = bg_conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='links'"
+                        ).fetchone()
+                        if has_tbl is None:
+                            exact_cnt, snap_max_rid = 0, 0
+                        else:
+                            mr = bg_conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM links").fetchone()
+                            snap_max_rid = int(mr[0] or 0) if mr is not None else 0
+                            cr = bg_conn.execute("SELECT COUNT(*) FROM links").fetchone()
+                            exact_cnt = int(cr[0] or 0) if cr is not None else 0
+                    finally:
+                        with contextlib.suppress(sqlite3.Error):
+                            bg_conn.execute("COMMIT")
+                finally:
+                    with contextlib.suppress(Exception):
+                        bg_conn.close()
+
+                with pulse_ro["lock"]:
+                    if pulse_ro["inode"] is None or pulse_ro["inode"] == expected_inode:
+                        changed = (
+                            pulse_ro["links_count"] != exact_cnt
+                            or int(pulse_ro["links_max_rowid"] or 0) != snap_max_rid
+                        )
+                        pulse_ro["links_inode"] = expected_inode
+                        pulse_ro["links_count"] = exact_cnt
+                        pulse_ro["links_max_rowid"] = snap_max_rid
+                        pulse_ro["links_reconciled_at"] = time.monotonic()
+                        if changed:
+                            pulse_ro["cache_key"] = None
+                            pulse_ro["cache_data"] = None
+            except (OSError, sqlite3.Error):
+                pass
+            finally:
+                with pulse_ro["lock"]:
+                    pulse_ro["links_refreshing"] = False
+                    if pulse_ro.get("links_refresh_ev") is done_ev:
+                        pulse_ro["links_refresh_ev"] = None
+                if done_ev is not None:
+                    done_ev.set()
+
+        threading.Thread(
+            target=_worker,
+            name="raw-memory-pulse-links-reconcile",
+            daemon=True,
+        ).start()
+
+    def _resolve_links_total_locked(
+        conn: sqlite3.Connection,
+        db_path: Path,
+        inode: tuple[int, int],
+        now_mono: float,
+        *,
+        force_refresh: bool = False,
+    ) -> int:
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='links'"
+        ).fetchone()
+        if has_tbl is None:
+            return 0
+        mr = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM links").fetchone()
+        cur_max_rid = int(mr[0] or 0) if mr is not None else 0
+        if cur_max_rid == 0:
+            pulse_ro["links_inode"] = inode
+            pulse_ro["links_count"] = 0
+            pulse_ro["links_max_rowid"] = 0
+            pulse_ro["links_reconciled_at"] = now_mono
+            return 0
+
+        # Small/medium tables (including all unit tests): exact inline COUNT(*) takes < 2ms.
+        if cur_max_rid <= _LINKS_EXACT_INLINE_THRESHOLD:
+            cr = conn.execute("SELECT COUNT(*) FROM links").fetchone()
+            cnt = int(cr[0] or 0) if cr is not None else 0
+            pulse_ro["links_inode"] = inode
+            pulse_ro["links_count"] = cnt
+            pulse_ro["links_max_rowid"] = cur_max_rid
+            pulse_ro["links_reconciled_at"] = now_mono
+            return cnt
+
+        prev_cnt = pulse_ro["links_count"]
+        prev_max_rid = int(pulse_ro["links_max_rowid"] or 0)
+        prev_inode = pulse_ro["links_inode"]
+        prev_rec_at = float(pulse_ro["links_reconciled_at"] or 0.0)
+
+        if prev_inode == inode and prev_cnt is not None and cur_max_rid >= prev_max_rid:
+            delta_span = cur_max_rid - prev_max_rid
+            if delta_span <= _LINKS_MAX_DELTA_ROWS:
+                if delta_span > 0:
+                    dr = conn.execute(
+                        "SELECT COUNT(*) FROM links WHERE rowid > ?",
+                        (prev_max_rid,),
+                    ).fetchone()
+                    new_cnt = int(prev_cnt) + (int(dr[0] or 0) if dr is not None else 0)
+                else:
+                    new_cnt = int(prev_cnt)
+                pulse_ro["links_count"] = new_cnt
+                pulse_ro["links_max_rowid"] = cur_max_rid
+                if (force_refresh or (now_mono - prev_rec_at) >= _LINKS_RECONCILE_TTL_SEC) and not pulse_ro["links_refreshing"]:
+                    ev = threading.Event()
+                    pulse_ro["links_refreshing"] = True
+                    pulse_ro["links_refresh_ev"] = ev
+                    _spawn_links_reconcile_bg(db_path, inode, ev)
+                return new_cnt
+
+        # Cold start on huge DB or tail-delete/massive-backfill: exact recount once, then incremental forever after.
+        cr = conn.execute("SELECT COUNT(*) FROM links").fetchone()
+        cnt = int(cr[0] or 0) if cr is not None else 0
+        pulse_ro["links_inode"] = inode
+        pulse_ro["links_count"] = cnt
+        pulse_ro["links_max_rowid"] = cur_max_rid
+        pulse_ro["links_reconciled_at"] = now_mono
+        return cnt
+
+    def _try_incremental_rhythm_locked(
+        conn: sqlite3.Connection,
+        inode: tuple[int, int],
+        now_local: datetime.datetime,
+        now_mono: float,
+        *,
+        force_refresh: bool = False,
+    ) -> tuple[dict[str, Any] | None, int]:
+        """Try O(delta) append-only rhythm update for today's raw_events; returns (rhythm_override, cur_max_raw_rowid)."""
+        has_raw = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_events'"
+        ).fetchone()
+        if has_raw is None:
+            return None, 0
+        mr = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
+        cur_max_rid = int(mr[0] or 0) if mr is not None else 0
+
+        meta = pulse_ro["rhythm_meta"]
+        prev_max_rid = int(pulse_ro["rhythm_max_rowid"] or 0)
+        prev_rec_at = float(pulse_ro["rhythm_reconciled_at"] or 0.0)
+        day_key = now_local.date().isoformat()
+        tz_off_sec = int(now_local.utcoffset().total_seconds()) if now_local.utcoffset() is not None else 0
+
+        if (
+            force_refresh
+            or pulse_ro["rhythm_inode"] != inode
+            or not isinstance(meta, dict)
+            or meta.get("day_key") != day_key
+            or meta.get("tz_offset_sec") != tz_off_sec
+            or prev_max_rid <= 0
+            or cur_max_rid <= prev_max_rid
+            or (cur_max_rid - prev_max_rid) > _RHYTHM_MAX_DELTA_ROWS
+            or (now_mono - prev_rec_at) >= _RHYTHM_RECONCILE_TTL_SEC
+        ):
+            return None, cur_max_rid
+
+        today_start_ms = int(meta["today_start_ms"])
+        today_end_ms = int(meta["today_end_ms"])
+        has_source_col = bool(meta.get("has_source_col", True))
+
+        r_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(raw_events)").fetchall()}
+        del_cond = "AND deleted = 0" if "deleted" in r_cols else ""
+        if has_source_col:
+            delta_rows = conn.execute(
+                f"SELECT t_start, source FROM raw_events NOT INDEXED WHERE rowid > ? {del_cond}",
+                (prev_max_rid,),
+            ).fetchall()
+        else:
+            delta_rows = conn.execute(
+                f"SELECT t_start, NULL AS source FROM raw_events NOT INDEXED WHERE rowid > ? {del_cond}",
+                (prev_max_rid,),
+            ).fetchall()
+
+        today_delta = 0
+        new_sources: set[str] = set()
+        for dr in delta_rows:
+            ts_val = dr[0]
+            if ts_val is None:
+                continue
+            ts_int = int(ts_val)
+            if ts_int < today_start_ms:
+                # Backfilled historical event before today -> do clean fast recompute
+                return None, cur_max_rid
+            if ts_int < today_end_ms:
+                today_delta += 1
+                if has_source_col and dr[1] is not None:
+                    s = str(dr[1]).strip()
+                    if s:
+                        new_sources.add(s)
+
+        today_count = int(meta["today_count"]) + today_delta
+        past6 = list(meta["past6_counts"])
+        sources_set = set(meta["active_sources_set"]) | new_sources
+        streak_ending_yesterday = int(meta["streak_ending_yesterday"])
+        streak_days = streak_ending_yesterday + (1 if today_count > 0 else 0)
+
+        meta["today_count"] = today_count
+        meta["active_sources_set"] = sources_set
+        pulse_ro["rhythm_max_rowid"] = cur_max_rid
+        return (
+            {
+                "raw_counts": [*past6, today_count],
+                "streak_days": streak_days,
+                "active_sources_count": len(sources_set) if has_source_col else 0,
+            },
+            cur_max_rid,
+        )
+
+    # Background warmup of exact `links` count on live non-pytest startup so even the
+    # first browser GET `/api/v1/today/pulse` hits the O(1) incremental links cache (<10ms).
+    if (
+        not getattr(store, "in_memory", False)
+        and os.environ.get("RAW_MEMORY_DISABLE_WARMUP") != "1"
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        _boot_db_path = store.data_dir / "hub.sqlite3"
+        try:
+            _boot_st = _boot_db_path.stat()
+            _boot_inode = (int(_boot_st.st_dev), int(_boot_st.st_ino))
+            _boot_ev = threading.Event()
+            with pulse_ro["lock"]:
+                pulse_ro["links_refreshing"] = True
+                pulse_ro["links_refresh_ev"] = _boot_ev
+            _spawn_links_reconcile_bg(_boot_db_path, _boot_inode, _boot_ev)
+        except OSError:
+            pass
 
     # Auto-install `app.rawmemory.dream.plist` once on macOS startup when enabled=True so fresh
     # app-owned desktop installs activate nightly AutoDream scheduling out of the box.
@@ -933,7 +1285,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
         ).start()
 
     @router.get("/api/v1/today/pulse")
-    def get_today_pulse() -> dict[str, Any]:
+    def get_today_pulse(refresh: bool = False) -> dict[str, Any]:
         if getattr(store, "in_memory", False):
             with store._tx(False) as conn:
                 return compute_today_pulse(conn, data_dir=store.data_dir)
@@ -942,6 +1294,15 @@ def build_dream_router(store: HubStore) -> APIRouter:
         audit_path = audit_file_path(store.data_dir)
         now_local = datetime.datetime.now().astimezone()
         md_sig = md_memory_dir_signature(store.data_dir)
+        # If startup warmup is currently scanning `links` on a cold DB, coalesce onto its
+        # completion outside `pulse_ro["lock"]` so we never run two simultaneous 1.88M-row scans.
+        wait_boot_ev: threading.Event | None = None
+        with pulse_ro["lock"]:
+            if pulse_ro["links_count"] is None and isinstance(pulse_ro.get("links_refresh_ev"), threading.Event):
+                wait_boot_ev = pulse_ro["links_refresh_ev"]
+        if wait_boot_ev is not None:
+            wait_boot_ev.wait(timeout=3.0)
+
         with pulse_ro["lock"]:
             try:
                 st = db_path.stat()
@@ -958,6 +1319,18 @@ def build_dream_router(store: HubStore) -> APIRouter:
             for attempt in range(2):
                 try:
                     if pulse_ro["conn"] is None or pulse_ro["inode"] != inode:
+                        # Preserve background-warmed links count if inode matches
+                        warm_links_ok = pulse_ro["links_inode"] == inode and pulse_ro["links_count"] is not None
+                        saved_links = (
+                            (
+                                pulse_ro["links_inode"],
+                                pulse_ro["links_count"],
+                                pulse_ro["links_max_rowid"],
+                                pulse_ro["links_reconciled_at"],
+                            )
+                            if warm_links_ok
+                            else None
+                        )
                         _close_pulse_ro_locked()
                         conn = sqlite3.connect(
                             f"file:{db_path}?mode=ro",
@@ -971,28 +1344,79 @@ def build_dream_router(store: HubStore) -> APIRouter:
                         conn.execute("PRAGMA cache_size = -16000")
                         pulse_ro["conn"] = conn
                         pulse_ro["inode"] = inode
+                        if saved_links is not None:
+                            (
+                                pulse_ro["links_inode"],
+                                pulse_ro["links_count"],
+                                pulse_ro["links_max_rowid"],
+                                pulse_ro["links_reconciled_at"],
+                            ) = saved_links
 
                     conn = pulse_ro["conn"]
                     dv_row = conn.execute("PRAGMA data_version").fetchone()
                     dv = int(dv_row[0]) if dv_row is not None else 0
                     day_key = now_local.date().isoformat()
                     cache_key = (inode, dv, day_key, now_local.hour, audit_sig, md_sig)
-                    if pulse_ro["cache_key"] == cache_key and pulse_ro["cache_data"] is not None:
+                    if not refresh and pulse_ro["cache_key"] == cache_key and pulse_ro["cache_data"] is not None:
                         return pulse_ro["cache_data"]
+
+                    # Reuse parsed Markdown memory cards across DB data_version bumps when `.md` files are untouched.
+                    md_cards_cached: list[tuple[Any, int]] | None = None
+                    if is_markdown_memory_active(store.data_dir):
+                        if not refresh and pulse_ro["md_sig"] == md_sig and pulse_ro["md_cards"] is not None:
+                            md_cards_cached = pulse_ro["md_cards"]
+                        else:
+                            ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
+                            md_cards_raw = ms.list_cards(include_archived=False, include_expired=False)
+                            md_cards_cached = sorted(
+                                ((c, md_card_timestamp_ms(c, ms.root)) for c in md_cards_raw),
+                                key=lambda pair: (pair[1], pair[0].id),
+                                reverse=True,
+                            )
+                            pulse_ro["md_sig"] = md_sig
+                            pulse_ro["md_cards"] = md_cards_cached
+                    else:
+                        pulse_ro["md_sig"] = None
+                        pulse_ro["md_cards"] = None
 
                     in_tx = False
                     dv_snap = dv
+                    now_mono = time.monotonic()
                     try:
                         conn.execute("BEGIN")
                         in_tx = True
                         dv_snap_row = conn.execute("PRAGMA data_version").fetchone()
                         if dv_snap_row is not None:
                             dv_snap = int(dv_snap_row[0])
+                        links_total_val = _resolve_links_total_locked(
+                            conn,
+                            db_path,
+                            inode,
+                            now_mono,
+                            force_refresh=refresh,
+                        )
+                        rhythm_override, cur_max_raw_rid = _try_incremental_rhythm_locked(
+                            conn,
+                            inode,
+                            now_local,
+                            now_mono,
+                            force_refresh=refresh,
+                        )
+                        rhythm_meta_out: dict[str, Any] = {}
                         data = compute_today_pulse(
                             conn,
                             now_dt=now_local,
                             data_dir=store.data_dir,
+                            links_total_override=links_total_val,
+                            md_cards_override=md_cards_cached,
+                            rhythm_override=rhythm_override,
+                            _rhythm_meta_out=rhythm_meta_out if rhythm_override is None else None,
                         )
+                        if rhythm_override is None and rhythm_meta_out:
+                            pulse_ro["rhythm_inode"] = inode
+                            pulse_ro["rhythm_max_rowid"] = cur_max_raw_rid
+                            pulse_ro["rhythm_reconciled_at"] = now_mono
+                            pulse_ro["rhythm_meta"] = rhythm_meta_out
                     finally:
                         if in_tx:
                             with contextlib.suppress(sqlite3.Error):

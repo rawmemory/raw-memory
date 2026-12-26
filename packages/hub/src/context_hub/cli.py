@@ -2457,7 +2457,12 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 return 0 if res.get("ok") else 1
             finally:
                 target_store.close()
-        store = HubStore(args.data_dir)
+        dream_data_dir = Path(args.data_dir).expanduser()
+        dream_read_only = (dream_data_dir / "hub.sqlite3").is_file() and (
+            action in {"history", "triage-chats"}
+            or (action == "repair-episodes" and bool(args.dry_run))
+        )
+        store = HubStore(dream_data_dir, read_only=dream_read_only)
         try:
             if action == "prepare":
                 brief = prepare_daily_dream_brief(
