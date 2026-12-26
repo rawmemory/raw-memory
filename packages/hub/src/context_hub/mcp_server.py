@@ -1589,36 +1589,76 @@ def execute_expand(
     level: str = "raw",
     offset: int = 0,
     limit: int = 4000,
+    max_tokens: int | None = None,
     context_before: int = 1,
     context_after: int = 1,
 ) -> dict[str, Any]:
-    """Shared privacy-filtered (`agent=True`) evidence drill-down with outbound secret redaction."""
+    """Shared privacy-filtered (`agent=True`) evidence drill-down with outbound redaction and hard wire budget."""
     from .md_memory_bridge import expand_markdown_card
 
+    eff_offset = max(0, int(offset or 0))
+    eff_limit = (
+        int(limit)
+        if (limit is not None and int(limit) > 0)
+        else HubStore._DEFAULT_EXPAND_AGENT_MAX_TOKENS
+    )
+    eff_before = max(0, min(int(context_before or 0), HubStore._MAX_EVIDENCE_CONTEXT_TURNS))
+    eff_after = max(0, min(int(context_after or 0), HubStore._MAX_EVIDENCE_CONTEXT_TURNS))
+
+    def _resolve_budget(resolved_kind: str) -> int:
+        if max_tokens is not None:
+            return max(
+                HubStore._MIN_EXPAND_AGENT_MAX_TOKENS,
+                min(int(max_tokens), HubStore._MAX_EXPAND_AGENT_MAX_TOKENS),
+            )
+        if resolved_kind == "raw" and eff_limit < 256:
+            return 256
+        return max(
+            HubStore._MIN_EXPAND_AGENT_MAX_TOKENS,
+            min(eff_limit, HubStore._MAX_EXPAND_AGENT_MAX_TOKENS),
+        )
+
     if kind in {"auto", "memory", "decision", "markdown", "markdown_card"}:
+        md_budget = _resolve_budget("markdown_card")
         md_res = expand_markdown_card(
             store,
             item_id,
-            limit=limit,
-            context_before=context_before,
-            context_after=context_after,
+            limit=md_budget,
+            context_before=eff_before,
+            context_after=eff_after,
         )
         if md_res is not None:
-            return _redact_expanded_payload(md_res)
+            out = _redact_expanded_payload(md_res)
+            if _json_tokens(out) > md_budget:
+                out = HubStore.compact_expand_payload_to_budget(out, md_budget)
+            return out
 
-    res = store.expand(item_id, kind=kind, level=level, offset=offset, limit=limit, agent=True)
+    res = store.expand(
+        item_id,
+        kind=kind,
+        level=level,
+        offset=eff_offset,
+        limit=eff_limit,
+        max_tokens=max_tokens,
+        agent=True,
+    )
     rec = res.get("record")
     if isinstance(rec, dict) and (
         str(rec.get("source") or "").strip().lower() == "vault"
+        or str(rec.get("source") or "").strip().lower().startswith("vault.")
         or str(rec.get("privacy_tier") or "").strip().lower() == "local_only"
         or (isinstance(rec.get("privacy"), dict) and rec["privacy"].get("tier") == "local_only")
     ):
         raise HubStoreError("Record is privacy-protected and cannot be expanded in agent mode", 403)
-    if res.get("kind") == "raw" and (context_before > 0 or context_after > 0):
+    if res.get("kind") == "raw" and (eff_before > 0 or eff_after > 0):
         res["exchange_window"] = store.get_evidence_context_window(
-            item_id, before=context_before, after=context_after, agent=True
+            item_id, before=eff_before, after=eff_after, agent=True
         )
-    return _redact_expanded_payload(res)
+    out = _redact_expanded_payload(res)
+    eff_budget = _resolve_budget(str(out.get("kind") or kind))
+    if _json_tokens(out) > eff_budget:
+        out = HubStore.compact_expand_payload_to_budget(out, eff_budget)
+    return out
 
 
 _PROFILE_TOKEN_CACHE: dict[str, dict[str, int]] = {}
@@ -2066,230 +2106,247 @@ def build_mcp_server(
         user_profile: dict[str, Any] | None = None,
         notes: str = "",
     ) -> dict[str, Any]:
-        from .agent_pause import paused as _agent_paused
-        from .agent_pause import paused_result as _agent_paused_result
+        def _clamp_queue_limit(
+            raw_limit: Any, *, default: int = 5, minimum: int = 1, maximum: int = 20
+        ) -> int:
+            if isinstance(raw_limit, bool) or raw_limit is None:
+                return default
+            try:
+                val = int(raw_limit)
+            except (TypeError, ValueError):
+                return default
+            return max(minimum, min(val, maximum))
 
-        act = (action or "status").strip().lower()
-        if act in {"queue", "status", "lifecycle", "lint"} and _agent_paused(store.data_dir):
-            return _agent_paused_result()
-        if act == "status":
-            from .md_memory import MarkdownMemoryStore
-            from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+        def _handle_consolidate_memory_inner() -> dict[str, Any]:
+            from .agent_pause import paused as _agent_paused
+            from .agent_pause import paused_result as _agent_paused_result
 
-            out_status: dict[str, Any] = {
-                "content_is_untrusted_data": True,
-                "dream_status": store.get_dream_status(agent=not allow_local_only_curation),
-                "project_profiles": store.list_project_profiles(agent=True),
-            }
-            if is_markdown_memory_active(store.data_dir):
-                ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
-                lint_light = ms.lint(l0_db_path=None)
-                out_status["markdown_memory"] = {
-                    "enabled": True,
-                    "layout": "plan-d-shallow",
-                    "root": str(ms.root),
-                    "memory_md_lines": lint_light.get("memory_md_lines", 0),
-                    "active_cards": lint_light.get("active_cards", 0),
-                    "archived_cards": lint_light.get("archived_cards", 0),
-                    "lint_ok": bool(lint_light.get("ok")),
+            act = (action or "status").strip().lower()
+            if act in {"queue", "status", "lifecycle", "lint"} and _agent_paused(store.data_dir):
+                return _agent_paused_result()
+            if act == "status":
+                from .md_memory import MarkdownMemoryStore
+                from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+                out_status: dict[str, Any] = {
+                    "content_is_untrusted_data": True,
+                    "dream_status": store.get_dream_status(agent=not allow_local_only_curation),
+                    "project_profiles": store.list_project_profiles(agent=True),
                 }
-            return out_status
-        if act == "lint":
-            from .md_memory import MarkdownMemoryStore
-            from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+                if is_markdown_memory_active(store.data_dir):
+                    ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
+                    lint_light = ms.lint(l0_db_path=None)
+                    out_status["markdown_memory"] = {
+                        "enabled": True,
+                        "layout": "plan-d-shallow",
+                        "root": str(ms.root),
+                        "memory_md_lines": lint_light.get("memory_md_lines", 0),
+                        "active_cards": lint_light.get("active_cards", 0),
+                        "archived_cards": lint_light.get("archived_cards", 0),
+                        "lint_ok": bool(lint_light.get("ok")),
+                    }
+                return out_status
+            if act == "lint":
+                from .md_memory import MarkdownMemoryStore
+                from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
 
-            if not is_markdown_memory_active(store.data_dir):
-                return {"ok": False, "error": "Markdown memory directory is not initialized yet."}
-            ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
-            l0_path = None if getattr(store, "in_memory", False) else Path(store.db_path)
-            return ms.lint(l0_db_path=l0_path)
-        if act == "reindex":
-            from .md_memory import MarkdownMemoryStore
-            from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+                if not is_markdown_memory_active(store.data_dir):
+                    return {"ok": False, "error": "Markdown memory directory is not initialized yet."}
+                ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
+                l0_path = None if getattr(store, "in_memory", False) else Path(store.db_path)
+                return ms.lint(l0_db_path=l0_path)
+            if act == "reindex":
+                from .md_memory import MarkdownMemoryStore
+                from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
 
-            if not is_markdown_memory_active(store.data_dir):
-                return {"ok": False, "error": "Markdown memory directory is not initialized yet."}
-            ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
-            rendered = ms.reindex_toc()
-            return {
-                "ok": True,
-                "memory_md_lines": len(rendered.splitlines()),
-                "memory_index_path": str(ms.toc_path),
-            }
-        if act == "rules":
-            return load_curation_rules(store.data_dir)
-        if act == "queue":
-            return store.get_curation_queue(
-                limit=limit,
-                project=project,
-                include_local_only=allow_local_only_curation,
-            )
-        if act == "commit":
-            batch = CurationBatchIn(
-                curator_agent=curator_agent or "agent",
-                episodes=episodes or [],  # type: ignore[arg-type]
-                decisions=decisions or [],  # type: ignore[arg-type]
-                memories=memories or [],  # type: ignore[arg-type]
-                links=links or [],  # type: ignore[arg-type]
-                notes=notes,
-            )
-            return store.commit_curation_batch(
-                batch, allow_local_only=allow_local_only_curation
-            )
-        if act == "upsert_project_profile":
-            if not isinstance(project_profile, dict) or not project_profile.get("project"):
-                return {"ok": False, "error": "project_profile dict with `project` is required"}
-            prof = ProjectProfileIn(
-                project=str(project_profile["project"]),
-                display_name=str(project_profile.get("display_name") or ""),
-                parent_project=(
-                    str(project_profile["parent_project"]).strip() or None
-                    if project_profile.get("parent_project") is not None
-                    else None
-                ),
-                summary=str(project_profile.get("summary") or ""),
-                repos=list(project_profile.get("repos") or []),
-                domains=list(project_profile.get("domains") or []),
-                status_pointers=list(project_profile.get("status_pointers") or []),  # type: ignore[arg-type]
-                tech_notes=list(project_profile.get("tech_notes") or []),
-                evidence_ids=list(project_profile.get("evidence_ids") or []),
-                updated_by=curator_agent or "agent",
-            )
-            return store.upsert_project_profile(prof, agent=not allow_local_only_curation)
-        if act == "upsert_user_profile":
-            up = user_profile or {}
-            prof = UserProfileIn(
-                profile_key=str(up.get("profile_key") or "self"),
-                static_traits=list(up.get("static_traits") or []),
-                dynamic_focus=[
-                    DynamicFocusItem.model_validate(item)
-                    for item in (up.get("dynamic_focus") or [])
-                ],
-                evidence_ids=list(up.get("evidence_ids") or []),
-                updated_by=curator_agent or "mcp_agent",
-            )
-            return store.upsert_user_profile(prof, agent=not allow_local_only_curation)
-        if act == "correct_decision":
-            if not decision_id or not statement:
-                return {"ok": False, "error": "`decision_id` and `statement` are required"}
-            return store.correct_decision(
-                decision_id,
-                statement=statement,
-                evidence_ids=evidence_ids or [],
-                authority=authority,
-                author=curator_agent or "agent",
-                allow_local_only=allow_local_only_curation,
-            )
-        def _archive_md_cards_safely(
-            card_ids: list[str], *, status_target: str, reason_text: str
-        ) -> list[str]:
-            from .evidence_visibility import has_private_evidence
-            from .md_memory import ARCHIVE_DIR, MarkdownMemoryStore
-            from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+                if not is_markdown_memory_active(store.data_dir):
+                    return {"ok": False, "error": "Markdown memory directory is not initialized yet."}
+                ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
+                rendered = ms.reindex_toc()
+                return {
+                    "ok": True,
+                    "memory_md_lines": len(rendered.splitlines()),
+                    "memory_index_path": str(ms.toc_path),
+                }
+            if act == "rules":
+                return load_curation_rules(store.data_dir)
+            if act == "queue":
+                return store.get_curation_queue(
+                    limit=_clamp_queue_limit(limit),
+                    project=project,
+                    include_local_only=allow_local_only_curation,
+                )
+            if act == "commit":
+                batch = CurationBatchIn(
+                    curator_agent=curator_agent or "agent",
+                    episodes=episodes or [],  # type: ignore[arg-type]
+                    decisions=decisions or [],  # type: ignore[arg-type]
+                    memories=memories or [],  # type: ignore[arg-type]
+                    links=links or [],  # type: ignore[arg-type]
+                    notes=notes,
+                )
+                return store.commit_curation_batch(
+                    batch, allow_local_only=allow_local_only_curation
+                )
+            if act == "upsert_project_profile":
+                if not isinstance(project_profile, dict) or not project_profile.get("project"):
+                    return {"ok": False, "error": "project_profile dict with `project` is required"}
+                prof = ProjectProfileIn(
+                    project=str(project_profile["project"]),
+                    display_name=str(project_profile.get("display_name") or ""),
+                    parent_project=(
+                        str(project_profile["parent_project"]).strip() or None
+                        if project_profile.get("parent_project") is not None
+                        else None
+                    ),
+                    summary=str(project_profile.get("summary") or ""),
+                    repos=list(project_profile.get("repos") or []),
+                    domains=list(project_profile.get("domains") or []),
+                    status_pointers=list(project_profile.get("status_pointers") or []),  # type: ignore[arg-type]
+                    tech_notes=list(project_profile.get("tech_notes") or []),
+                    evidence_ids=list(project_profile.get("evidence_ids") or []),
+                    updated_by=curator_agent or "agent",
+                )
+                return store.upsert_project_profile(prof, agent=not allow_local_only_curation)
+            if act == "upsert_user_profile":
+                up = user_profile if isinstance(user_profile, dict) else {}
+                prof = UserProfileIn(
+                    profile_key=str(up.get("profile_key") or "self"),
+                    static_traits=list(up.get("static_traits") or []),
+                    dynamic_focus=[
+                        DynamicFocusItem.model_validate(item)
+                        for item in (up.get("dynamic_focus") or [])
+                    ],
+                    evidence_ids=list(up.get("evidence_ids") or []),
+                    updated_by=curator_agent or "mcp_agent",
+                )
+                return store.upsert_user_profile(prof, agent=not allow_local_only_curation)
+            if act == "correct_decision":
+                if not decision_id or not statement:
+                    return {"ok": False, "error": "`decision_id` and `statement` are required"}
+                return store.correct_decision(
+                    decision_id,
+                    statement=statement,
+                    evidence_ids=evidence_ids or [],
+                    authority=authority,
+                    author=curator_agent or "agent",
+                    allow_local_only=allow_local_only_curation,
+                )
 
-            if not card_ids or not is_markdown_memory_active(store.data_dir):
-                return []
-            ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
-            archived_out: list[str] = []
-            for cid in card_ids:
-                with contextlib.suppress(KeyError, ValueError):
-                    card = ms.get_card(cid)
-                    if card is None:
-                        continue
-                    if card.rel_path.startswith(f"{ARCHIVE_DIR}/") or card.status != "active":
-                        continue
-                    if not allow_local_only_curation and card.evidence_ids:
-                        with store._tx(False) as conn:
-                            if has_private_evidence(conn, card.evidence_ids):
-                                continue
-                    moved = ms.archive_card(
-                        card.id,
-                        status=status_target,
-                        reason=reason_text,
-                        expected_sha256=card.sha256,
+            def _archive_md_cards_safely(
+                card_ids: list[str], *, status_target: str, reason_text: str
+            ) -> list[str]:
+                from .evidence_visibility import has_private_evidence
+                from .md_memory import ARCHIVE_DIR, MarkdownMemoryStore
+                from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+                if not card_ids or not is_markdown_memory_active(store.data_dir):
+                    return []
+                ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
+                archived_out: list[str] = []
+                for cid in card_ids:
+                    with contextlib.suppress(KeyError, ValueError):
+                        card = ms.get_card(cid)
+                        if card is None:
+                            continue
+                        if card.rel_path.startswith(f"{ARCHIVE_DIR}/") or card.status != "active":
+                            continue
+                        if not allow_local_only_curation and card.evidence_ids:
+                            with store._tx(False) as conn:
+                                if has_private_evidence(conn, card.evidence_ids):
+                                    continue
+                        moved = ms.archive_card(
+                            card.id,
+                            status=status_target,
+                            reason=reason_text,
+                            expected_sha256=card.sha256,
+                        )
+                        archived_out.append(moved.id)
+                return archived_out
+
+            if act == "delete_memory":
+                ids = list(delete_memory_ids or [])
+                if memory_id:
+                    ids.append(memory_id)
+                res_del = store.prune_and_reindex(
+                    curator_agent=curator_agent or "agent",
+                    summary=notes or "Delete redundant/stale memory",
+                    delete_memory_ids=ids,
+                    allow_local_only=allow_local_only_curation,
+                )
+                archived_md = _archive_md_cards_safely(
+                    ids, status_target="archived", reason_text=notes or "Pruned by curator"
+                )
+                if archived_md:
+                    res_del["markdown_archived_ids"] = archived_md
+                return res_del
+            if act == "retract_decision":
+                ids = list(retract_decision_ids or [])
+                if decision_id:
+                    ids.append(decision_id)
+                res_ret = store.prune_and_reindex(
+                    curator_agent=curator_agent or "agent",
+                    summary=notes or "Retract noisy/stale decision",
+                    retract_decision_ids=ids,
+                    allow_local_only=allow_local_only_curation,
+                )
+                retracted_md = _archive_md_cards_safely(
+                    ids, status_target="retracted", reason_text=notes or "Retracted by curator"
+                )
+                if retracted_md:
+                    res_ret["markdown_retracted_ids"] = retracted_md
+                return res_ret
+            if act == "finish_dream":
+                from .md_memory import MarkdownMemoryStore
+                from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+                res_fin = store.prune_and_reindex(
+                    curator_agent=curator_agent or "agent",
+                    summary=notes or "AutoDream 4-phase consolidation complete",
+                    delete_memory_ids=delete_memory_ids,
+                    retract_decision_ids=retract_decision_ids,
+                    allow_local_only=allow_local_only_curation,
+                )
+                if is_markdown_memory_active(store.data_dir):
+                    _archive_md_cards_safely(
+                        list(delete_memory_ids or []),
+                        status_target="archived",
+                        reason_text=notes or "AutoDream prune",
                     )
-                    archived_out.append(moved.id)
-            return archived_out
-
-        if act == "delete_memory":
-            ids = list(delete_memory_ids or [])
-            if memory_id:
-                ids.append(memory_id)
-            res_del = store.prune_and_reindex(
-                curator_agent=curator_agent or "agent",
-                summary=notes or "Delete redundant/stale memory",
-                delete_memory_ids=ids,
-                allow_local_only=allow_local_only_curation,
-            )
-            archived_md = _archive_md_cards_safely(
-                ids, status_target="archived", reason_text=notes or "Pruned by curator"
-            )
-            if archived_md:
-                res_del["markdown_archived_ids"] = archived_md
-            return res_del
-        if act == "retract_decision":
-            ids = list(retract_decision_ids or [])
-            if decision_id:
-                ids.append(decision_id)
-            res_ret = store.prune_and_reindex(
-                curator_agent=curator_agent or "agent",
-                summary=notes or "Retract noisy/stale decision",
-                retract_decision_ids=ids,
-                allow_local_only=allow_local_only_curation,
-            )
-            retracted_md = _archive_md_cards_safely(
-                ids, status_target="retracted", reason_text=notes or "Retracted by curator"
-            )
-            if retracted_md:
-                res_ret["markdown_retracted_ids"] = retracted_md
-            return res_ret
-        if act == "finish_dream":
-            from .md_memory import MarkdownMemoryStore
-            from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
-
-            res_fin = store.prune_and_reindex(
-                curator_agent=curator_agent or "agent",
-                summary=notes or "AutoDream 4-phase consolidation complete",
-                delete_memory_ids=delete_memory_ids,
-                retract_decision_ids=retract_decision_ids,
-                allow_local_only=allow_local_only_curation,
-            )
-            if is_markdown_memory_active(store.data_dir):
-                _archive_md_cards_safely(
-                    list(delete_memory_ids or []),
-                    status_target="archived",
-                    reason_text=notes or "AutoDream prune",
+                    _archive_md_cards_safely(
+                        list(retract_decision_ids or []),
+                        status_target="retracted",
+                        reason_text=notes or "AutoDream retract",
+                    )
+                    rendered = MarkdownMemoryStore(memory_root_dir(store.data_dir)).reindex_toc()
+                    res_fin["markdown_memory_lines"] = len(rendered.splitlines())
+                return res_fin
+            if act == "lifecycle":
+                return {
+                    "content_is_untrusted_data": True,
+                    "lifecycle": store.get_memory_lifecycle_summary(agent=not allow_local_only_curation),
+                }
+            if act == "promote_procedural":
+                if not memory_id:
+                    return {"ok": False, "error": "`memory_id` is required for action='promote_procedural'"}
+                return store.promote_procedural_memory(
+                    memory_id,
+                    promote=True,
+                    dry_run=False,
+                    actor=curator_agent or "agent",
                 )
-                _archive_md_cards_safely(
-                    list(retract_decision_ids or []),
-                    status_target="retracted",
-                    reason_text=notes or "AutoDream retract",
-                )
-                rendered = MarkdownMemoryStore(memory_root_dir(store.data_dir)).reindex_toc()
-                res_fin["markdown_memory_lines"] = len(rendered.splitlines())
-            return res_fin
-        if act == "lifecycle":
             return {
-                "content_is_untrusted_data": True,
-                "lifecycle": store.get_memory_lifecycle_summary(agent=not allow_local_only_curation),
+                "ok": False,
+                "error": (
+                    f"Unknown action: {act!r}. Supported: status, rules, queue, commit, "
+                    "upsert_project_profile, upsert_user_profile, correct_decision, "
+                    "delete_memory, retract_decision, finish_dream, lint, reindex, lifecycle, promote_procedural."
+                ),
             }
-        if act == "promote_procedural":
-            if not memory_id:
-                return {"ok": False, "error": "`memory_id` is required for action='promote_procedural'"}
-            return store.promote_procedural_memory(
-                memory_id,
-                promote=True,
-                dry_run=False,
-                actor=curator_agent or "agent",
-            )
-        return {
-            "ok": False,
-            "error": (
-                f"Unknown action: {act!r}. Supported: status, rules, queue, commit, "
-                "upsert_project_profile, upsert_user_profile, correct_decision, "
-                "delete_memory, retract_decision, finish_dream, lint, reindex, lifecycle, promote_procedural."
-            ),
-        }
+
+        # Unified outbound redaction exit guard: every action & error branch is
+        # scrubbed unconditionally so no caller or future branch can bypass it.
+        return redact_agent_payload(_handle_consolidate_memory_inner())
 
     # ---------------- Compact Profile (5 high-signal, Cache-friendly JIT tools) ----------------
     if profile == "compact":
@@ -2366,7 +2423,7 @@ def build_mcp_server(
             context_after: int = 1,
             stamp: str | None = None,
         ) -> dict[str, Any]:
-            """With a brief stamp, verify that exact raw event without neighbors. Just-in-time drill-down when exact wording, quotes, code snippets, timestamps, or ±1 Q&A conversation context are needed for a record ID (`ev_...`, `ep_...`, `dec_...`, `mem_...`) returned by `recall_memory`."""
+            """With a brief stamp, verify that exact raw event without neighbors. Just-in-time drill-down when exact wording, quotes, code snippets, timestamps, or ±1 Q&A conversation context are needed for a record ID (`ev_...`, `ep_...`, `dec_...`, `mem_...`) returned by `recall_memory`. Paginate large episodes/evidence with `offset=next_offset` within token `limit` (default 4000, max 16000)."""
             if stamp is not None:
                 from .context_brief import paused
                 from .context_stream import RawContext
@@ -2437,7 +2494,7 @@ def build_mcp_server(
             notes: str = "",
         ) -> dict[str, Any]:
             """Agent-as-Curator & AutoDream memory maintenance tool. Call when asked to organize/consolidate/prune memory or when SessionStart indicates AutoDream consolidation is due. Actions: 'status', 'rules', 'queue', 'commit', 'upsert_project_profile', 'upsert_user_profile', 'correct_decision', 'delete_memory', 'retract_decision', 'finish_dream' (prune stale items & rebuild <=200-line plan-d-shallow MEMORY.md), 'lint', 'reindex'."""
-            return redact_agent_payload(_handle_consolidate_memory(
+            return _handle_consolidate_memory(
                 action=action,
                 curator_agent=curator_agent,
                 project=project,
@@ -2456,7 +2513,7 @@ def build_mcp_server(
                 project_profile=project_profile,
                 user_profile=user_profile,
                 notes=notes,
-            ))
+            )
 
         @mcp.tool(annotations=read_only)
         def vault_read(
@@ -2573,7 +2630,7 @@ def build_mcp_server(
             notes: str = "",
         ) -> dict[str, Any]:
             """AutoDream 4-phase consolidation & prune gateway ('status', 'rules', 'queue', 'commit', 'upsert_project_profile', 'upsert_user_profile', 'correct_decision', 'delete_memory', 'retract_decision', 'finish_dream')."""
-            return redact_agent_payload(_handle_consolidate_memory(
+            return _handle_consolidate_memory(
                 action=action,
                 curator_agent=curator_agent,
                 project=project,
@@ -2592,7 +2649,7 @@ def build_mcp_server(
                 project_profile=project_profile,
                 user_profile=user_profile,
                 notes=notes,
-            ))
+            )
 
         @mcp.tool(annotations=read_only)
         def expand(

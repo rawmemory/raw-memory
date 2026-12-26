@@ -99,6 +99,7 @@ NON_OK_ACTION_STATUSES = frozenset(
         "exec_error",
     }
 )
+_GRACEFUL_SIGTERM_RETURN_CODES = frozenset({-15, 143})
 _SAFE_PLUGIN_ENV_KEYS: tuple[str, ...] = (
     "PATH",
     "HOME",
@@ -869,8 +870,27 @@ class PluginManager:
         except (TypeError, ValueError):
             return 0
 
+    @staticmethod
+    def _is_graceful_sigterm_record(record: dict[str, Any]) -> bool:
+        """Return True iff `record` represents a clean SIGTERM interruption (never a timeout)."""
+        if bool(record.get("timed_out")):
+            return False
+        rec_status = str(record.get("status") or "").strip().lower()
+        if rec_status == "timeout":
+            return False
+        rec_rc = record.get("returncode")
+        if (
+            isinstance(rec_rc, int)
+            and not isinstance(rec_rc, bool)
+            and rec_rc in _GRACEFUL_SIGTERM_RETURN_CODES
+        ):
+            return True
+        return rec_status == "interrupted"
+
     def _record_last_run(self, plugin_id: str, record: dict[str, Any]) -> dict[str, Any]:
         clean_record = dict(record)
+        is_interrupted = self._is_graceful_sigterm_record(clean_record)
+        rec_rc = clean_record.get("returncode")
         with self._state_lock:
             state = self._load_state()
             if state.get("_corrupt"):
@@ -898,6 +918,32 @@ class PluginManager:
                     prev_degraded = 1
                 else:
                     prev_degraded = 0
+                if is_interrupted:
+                    interrupted_at_ms = clean_record.get("at_ms") or now_ms()
+                    if previous:
+                        preserved = {
+                            **previous,
+                            "consecutive_failures": prev_failures,
+                            "consecutive_degraded": prev_degraded,
+                            "last_interrupted_at_ms": interrupted_at_ms,
+                            "last_interrupted_action": clean_record.get("action"),
+                        }
+                        if isinstance(rec_rc, int) and not isinstance(rec_rc, bool):
+                            preserved["last_interrupted_returncode"] = rec_rc
+                        state.setdefault("last_runs", {})[plugin_id] = preserved
+                        state["last_syncs"][plugin_id] = preserved
+                        self._save_state(state)
+                        return preserved
+                    # First-ever sync interrupted during graceful shutdown: do not poison health state.
+                    return {
+                        **clean_record,
+                        "ok": False,
+                        "status": "interrupted",
+                        "interrupted": True,
+                        "last_interrupted_at_ms": interrupted_at_ms,
+                        "consecutive_failures": 0,
+                        "consecutive_degraded": 0,
+                    }
                 if rec_ok:
                     consecutive_failures = 0
                     consecutive_degraded = 0
@@ -917,6 +963,27 @@ class PluginManager:
                 state["last_syncs"][plugin_id] = enriched
                 self._save_state(state)
                 return enriched
+            if is_interrupted:
+                interrupted_at_ms = clean_record.get("at_ms") or now_ms()
+                prev_run = (state.get("last_runs") or {}).get(plugin_id)
+                if isinstance(prev_run, dict):
+                    preserved_run = {
+                        **prev_run,
+                        "last_interrupted_at_ms": interrupted_at_ms,
+                        "last_interrupted_action": clean_record.get("action"),
+                    }
+                    if isinstance(rec_rc, int) and not isinstance(rec_rc, bool):
+                        preserved_run["last_interrupted_returncode"] = rec_rc
+                    state.setdefault("last_runs", {})[plugin_id] = preserved_run
+                    self._save_state(state)
+                    return preserved_run
+                return {
+                    **clean_record,
+                    "ok": False,
+                    "status": "interrupted",
+                    "interrupted": True,
+                    "last_interrupted_at_ms": interrupted_at_ms,
+                }
             state.setdefault("last_runs", {})[plugin_id] = clean_record
             self._save_state(state)
             return clean_record
@@ -1443,12 +1510,18 @@ class PluginManager:
             ingest_raw = (parsed or {}).get("ingest")
             ingest = dict(ingest_raw) if isinstance(ingest_raw, dict) else {}
 
-            if proc.returncode != 0:
+            is_sigterm_interrupted = (
+                proc.returncode in _GRACEFUL_SIGTERM_RETURN_CODES and parsed_status != "timeout"
+            )
+            if is_sigterm_interrupted:
+                status = "interrupted"
+                ok = False
+            elif proc.returncode != 0:
                 status = parsed_status if parsed_status in NON_OK_ACTION_STATUSES else "error"
+                ok = False
             else:
                 status = parsed_status or "ok"
-
-            ok = (proc.returncode == 0) and (status not in NON_OK_ACTION_STATUSES)
+                ok = status not in NON_OK_ACTION_STATUSES
 
             notes: list[str] = []
             raw_notes = (parsed or {}).get("notes")
@@ -1465,6 +1538,8 @@ class PluginManager:
                     notes.append(extra_val[:300])
             if not ok and not notes and stderr_full.strip():
                 notes.append(stderr_full.strip().splitlines()[-1][:300])
+            if is_sigterm_interrupted and not notes:
+                notes.append("Interrupted by graceful shutdown (SIGTERM)")
 
             created = int(ingest.get("created") or (parsed or {}).get("created") or 0)
             updated = int(ingest.get("updated") or (parsed or {}).get("updated") or 0)
@@ -1507,6 +1582,7 @@ class PluginManager:
                 "action_id": action_id,
                 "returncode": proc.returncode,
                 "status": status,
+                "interrupted": is_sigterm_interrupted,
                 "notes": notes[:6],
                 "ingest": ingest,
                 "created": created,

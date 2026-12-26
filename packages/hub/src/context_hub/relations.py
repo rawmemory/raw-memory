@@ -608,14 +608,93 @@ def infer_work_item_stage(event: dict[str, Any]) -> str | None:
     return kind_map.get(kind)
 
 
+_VOICE_GENERIC_SPEAKER_TOKENS = frozenset(
+    {
+        "",
+        "self",
+        "owner",
+        "me",
+        "person:self",
+        "unknown",
+        "unidentified",
+        "unnamed",
+        "user",
+        "speaker",
+        "narrator",
+        "assistant",
+        "system",
+        "anonymous",
+        "guest",
+        "host",
+        "other",
+        "others",
+        "ambient",
+        "ambient_media",
+        "media",
+        "background",
+        "none",
+        "null",
+        "n/a",
+        "na",
+        "我",
+        "自己",
+        "本人",
+        "未知",
+        "说话人",
+        "发言人",
+        "旁白",
+        "对方",
+    }
+)
+_VOICE_GENERIC_SPEAKER_RE = re.compile(
+    r"^(?:"
+    r"(?:speaker|spk|voice|slot|person|participant|user|talker|ch|channel)[_\-\s#:]*\d+"
+    r"|(?:speaker|spk|voice|slot|participant)[_\-\s#:]*[a-z]"
+    r"|s\d+"
+    r"|[a-z]"
+    r"|\d+"
+    r"|(?:说话人|发言人|讲者|人物|声道)[_\-\s#:]*[a-z0-9一二三四五六七八九十]+"
+    r")$",
+    re.I,
+)
+
+
+def _is_generic_voice_speaker(val: Any) -> bool:
+    """Return True if `val` is an anonymous/placeholder speaker label (e.g. `speaker_0`, `unknown`, `self`)."""
+    if isinstance(val, dict):
+        for strong_key in ("person_id", "email", "handle", "username"):
+            sv = val.get(strong_key)
+            if isinstance(sv, str) and sv.strip() and not _is_generic_voice_speaker(sv):
+                return False
+        name = val.get("display_name") or val.get("name") or val.get("speaker")
+        return _is_generic_voice_speaker(name)
+    if not isinstance(val, str):
+        return True
+    norm = re.sub(r"\s+", " ", val.strip()).casefold()
+    if not norm or norm in _VOICE_GENERIC_SPEAKER_TOKENS:
+        return True
+    return bool(_VOICE_GENERIC_SPEAKER_RE.match(norm))
+
+
 def _extract_person_specs(event: dict[str, Any], anchors: list[str]) -> list[tuple[str, dict[str, Any]]]:
     """Extract `(role, resolution_kwargs)` specs from an event without leaking untrusted noise."""
     ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+    content = event.get("content") if isinstance(event.get("content"), dict) else {}
     source = str(event.get("source") or "").strip()
+    kind_low = str(event.get("kind") or "").strip().casefold()
+    is_voice = source.casefold() == "voice" or kind_low == "transcript_segment"
     platform = str(ctx.get("platform") or source).strip()
     specs: list[tuple[str, dict[str, Any]]] = []
 
-    def _add_value(role: str, val: Any, *, default_platform: str = platform) -> None:
+    def _add_value(
+        role: str,
+        val: Any,
+        *,
+        default_platform: str = platform,
+        filter_generic_voice: bool = False,
+    ) -> None:
+        if filter_generic_voice and _is_generic_voice_speaker(val):
+            return
         if isinstance(val, dict):
             specs.append(
                 (
@@ -668,6 +747,13 @@ def _extract_person_specs(event: dict[str, Any], anchors: list[str]) -> list[tup
     )
     actor_pid = ctx.get("actor_person_id") or ctx.get("person_id")
     actor_val = event.get("actor")
+    if (
+        is_voice
+        and actor_val
+        and not (actor_pid or actor_email or actor_handle or from_name)
+        and _is_generic_voice_speaker(actor_val)
+    ):
+        actor_val = None
     if actor_pid or actor_email or actor_handle or actor_val or from_name:
         actor_str = str(actor_val or "").strip()
         if actor_str.startswith("@") and not actor_handle:
@@ -711,9 +797,38 @@ def _extract_person_specs(event: dict[str, Any], anchors: list[str]) -> list[tup
         raw_val = ctx.get(role_key)
         if isinstance(raw_val, list):
             for item in raw_val[:20]:
-                _add_value(norm_role, item)
+                _add_value(norm_role, item, filter_generic_voice=is_voice)
         elif raw_val is not None:
-            _add_value(norm_role, raw_val)
+            _add_value(norm_role, raw_val, filter_generic_voice=is_voice)
+
+    # 2b. Voice real named speaker metadata (strictly excluding generic diarization placeholders)
+    if is_voice:
+        seen_voice_speakers: set[str] = set()
+
+        def _add_voice_speaker(val: Any) -> None:
+            if isinstance(val, str):
+                norm_k = val.strip().casefold()
+                if not norm_k or norm_k in seen_voice_speakers:
+                    return
+                seen_voice_speakers.add(norm_k)
+            _add_value("speaker", val, filter_generic_voice=True)
+
+        for sp_key in ("speaker", "speaker_name", "speaker_label", "speakers"):
+            raw_sp = ctx.get(sp_key)
+            if isinstance(raw_sp, list):
+                for item in raw_sp[:20]:
+                    _add_voice_speaker(item)
+            elif raw_sp is not None:
+                _add_voice_speaker(raw_sp)
+        for seg_list in (content.get("spans"), ctx.get("transcript_segments")):
+            if not isinstance(seg_list, list):
+                continue
+            for seg in seg_list[:64]:
+                if not isinstance(seg, dict):
+                    continue
+                sp_val = seg.get("speaker") or seg.get("speaker_name") or seg.get("speaker_label")
+                if sp_val is not None:
+                    _add_voice_speaker(sp_val)
 
     # 3. Explicit person/email/handle anchors
     for anc in anchors:
@@ -739,7 +854,11 @@ def extract_event_relations(
     ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
     content = event.get("content") if isinstance(event.get("content"), dict) else {}
     anchor_list = list(anchors if anchors is not None else (event.get("anchors") or []))
-    eff_project = project if project is not None else (event.get("project") or ctx.get("project"))
+    eff_project = (
+        project
+        if (project is not None and str(project).strip())
+        else (event.get("project") or ctx.get("project"))
+    )
     eff_project_str = str(eff_project).strip().lower() if eff_project else None
 
     entities_map: dict[tuple[str, str, str], tuple[float, str, dict[str, Any]]] = {}
@@ -887,7 +1006,7 @@ def extract_event_relations(
         for role, p_key in resolved_people_by_role:
             if role in {"assignee", "owner"}:
                 _add_edge("execution", "work_item", wk, "assigned_to", "person", p_key, 0.95, {"role": role})
-            elif role in {"actor", "participant", "attendee", "reviewer", "executor"}:
+            elif role in {"actor", "participant", "attendee", "reviewer", "executor", "speaker"}:
                 _add_edge("person", "person", p_key, "participated_in", "work_item", wk, 0.9, {"role": role})
 
     # Secondary structural anchors (thread / meeting / calendar_event / doc)
@@ -901,6 +1020,15 @@ def extract_event_relations(
                 _add_entity("doc", anc, "linked", 1.0, "resolved")
             elif eff_project_str:
                 _add_entity("doc", f"project:{eff_project_str}/{anc}", "linked", 1.0, "resolved")
+
+    raw_cal_id = str(ctx.get("calendar_event_id") or "").strip()
+    if raw_cal_id:
+        cal_key = raw_cal_id if raw_cal_id.startswith("calendar_event:") else f"calendar_event:{raw_cal_id[:120]}"
+        _add_entity("meeting", cal_key, "linked", 1.0, "resolved")
+    raw_meet_id = str(ctx.get("meeting_id") or "").strip()
+    if raw_meet_id:
+        meet_key = raw_meet_id if raw_meet_id.startswith("meeting:") else f"meeting:{raw_meet_id[:120]}"
+        _add_entity("meeting", meet_key, "linked", 1.0, "resolved")
 
     # --- 4. Temporal dimension (supersession / rescheduling / cancellation / amendment) ---
     temp_meta_base: dict[str, Any] = {}
@@ -977,9 +1105,12 @@ def extract_event_relations(
     checkpoint = str(ctx.get("checkpoint") or ctx.get("stopped_at") or "").strip()[:240]
     next_step = str(ctx.get("next_step") or "").strip()[:240]
     provider = str(ctx.get("provider") or "").strip().lower()
+    source_low = str(event.get("source") or "").strip().casefold()
+    kind_low = str(event.get("kind") or "").strip().casefold()
+    is_voice_event = source_low == "voice" or kind_low == "transcript_segment"
     raw_sess = ctx.get("agent_session_id")
     if not raw_sess and (
-        str(event.get("source") or "") == "ai_chat"
+        source_low == "ai_chat"
         or exec_status
         or checkpoint
         or ctx.get("outputs")
@@ -992,6 +1123,27 @@ def extract_event_relations(
             if anc.startswith(("session:", "run:")):
                 session_key = normalize_session_key(anc)
                 break
+
+    # Voice recording session grouping (canonical `recording_group_id` / `session_id` without fake execution edges)
+    if is_voice_event:
+        raw_voice_group = str(ctx.get("recording_group_id") or "").strip()
+        raw_voice_sess = str(ctx.get("session_id") or "").strip()
+        voice_rec_id = raw_voice_group or raw_voice_sess
+        if voice_rec_id:
+            voice_session_key = normalize_session_key(voice_rec_id, "voice")
+            if voice_session_key and voice_session_key != session_key:
+                voice_meta: dict[str, Any] = {"channel": "voice"}
+                if raw_voice_group:
+                    voice_meta["recording_group_id"] = raw_voice_group[:120]
+                if raw_voice_sess and raw_voice_sess != raw_voice_group:
+                    voice_meta["session_id"] = raw_voice_sess[:120]
+                src_dev = str(ctx.get("source_device") or "").strip().lower()
+                if src_dev:
+                    voice_meta["source_device"] = src_dev[:48]
+                cap_mode = str(ctx.get("capture_mode") or "").strip().lower()
+                if cap_mode:
+                    voice_meta["capture_mode"] = cap_mode[:48]
+                _add_entity("session", voice_session_key, "recording", 1.0, "resolved", voice_meta)
 
     exec_meta: dict[str, Any] = {}
     if provider:
@@ -1485,42 +1637,51 @@ def backfill_relations_incremental(
     deadline = started + eff_budget
     now = now_ms()
 
-    # Fast read-only check: avoid acquiring any write lock when already caught up.
+    # Fast read-only check: avoid acquiring any write lock when tables exist and state can be read cleanly.
+    st_row: sqlite3.Row | None = None
+    current_max_rowid = 0
+    schema_ready = False
     if not reset:
-        with store._tx(False) as rconn:
-            if has_relations_tables(rconn) and _has_backfill_state_table(rconn):
-                st_row = rconn.execute(
-                    "SELECT cursor_rowid, high_water_rowid, completed FROM relation_backfill_state WHERE id = 1"
-                ).fetchone()
-                max_rid = int(
-                    rconn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()[0] or 0
-                )
-                if (
-                    st_row is not None
-                    and int(st_row["completed"] or 0) == 1
-                    and max_rid <= int(st_row["high_water_rowid"] or 0)
-                ):
-                    return _result(
-                        ok=True,
-                        completed=True,
-                        cursor_rowid=st_row["cursor_rowid"],
-                        high_water_rowid=int(st_row["high_water_rowid"] or 0),
+        try:
+            with store._tx(False) as rconn:
+                if has_relations_tables(rconn) and _has_backfill_state_table(rconn):
+                    schema_ready = True
+                    st_row = rconn.execute(
+                        "SELECT cursor_rowid, high_water_rowid, completed, processed_total "
+                        "FROM relation_backfill_state WHERE id = 1"
+                    ).fetchone()
+                    current_max_rowid = int(
+                        rconn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()[0] or 0
                     )
+                    if (
+                        st_row is not None
+                        and int(st_row["completed"] or 0) == 1
+                        and current_max_rowid <= int(st_row["high_water_rowid"] or 0)
+                    ):
+                        return _result(
+                            ok=True,
+                            completed=True,
+                            cursor_rowid=st_row["cursor_rowid"],
+                            high_water_rowid=int(st_row["high_water_rowid"] or 0),
+                        )
+        except sqlite3.OperationalError:
+            return _result(ok=False, skipped="locked")
 
-    try:
-        with store._tx(True) as wconn:
-            ensure_relations_schema(wconn)
-            if reset:
-                wconn.execute("DELETE FROM relation_backfill_state")
-            st_row = wconn.execute(
-                "SELECT cursor_rowid, high_water_rowid, completed, processed_total "
-                "FROM relation_backfill_state WHERE id = 1"
-            ).fetchone()
-            current_max_rowid = int(
-                wconn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()[0] or 0
-            )
-    except sqlite3.OperationalError:
-        return _result(ok=False, skipped="locked")
+    if reset or not schema_ready:
+        try:
+            with store._tx(True) as wconn:
+                ensure_relations_schema(wconn)
+                if reset:
+                    wconn.execute("DELETE FROM relation_backfill_state")
+                st_row = wconn.execute(
+                    "SELECT cursor_rowid, high_water_rowid, completed, processed_total "
+                    "FROM relation_backfill_state WHERE id = 1"
+                ).fetchone()
+                current_max_rowid = int(
+                    wconn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()[0] or 0
+                )
+        except sqlite3.OperationalError:
+            return _result(ok=False, skipped="locked")
 
     cursor_rowid: int | None = (
         int(st_row["cursor_rowid"]) if (st_row is not None and st_row["cursor_rowid"] is not None) else None
@@ -1529,56 +1690,66 @@ def backfill_relations_incremental(
     completed = bool(st_row is not None and int(st_row["completed"] or 0) == 1)
     processed_total = int(st_row["processed_total"] or 0) if st_row is not None else 0
 
-    # Snapshot candidate rows in a short read transaction so we never hold a write lock while scanning.
-    with store._tx(False) as rconn:
-        has_blob = has_raw_blob_col(rconn)
-        blob_col = ", r.body_blob_sha256" if has_blob else ""
-        vis_sql = _visible_raw_sql("r", now, agent=True, has_blob_col=has_blob)
-        share_sql = " AND r.privacy_tier = 'shareable'" if shareable_only else ""
-        unindexed_sql = (
-            ""
-            if reset
-            else (
-                " AND NOT EXISTS (SELECT 1 FROM relation_entities re WHERE re.event_id = r.id)"
-                " AND NOT EXISTS (SELECT 1 FROM relation_edges rg WHERE rg.evidence_raw_id = r.id)"
+    # Snapshot candidate rows in a short read transaction using the INTEGER PRIMARY KEY (rowid) B-tree
+    # (`NOT INDEXED` suppresses `idx_raw_privacy_time` + temp B-tree full-table sorts on large DBs).
+    try:
+        with store._tx(False) as rconn:
+            has_blob = has_raw_blob_col(rconn)
+            blob_col = ", r.body_blob_sha256" if has_blob else ""
+            vis_sql = _visible_raw_sql("r", now, agent=True, has_blob_col=has_blob)
+            share_sql = " AND r.privacy_tier = 'shareable'" if shareable_only else ""
+            unindexed_sql = (
+                ""
+                if reset
+                else (
+                    " AND NOT EXISTS (SELECT 1 FROM relation_entities re WHERE re.event_id = r.id)"
+                    " AND NOT EXISTS (SELECT 1 FROM relation_edges rg WHERE rg.evidence_raw_id = r.id)"
+                )
             )
-        )
-        if not completed:
-            mode = "backward"
-            if cursor_rowid is None:
-                cand_rows = rconn.execute(
-                    f"""SELECT r.rowid AS _rid, r.id, r.source, r.kind, r.project,
-                               r.privacy_tier, r.curation_tier, r.revision, r.updated_at,
-                               r.body_text{blob_col}, r.event_json
-                        FROM raw_events r
-                        WHERE {vis_sql}{share_sql}{unindexed_sql}
-                        ORDER BY r.rowid DESC
-                        LIMIT ?""",
-                    (eff_limit + 1,),
-                ).fetchall()
+            if not completed:
+                mode = "backward"
+                if cursor_rowid is None:
+                    cand_rows = rconn.execute(
+                        f"""SELECT r.rowid AS _rid, r.id, r.source, r.kind, r.project,
+                                   r.privacy_tier, r.curation_tier, r.revision, r.updated_at,
+                                   r.body_text{blob_col}, r.event_json
+                            FROM raw_events r NOT INDEXED
+                            WHERE {vis_sql}{share_sql}{unindexed_sql}
+                            ORDER BY r.rowid DESC
+                            LIMIT ?""",
+                        (eff_limit + 1,),
+                    ).fetchall()
+                else:
+                    cand_rows = rconn.execute(
+                        f"""SELECT r.rowid AS _rid, r.id, r.source, r.kind, r.project,
+                                   r.privacy_tier, r.curation_tier, r.revision, r.updated_at,
+                                   r.body_text{blob_col}, r.event_json
+                            FROM raw_events r NOT INDEXED
+                            WHERE r.rowid < ? AND {vis_sql}{share_sql}{unindexed_sql}
+                            ORDER BY r.rowid DESC
+                            LIMIT ?""",
+                        (cursor_rowid, eff_limit + 1),
+                    ).fetchall()
             else:
+                mode = "forward"
                 cand_rows = rconn.execute(
                     f"""SELECT r.rowid AS _rid, r.id, r.source, r.kind, r.project,
                                r.privacy_tier, r.curation_tier, r.revision, r.updated_at,
                                r.body_text{blob_col}, r.event_json
-                        FROM raw_events r
-                        WHERE r.rowid < ? AND {vis_sql}{share_sql}{unindexed_sql}
-                        ORDER BY r.rowid DESC
+                        FROM raw_events r NOT INDEXED
+                        WHERE r.rowid > ? AND {vis_sql}{share_sql}{unindexed_sql}
+                        ORDER BY r.rowid ASC
                         LIMIT ?""",
-                    (cursor_rowid, eff_limit + 1),
+                    (high_water_rowid, eff_limit + 1),
                 ).fetchall()
-        else:
-            mode = "forward"
-            cand_rows = rconn.execute(
-                f"""SELECT r.rowid AS _rid, r.id, r.source, r.kind, r.project,
-                           r.privacy_tier, r.curation_tier, r.revision, r.updated_at,
-                           r.body_text{blob_col}, r.event_json
-                    FROM raw_events r
-                    WHERE r.rowid > ? AND {vis_sql}{share_sql}{unindexed_sql}
-                    ORDER BY r.rowid ASC
-                    LIMIT ?""",
-                (high_water_rowid, eff_limit + 1),
-            ).fetchall()
+    except sqlite3.OperationalError:
+        return _result(
+            ok=False,
+            skipped="locked",
+            completed=completed,
+            cursor_rowid=cursor_rowid,
+            high_water_rowid=high_water_rowid,
+        )
 
     has_more = len(cand_rows) > eff_limit
     batch_rows = cand_rows[:eff_limit]
@@ -1626,6 +1797,7 @@ def backfill_relations_incremental(
             budget_exhausted = True
             break
         chunk = batch_rows[start_idx : start_idx + chunk_size]
+        chunk_advanced = False
         try:
             with store._tx(True) as wconn:
                 # Re-verify current row visibility, privacy_tier, valid_until, revision,
@@ -1669,6 +1841,7 @@ def backfill_relations_incremental(
                         skipped_ineligible += 1
                         last_rowid = rid_int
                         max_batch_rowid = max(max_batch_rowid, rid_int)
+                        chunk_advanced = True
                         continue
                     source = str(row["source"] or "")
                     kind = str(row["kind"] or "")
@@ -1683,6 +1856,7 @@ def backfill_relations_incremental(
                         skipped_ineligible += 1
                         last_rowid = rid_int
                         max_batch_rowid = max(max_batch_rowid, rid_int)
+                        chunk_advanced = True
                         continue
                     try:
                         ev_obj = json.loads(row["event_json"] or "{}")
@@ -1690,11 +1864,13 @@ def backfill_relations_incremental(
                         skipped_ineligible += 1
                         last_rowid = rid_int
                         max_batch_rowid = max(max_batch_rowid, rid_int)
+                        chunk_advanced = True
                         continue
                     if not isinstance(ev_obj, dict) or is_mechanical_ai_tool_record(ev_obj):
                         skipped_ineligible += 1
                         last_rowid = rid_int
                         max_batch_rowid = max(max_batch_rowid, rid_int)
+                        chunk_advanced = True
                         continue
                     ev_obj["id"] = row["id"]
                     ev_obj["project"] = row["project"]
@@ -1706,6 +1882,7 @@ def backfill_relations_incremental(
                             skipped_ineligible += 1
                             last_rowid = rid_int
                             max_batch_rowid = max(max_batch_rowid, rid_int)
+                            chunk_advanced = True
                             continue
                         full_body = verified_body
                     anchors = [
@@ -1731,6 +1908,10 @@ def backfill_relations_incremental(
                     edges_created += edge_n
                     last_rowid = rid_int
                     max_batch_rowid = max(max_batch_rowid, rid_int)
+                    chunk_advanced = True
+
+                if not chunk_advanced:
+                    continue
 
                 # Persist exact chunk watermark inside the same transaction.
                 chunk_finished_all = (

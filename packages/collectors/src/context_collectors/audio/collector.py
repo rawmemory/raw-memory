@@ -818,12 +818,34 @@ class AudioCollector:
         cutoff = ref_day - datetime.timedelta(days=keep_local_days)
         return day_date < cutoff
 
+    def _put_checkpoint(
+        self,
+        checkpoints: CheckpointBackend,
+        known: dict[str, dict[str, Any]] | None,
+        source_key: str,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        saved = checkpoints.put(self.name, source_key, **kwargs)
+        if known is not None:
+            if isinstance(saved, dict):
+                known[source_key] = saved
+            else:
+                known[source_key] = {
+                    "collector": self.name,
+                    "source_key": source_key,
+                    **kwargs,
+                    "cursor": dict(kwargs.get("cursor") or {}),
+                }
+        return saved
+
     def _evict_ingested_audio(
         self,
         recordings_dir: Path,
         evict_items: list[tuple[str, Path, os.stat_result, dict[str, Any], Path]],
         checkpoints: CheckpointBackend,
         stats: dict[str, int],
+        *,
+        known: dict[str, dict[str, Any]] | None = None,
     ) -> int:
         """Evict local copies of verified-ingested iCloud audio strictly AFTER L0 & checkpoint persistence."""
         if not evict_items:
@@ -842,8 +864,9 @@ class AudioCollector:
                 )
                 if all_custom_evicted:
                     updated_assets.pop(audio_file.suffix.lower(), None)
-                checkpoints.put(
-                    self.name,
+                self._put_checkpoint(
+                    checkpoints,
+                    known,
                     source_key,
                     inode=st.st_ino,
                     file_size=st.st_size,
@@ -1438,6 +1461,9 @@ class AudioCollector:
         report: SyncReport,
         transcriber: AudioTranscriber | None,
         stats: dict[str, int],
+        *,
+        known: dict[str, dict[str, Any]] | None = None,
+        known_loader: Callable[[], dict[str, dict[str, Any]] | None] | None = None,
     ) -> None:
         """Ingest compressed `.m4a`/`.caf` + `.json` sidecars dropped by CloudKit Mac companion."""
         if inbox_dir.is_symlink() or not inbox_dir.is_dir():
@@ -1481,7 +1507,12 @@ class AudioCollector:
         report.sources_scanned += len(json_entries)
         pending: list[tuple[_StagedInput, RawEventIn | None, dict[str, Any]]] = []
         handled = migrated = 0
-        known = checkpoints.get_all(self.name) if hasattr(checkpoints, "get_all") else None
+        if known is None:
+            if known_loader is not None:
+                known = known_loader()
+            else:
+                get_all = getattr(checkpoints, "get_all", None)
+                known = dict(get_all(self.name)) if callable(get_all) else None
 
         for name, meta_path, st in json_entries:
             if handled >= self.max_segments_per_sync:
@@ -1635,8 +1666,9 @@ class AudioCollector:
                 # when audio is removed/evicted, sidecar mtime shifts, or ASR is unavailable.
                 if prior_upgraded and not ran_asr and not verified:
                     if _check_sidecar(meta_path, st, sink, report, "cloudkit-inbox"):
-                        checkpoints.put(
-                            self.name,
+                        self._put_checkpoint(
+                            checkpoints,
+                            known,
                             source_key,
                             inode=st.st_ino,
                             file_size=st.st_size,
@@ -1704,7 +1736,9 @@ class AudioCollector:
             report.record_batch(res, len(events))
         # Failed sends must never consume the retry cursor.
         for _, checkpoint in ready:
-            checkpoints.put(self.name, **checkpoint)
+            cp_kwargs = dict(checkpoint)
+            cp_key = cp_kwargs.pop("source_key")
+            self._put_checkpoint(checkpoints, known, cp_key, **cp_kwargs)
 
     def _sync_icloud_recordings_dir(
         self,
@@ -1716,6 +1750,8 @@ class AudioCollector:
         stats: dict[str, int],
         *,
         policy: dict[str, Any] | None = None,
+        known: dict[str, dict[str, Any]] | None = None,
+        known_loader: Callable[[], dict[str, dict[str, Any]] | None] | None = None,
     ) -> None:
         """Scan native iCloud Drive `Documents/Recordings/YYYY-MM-DD/` without forcing materialization.
 
@@ -1727,7 +1763,12 @@ class AudioCollector:
 
         eff_policy = policy or self._effective_icloud_policy(sink=sink, checkpoints=checkpoints)
         win_days: int | None = eff_policy["recent_window_days"]
-        known = checkpoints.get_all(self.name) if hasattr(checkpoints, "get_all") else None
+        if known is None:
+            if known_loader is not None:
+                known = known_loader()
+            else:
+                get_all = getattr(checkpoints, "get_all", None)
+                known = dict(get_all(self.name)) if callable(get_all) else None
         terminal_keys = (
             {sk for sk, cp_val in known.items() if self._is_segment_terminal_checkpoint(cp_val)}
             if known is not None
@@ -1801,7 +1842,11 @@ class AudioCollector:
         deferred_evict_items: list[tuple[str, Path, os.stat_result, dict[str, Any], Path]] = []
 
         dedup_cp_key = f"icloud-dedup:{recordings_dir}"
-        dedup_cp = checkpoints.get(self.name, dedup_cp_key)
+        dedup_cp = (
+            known.get(dedup_cp_key)
+            if known is not None
+            else checkpoints.get(self.name, dedup_cp_key)
+        )
         prior_windows = [
             {**w, "_from_prior_pass": True}
             for w in list(((dedup_cp or {}).get("cursor") or {}).get("recent_windows") or [])
@@ -1860,9 +1905,14 @@ class AudioCollector:
                             rid, _parse_iso_or_ms(doc.get("startedAt")), _parse_iso_or_ms(doc.get("endedAt")),
                             private=_manifest_private(doc),
                         )])
-                        checkpoints.put(
-                            self.name, source_key, inode=st.st_ino, file_size=st.st_size,
-                            mtime_ns=st.st_mtime_ns, cursor={**cursor, "coverage_checked": True},
+                        self._put_checkpoint(
+                            checkpoints,
+                            known,
+                            source_key,
+                            inode=st.st_ino,
+                            file_size=st.st_size,
+                            mtime_ns=st.st_mtime_ns,
+                            cursor={**cursor, "coverage_checked": True},
                         )
                         handled += 1
                     except (ValueError, OSError, TypeError):
@@ -1936,8 +1986,9 @@ class AudioCollector:
                         continue
                     if not _manifest_private(manifest):
                         _send_coverage(sink, report, [_coverage_receipt(rid, t_start, t_end)])
-                    checkpoints.put(
-                        self.name,
+                    self._put_checkpoint(
+                        checkpoints,
+                        known,
                         source_key,
                         inode=st.st_ino,
                         file_size=st.st_size,
@@ -2028,8 +2079,9 @@ class AudioCollector:
                 # sidecar mtime updates, or ASR is unavailable.
                 if prior_upgraded and not ran_asr and not verified:
                     if _check_sidecar(meta_path, st, sink, report, "icloud-drive"):
-                        checkpoints.put(
-                            self.name,
+                        self._put_checkpoint(
+                            checkpoints,
+                            known,
                             source_key,
                             inode=st.st_ino,
                             file_size=st.st_size,
@@ -2083,8 +2135,9 @@ class AudioCollector:
                     _send_coverage(sink, report, [_coverage_receipt(
                         rid, t_start, _parse_iso_or_ms(manifest.get("endedAt")), private=_manifest_private(manifest),
                     )])
-                    checkpoints.put(
-                        self.name,
+                    self._put_checkpoint(
+                        checkpoints,
+                        known,
                         source_key,
                         inode=st.st_ino,
                         file_size=st.st_size,
@@ -2146,7 +2199,9 @@ class AudioCollector:
         candidates = [c for c in candidates if c.pop("input").ready(sink, report, stats)]
         if not candidates:
             if auto_evict_enabled and deferred_evict_items:
-                self._evict_ingested_audio(recordings_dir, deferred_evict_items, checkpoints, stats)
+                self._evict_ingested_audio(
+                    recordings_dir, deferred_evict_items, checkpoints, stats, known=known
+                )
             return
 
         winners, superseded, updated_windows = deduplicate_overlapping_device_segments(
@@ -2177,8 +2232,9 @@ class AudioCollector:
         for dup in superseded:
             stats["dedup_skipped"] = stats.get("dedup_skipped", 0) + 1
             st = dup["stat"]
-            checkpoints.put(
-                self.name,
+            self._put_checkpoint(
+                checkpoints,
+                known,
                 dup["source_key"],
                 inode=st.st_ino,
                 file_size=st.st_size,
@@ -2207,8 +2263,9 @@ class AudioCollector:
                 "l0_committed": bool(l0_committed),
                 **({"audio_file_name": win["audio_file_name"]} if win.get("audio_file_name") else {}),
             }
-            checkpoints.put(
-                self.name,
+            self._put_checkpoint(
+                checkpoints,
+                known,
                 win["source_key"],
                 inode=st.st_ino,
                 file_size=st.st_size,
@@ -2226,8 +2283,9 @@ class AudioCollector:
             ):
                 winner_evict_items.append((win["source_key"], win["meta_path"], st, win_cursor, af))
 
-        checkpoints.put(
-            self.name,
+        self._put_checkpoint(
+            checkpoints,
+            known,
             dedup_cp_key,
             cursor={"recent_windows": updated_windows},
         )
@@ -2240,6 +2298,7 @@ class AudioCollector:
                 [*winner_evict_items, *deferred_evict_items],
                 checkpoints,
                 stats,
+                known=known,
             )
 
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport:
@@ -2260,10 +2319,28 @@ class AudioCollector:
                 self.paths.library_dir, sink, checkpoints, report, transcriber, stats
             )
 
+        known_loaded = False
+        shared_known: dict[str, dict[str, Any]] | None = None
+
+        def _load_known() -> dict[str, dict[str, Any]] | None:
+            nonlocal known_loaded, shared_known
+            if not known_loaded:
+                known_loaded = True
+                get_all = getattr(checkpoints, "get_all", None)
+                if callable(get_all):
+                    shared_known = dict(get_all(self.name))
+            return shared_known
+
         if self.paths.inbox_dir and self.paths.inbox_dir.is_dir():
             found_any = True
             self._sync_inbox_dir(
-                self.paths.inbox_dir, sink, checkpoints, report, transcriber, stats
+                self.paths.inbox_dir,
+                sink,
+                checkpoints,
+                report,
+                transcriber,
+                stats,
+                known_loader=_load_known,
             )
 
         icloud_policy = self._effective_icloud_policy(sink=sink, checkpoints=checkpoints)
@@ -2278,6 +2355,7 @@ class AudioCollector:
                     transcriber,
                     stats,
                     policy=icloud_policy,
+                    known_loader=_load_known,
                 )
 
         if not found_any:

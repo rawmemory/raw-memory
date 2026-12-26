@@ -11,6 +11,7 @@ from .models import now_ms
 
 _SWITCH_MS = 90_000
 _SOURCE_MS = 15_000
+_PROJECT_CHUNK_SIZE = 400
 _WORKFLOW = ("copied_from_window", "switched_to_window")
 
 
@@ -220,49 +221,56 @@ def refresh_links(
 
 
 def project_windows(conn: sqlite3.Connection, events: list[dict]) -> None:
-    """Hydrate one page with a single visibility-checked join. No snapshot writes."""
+    """Hydrate one page with chunked index-driven visibility-checked joins. No snapshot writes."""
     copies = {e["id"]: e for e in events if e["source"] == "clipboard"}
     if not copies:
         return
-    for row in conn.execute(
-        """SELECT l.src_id,l.relation,w.id,w.t_start,w.event_json,w.project,c.t_end AS copied_at
-           FROM json_each(?) batch JOIN links l ON l.src_id=batch.value
-           JOIN raw_events w ON w.id=l.dst_id JOIN raw_events c ON c.id=l.src_id
-           WHERE l.relation IN ('copied_from_window','switched_to_window')
-             AND l.method='deterministic_workflow@v2'
-             AND w.source='window' AND w.deleted=0 AND w.privacy_tier='shareable'
-             AND c.deleted=0 AND c.privacy_tier='shareable'
-             AND (w.valid_until IS NULL OR w.valid_until>?)
-             AND (c.valid_until IS NULL OR c.valid_until>?)""",
-        (json.dumps(list(copies)), now_ms(), now_ms()),
-    ):
-        event = copies[row["src_id"]]
-        ctx = event.setdefault("context", {})
-        src = row["relation"] == "copied_from_window"
-        side = "source" if src else "target"
-        win = _context(row)
-        ctx[f"{side}_window_event_id"] = row["id"]
-        for key, col in (
-            ("app", "app_name"),
-            ("window_title", "window_title"),
-            ("document", "document_name"),
+    now = now_ms()
+    copy_ids = list(copies)
+    for offset in range(0, len(copy_ids), _PROJECT_CHUNK_SIZE):
+        chunk = copy_ids[offset : offset + _PROJECT_CHUNK_SIZE]
+        marks = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"""SELECT l.src_id,l.relation,w.id,w.t_start,w.event_json,w.project,c.t_end AS copied_at
+               FROM links l INDEXED BY idx_links_src
+               CROSS JOIN raw_events c ON c.id=l.src_id
+               CROSS JOIN raw_events w ON w.id=l.dst_id
+               WHERE l.src_id IN ({marks})
+                 AND l.relation IN ('copied_from_window','switched_to_window')
+                 AND l.method='deterministic_workflow@v2'
+                 AND c.deleted=0 AND c.privacy_tier='shareable'
+                 AND (c.valid_until IS NULL OR c.valid_until>?)
+                 AND w.source='window' AND w.deleted=0 AND w.privacy_tier='shareable'
+                 AND (w.valid_until IS NULL OR w.valid_until>?)""",
+            (*chunk, now, now),
         ):
-            if win.get(col):
-                ctx[f"{side}_{key}"] = win[col]
-        if src:
-            if not event.get("project") and row["project"]:
-                event["project"] = row["project"]
-                ctx["project_inferred"] = True
-            anchors = set(event.get("anchors") or [])
-            if win.get("document_path"):
-                ctx["source_document_path"] = win["document_path"]
-                anchors.add(f"path:{win['document_path']}")
-            if win.get("document_name"):
-                anchors.add(f"doc:{str(win['document_name']).lower()}")
-            event["anchors"] = sorted(anchors)
-        else:
-            ctx["target_app_bundle"] = win.get("app_bundle")
-            ctx["target_switch_delay_ms"] = row["t_start"] - row["copied_at"]
+            event = copies[row["src_id"]]
+            ctx = event.setdefault("context", {})
+            src = row["relation"] == "copied_from_window"
+            side = "source" if src else "target"
+            win = _context(row)
+            ctx[f"{side}_window_event_id"] = row["id"]
+            for key, col in (
+                ("app", "app_name"),
+                ("window_title", "window_title"),
+                ("document", "document_name"),
+            ):
+                if win.get(col):
+                    ctx[f"{side}_{key}"] = win[col]
+            if src:
+                if not event.get("project") and row["project"]:
+                    event["project"] = row["project"]
+                    ctx["project_inferred"] = True
+                anchors = set(event.get("anchors") or [])
+                if win.get("document_path"):
+                    ctx["source_document_path"] = win["document_path"]
+                    anchors.add(f"path:{win['document_path']}")
+                if win.get("document_name"):
+                    anchors.add(f"doc:{str(win['document_name']).lower()}")
+                event["anchors"] = sorted(anchors)
+            else:
+                ctx["target_app_bundle"] = win.get("app_bundle")
+                ctx["target_switch_delay_ms"] = row["t_start"] - row["copied_at"]
     for event in copies.values():
         ctx = event.get("context") or {}
         if ctx.get("target_app") and ctx.get("source_app"):

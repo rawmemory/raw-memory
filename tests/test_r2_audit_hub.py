@@ -645,34 +645,34 @@ def test_p1_3_backfill_relations_incremental_write_txn_prevents_toctou_resurrect
             conn.execute("DELETE FROM relation_backfill_state")
 
         orig_tx = hub._tx
-        write_tx_calls = 0
+        saw_read_snapshot = False
         injected_race = False
 
         @contextmanager
         def _racing_tx(write: bool = False, *, batch: bool = False):
-            nonlocal write_tx_calls, injected_race
-            if write:
-                write_tx_calls += 1
-                # Call 1 is schema/state setup; Call 2 is the first chunk write txn AFTER read snapshot!
-                if write_tx_calls == 2 and not injected_race:
-                    injected_race = True
-                    with orig_tx(True) as rconn:
-                        # 1. Concurrent delete
-                        rconn.execute("UPDATE raw_events SET deleted = 1 WHERE id = 'ev_p13_1'")
-                        # 2. Concurrent downgrade to local_only
-                        rconn.execute(
-                            "UPDATE raw_events SET privacy_tier = 'local_only' WHERE id = 'ev_p13_2'"
-                        )
-                        # 3. Concurrent expiration
-                        rconn.execute(
-                            "UPDATE raw_events SET valid_until = ? WHERE id = 'ev_p13_3'",
-                            (now - 5_000,),
-                        )
-                        # 4. Concurrent edit (revision/updated_at bump)
-                        rconn.execute(
-                            "UPDATE raw_events SET revision = revision + 1, updated_at = updated_at + 1000 "
-                            "WHERE id = 'ev_p13_4'"
-                        )
+            nonlocal saw_read_snapshot, injected_race
+            if not write:
+                saw_read_snapshot = True
+            elif saw_read_snapshot and not injected_race:
+                # First chunk write txn AFTER the candidate read snapshot!
+                injected_race = True
+                with orig_tx(True) as rconn:
+                    # 1. Concurrent delete
+                    rconn.execute("UPDATE raw_events SET deleted = 1 WHERE id = 'ev_p13_1'")
+                    # 2. Concurrent downgrade to local_only
+                    rconn.execute(
+                        "UPDATE raw_events SET privacy_tier = 'local_only' WHERE id = 'ev_p13_2'"
+                    )
+                    # 3. Concurrent expiration
+                    rconn.execute(
+                        "UPDATE raw_events SET valid_until = ? WHERE id = 'ev_p13_3'",
+                        (now - 5_000,),
+                    )
+                    # 4. Concurrent edit (revision/updated_at bump)
+                    rconn.execute(
+                        "UPDATE raw_events SET revision = revision + 1, updated_at = updated_at + 1000 "
+                        "WHERE id = 'ev_p13_4'"
+                    )
             with orig_tx(write, batch=batch) as conn:
                 yield conn
 

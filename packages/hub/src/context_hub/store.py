@@ -7200,37 +7200,93 @@ class HubStore:
                 ).fetchall()
             return [self._episode_dict(conn, r, agent=agent, discover_titles=False) for r in rows]
 
-    def get_episode(self, episode_id: str, *, agent: bool = False) -> dict[str, Any]:
+    _EPISODE_LINKS_SQL_CHUNK = 400
+
+    @classmethod
+    def _fetch_episode_links(
+        cls,
+        conn: sqlite3.Connection,
+        ev_ids: list[str],
+        *,
+        agent: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Fetch top `limit` episode links in <=400-ID SQL chunks (avoids SQLite max-vars crash)."""
+        if not ev_ids or limit <= 0:
+            return []
+        cap = max(1, int(limit))
+        link_scope = " AND " + link_scope_sql() if agent else ""
+        by_id: dict[str, dict[str, Any]] = {}
+        chunk_size = cls._EPISODE_LINKS_SQL_CHUNK
+        for start in range(0, len(ev_ids), chunk_size):
+            batch = ev_ids[start : start + chunk_size]
+            ph = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"""SELECT * FROM links
+                    WHERE (src_id IN ({ph}) OR dst_id IN ({ph})) {link_scope}
+                    ORDER BY confidence DESC, id ASC LIMIT {cap}""",
+                [*batch, *batch],
+            ).fetchall()
+            for lr in rows:
+                lid = str(lr["id"])
+                if lid not in by_id:
+                    by_id[lid] = dict(lr)
+        ranked = sorted(
+            by_id.values(),
+            key=lambda d: (-float(d.get("confidence") or 0.0), str(d.get("id") or "")),
+        )
+        return ranked[:cap]
+
+    def get_episode(
+        self,
+        episode_id: str,
+        *,
+        agent: bool = False,
+        events_offset: int = 0,
+        events_limit: int | None = None,
+        include_events: bool = True,
+    ) -> dict[str, Any]:
         with self._tx(False) as conn:
             scope = " AND " + episode_scope_sql() if agent else ""
             row = conn.execute(f"SELECT * FROM episodes WHERE id=?{scope}", (episode_id,)).fetchone()
             if row is None or (agent and row["privacy_tier"] == "local_only"):
                 raise HubStoreError("Episode not found", 404)
             ep = self._episode_dict(conn, row, agent=agent)
-            ev_rows = conn.execute(
-                """SELECT r.* FROM raw_events r
-                   JOIN episode_events ee ON ee.raw_id = r.id
-                   WHERE ee.episode_id=? AND r.deleted=0
-                   ORDER BY r.t_start ASC, r.id""",
-                (episode_id,),
-            ).fetchall()
-            events = [
-                self._hydrate_raw(conn, r, agent=agent)
-                for r in ev_rows
-                if not (agent and (r["privacy_tier"] == "local_only" or not ordinary_source(r["source"])))
-            ]
-            ev_id_set = [e["id"] for e in events]
-            links: list[dict[str, Any]] = []
-            if ev_id_set:
-                ph = ",".join("?" for _ in ev_id_set)
-                link_scope = " AND " + link_scope_sql() if agent else ""
-                link_rows = conn.execute(
-                    f"""SELECT * FROM links
-                        WHERE (src_id IN ({ph}) OR dst_id IN ({ph})) {link_scope}
-                        ORDER BY confidence DESC LIMIT 50""",
-                    [*ev_id_set, *ev_id_set],
-                ).fetchall()
-                links = [dict(lr) for lr in link_rows]
+            ev_filter = (
+                " AND r.privacy_tier != 'local_only'"
+                " AND r.source != 'vault' COLLATE NOCASE"
+                " AND r.source NOT LIKE 'vault.%'"
+                if agent
+                else ""
+            )
+            eff_offset = max(0, int(events_offset or 0))
+            events: list[dict[str, Any]] = []
+            if include_events:
+                if events_limit is not None:
+                    eff_limit = max(1, int(events_limit))
+                    ev_rows = conn.execute(
+                        f"""SELECT r.* FROM raw_events r
+                           JOIN episode_events ee ON ee.raw_id = r.id
+                           WHERE ee.episode_id=? AND r.deleted=0{ev_filter}
+                           ORDER BY r.t_start ASC, r.id
+                           LIMIT ? OFFSET ?""",
+                        (episode_id, eff_limit, eff_offset),
+                    ).fetchall()
+                else:
+                    ev_rows = conn.execute(
+                        f"""SELECT r.* FROM raw_events r
+                           JOIN episode_events ee ON ee.raw_id = r.id
+                           WHERE ee.episode_id=? AND r.deleted=0{ev_filter}
+                           ORDER BY r.t_start ASC, r.id""",
+                        (episode_id,),
+                    ).fetchall()
+                events = [
+                    self._hydrate_raw(conn, r, agent=agent)
+                    for r in ev_rows
+                    if not (agent and (r["privacy_tier"] == "local_only" or not ordinary_source(r["source"])))
+                ]
+            ev_id_set = [e["id"] for e in events] if include_events else list(ep.get("event_ids") or [])
+            links = self._fetch_episode_links(conn, ev_id_set, agent=agent, limit=50)
             ep["events"] = events
             ep["links"] = links
             return ep
@@ -11206,6 +11262,9 @@ class HubStore:
                             return verified
             return verified
 
+    _MAX_EVIDENCE_CONTEXT_TURNS = 20
+    _MAX_EVIDENCE_CONTEXT_CHARS = 2000
+
     def get_evidence_context_window(
         self,
         raw_id: str,
@@ -11220,6 +11279,9 @@ class HubStore:
         Prevents orphaned single-turn quotes (e.g. an elliptical user confirmation like
         "那就叫这个名字吧") from losing the antecedent question or proposal.
         """
+        eff_before = max(0, min(int(before or 0), self._MAX_EVIDENCE_CONTEXT_TURNS))
+        eff_after = max(0, min(int(after or 0), self._MAX_EVIDENCE_CONTEXT_TURNS))
+        eff_max_chars = max(40, min(int(max_chars or 360), self._MAX_EVIDENCE_CONTEXT_CHARS))
         with self._tx(False) as conn:
             row = conn.execute(
                 "SELECT * FROM raw_events WHERE id=? AND deleted=0", (raw_id,)
@@ -11248,14 +11310,14 @@ class HubStore:
                     "source": str(r["source"]),
                     "t_start": int(r["t_start"]),
                     "title": title,
-                    "quote": body[:max_chars],
+                    "quote": body[:eff_max_chars],
                 }
 
             ep_id = row["episode_id"]
-            if not ep_id:
+            if not ep_id or (eff_before == 0 and eff_after == 0):
                 return {
                     "raw_id": raw_id,
-                    "episode_id": None,
+                    "episode_id": ep_id,
                     "turns": [_compact(row, "cited")],
                 }
 
@@ -11291,8 +11353,8 @@ class HubStore:
                 }
 
             turns: list[dict[str, Any]] = []
-            start = max(0, idx - max(0, before))
-            end = min(len(siblings), idx + max(0, after) + 1)
+            start = max(0, idx - eff_before)
+            end = min(len(siblings), idx + eff_after + 1)
             for i in range(start, end):
                 role = "cited" if i == idx else ("prev_context" if i < idx else "next_context")
                 turns.append(_compact(siblings[i], role))
@@ -18995,6 +19057,453 @@ class HubStore:
             result = self.compact_related_payload_to_budget(result, eff_max_tokens)
         return result
 
+    _DEFAULT_EXPAND_AGENT_MAX_TOKENS = 4000
+    _MAX_EXPAND_AGENT_MAX_TOKENS = 16000
+    _MIN_EXPAND_AGENT_MAX_TOKENS = 128
+
+    @staticmethod
+    def _strip_raw_expand_duplication(rec: dict[str, Any], *, drop_heavy: bool = False) -> None:
+        """Deduplicate overlapping body/title fields and optional boilerplate on an expanded raw record."""
+        body_text = rec.get("body_text")
+        title = rec.get("title")
+        content = rec.get("content")
+        if isinstance(content, dict):
+            if body_text is not None and isinstance(content.get("text"), str):
+                content.pop("text", None)
+            if title is not None and content.get("title") == title:
+                content.pop("title", None)
+            if not content:
+                rec.pop("content", None)
+        for none_k in ("locator", "body_blob_sha256", "curation_tier", "valid_until", "project"):
+            if rec.get(none_k) is None:
+                rec.pop(none_k, None)
+        for empty_k in ("anchors", "links"):
+            if rec.get(empty_k) == []:
+                rec.pop(empty_k, None)
+        if rec.get("body_truncated") is False:
+            rec.pop("body_truncated", None)
+        for boiler_k in ("t_observed", "device_id", "content_hash", "revision"):
+            rec.pop(boiler_k, None)
+        if drop_heavy:
+            for heavy_k in ("provenance", "anchors", "links", "context", "privacy", "content"):
+                rec.pop(heavy_k, None)
+
+    @classmethod
+    def _shrink_exchange_window_turns(
+        cls,
+        win: dict[str, Any],
+        *,
+        radius: int,
+        quote_tok: int,
+        drop_cited: bool = False,
+    ) -> None:
+        turns = win.get("turns")
+        if not isinstance(turns, list) or not turns:
+            return
+        cited_idx = next(
+            (i for i, t in enumerate(turns) if isinstance(t, dict) and t.get("role") == "cited"),
+            len(turns) // 2,
+        )
+        lo = max(0, cited_idx - radius)
+        hi = min(len(turns), cited_idx + radius + 1)
+        kept: list[dict[str, Any]] = []
+        for idx in range(lo, hi):
+            t = turns[idx]
+            if not isinstance(t, dict):
+                continue
+            if drop_cited and t.get("role") == "cited":
+                continue
+            if quote_tok > 0 and isinstance(t.get("quote"), str):
+                t["quote"] = cls._clip_related_text_to_tokens(t["quote"], quote_tok)
+            if isinstance(t.get("title"), str):
+                t["title"] = cls._clip_related_text_to_tokens(t["title"], min(24, max(8, quote_tok)))
+            kept.append(t)
+        win["turns"] = kept
+
+    @staticmethod
+    def _fit_string_field_exact(
+        payload: dict[str, Any],
+        container: dict[str, Any],
+        key: str,
+        budget: int,
+        *,
+        ellipsis: bool = True,
+    ) -> bool:
+        """Binary-search `container[key]` so `_approx_tokens(payload) <= budget`. Returns True if trimmed."""
+        val = container.get(key)
+        if not isinstance(val, str) or not val:
+            return False
+        if _approx_tokens(payload) <= budget:
+            return False
+        suffix = "…" if ellipsis else ""
+        lo, hi = 0, len(val)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            cand = (val[:mid].rstrip() + suffix) if (ellipsis and mid > 0) else val[:mid]
+            container[key] = cand
+            if _approx_tokens(payload) <= budget:
+                lo = mid
+            else:
+                hi = mid - 1
+        container[key] = (val[:lo].rstrip() + suffix) if (ellipsis and lo > 0) else val[:lo]
+        return lo < len(val)
+
+    @classmethod
+    def compact_expand_payload_to_budget(
+        cls,
+        payload: dict[str, Any],
+        max_tokens: int,
+    ) -> dict[str, Any]:
+        """Deterministically compact an `expand()` / `expand_evidence` payload to stay strictly `<= max_tokens`.
+
+        Uses the unified Wave 3C CJK `1.0` token estimator (`_approx_tokens`), preserves record & evidence
+        `ev_...` IDs, keeps pagination (`offset`, `has_more`, `next_offset`) gap-free when trimming lists,
+        and preserves exact `full_content` character offset math for blob slices.
+        """
+        budget = max(cls._MIN_EXPAND_AGENT_MAX_TOKENS, int(max_tokens))
+        if _approx_tokens(payload) <= budget:
+            return payload
+
+        def _over() -> bool:
+            return _approx_tokens(payload) > budget
+
+        kind = str(payload.get("kind") or "")
+        rec = payload.get("record")
+
+        # ---------------- Episode Compaction & Gap-Free Pagination ----------------
+        if kind == "episode" and isinstance(rec, dict):
+            def _sync_ep_page(*, keep_event_ids: bool = True) -> None:
+                evs = rec.get("events")
+                if not isinstance(evs, list):
+                    return
+                returned = len(evs)
+                eff_off = max(0, int(payload.get("offset") or 0))
+                total = max(int(payload.get("total_events") or rec.get("event_count") or returned), eff_off + returned)
+                has_more = (eff_off + returned) < total
+                payload["offset"] = eff_off
+                payload["returned_events"] = returned
+                payload["total_events"] = total
+                payload["has_more"] = has_more
+                payload["next_offset"] = (eff_off + returned) if has_more else None
+                if (
+                    keep_event_ids
+                    and isinstance(rec.get("event_ids"), list)
+                    and (has_more or eff_off > 0 or len(rec["event_ids"]) > returned)
+                ):
+                    rec["event_ids"] = [str(e["id"]) for e in evs if isinstance(e, dict) and e.get("id")]
+
+            # Pass 1: Lossless dedup & boilerplate stripping.
+            for opt_k in ("markdown_path", "curated_by", "boundary_reason"):
+                if not rec.get(opt_k):
+                    rec.pop(opt_k, None)
+            for list_k in ("entities", "links"):
+                if rec.get(list_k) == []:
+                    rec.pop(list_k, None)
+
+            evs = rec.get("events")
+            if isinstance(evs, list):
+                _sync_ep_page(keep_event_ids=True)
+                for ev in evs:
+                    if isinstance(ev, dict):
+                        ev.pop("episode_id", None)
+                        cls._strip_raw_expand_duplication(ev, drop_heavy=False)
+                if not _over():
+                    return payload
+            else:
+                # `level == "summary"`: trim huge `event_ids` list while preserving `event_count`.
+                eids = rec.get("event_ids")
+                if isinstance(eids, list) and eids:
+                    for cap in (50, 20, 10, 5, 0):
+                        if not _over():
+                            break
+                        if len(eids) > cap:
+                            del eids[cap:]
+                            rec["event_ids_truncated"] = True
+                    if _over() and not eids:
+                        rec.pop("event_ids", None)
+                if not _over():
+                    return payload
+
+            # Pass 2: Trim links, entities, and heavy nested metadata on raw events before paginating events.
+            links = rec.get("links")
+            if _over() and isinstance(links, list):
+                for ln in links:
+                    if isinstance(ln, dict):
+                        for drop_k in ("evidence", "method", "created_at"):
+                            ln.pop(drop_k, None)
+                for cap in (10, 4, 1, 0):
+                    if not _over():
+                        break
+                    if len(links) > cap:
+                        del links[cap:]
+                if _over() and not links:
+                    rec.pop("links", None)
+            if _over() and isinstance(evs, list):
+                for ev in evs:
+                    if isinstance(ev, dict):
+                        cls._strip_raw_expand_duplication(ev, drop_heavy=True)
+            ents = rec.get("entities")
+            if _over() and isinstance(ents, list):
+                for cap in (16, 6, 0):
+                    if not _over():
+                        break
+                    if len(ents) > cap:
+                        del ents[cap:]
+                if _over() and not ents:
+                    rec.pop("entities", None)
+            if not _over():
+                return payload
+
+            # Pass 3: Binary-search the largest complete page `events[:k]` (k >= 1) that fits `<= budget`.
+            if isinstance(evs, list) and len(evs) > 1:
+                orig_evs = list(evs)
+                rec["events"] = orig_evs[:1]
+                _sync_ep_page(keep_event_ids=True)
+                if not _over():
+                    lo, hi = 1, len(orig_evs)
+                    while lo < hi:
+                        mid = (lo + hi + 1) // 2
+                        rec["events"] = orig_evs[:mid]
+                        _sync_ep_page(keep_event_ids=True)
+                        if not _over():
+                            lo = mid
+                        else:
+                            hi = mid - 1
+                    rec["events"] = orig_evs[:lo]
+                    _sync_ep_page(keep_event_ids=True)
+                    return payload
+                # Even k=1 exceeds budget; keep 1 event so pagination strictly advances (`next_offset = offset + 1`).
+                rec["events"] = orig_evs[:1]
+                _sync_ep_page(keep_event_ids=True)
+
+            # Pass 4: Single-event or summary fallback when still over budget.
+            if _over() and isinstance(rec.get("events"), list) and rec["events"]:
+                rec.pop("event_ids", None)
+            for opt_k in ("links", "entities", "created_at", "updated_at", "revision", "privacy_tier", "boundary_reason"):
+                if _over():
+                    rec.pop(opt_k, None)
+            for txt_k in ("overview", "summary"):
+                if _over() and isinstance(rec.get(txt_k), str) and rec[txt_k]:
+                    rec[txt_k] = cls._clip_related_text_to_tokens(rec[txt_k], max(24, budget // 8))
+            if _over() and isinstance(rec.get("events"), list) and rec["events"]:
+                ev0 = rec["events"][0]
+                if isinstance(ev0, dict):
+                    cls._strip_raw_expand_duplication(ev0, drop_heavy=True)
+                    for opt_ev_k in ("locator", "transcript_verification", "body_blob_sha256", "body_char_len"):
+                        if _over():
+                            ev0.pop(opt_ev_k, None)
+                    for body_k in ("body_text", "snippet"):
+                        if _over() and isinstance(ev0.get(body_k), str) and ev0[body_k]:
+                            if cls._fit_string_field_exact(payload, ev0, body_k, budget, ellipsis=True):
+                                ev0["body_truncated"] = True
+                            if _over() and ev0.get("body_truncated"):
+                                cls._fit_string_field_exact(payload, ev0, body_k, budget, ellipsis=True)
+                    if _over() and isinstance(ev0.get("title"), str) and ev0["title"]:
+                        cls._fit_string_field_exact(payload, ev0, "title", budget, ellipsis=True)
+            for txt_k in ("overview", "summary", "title"):
+                if _over() and isinstance(rec.get(txt_k), str) and rec[txt_k]:
+                    cls._fit_string_field_exact(payload, rec, txt_k, budget, ellipsis=True)
+            if isinstance(rec.get("events"), list):
+                _sync_ep_page(keep_event_ids=False)
+            return payload
+
+        # ---------------- Decision / Memory / Markdown Card Compaction ----------------
+        if kind in {"decision", "memory", "markdown_card"} and isinstance(rec, dict):
+            is_md = kind == "markdown_card"
+            ev_container: dict[str, Any] = payload if is_md else rec
+            ev_list = ev_container.get("evidence")
+
+            def _sync_ev_page() -> None:
+                if is_md or "total_evidence" not in payload:
+                    return
+                cur_list = rec.get("evidence") if isinstance(rec.get("evidence"), list) else []
+                returned = len(cur_list)
+                eff_off = max(0, int(payload.get("offset") or 0))
+                total = max(int(payload.get("total_evidence") or returned), eff_off + returned)
+                has_more = (eff_off + returned) < total
+                payload["offset"] = eff_off
+                payload["returned_evidence"] = returned
+                payload["total_evidence"] = total
+                payload["has_more"] = has_more
+                payload["next_offset"] = (eff_off + returned) if has_more else None
+
+            def _unwrap_ev(item: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None, str]:
+                if is_md:
+                    inner = item.get("record") if isinstance(item.get("record"), dict) else item
+                    win = item.get("exchange_window") if isinstance(item.get("exchange_window"), dict) else None
+                    return inner, win, "exchange_window"
+                win = item.get("context_window") if isinstance(item.get("context_window"), dict) else None
+                return item, win, "context_window"
+
+            # Pass 1: Strip duplicate body/title & boilerplate across expanded evidence items.
+            if isinstance(ev_list, list) and ev_list:
+                for item in ev_list:
+                    if not isinstance(item, dict):
+                        continue
+                    inner, win, _wk = _unwrap_ev(item)
+                    cls._strip_raw_expand_duplication(inner, drop_heavy=False)
+                    if is_md:
+                        item.pop("content_is_untrusted_data", None)
+                    if isinstance(win, dict):
+                        cls._shrink_exchange_window_turns(win, radius=1, quote_tok=60, drop_cited=True)
+                if not _over():
+                    return payload
+
+                # Pass 2: Strip heavy metadata & context windows before trimming evidence items.
+                for item in ev_list:
+                    if not isinstance(item, dict):
+                        continue
+                    inner, _win, wk = _unwrap_ev(item)
+                    cls._strip_raw_expand_duplication(inner, drop_heavy=True)
+                    item.pop(wk, None)
+                    inner.pop("full_content", None)
+                if not _over():
+                    return payload
+
+                # When multiple evidence sources exist, bound per-item body so one verbose source doesn't starve the page.
+                if len(ev_list) > 1:
+                    per_item_tok = min(280, max(64, budget // 5))
+                    for item in ev_list:
+                        if not isinstance(item, dict):
+                            continue
+                        inner, _win, _wk = _unwrap_ev(item)
+                        if isinstance(inner.get("body_text"), str) and _approx_tokens(inner["body_text"]) > per_item_tok:
+                            inner["body_text"] = cls._clip_related_text_to_tokens(inner["body_text"], per_item_tok)
+                            inner["body_truncated"] = True
+                    if not _over():
+                        return payload
+
+                # Pass 3: Binary-search largest complete page `evidence[:k]` (k >= 1) that fits `<= budget`.
+                if len(ev_list) > 1:
+                    orig_ev = list(ev_list)
+                    ev_container["evidence"] = orig_ev[:1]
+                    _sync_ev_page()
+                    if not _over():
+                        lo, hi = 1, len(orig_ev)
+                        while lo < hi:
+                            mid = (lo + hi + 1) // 2
+                            ev_container["evidence"] = orig_ev[:mid]
+                            _sync_ev_page()
+                            if not _over():
+                                lo = mid
+                            else:
+                                hi = mid - 1
+                        ev_container["evidence"] = orig_ev[:lo]
+                        _sync_ev_page()
+                        return payload
+                    ev_container["evidence"] = orig_ev[:1]
+                    _sync_ev_page()
+
+                # Pass 4: Compact single remaining evidence item so pagination still advances cleanly.
+                if _over() and ev_container["evidence"]:
+                    item0 = ev_container["evidence"][0]
+                    if isinstance(item0, dict):
+                        inner0, _win0, wk0 = _unwrap_ev(item0)
+                        item0.pop(wk0, None)
+                        cls._strip_raw_expand_duplication(inner0, drop_heavy=True)
+                        for opt_k in ("locator", "transcript_verification", "body_blob_sha256", "body_char_len"):
+                            if _over():
+                                inner0.pop(opt_k, None)
+                        if _over() and isinstance(inner0.get("body_text"), str) and inner0["body_text"]:
+                            if cls._fit_string_field_exact(payload, inner0, "body_text", budget, ellipsis=True):
+                                inner0["body_truncated"] = True
+                            if _over() and inner0.get("body_truncated"):
+                                cls._fit_string_field_exact(payload, inner0, "body_text", budget, ellipsis=True)
+                        if _over() and isinstance(inner0.get("title"), str) and inner0["title"]:
+                            cls._fit_string_field_exact(payload, inner0, "title", budget, ellipsis=True)
+
+            # Final fallback: trim oversized `evidence_ids` tail (preserving returned items' IDs) & card body/statement.
+            if _over():
+                if is_md:
+                    payload.pop("memory_file", None)
+                for eids_holder in (payload, rec):
+                    eids = eids_holder.get("evidence_ids")
+                    if _over() and isinstance(eids, list) and len(eids) > 10:
+                        for cap in (40, 20, 10, 5, 1):
+                            if not _over():
+                                break
+                            if len(eids) > cap:
+                                del eids[cap:]
+                for txt_k in ("body", "statement", "rationale", "title", "topic"):
+                    if _over() and isinstance(rec.get(txt_k), str) and rec[txt_k]:
+                        cls._fit_string_field_exact(payload, rec, txt_k, budget, ellipsis=True)
+                _sync_ev_page()
+            return payload
+
+        # ---------------- Raw Record Compaction (Preserving Exact `full_content` Offsets) ----------------
+        if kind == "raw" and isinstance(rec, dict):
+            fc = rec.get("full_content") if isinstance(rec.get("full_content"), dict) else None
+            if fc is not None:
+                fc.pop("content_is_untrusted_data", None)
+                if fc.get("title") == rec.get("title"):
+                    fc.pop("title", None)
+                if fc.get("locator") == rec.get("locator"):
+                    fc.pop("locator", None)
+                if fc.get("sha256") and fc.get("sha256") == rec.get("body_blob_sha256"):
+                    fc.pop("sha256", None)
+
+            # Pass 1: Lossless dedup; when `full_content` is present, drop duplicate inline preview before touching `full_content`.
+            cls._strip_raw_expand_duplication(rec, drop_heavy=False)
+            if _over() and fc is not None:
+                rec.pop("body_text", None)
+            if not _over():
+                return payload
+
+            # Pass 2: Progressively shrink `exchange_window` around `"cited"` before touching primary raw text.
+            win = payload.get("exchange_window")
+            if _over() and isinstance(win, dict):
+                for rad, qtok, drop_c in ((10, 80, True), (5, 60, True), (2, 40, True), (1, 24, True)):
+                    if not _over():
+                        break
+                    cls._shrink_exchange_window_turns(win, radius=rad, quote_tok=qtok, drop_cited=drop_c)
+                if _over():
+                    payload.pop("exchange_window", None)
+            if _over():
+                cls._strip_raw_expand_duplication(rec, drop_heavy=True)
+            if not _over():
+                return payload
+
+            # Pass 3: Trim optional raw metadata, then binary-fit primary text (`full_content.text` or `body_text`).
+            for opt_k in ("transcript_verification", "locator", "episode_id", "project", "actor", "kind", "body_blob_sha256", "body_char_len"):
+                if _over():
+                    rec.pop(opt_k, None)
+            if _over() and fc is not None and isinstance(fc.get("text"), str) and fc["text"]:
+                orig_text = fc["text"]
+                fc_off = max(0, int(fc.get("offset") or 0))
+                fc_total = max(int(fc.get("total_chars") or (fc_off + len(orig_text))), fc_off + len(orig_text))
+                lo, hi = 0, len(orig_text)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    fc["text"] = orig_text[:mid]
+                    fc["returned_chars"] = mid
+                    fc["has_more"] = (fc_off + mid) < fc_total
+                    fc["next_offset"] = (fc_off + mid) if fc["has_more"] else None
+                    if not _over():
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                fc["text"] = orig_text[:lo]
+                fc["returned_chars"] = lo
+                fc["has_more"] = (fc_off + lo) < fc_total
+                fc["next_offset"] = (fc_off + lo) if fc["has_more"] else None
+            elif _over() and isinstance(rec.get("body_text"), str) and rec["body_text"]:
+                orig_len = len(rec["body_text"])
+                if cls._fit_string_field_exact(payload, rec, "body_text", budget, ellipsis=False):
+                    returned_chars = len(str(rec["body_text"]))
+                    rec["body_truncated"] = True
+                    payload["has_more"] = returned_chars < orig_len
+                    payload["next_offset"] = returned_chars if payload["has_more"] else None
+                    if _over():
+                        cls._fit_string_field_exact(payload, rec, "body_text", budget, ellipsis=False)
+                        returned_chars = len(str(rec["body_text"]))
+                        payload["has_more"] = returned_chars < orig_len
+                        payload["next_offset"] = returned_chars if payload["has_more"] else None
+            if _over() and isinstance(rec.get("title"), str) and rec["title"]:
+                cls._fit_string_field_exact(payload, rec, "title", budget, ellipsis=True)
+            return payload
+
+        return payload
+
     def expand(
         self,
         item_id: str,
@@ -19002,7 +19511,8 @@ class HubStore:
         kind: str = "auto",
         level: str = "overview",
         offset: int = 0,
-        limit: int = 8000,
+        limit: int = 4000,
+        max_tokens: int | None = None,
         agent: bool = True,
     ) -> dict[str, Any]:
         if kind == "auto":
@@ -19015,20 +19525,76 @@ class HubStore:
             else:
                 kind = "raw"
 
+        eff_offset = max(0, int(offset or 0))
+        eff_limit = (
+            int(limit)
+            if (limit is not None and int(limit) > 0)
+            else self._DEFAULT_EXPAND_AGENT_MAX_TOKENS
+        )
+        eff_budget: int | None
+        if max_tokens is not None:
+            eff_budget = max(
+                self._MIN_EXPAND_AGENT_MAX_TOKENS,
+                min(int(max_tokens), self._MAX_EXPAND_AGENT_MAX_TOKENS),
+            )
+        elif agent:
+            if kind == "raw" and eff_limit < 256:
+                eff_budget = 256
+            else:
+                eff_budget = max(
+                    self._MIN_EXPAND_AGENT_MAX_TOKENS,
+                    min(eff_limit, self._MAX_EXPAND_AGENT_MAX_TOKENS),
+                )
+        else:
+            eff_budget = None
+
         if kind == "raw":
             record = self.get_raw(item_id, agent=agent)
-            if level == "raw" and (record.get("body_blob_sha256") or offset > 0):
+            if level == "raw" and (record.get("body_blob_sha256") or eff_offset > 0):
+                raw_char_limit = min(eff_limit, 64000) if agent else eff_limit
                 record["full_content"] = self.get_raw_content(
-                    item_id, offset=offset, limit=limit, agent=agent
+                    item_id, offset=eff_offset, limit=raw_char_limit, agent=agent
                 )
-            return {"content_is_untrusted_data": True, "kind": "raw", "record": record}
+            res: dict[str, Any] = {"content_is_untrusted_data": True, "kind": "raw", "record": record}
+            if eff_budget is not None:
+                res = self.compact_expand_payload_to_budget(res, eff_budget)
+            return res
 
         if kind == "episode":
-            ep = self.get_episode(item_id, agent=agent)
             if level == "summary":
+                ep = self.get_episode(item_id, agent=agent, include_events=False)
+                total_events = int(ep.get("event_count") or len(ep.get("event_ids") or []))
                 ep.pop("events", None)
                 ep.pop("overview", None)
-            elif level == "overview":
+                res = {
+                    "content_is_untrusted_data": True,
+                    "kind": "episode",
+                    "record": ep,
+                    "offset": eff_offset,
+                    "returned_events": 0,
+                    "total_events": total_events,
+                    "has_more": eff_offset < total_events,
+                    "next_offset": eff_offset if eff_offset < total_events else None,
+                }
+                if eff_budget is not None:
+                    res = self.compact_expand_payload_to_budget(res, eff_budget)
+                return res
+
+            events_fetch_limit: int | None = None
+            if eff_budget is not None:
+                events_fetch_limit = min(400, max(25, eff_budget // 18))
+            elif eff_offset > 0:
+                events_fetch_limit = max(1, min(eff_limit, 500))
+
+            ep = self.get_episode(
+                item_id,
+                agent=agent,
+                events_offset=eff_offset,
+                events_limit=events_fetch_limit,
+                include_events=True,
+            )
+            total_events = int(ep.get("event_count") or len(ep.get("event_ids") or []))
+            if level == "overview":
                 ov_events: list[dict[str, Any]] = []
                 for e in ep.get("events", []):
                     ov: dict[str, Any] = {
@@ -19046,7 +19612,25 @@ class HubStore:
                         ov["asr_engine"] = tv["asr_engine"]
                     ov_events.append(ov)
                 ep["events"] = ov_events
-            return {"content_is_untrusted_data": True, "kind": "episode", "record": ep}
+            returned_events = len(ep.get("events", []))
+            has_more = (eff_offset + returned_events) < total_events
+            if has_more or eff_offset > 0:
+                ep["event_ids"] = [
+                    str(e["id"]) for e in ep.get("events", []) if isinstance(e, dict) and e.get("id")
+                ]
+            res = {
+                "content_is_untrusted_data": True,
+                "kind": "episode",
+                "record": ep,
+                "offset": eff_offset,
+                "returned_events": returned_events,
+                "total_events": total_events,
+                "has_more": has_more,
+                "next_offset": (eff_offset + returned_events) if has_more else None,
+            }
+            if eff_budget is not None:
+                res = self.compact_expand_payload_to_budget(res, eff_budget)
+            return res
 
         if kind == "decision":
             with self._tx(False) as conn:
@@ -19058,15 +19642,34 @@ class HubStore:
                     if has_private_evidence(conn, dec["evidence_ids"]):
                         raise HubStoreError("Decision not found", 404)
                     hide_withheld_successors(conn, [dec])
+            res = {"content_is_untrusted_data": True, "kind": "decision", "record": dec}
             if level == "raw":
+                all_eids = list(dec["evidence_ids"])
+                total_ev = len(all_eids)
+                if eff_budget is not None:
+                    fetch_cap = min(total_ev, max(16, min(64, eff_budget // 60)))
+                    slice_eids = all_eids[eff_offset : eff_offset + fetch_cap] if eff_offset < total_ev else []
+                elif eff_offset > 0:
+                    slice_eids = all_eids[eff_offset : eff_offset + eff_limit] if eff_offset < total_ev else []
+                else:
+                    slice_eids = all_eids
                 dec["evidence"] = [
                     {
                         **self.get_raw(eid, agent=agent),
                         "context_window": self.get_evidence_context_window(eid, agent=agent),
                     }
-                    for eid in dec["evidence_ids"]
+                    for eid in slice_eids
                 ]
-            return {"content_is_untrusted_data": True, "kind": "decision", "record": dec}
+                returned_ev = len(dec["evidence"])
+                has_more = (eff_offset + returned_ev) < total_ev
+                res["offset"] = eff_offset
+                res["returned_evidence"] = returned_ev
+                res["total_evidence"] = total_ev
+                res["has_more"] = has_more
+                res["next_offset"] = (eff_offset + returned_ev) if has_more else None
+            if eff_budget is not None:
+                res = self.compact_expand_payload_to_budget(res, eff_budget)
+            return res
 
         if kind == "memory":
             with self._tx(False) as conn:
@@ -19077,17 +19680,36 @@ class HubStore:
                 if row is None:
                     raise HubStoreError("Memory not found", 404)
                 mem = self._memory_dict(conn, row)
+            res = {"content_is_untrusted_data": True, "kind": "memory", "record": mem}
             if level == "raw":
+                all_eids = list(mem["evidence_ids"])
+                total_ev = len(all_eids)
+                if eff_budget is not None:
+                    fetch_cap = min(total_ev, max(16, min(64, eff_budget // 60)))
+                    slice_eids = all_eids[eff_offset : eff_offset + fetch_cap] if eff_offset < total_ev else []
+                elif eff_offset > 0:
+                    slice_eids = all_eids[eff_offset : eff_offset + eff_limit] if eff_offset < total_ev else []
+                else:
+                    slice_eids = all_eids
                 mem["evidence"] = [
                     {
                         **self.get_raw(eid, agent=agent),
                         "context_window": self.get_evidence_context_window(eid, agent=agent),
                     }
-                    for eid in mem["evidence_ids"]
+                    for eid in slice_eids
                 ]
+                returned_ev = len(mem["evidence"])
+                has_more = (eff_offset + returned_ev) < total_ev
+                res["offset"] = eff_offset
+                res["returned_evidence"] = returned_ev
+                res["total_evidence"] = total_ev
+                res["has_more"] = has_more
+                res["next_offset"] = (eff_offset + returned_ev) if has_more else None
             if agent and not self.read_only and mem.get("id"):
                 self.record_memory_usage([str(mem["id"])], agent=True)
-            return {"content_is_untrusted_data": True, "kind": "memory", "record": mem}
+            if eff_budget is not None:
+                res = self.compact_expand_payload_to_budget(res, eff_budget)
+            return res
 
         raise HubStoreError(f"Unknown expand kind: {kind}", 400)
 
