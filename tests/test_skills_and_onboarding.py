@@ -397,6 +397,12 @@ async function runScenario(opts) {
             }),
           };
         }
+        if (u.includes('/api/v1/dream/runners')) {
+          return { ok: true, json: async () => ({
+            active_runner: 'agy', runner_mode: 'auto', candidate_order: ['agy','codex'],
+            runners: [{kind:'agy',label:'Antigravity CLI', ready:true}],
+          }) };
+        }
         if (u.includes('/api/v1/dream/run-now')) {
           dreamBodies.push(JSON.parse(String(init.body || '{}')));
           return { ok: true, status: 200, json: async () => ({ ok: true }) };
@@ -512,12 +518,17 @@ async function runScenario(opts) {
     if (!obEl.querySelector('[data-ob-action="import-agent-memories"]').disabled ||
         obEl.querySelector('input[data-ob-imp-source]:checked')) errs.push('Sources selected by default');
     const first = obEl.querySelector('input[data-ob-imp-source]');
+    first.focus();
     first.click();
     await tick(20);
+    if (w.document.activeElement?.dataset.obImpSource !== first.dataset.obImpSource) errs.push('Lost source focus');
     obEl.querySelector('[data-ob-action="import-agent-memories"]').click();
     await tick(90);
     previewVisibleAfterImport = Boolean(obEl.querySelector('[data-testid="onboarding-memory-preview"]'));
     importDoneText = (obEl.querySelector('.ob-imp-done-strip') || {}).textContent || '';
+    if (obEl.querySelector('[data-testid="onboarding-step4-extract"]')?.textContent.includes('已导入其他 AI')) {
+      errs.push('Import results leaked into extraction status');
+    }
     importRowTextAfter = (obEl.querySelector('.ob-imp-row-sub') || {}).textContent || '';
     const cb = obEl.querySelector('input[data-ob-imp-source]');
     if (cb) {
@@ -528,6 +539,11 @@ async function runScenario(opts) {
     }
   }
   if (opts.clickExtract && hasExtractCard) {
+    const beforeExtract = obEl.querySelector('[data-testid="onboarding-step4-extract"]').textContent;
+    for (const word of ['Antigravity CLI','其他已配置的模型','云端模型','筛选片段']) {
+      if (!beforeExtract.includes(word)) errs.push('Missing model disclosure: ' + word);
+    }
+    if (dreamBodies.length) errs.push('Runner inspection submitted a job without consent');
     obEl.querySelector('[data-ob-action="run-first-extract"]').click();
     await tick(50);
   }
@@ -660,7 +676,7 @@ async function runScenario(opts) {
     assert imp["previewVisibleAfterImport"] is True
     assert "失败 1 条" in imp["importDoneText"]
     assert "已导入（共 3 条）" in imp["importRowTextAfter"]
-    assert imp["importBtnTextWhenRecheckingImported"] == "导入所选来源（1 份）"
+    assert imp["importBtnTextWhenRecheckingImported"] == "重新核对所选来源（1 份）"
 
     # Step 4 Priority Path B (zero-input extraction from local history)
     ext = out["extractScenario"]

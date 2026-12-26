@@ -800,6 +800,7 @@ const dom = new JSDOM(html, {
       if (u.includes('/api/v1/telemetry/config')) {
         const body = JSON.parse(init.body || '{}');
         configPosts.push(body);
+        if (win.__failTelemetry) return { ok: false, status: 503, json: async () => ({ ok: false }) };
         if (typeof body.enabled === 'boolean') {
           telState.enabled = body.enabled;
           telState.configured_enabled = body.enabled;
@@ -926,6 +927,52 @@ const dom = new JSDOM(html, {
   if (card.textContent.includes('纯离线')) throw new Error('declining telemetry does not disable hosted agents');
   const yesBtn = card.querySelector('[data-choice="yes"]');
   if (yesBtn.classList.contains('md-btn--filled')) throw new Error('onboarding telemetry must NEVER be pre-checked');
+
+  // A saved, partial choice must survive reopening and completing the wizard.
+  w.closeOnboardingOverlay();
+  Object.assign(telState, {decided:true, configured_enabled:true, enabled:true,
+    usage_stats:true, auto_error_reports:false, env_disabled:false});
+  const beforePosts = configPosts.length;
+  const reopen = async () => {
+    await w.openOnboardingOverlay(4);
+    await new Promise((r)=>setTimeout(r,40));
+  };
+  const getOb = (sel) => doc.querySelector('#onboardingOverlay ' + sel);
+  await reopen();
+  if (!getOb('[data-testid="onboarding-telemetry-card"]').textContent.includes('目前仅发送使用统计'))
+    throw new Error('Mixed telemetry configuration should be visible');
+  await w.finishOnboardingFlow();
+  if (configPosts.length !== beforePosts || telState.auto_error_reports)
+    throw new Error('Reopening onboarding silently opted into crash reports');
+
+  await reopen();
+  const preview = getOb('[data-ob-action="toggle-telemetry-preview"]');
+  preview.click();
+  if (getOb('[data-ob-action="toggle-telemetry-preview"]').getAttribute('aria-expanded') !== 'true')
+    throw new Error('Unannounced telemetry preview');
+  const pickNo = () => {
+    const no = getOb('[data-choice="no"]');
+    no.focus();
+    no.click();
+    if (doc.activeElement !== getOb('[data-choice="no"]') || doc.activeElement.getAttribute('aria-pressed') !== 'true')
+      throw new Error('Declining telemetry lost the selected button or keyboard focus');
+  };
+  pickNo();
+  w.closeOnboardingOverlay();
+  await reopen();
+  await w.finishOnboardingFlow();
+  if (configPosts.length !== beforePosts) throw new Error('Discarded opt-out replayed on reopen');
+
+  await reopen();
+  pickNo();
+  w.__failTelemetry = true;
+  await w.finishOnboardingFlow();
+  if (!getOb('[data-testid="onboarding-telemetry-card"] [role="alert"]'))
+    throw new Error('Failed write should leave wizard open and explain the error');
+  w.__failTelemetry = false;
+  await Promise.all([w.finishOnboardingFlow(), w.finishOnboardingFlow()]);
+  if (configPosts.length !== beforePosts + 2 || telState.configured_enabled || telState.auto_error_reports)
+    throw new Error('Retry must apply the choice once');
   console.log('OK');
 })().catch((e) => { console.error(e); process.exit(1); });
 """

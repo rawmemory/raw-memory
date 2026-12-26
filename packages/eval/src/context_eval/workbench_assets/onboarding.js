@@ -27,10 +27,16 @@ const ONBOARDING_STATE = {
     data: null,
     selected: {},
     result: null,
+    status: "",
     error: "",
   },
+  runnerNotice: "",
   previewMemories: [],
   telemetryChoice: null, // null | true | false
+  telemetryChanged: false,
+  telemetryCurrent: "",
+  telemetrySaving: false,
+  telemetryError: "",
   telemetryPreviewJson: "",
   telemetryErrorPreviewJson: "",
   telemetryErrorPreviewIsSample: true,
@@ -223,7 +229,7 @@ async function _obDiscoverAgentMemories(force = false) {
   if (ai.loaded && !force) return ai.data;
   ai.loading = true;
   ai.error = "";
-  if (force) ai.result = null;
+  if (force) { ai.result = null; ai.status = ""; }
   if (ONBOARDING_STATE.open && ONBOARDING_STATE.step === 4) {
     renderOnboardingOverlay();
   }
@@ -279,6 +285,7 @@ async function _obImportSelectedAgentMemories() {
     return;
   }
   ai.importing = true;
+  ai.status = "";
   ai.error = "";
   renderOnboardingOverlay();
   try {
@@ -304,7 +311,7 @@ async function _obImportSelectedAgentMemories() {
     if (skipped > 0) parts.push(`跳过 ${skipped} 条`);
     if (conflict > 0) parts.push(`${conflict} 条待核对`);
     if (failed > 0) parts.push(`失败 ${failed} 条`);
-    ONBOARDING_STATE.extractStatusText = `已导入其他 AI 记忆：${parts.join(" · ")}（原文件未被修改）`;
+    ai.status = `已导入其他 AI 记忆：${parts.join(" · ")}（原文件未被修改）`;
     await Promise.all([
       _obFetchLatestPreviewMemories(),
       loadOnboardingState(true),
@@ -334,8 +341,19 @@ async function initOnboardingOnBoot() {
 }
 
 let onboardingReturnFocus=null;
+let _obDialogId = 0;
 async function openOnboardingOverlay(startStep) {
-  if (!ONBOARDING_STATE.open) onboardingReturnFocus=document.activeElement;
+  if (!ONBOARDING_STATE.open) {
+    onboardingReturnFocus=document.activeElement;
+    ++_obDialogId;
+    // Reopening the guide must not reapply a discarded choice, or reset a
+    // previously saved combination of usage statistics and error reporting.
+    Object.assign(ONBOARDING_STATE, {
+      telemetryChoice: null, telemetryChanged: false, telemetryCurrent: "",
+      telemetrySaving: false, telemetryError: "", telemetryShowPreview: false,
+      telemetryPreviewJson: "", telemetryErrorPreviewJson: "", telemetryPreviewTab: "usage",
+    });
+  }
   await loadOnboardingState(true);
   if (typeof loadSkillsLibrary === "function" && (!SKILLS_CENTER_STATE || !SKILLS_CENTER_STATE.loaded)) {
     loadSkillsLibrary(false);
@@ -359,6 +377,7 @@ async function openOnboardingOverlay(startStep) {
   _obRenderReturnBar();
   _refreshOnboardingNativePerms();
   if (ONBOARDING_STATE.step === 4) {
+    _obLoadRunnerNotice();
     if (!ONBOARDING_STATE.telemetryPreviewJson) _obLoadTelemetryPreview();
     if (!ONBOARDING_STATE.previewMemories.length && Number((ONBOARDING_STATE.summary || {}).active_memories || 0) > 0) {
       _obFetchLatestPreviewMemories().then(() => {
@@ -376,6 +395,7 @@ function closeOnboardingOverlay(markDismissed = false) {
   }
   ONBOARDING_STATE.extractRunning = false;
   ++_obExtractGeneration;
+  ++_obDialogId;
   ONBOARDING_STATE.open = false;
   document.body.classList.toggle("has-ob-open", false);
   if (markDismissed) {
@@ -396,18 +416,49 @@ function closeOnboardingOverlay(markDismissed = false) {
   onboardingReturnFocus=null;
 }
 
+let _obRunnerRequest = 0;
+async function _obLoadRunnerNotice() {
+  const request = ++_obRunnerRequest;
+  const id = _obDialogId;
+  ONBOARDING_STATE.runnerNotice = "";
+  if (!(Number(ONBOARDING_STATE.summary?.total_events || 0) > 0)) return;
+  let message = "提取前可在设置中确认整理模型。";
+  try {
+    const response = await fetch("/api/v1/dream/runners");
+    const info = response.ok ? await response.json() : null;
+    const active = info?.active_runner;
+    const runner = Array.isArray(info?.runners) && info.runners.find((item)=>item?.kind===active);
+    if (active === "manual" || info?.has_automated_runner === false) {
+      message = "还没有可用的整理模型。请先在上一步接入助手，或在设置中选择模型。";
+    } else if (runner?.ready && runner.label) {
+      const canSwitch = info.runner_mode === "auto" && info.candidate_order?.length > 1;
+      message = canSwitch ? `优先使用 ${runner.label}，失败时可能改用其他已配置的模型。`
+        : `当前使用 ${runner.label}。`;
+    }
+  } catch (_) {}
+  if (request !== _obRunnerRequest || id !== _obDialogId || !ONBOARDING_STATE.open) return;
+  ONBOARDING_STATE.runnerNotice = message;
+  if (ONBOARDING_STATE.step === 4) renderOnboardingOverlay();
+}
+
 async function _obLoadTelemetryPreview() {
+  const id = _obDialogId;
   try {
     const res = await fetch("/api/v1/telemetry/status?preview=1");
     if (!res.ok) return;
     const data = await res.json();
-    if (data && data.ok) {
+    if (id === _obDialogId && data && data.ok) {
       ONBOARDING_STATE.telemetryPreviewJson = String(data.preview_json || "");
       ONBOARDING_STATE.telemetryErrorPreviewJson = String(data.error_preview_json || "");
       ONBOARDING_STATE.telemetryErrorPreviewIsSample = data.error_preview_is_sample !== false;
       ONBOARDING_STATE.telemetryEnvDisabled = Boolean(data.env_disabled);
-      if (data.decided && ONBOARDING_STATE.telemetryChoice === null) {
-        ONBOARDING_STATE.telemetryChoice = Boolean(data.configured_enabled);
+      if (data.decided && !ONBOARDING_STATE.telemetryChanged) {
+        const enabled = !!data.configured_enabled;
+        const usage = enabled && !!data.usage_stats;
+        const errors = enabled && !!data.auto_error_reports;
+        ONBOARDING_STATE.telemetryChoice = enabled && !(usage && errors) ? null : enabled;
+        ONBOARDING_STATE.telemetryCurrent = !enabled ? "当前未参与" : usage && errors ? "已开启统计和错误报告"
+          : usage ? "目前仅发送使用统计" : errors ? "目前仅发送错误报告" : "目前两项均已关闭";
       }
       if (ONBOARDING_STATE.open && ONBOARDING_STATE.step === 4) renderOnboardingOverlay();
     }
@@ -415,7 +466,13 @@ async function _obLoadTelemetryPreview() {
 }
 
 async function finishOnboardingFlow() {
-  if (typeof ONBOARDING_STATE.telemetryChoice === "boolean") {
+  if (ONBOARDING_STATE.telemetrySaving) return;
+  const id = _obDialogId;
+  if (ONBOARDING_STATE.telemetryChanged && !ONBOARDING_STATE.telemetryEnvDisabled
+      && typeof ONBOARDING_STATE.telemetryChoice === "boolean") {
+    ONBOARDING_STATE.telemetrySaving = true;
+    ONBOARDING_STATE.telemetryError = "";
+    renderOnboardingOverlay();
     const chosen = ONBOARDING_STATE.telemetryChoice;
     try {
       const r = await fetch("/api/v1/telemetry/config", {
@@ -427,16 +484,26 @@ async function finishOnboardingFlow() {
           auto_error_reports: chosen,
         }),
       });
-      if (r.ok && typeof STATE !== "undefined" && STATE) {
-        const d = await r.json().catch(() => null);
-        if (d && d.ok) STATE.telemetry = d;
+      const d = await r.json().catch(() => null);
+      if (!r.ok || !d?.ok) throw new Error("telemetry_not_saved");
+      if (id !== _obDialogId) return;
+      if (typeof STATE !== "undefined" && STATE) STATE.telemetry = d;
+      ONBOARDING_STATE.telemetryChanged = false;
+    } catch (_) {
+      if (id === _obDialogId) {
+        ONBOARDING_STATE.telemetrySaving = false;
+        ONBOARDING_STATE.telemetryError = "未能保存体验改进设置。请重试，或跳过引导后到设置中确认。";
+        renderOnboardingOverlay();
+        document.querySelector("#onboardingOverlay .ob-telemetry-box [role=alert]")?.scrollIntoView?.({block:"nearest"});
       }
-    } catch (_) {}
+      return;
+    }
   }
   ONBOARDING_STATE.completed = true;
   ONBOARDING_STATE.dismissed = false;
   ONBOARDING_STATE.returnStep = null;
   await _persistOnboardingState({ completed: true, dismissed: false, current_step: 4 });
+  if (id !== _obDialogId) return;
   if (typeof dismissQuickStart === "function") {
     try { localStorage.setItem("rawmemory_quickstart_dismissed_v1", "1"); } catch (_) {}
   }
@@ -462,6 +529,7 @@ function setOnboardingStep(nextStep) {
   if (clamped === 4 && typeof loadSkillsLibrary === "function" && (!SKILLS_CENTER_STATE || !SKILLS_CENTER_STATE.loaded)) {
     loadSkillsLibrary(false);
   }
+  if (clamped === 4) _obLoadRunnerNotice();
   if (clamped === 4 && !ONBOARDING_STATE.telemetryPreviewJson) {
     _obLoadTelemetryPreview();
   }
@@ -488,7 +556,7 @@ async function _obSyncAiChatNow() {
     const created = Number((data.report && data.report.created) || 0);
     await loadOnboardingState(true);
     if (typeof loadChannels === "function") loadChannels();
-    showToast(created > 0 ? `已扫描到 ${created} 条新增 AI 对话记录` : "本机 AI 对话记录已是最新");
+    showToast(created > 0 ? `已导入 ${created} 条 AI 对话记录` : "本次同步未发现新增记录");
   } catch (err) {
     showToast("同步失败：" + String(err.message || err));
   } finally {
@@ -702,7 +770,7 @@ function _bindOnboardingEvents(host) {
         _obImportSelectedAgentMemories();
       } else if (act === "rescan-step4") {
         Promise.all([loadOnboardingState(true), _obDiscoverAgentMemories(true)]).then(() => {
-          if (ONBOARDING_STATE.open && ONBOARDING_STATE.step === 4) renderOnboardingOverlay();
+          if (ONBOARDING_STATE.open && ONBOARDING_STATE.step === 4) { _obLoadRunnerNotice(); renderOnboardingOverlay(); }
         });
       } else if (act === "run-first-extract") {
         _obRunFirstExtraction();
@@ -711,7 +779,9 @@ function _bindOnboardingEvents(host) {
           _skcCopyText(_OB_TEST_PROMPT, "已复制测试句 · 直接粘贴到你连接的 AI 里试试看");
         }
       } else if (act === "set-telemetry-choice") {
-        if (!ONBOARDING_STATE.telemetryEnvDisabled) {
+        if (!ONBOARDING_STATE.telemetryEnvDisabled && !ONBOARDING_STATE.telemetrySaving) {
+          ONBOARDING_STATE.telemetryChanged = true;
+          ONBOARDING_STATE.telemetryError = "";
           ONBOARDING_STATE.telemetryChoice = btn.dataset.choice === "yes";
           renderOnboardingOverlay();
         }
@@ -827,6 +897,9 @@ function _obRenderStep4Html(sum, totalEvCnt) {
   const hasImportError = Boolean(ai.error && !hasExternalSources);
   const hasUnimportedExternal = Number(impTotals.new_entries || 0) > 0;
   const hasEvents = totalEvCnt > 0;
+  const runnerNote = ONBOARDING_STATE.runnerNotice || "使用设置中的整理模型。";
+  const destination = sum.markdown_active ? "整理为可编辑的 Markdown 记忆" : "生成带出处的记忆";
+  const extractDisclosure = `${runnerNote}系统会从可用记录中筛选片段，${destination}。如使用云端模型，服务商会收到这些片段。`;
   const previews = ONBOARDING_STATE.previewMemories || [];
   const hasMemories = (Number(sum.active_memories || 0) > 0)
     || (Number(sum.active_decisions || 0) > 0)
@@ -859,10 +932,10 @@ function _obRenderStep4Html(sum, totalEvCnt) {
         <div class="ob-cold-head">
           <div>
             <div class="ob-cold-title-row">
-              <strong>一键导入其他 AI 已有记忆</strong>
+              <strong>导入其他助手的记忆</strong>
               <span class="chip ok">已发现 ${fmtNum(impTotals.sources || impSources.length)} 份 · ${fmtNum(impTotals.entries || 0)} 条</span>
             </div>
-            <p class="ob-cold-desc">无需重新输入，勾选即可只读迁入 Raw Memory（绝不修改原文件，重复项自动跳过，冲突项标为待核）。</p>
+            <p class="ob-cold-desc">只读取你勾选的来源，保留原文件。重复内容自动跳过，冲突项留待核对。</p>
           </div>
           <div class="ob-cold-head-acts">
             <button type="button" class="md-btn md-btn--text md-btn--compact" data-ob-action="imp-select-all">全选</button>
@@ -891,16 +964,16 @@ function _obRenderStep4Html(sum, totalEvCnt) {
                     <span class="chip">${esc(s.agent_name)}</span>
                     ${s.tier_label ? `<span class="chip">${esc(s.tier_label)}</span>` : ""}
                   </div>
-                  <div class="ob-imp-row-sub">${newCnt > 0 ? `可导入 ${fmtNum(newCnt)} 条（共 ${fmtNum(totalCnt)} 条）` : `已导入（共 ${fmtNum(totalCnt)} 条）`}</div>
+                  <div class="ob-imp-row-sub">${newCnt > 0 ? `可导入 ${fmtNum(newCnt)} 条（共 ${fmtNum(totalCnt)} 条）` : `已导入（共 ${fmtNum(totalCnt)} 条）· 可重新核对`}</div>
                 </div>
               </label>
             `;
           }).join("")}
         </div>
         <div class="ob-cold-foot">
-          <span role="status" class="ob-status-txt">${esc(ONBOARDING_STATE.extractStatusText || (hasUnimportedExternal ? "勾选想导入的来源。原文件会保留，重复内容自动跳过。" : "发现的外部记忆已全部同步到 Raw Memory"))}</span>
+          <span role="status" class="ob-status-txt">${esc(ai.status || (hasUnimportedExternal ? "请选择要导入的来源。" : "暂无新增记忆。可以勾选来源重新核对。"))}</span>
           <button type="button" class="md-btn ${hasMemories ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact" data-ob-action="import-agent-memories" ${(!selectedKeys.length || ai.importing) ? "disabled" : ""}>
-            ${ai.importing ? "正在导入…" : (selectedNewCount > 0 ? `导入所选记忆（${fmtNum(selectedNewCount)} 条）` : `导入所选来源（${fmtNum(selectedKeys.length)} 份）`)}
+            ${ai.importing ? "正在导入…" : (selectedNewCount > 0 ? `导入所选记忆（${fmtNum(selectedNewCount)} 条）` : (selectedKeys.length ? `重新核对所选来源（${fmtNum(selectedKeys.length)} 份）` : "导入所选来源"))}
           </button>
         </div>
       </div>
@@ -909,8 +982,8 @@ function _obRenderStep4Html(sum, totalEvCnt) {
     const pathBStripHtml = hasEvents ? `
       <div class="ob-extract-strip" data-testid="onboarding-step4-extract">
         <div class="ob-es-copy">
-          <strong>也可从本机已扫的 ${fmtNum(totalEvCnt)} 条历史记录自动提炼</strong>
-          <span>如果使用云端模型，服务商会收到选中的记录片段。</span><span role="status">${esc(ONBOARDING_STATE.extractStatusText||"")}</span>
+          <strong>也可从 ${fmtNum(totalEvCnt)} 条本机记录中提取记忆</strong>
+          <span>${esc(extractDisclosure)}</span><span role="status">${esc(ONBOARDING_STATE.extractStatusText||"")}</span>
         </div>
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ob-action="run-first-extract" ${ONBOARDING_STATE.extractRunning ? "disabled" : ""}>
           ${ONBOARDING_STATE.extractRunning ? "提炼中…" : "开始提取"}
@@ -930,13 +1003,13 @@ function _obRenderStep4Html(sum, totalEvCnt) {
               <strong>从已有记录提取记忆</strong>
               <span class="chip ok">已发现 ${fmtNum(totalEvCnt)} 条本机素材</span>
             </div>
-            <p class="ob-cold-desc">整理会使用当前设置的模型，并保留可追溯的依据。如果使用云端模型，服务商会收到选中的记录片段。</p>
+            <p class="ob-cold-desc">${esc(extractDisclosure)}</p>
           </div>
           <button type="button" class="skc-text-link" data-ob-action="open-skills" data-skill-id="context-curator">自定义整理规则 →</button>
         </div>
         ${hasImportError ? `<div class="ob-err-inline" data-testid="onboarding-discover-error">暂未能扫描其他 AI 已有记忆：${esc(ai.error)}</div>` : ""}
         <div class="ob-cold-foot">
-          <span class="ob-status-txt">${esc(ONBOARDING_STATE.extractStatusText || `提取结束后，可在「记忆全景」查看结果。`)}</span>
+          <span role="status" class="ob-status-txt">${esc(ONBOARDING_STATE.extractStatusText || `提取结束后，可在「记忆全景」查看结果。`)}</span>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             ${ai.loading ? `<span class="chip">正在查找助手记忆…</span>` : !ai.loaded ? "" : `<button type="button" class="md-btn md-btn--text md-btn--compact" data-ob-action="rescan-agent-memories">${hasImportError ? "重试扫描其他 AI 记忆" : "重新查找助手记忆"}</button>`}
             <button type="button" class="md-btn ${extractBtnCls} md-btn--compact" data-ob-action="run-first-extract" ${ONBOARDING_STATE.extractRunning ? "disabled" : ""}>
@@ -1062,21 +1135,26 @@ function _obRenderStep4Html(sum, totalEvCnt) {
           <strong>可选 · 用户体验改进计划</strong>
           <span class="ob-tel-inline-sub">默认关闭。加入后会发送匿名使用统计和脱敏错误报告，包括崩溃时的调用栈。你可以先查看示例，稍后也能在设置里更改。</span>
         </div>
-        <button type="button" class="skc-text-link" data-ob-action="toggle-telemetry-preview">${ONBOARDING_STATE.telemetryShowPreview ? "收起示例" : "查看将发送的数据示例"}</button>
+        <button type="button" class="skc-text-link" data-ob-action="toggle-telemetry-preview"
+          aria-expanded="${ONBOARDING_STATE.telemetryShowPreview}"
+          ${ONBOARDING_STATE.telemetryShowPreview ? 'aria-controls="ob-telemetry-preview"' : ""}>${ONBOARDING_STATE.telemetryShowPreview ? "收起示例" : "查看将发送的数据示例"}</button>
       </div>
-      <div class="ob-tel-choices">
+      ${ONBOARDING_STATE.telemetryCurrent && !ONBOARDING_STATE.telemetryChanged && !ONBOARDING_STATE.telemetryEnvDisabled
+        ? `<span class="ob-status-txt">${esc(ONBOARDING_STATE.telemetryCurrent)}。直接完成将保留原设置。</span>` : ""}
+      ${ONBOARDING_STATE.telemetryError ? `<div role="alert" class="ob-err-inline">${esc(ONBOARDING_STATE.telemetryError)}</div>` : ""}
+      <div class="ob-tel-choices" role="group" aria-label="是否参与体验改进计划">
         ${ONBOARDING_STATE.telemetryEnvDisabled ? `
           <span class="chip">已通过环境变量强制关闭体验改进计划</span>
         ` : `
-          <button type="button" class="md-btn ${ONBOARDING_STATE.telemetryChoice === true ? "md-btn--filled" : "md-btn--outlined"} md-btn--compact" data-ob-action="set-telemetry-choice" data-choice="yes">${ONBOARDING_STATE.telemetryChoice === true ? "✓ " : ""}加入体验改进计划</button>
-          <button type="button" class="md-btn ${ONBOARDING_STATE.telemetryChoice === false ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ob-action="set-telemetry-choice" data-choice="no">${ONBOARDING_STATE.telemetryChoice === false ? "✓ " : ""}暂不参与</button>
+          <button type="button" class="md-btn ${ONBOARDING_STATE.telemetryChoice === true ? "md-btn--filled" : "md-btn--outlined"} md-btn--compact" data-ob-action="set-telemetry-choice" data-choice="yes" aria-pressed="${ONBOARDING_STATE.telemetryChoice === true}" ${ONBOARDING_STATE.telemetrySaving ? "disabled" : ""}>${ONBOARDING_STATE.telemetryChoice === true ? "✓ " : ""}加入体验改进计划</button>
+          <button type="button" class="md-btn ${ONBOARDING_STATE.telemetryChoice === false ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ob-action="set-telemetry-choice" data-choice="no" aria-pressed="${ONBOARDING_STATE.telemetryChoice === false}" ${ONBOARDING_STATE.telemetrySaving ? "disabled" : ""}>${ONBOARDING_STATE.telemetryChoice === false ? "✓ " : ""}暂不参与</button>
         `}
       </div>
       ${ONBOARDING_STATE.telemetryShowPreview ? `
-        <div class="tel-preview-panel" style="margin-top:8px;">
-          <div class="md-seg tel-preview-seg" role="tablist" aria-label="引导上报示例切换">
-            <button type="button" class="md-seg-btn ${obTelTab === "usage" ? "on" : ""}" data-ob-action="set-telemetry-preview-tab" data-tab="usage">使用统计示例</button>
-            <button type="button" class="md-seg-btn ${obTelTab === "error" ? "on" : ""}" data-ob-action="set-telemetry-preview-tab" data-tab="error">脱敏报错堆栈示例</button>
+        <div id="ob-telemetry-preview" class="tel-preview-panel" style="margin-top:8px;">
+          <div class="md-seg tel-preview-seg" role="group" aria-label="查看上报示例">
+            <button type="button" class="md-seg-btn ${obTelTab === "usage" ? "on" : ""}" data-ob-action="set-telemetry-preview-tab" data-tab="usage" aria-pressed="${obTelTab === 'usage'}">使用统计示例</button>
+            <button type="button" class="md-seg-btn ${obTelTab === "error" ? "on" : ""}" data-ob-action="set-telemetry-preview-tab" data-tab="error" aria-pressed="${obTelTab === 'error'}">脱敏报错堆栈示例</button>
           </div>
           <pre class="fb-diag-pre">${esc(obTelTab === "error" ? (ONBOARDING_STATE.telemetryErrorPreviewJson || "正在生成脱敏报错示例…") : (ONBOARDING_STATE.telemetryPreviewJson || "正在生成本机示例…"))}</pre>
         </div>
@@ -1106,7 +1184,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
         <button type="button" class="md-btn md-btn--outlined" data-ob-action="go-step" data-step="3">← 上一步</button>
         ${!isBlankEnvironment ? `<button type="button" class="md-btn md-btn--outlined" data-ob-action="copy-test-prompt">复制测试句</button>` : ""}
       </div>
-      <button type="button" class="md-btn ${finishBtnClass}" data-ob-action="finish">${finishBtnLabel}</button>
+      <button type="button" class="md-btn ${finishBtnClass}" data-ob-action="finish" ${ONBOARDING_STATE.telemetrySaving ? "disabled" : ""}>${ONBOARDING_STATE.telemetrySaving ? "正在保存…" : finishBtnLabel}</button>
     `,
   };
 }
@@ -1208,10 +1286,10 @@ function renderOnboardingOverlay() {
             <strong class="ob-src-title">本机 AI 历史对话</strong>
             <span class="chip ${aiChatCnt > 0 ? "ok" : ""}">${aiChatCnt > 0 ? `✓ 已发现 ${fmtNum(aiChatCnt)} 条` : "尚无记录"}</span>
           </div>
-          <p class="ob-src-desc">扫描这台 Mac 上可读取的 Codex、Claude Code 和 Antigravity 等会话，保留原话和时间。</p>
+          <p class="ob-src-desc">同步会导入近 14 天的 Codex、Claude Code 和 Antigravity 等会话，保留原话和时间。</p>
           <div class="ob-src-foot">
             <button class="skc-text-link" type="button" data-ob-action="jump-tab" data-tab="channels" data-channel="ai_chat">查看范围</button>
-            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ob-action="sync-ai-chat" ${ONBOARDING_STATE.syncingAiChat ? "disabled" : ""}>${ONBOARDING_STATE.syncingAiChat ? "扫描中…" : "立即扫描一次"}</button>
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ob-action="sync-ai-chat" ${ONBOARDING_STATE.syncingAiChat ? "disabled" : ""}>${ONBOARDING_STATE.syncingAiChat ? "同步中…" : "同步近 14 天"}</button>
           </div>
         </div>
 
@@ -1270,11 +1348,11 @@ function renderOnboardingOverlay() {
             <div class="ob-ag-card ${c.connected ? "is-connected" : ""}" data-client-id="${esc(c.id)}">
               <div style="min-width:0;">
                 <div class="ob-ag-name">${esc(c.name || c.id)}</div>
-                <div class="ob-ag-sub">${c.connected ? "已接入 · 可按需查询原文和记忆" : (c.installed || c.detected ? "本机已检测到 · 点击一键接入" : "支持一键写入配置")}</div>
+                <div class="ob-ag-sub">${c.connected ? "已接入 · 可按需查询原文和记忆" : (c.installed || c.detected ? "已检测到 · 接入会写入配置" : "支持一键写入配置")}</div>
               </div>
               ${c.connected
                 ? `<span class="chip ok">✓ 已接入</span>`
-                : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-ob-action="install-agent" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name || c.id)}" ${busy ? "disabled" : ""}>${busy ? "接入中…" : "一键接入"}</button>`}
+                : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-ob-action="install-agent" aria-label="一键接入 ${esc(c.name || c.id)}" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name || c.id)}" ${busy ? "disabled" : ""}>${busy ? "接入中…" : "一键接入"}</button>`}
             </div>
           `;
         }).join("") : `<div class="ob-empty-note">正在扫描本机已安装的 AI 客户端…也可以直接复制下方开放规范给任意 AI 使用。</div>`}
@@ -1282,7 +1360,7 @@ function renderOnboardingOverlay() {
 
       ${detectedClients.length > 0 && otherClients.length > 0 ? `
         <div class="ob-clients-more">
-          <button type="button" class="skc-text-link" data-ob-action="toggle-all-clients">
+          <button type="button" class="skc-text-link" data-ob-action="toggle-all-clients" aria-expanded="${ONBOARDING_STATE.showAllClients}">
             ${ONBOARDING_STATE.showAllClients ? "收起未安装的客户端" : `查看其余 ${fmtNum(otherClients.length)} 个支持一键接入的 AI 客户端`}
           </button>
         </div>
@@ -1300,7 +1378,7 @@ function renderOnboardingOverlay() {
       </div>
 
       <div class="ob-cloud-strip">
-        <span>主要使用网页版 / 云端 AI（ChatGPT、Claude.ai、Grok、Meta Muse）？</span>
+        <span>网页版和云端助手需单独授权。</span>
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ob-action="jump-tab" data-tab="agents" data-sub="remote">前往云端 AI 接入 →</button>
       </div>
     `;
@@ -1350,7 +1428,10 @@ function renderOnboardingOverlay() {
   if (showingFile) host.querySelector('[data-ob-action="sample-view"]')?.click();
   const heading=host.querySelector(".ob-h1");
   if (heading) heading.tabIndex=-1;
-  const restored=previousFocus && Array.from(host.querySelectorAll("[data-ob-action]")).find(node=>
+  const restored=(previousFocus || previous?.dataset.obImpSource) &&
+    Array.from(host.querySelectorAll("[data-ob-action], [data-ob-imp-source]")).find(node=>
+    node.dataset.choice===previous.dataset.choice && node.dataset.obImpSource===previous.dataset.obImpSource &&
+    node.dataset.skillId===previous.dataset.skillId && node.dataset.channel===previous.dataset.channel &&
     node.dataset.obAction===previousFocus && node.dataset.step===previous.dataset.step &&
     node.dataset.clientId===previous.dataset.clientId && node.dataset.tab===previous.dataset.tab &&
     node.dataset.permKey===previous.dataset.permKey && !node.disabled);

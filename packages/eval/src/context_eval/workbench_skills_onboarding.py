@@ -704,6 +704,7 @@ def build_skills_and_onboarding_router(
             "current_step": int(persisted["current_step"]),
             "should_auto_show": should_auto_show,
             "summary": {
+                "markdown_active": md_active,
                 "active_memories": active_memories,
                 "active_decisions": active_decisions,
                 "total_events": total_events,
