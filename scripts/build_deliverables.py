@@ -35,9 +35,30 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _run(cmd: list[str], *, cwd: Path | None = None) -> None:
+def _run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
     print(f"[deliverables] $ {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, cwd=str(cwd or REPO_ROOT), check=True)
+    subprocess.run(cmd, cwd=str(cwd or REPO_ROOT), env=env, check=True)
+
+
+def _verify_clean_adhoc_signature(app_bundle: Path) -> None:
+    """Enforce LESSONS.md L8: public release `.app` bundles must use clean ad-hoc signing."""
+    if not app_bundle.exists():
+        raise RuntimeError(f"Expected macOS app bundle missing: {app_bundle}")
+    res = subprocess.run(
+        ["/usr/bin/codesign", "-dvv", str(app_bundle)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    lines = [line.strip() for line in (res.stderr or "").splitlines()]
+    has_team_not_set = "TeamIdentifier=not set" in lines
+    has_adhoc_sig = "Signature=adhoc" in lines
+    has_authority = any(line.startswith("Authority=") for line in lines)
+    if not has_team_not_set or not has_adhoc_sig or has_authority:
+        raise RuntimeError(
+            "L8 clean ad-hoc signing check failed for public macOS app bundle: "
+            "expected TeamIdentifier=not set and Signature=adhoc with no personal Authority"
+        )
 
 
 def _check_packaged_skills(wheel: Path) -> None:
@@ -154,7 +175,13 @@ def build_macos_desktop_app() -> list[dict[str, Any]]:
     if not script.is_file():
         return []
     app_out = OUT_ROOT / "macos-app"
-    _run(["bash", str(script), "--dmg", f"--out-dir={app_out}"])
+    # L8: Force clean ad-hoc signing and never inherit a personal SIGN_IDENTITY from the caller shell.
+    build_env = dict(os.environ)
+    build_env["SIGN_IDENTITY"] = "-"
+    build_env.pop("CODESIGN_IDENTITY", None)
+    _run(["bash", str(script), "--dmg", f"--out-dir={app_out}"], env=build_env)
+    app_bundle = app_out / "Raw Memory.app"
+    _verify_clean_adhoc_signature(app_bundle)
     artifacts: list[dict[str, Any]] = []
     version = os.environ.get("RAW_MEMORY_DMG_VERSION") or RELEASE_VERSION
     if version != RELEASE_VERSION:
@@ -164,7 +191,7 @@ def build_macos_desktop_app() -> list[dict[str, Any]]:
         {
             "kind": "macos_desktop_dmg",
             "path": str(dmg.relative_to(OUT_ROOT)),
-            "app_bundle": str((app_out / "Raw Memory.app").relative_to(OUT_ROOT)),
+            "app_bundle": str(app_bundle.relative_to(OUT_ROOT)),
             "arch": platform.machine(),
             "bytes": dmg.stat().st_size,
             "sha256": _sha256(dmg),

@@ -1,6 +1,6 @@
 # Vault for Agent (`packages/vault`)
 
-隔离式个人加密私密库与零暴露 Agent 代办执行器（对应 [Issue #3](https://github.com/rawmemory/context-instrumentality-project/issues/3)）：
+隔离式个人加密私密库与零暴露 Agent 代办执行器（对应 [Issue #3](https://github.com/rawmemory/raw-memory/issues/3)）：
 
 - **逐条 AES-256-GCM 认证加密**：每条记录独立随机 96-bit Nonce + `record_id:kind:version` AAD 防密文置换，主密钥经 Scrypt KDF 派生，密文隔离存放在 `~/.local/share/context-hub-v2/vault/vault.sqlite3`（`0600` 权限），明文永不进入 Raw Memory SQLite 或日志。
 - **零暴露命令注入（`raw-vault run`）**：内存中解密后仅注入子进程环境变量，校验 `allowed_commands` 白名单，并对子进程 `stdout`/`stderr` 中任何意外回显的密钥字面量自动脱敏为 `***VAULT_REDACTED***`，同时写入完整审计日志。
