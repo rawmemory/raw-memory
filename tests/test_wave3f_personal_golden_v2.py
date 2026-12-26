@@ -1717,6 +1717,7 @@ def test_index_health_audit_excludes_mechanical_ai_tools_matching_store_parity(
     assert idx_vis == idx_standalone
     assert idx_vis["active_shareable_events"] == 10  # 4 real + 6 mechanical L0 shareable
     assert idx_vis["mechanical_tool_raw_events"] == 6
+    assert idx_vis["mechanical_tool_raw_events_estimated"] is False
     assert idx_vis["active_eligible_raw_events"] == store_eligible_raw == 4
     assert idx_vis["by_kind"]["raw"] == {
         "active_vectors": 2,
@@ -1841,3 +1842,124 @@ def test_v2_37_scaffold_samples_outbound_sensitive_past_row_200_and_fallback_fas
         ro.close()
     assert hit_id == "ev_v2_37_target"
     assert hit_meta is not None and hit_meta["has_outbound_sensitive"] is True
+
+
+def test_mechanical_tool_count_exact_and_systematic_stride_paths_plus_covering_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify both exact (`<= exact_limit`) and deterministic systematic-stride (`> exact_limit`) paths + covering index plan."""
+    hub_dir = tmp_path / "hub_mech_stride"
+    store = HubStore(hub_dir)
+    now = now_ms()
+    try:
+        # 480 shareable ai_chat rows (360 mechanical tool traces + 120 prose turns = exact 75% tool ratio)
+        # plus 20 non-ai_chat shareable rows -> 500 total shareable, 140 true eligible raw events.
+        with store.batch_write():
+            for i in range(480):
+                is_tool = (i % 4) != 0
+                store.ingest_event(
+                    _mk_event(
+                        f"ev_stride_ai_{i:04d}",
+                        source="ai_chat",
+                        kind="chat_turn",
+                        title="tool" if is_tool else f"Prose discussion {i}",
+                        text=(
+                            f"[tool_call: bash] echo step_{i}"
+                            if is_tool
+                            else f"Design discussion about stride sampling stability number {i}."
+                        ),
+                        t_start=now - (500 - i) * 1000,
+                    ),
+                    write_l0=False,
+                    sync_md=False,
+                )
+            for j in range(20):
+                store.ingest_event(
+                    _mk_event(
+                        f"ev_stride_obs_{j:02d}",
+                        source="notes.obsidian",
+                        kind="note",
+                        title=f"Obsidian note {j}",
+                        text=f"Obsidian architecture note {j} for stride denominator check.",
+                        t_start=now - (600 - j) * 1000,
+                    ),
+                    write_l0=False,
+                    sync_md=False,
+                )
+        with store._tx(True) as conn:
+            conn.execute("ANALYZE")
+
+        with store._tx(False) as conn:
+            # 1. Exact path (`480 <= 10_000`) -> exact 360, estimated=False
+            exact_cnt, exact_est = fb._count_mechanical_ai_tool_shareable_events(
+                conn, ai_chat_shareable=480, _exact_limit=10_000
+            )
+            assert exact_cnt == 360
+            assert exact_est is False
+
+            # 2. Systematic-stride path (`480 > 100`, sample_target=420 -> >400 chunk boundary exercised!)
+            stride_cnt_1, stride_est_1 = fb._count_mechanical_ai_tool_shareable_events(
+                conn, ai_chat_shareable=480, _exact_limit=100, _sample_target=420
+            )
+            stride_cnt_2, stride_est_2 = fb._count_mechanical_ai_tool_shareable_events(
+                conn, ai_chat_shareable=480, _exact_limit=100, _sample_target=420
+            )
+            assert stride_est_1 is True
+            assert (stride_cnt_1, stride_est_1) == (stride_cnt_2, stride_est_2)
+            assert 0 <= stride_cnt_1 <= 480
+            assert abs(stride_cnt_1 - 360) <= 5
+
+            # 2b. Coarser stride (`sample_target=65` -> stride=7, coprime to period 4) remains deterministic and accurate
+            coarse_cnt, coarse_est = fb._count_mechanical_ai_tool_shareable_events(
+                conn, ai_chat_shareable=480, _exact_limit=100, _sample_target=65
+            )
+            assert coarse_est is True
+            assert abs(coarse_cnt - 360) <= 20
+
+            # 3. End-to-end `_query_semantic_index_health` parity (`visible_channels` vs standalone)
+            _, vis_ch, _ = fb._query_visible_channels(conn)
+            monkeypatch.setattr(fb, "_MECHANICAL_TOOL_EXACT_COUNT_LIMIT", 100)
+            idx_vis = fb._query_semantic_index_health(
+                conn, active_model=MULTILINGUAL_EMBED_MODEL, visible_channels=vis_ch
+            )
+            idx_standalone = fb._query_semantic_index_health(
+                conn, active_model=MULTILINGUAL_EMBED_MODEL
+            )
+            assert idx_vis == idx_standalone
+            assert idx_vis["mechanical_tool_raw_events_estimated"] is True
+            assert idx_vis["active_shareable_events"] == 500
+            assert (
+                idx_vis["active_eligible_raw_events"]
+                == idx_vis["by_kind"]["raw"]["total_eligible"]
+                == 500 - idx_vis["mechanical_tool_raw_events"]
+            )
+
+            # 4. EXPLAIN QUERY PLAN proof (post-ANALYZE): covering index walk + PK rowid chunk lookup
+            stride_plan = " | ".join(
+                str(r["detail"])
+                for r in conn.execute(
+                    """EXPLAIN QUERY PLAN
+                       SELECT rowid
+                       FROM raw_events
+                       WHERE deleted = 0
+                         AND source = 'ai_chat'
+                         AND privacy_tier = 'shareable'"""
+                ).fetchall()
+            )
+            assert "COVERING INDEX idx_raw_active_source_health" in stride_plan
+            assert "TEMP B-TREE" not in stride_plan.upper()
+
+            mech_r = fb.mechanical_ai_tool_sql("r")
+            chunk_plan = " | ".join(
+                str(r["detail"])
+                for r in conn.execute(
+                    f"""EXPLAIN QUERY PLAN
+                        SELECT COUNT(*)
+                        FROM raw_events r
+                        WHERE r.rowid IN (1, 2, 3)
+                          AND {mech_r}"""
+                ).fetchall()
+            )
+            assert "INTEGER PRIMARY KEY" in chunk_plan.upper()
+    finally:
+        store.close()

@@ -1565,6 +1565,90 @@ def _summarize_source_privacy_counts(
     }
 
 
+_MECHANICAL_TOOL_EXACT_COUNT_LIMIT = 10_000
+_MECHANICAL_TOOL_STRIDE_SAMPLE_TARGET = 1_000
+_MECHANICAL_TOOL_ROWID_CHUNK_SIZE = 400
+
+
+def _count_mechanical_ai_tool_shareable_events(
+    conn: Any,
+    *,
+    ai_chat_shareable: int,
+    _exact_limit: int | None = None,
+    _sample_target: int = _MECHANICAL_TOOL_STRIDE_SAMPLE_TARGET,
+) -> tuple[int, bool]:
+    """Count shareable mechanical AI tool rows (`source='ai_chat'`), returning `(count, estimated)`.
+
+    - When `ai_chat_shareable <= _exact_limit` (default `10_000`): executes the exact SQLite
+      predicate count (`estimated=False`).
+    - When `ai_chat_shareable > _exact_limit`: walks `COVERING INDEX idx_raw_active_source_health`
+      (`rowid` only) with a deterministic systematic stride (`~1,000` samples), sorts rowids for
+      sequential PK page reads, evaluates `mechanical_ai_tool_sql` in `<=400`-param chunks, and
+      scales linearly (`estimated=True`). Avoids multi-GB random table lookups on large corpora.
+    """
+    total = max(0, int(ai_chat_shareable or 0))
+    if total <= 0:
+        return 0, False
+
+    mech_r = mechanical_ai_tool_sql("r")
+    eff_exact = max(
+        0,
+        int(_MECHANICAL_TOOL_EXACT_COUNT_LIMIT if _exact_limit is None else _exact_limit),
+    )
+    if total <= eff_exact:
+        cnt = int(
+            conn.execute(
+                f"""SELECT COUNT(*)
+                    FROM raw_events r
+                    WHERE r.deleted = 0
+                      AND r.source = 'ai_chat'
+                      AND r.privacy_tier = 'shareable'
+                      AND {mech_r}"""
+            ).fetchone()[0]
+            or 0
+        )
+        return min(total, max(0, cnt)), False
+
+    target_n = max(1, int(_sample_target))
+    stride = max(1, total // target_n)
+    sample_rids: list[int] = []
+    cur = conn.execute(
+        """SELECT rowid
+           FROM raw_events
+           WHERE deleted = 0
+             AND source = 'ai_chat'
+             AND privacy_tier = 'shareable'"""
+    )
+    try:
+        for idx, row in enumerate(cur):
+            if idx % stride == 0:
+                sample_rids.append(int(row[0]))
+    finally:
+        cur.close()
+
+    if not sample_rids:
+        return 0, False
+
+    sample_rids.sort()
+    hits = 0
+    for i in range(0, len(sample_rids), _MECHANICAL_TOOL_ROWID_CHUNK_SIZE):
+        chunk = sample_rids[i : i + _MECHANICAL_TOOL_ROWID_CHUNK_SIZE]
+        placeholders = ",".join("?" for _ in chunk)
+        hits += int(
+            conn.execute(
+                f"""SELECT COUNT(*)
+                    FROM raw_events r
+                    WHERE r.rowid IN ({placeholders})
+                      AND {mech_r}""",
+                chunk,
+            ).fetchone()[0]
+            or 0
+        )
+
+    estimated_cnt = int(round(total * hits / len(sample_rids)))
+    return max(0, min(total, estimated_cnt)), True
+
+
 def _query_semantic_index_health(
     conn: Any,
     *,
@@ -1594,31 +1678,24 @@ def _query_semantic_index_health(
             and str(src).lower() != "vault"
             and not str(src).lower().startswith("vault.")
         )
-        has_ai_chat = int(visible_channels.get("ai_chat", 0) or 0) > 0
+        ai_chat_shareable = int(visible_channels.get("ai_chat", 0) or 0)
     else:
         src_priv_summary = _summarize_source_privacy_counts(
             _query_active_source_privacy_counts(conn)
         )
         active_shareable_events = int(src_priv_summary["active_shareable_events"])
         active_shareable_non_vault = int(src_priv_summary["active_shareable_non_vault"])
-        has_ai_chat = (
-            int((src_priv_summary.get("agent_visible_channels") or {}).get("ai_chat", 0) or 0) > 0
+        ai_chat_shareable = int(
+            (src_priv_summary.get("agent_visible_channels") or {}).get("ai_chat", 0) or 0
         )
 
     mech_r = mechanical_ai_tool_sql("r")
-    mechanical_tool_raw_events = 0
-    if has_ai_chat:
-        mechanical_tool_raw_events = int(
-            conn.execute(
-                f"""SELECT COUNT(*)
-                    FROM raw_events r
-                    WHERE r.deleted = 0
-                      AND r.source = 'ai_chat'
-                      AND r.privacy_tier = 'shareable'
-                      AND {mech_r}"""
-            ).fetchone()[0]
-            or 0
+    mechanical_tool_raw_events, mechanical_tool_raw_events_estimated = (
+        _count_mechanical_ai_tool_shareable_events(
+            conn,
+            ai_chat_shareable=ai_chat_shareable,
         )
+    )
 
     # Wave 3H parity with HubStore._semantic_raw_scope_sql / _semantic_kind_coverage:
     # exclude vault rows and pure mechanical AI tool traces from the eligible raw denominator.
@@ -1832,6 +1909,7 @@ def _query_semantic_index_health(
         "active_shareable_events": active_shareable_events,
         "active_eligible_raw_events": active_eligible_raw_events,
         "mechanical_tool_raw_events": mechanical_tool_raw_events,
+        "mechanical_tool_raw_events_estimated": mechanical_tool_raw_events_estimated,
         "active_shareable_episodes": active_shareable_episodes,
         "active_shareable_memories": active_shareable_memories,
         "semantic_active_model": active_model,
