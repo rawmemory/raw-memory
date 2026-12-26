@@ -23,19 +23,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from context_hub import desktop_context
+from context_hub import desktop_context, mobile_grounding
 from context_hub.mcp_server import execute_expand
 from context_hub.models import Privacy, Provenance, RawEventIn, now_ms
 from context_hub.store import HubStore
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-
-# Single pre-existing trailing bare JOIN outside Wave 3N-5 file ownership
-# (`mobile_grounding.py:133`: `FROM json_each(?) x CROSS JOIN mobile_commitment_heads h ...
-# JOIN mobile_receipts r ...`), tracked for follow-up. Any new violation anywhere fails CI.
-_TRACKED_TRAILING_JOIN_FOLLOWUP: dict[str, int] = {
-    "packages/hub/src/context_hub/mobile_grounding.py": 1,
-}
 
 
 class _CapturingConn:
@@ -781,14 +774,126 @@ def test_repo_wide_from_json_each_join_shift_left_guard() -> None:
         + "\n".join(f"  - {v.rel_path}:{v.lineno} [{v.kind}]: {v.clause}" for v in immediate_or_comma)
     )
 
-    unexpected_trailing = [v for v in trailing if v.rel_path not in _TRACKED_TRAILING_JOIN_FOLLOWUP]
-    assert not unexpected_trailing, (
-        "Found new trailing bare JOIN after `FROM json_each(...) CROSS JOIN ...` "
+    assert not trailing, (
+        "Found trailing bare JOIN after `FROM json_each(...) CROSS JOIN ...` "
         "(use CROSS JOIN for every joined table in the chain!):\n"
-        + "\n".join(f"  - {v.rel_path}:{v.lineno}: {v.clause}" for v in unexpected_trailing)
+        + "\n".join(f"  - {v.rel_path}:{v.lineno}: {v.clause}" for v in trailing)
     )
-    for tracked_path, max_count in _TRACKED_TRAILING_JOIN_FOLLOWUP.items():
-        actual = [v for v in trailing if v.rel_path == tracked_path]
-        assert len(actual) <= max_count, (
-            f"Trailing bare JOIN count grew in {tracked_path}: {len(actual)} > {max_count}"
+
+
+def test_mobile_grounding_commitment_versions_query_plan_pre_and_post_analyze(tmp_path: Path) -> None:
+    """`mobile_grounding.commitment_versions()` drives strictly json_each -> heads -> receipts pre/post ANALYZE."""
+    store = HubStore(tmp_path / "hub_mobile_eqp")
+    base_ms = now_ms() - 600_000
+    ev = store.ingest_event(
+        RawEventIn(
+            source="notes.obsidian",
+            kind="note",
+            t_start=base_ms,
+            t_end=base_ms,
+            actor="self",
+            device_id="mac-eqp",
+            project="proj-mobile",
+            content={"title": "Task Evidence", "text": "Commitment evidence body"},
+            provenance=Provenance(connector="test/notes", source_id="mob-eqp-ev"),
+            privacy=Privacy(tier="shareable"),
+        ),
+        write_l0=False,
+        sync_md=False,
+    )
+    ev_id = ev["event"]["id"]
+
+    with store._tx(True) as conn:
+        mems = [
+            (
+                f"mem_mob_{i:04d}",
+                "commitment",
+                f"Task {i}",
+                f"Body {i}",
+                "proj-mobile",
+                "shareable",
+                "[]",
+                "curator",
+                1,
+                0,
+                base_ms,
+                base_ms,
+            )
+            for i in range(500)
+        ]
+        conn.executemany(
+            """INSERT INTO memories (
+                   id, kind, title, body, project, privacy_tier, tags_json,
+                   origin, revision, deleted, created_at, updated_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            mems,
+        )
+        conn.executemany(
+            "INSERT INTO mobile_commitment_heads VALUES (?,?,?,?)",
+            [(f"mem_mob_{i:04d}", 1, 1, f"ver_{i}") for i in range(500)],
+        )
+        receipts = [("ack", f"mem_mob_{i:04d}", base_ms + i, f"req_{i}") for i in range(500)]
+        receipts.extend(("remember", f"rem_{i:04d}", base_ms + i, f"rreq_{i}") for i in range(5_000))
+        conn.executemany("INSERT INTO mobile_receipts VALUES (?,?,?,?)", receipts)
+
+        sample_items = [
+            {
+                "id": "mem_mob_0001",
+                "kind": "commitment",
+                "revision": 1,
+                "title": "Task 1",
+                "body": "Body 1",
+                "project": "proj-mobile",
+                "tags": [],
+                "evidence_ids": [ev_id],
+            },
+            {
+                "id": "mem_mob_0002",
+                "kind": "commitment",
+                "revision": 1,
+                "title": "Task 2",
+                "body": "Body 2",
+                "project": "proj-mobile",
+                "tags": [],
+                "evidence_ids": [ev_id],
+            },
+        ]
+
+        for phase in ("pre_analyze", "post_analyze"):
+            if phase == "post_analyze":
+                conn.execute("ANALYZE")
+            cap = _CapturingConn(conn)
+            versions = mobile_grounding.commitment_versions(cap, sample_items)  # type: ignore[arg-type]
+            assert set(versions) == {"mem_mob_0001", "mem_mob_0002"}
+
+            head_calls = [c for c in cap.calls if "mobile_commitment_heads" in c[0] and "FROM json_each" in c[0]]
+            assert len(head_calls) == 1
+            details = _explain_details(conn, *head_calls[0])
+            joined = "\n".join(details)
+            assert len(details) == 3, f"[{phase}] Expected 3-step plan, got:\n{joined}"
+            assert "SCAN x VIRTUAL TABLE" in details[0], f"[{phase}] Outer loop MUST be json_each x:\n{joined}"
+            assert "SEARCH h USING INDEX" in details[1] and "memory_id=?" in details[1], (
+                f"[{phase}] Second loop MUST probe mobile_commitment_heads by memory_id:\n{joined}"
+            )
+            assert (
+                "SEARCH r USING INDEX" in details[2]
+                and "operation=?" in details[2]
+                and "subject=?" in details[2]
+            ), f"[{phase}] Third loop MUST probe mobile_receipts by (operation, subject):\n{joined}"
+
+        # Extreme skew (1 ack receipt, 500 heads): CROSS JOIN MUST still keep json_each -> heads first!
+        conn.execute("DELETE FROM mobile_receipts")
+        conn.execute("INSERT INTO mobile_receipts VALUES ('ack', 'mem_mob_0001', ?, 'req_only')", (base_ms,))
+        conn.execute("ANALYZE")
+        cap_skew = _CapturingConn(conn)
+        mobile_grounding.commitment_versions(cap_skew, sample_items)  # type: ignore[arg-type]
+        head_calls = [c for c in cap_skew.calls if "mobile_commitment_heads" in c[0] and "FROM json_each" in c[0]]
+        assert len(head_calls) == 1
+        skew_details = _explain_details(conn, *head_calls[0])
+        skew_joined = "\n".join(skew_details)
+        assert "SCAN x VIRTUAL TABLE" in skew_details[0], (
+            f"[skewed_1_ack] Outer loop MUST stay json_each x, never reordered to receipts:\n{skew_joined}"
+        )
+        assert "SEARCH h USING INDEX" in skew_details[1] and "memory_id=?" in skew_details[1], (
+            f"[skewed_1_ack] Second loop MUST stay mobile_commitment_heads:\n{skew_joined}"
         )
