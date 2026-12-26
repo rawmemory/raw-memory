@@ -25,6 +25,9 @@ _COMPARABLE = {
     "voice": "inbox_transcript_receipt",
 }
 _INDEX = {"window": "window", "calendar": "calendar.local", "notes": "notes.obsidian", "github": "dev.github"}
+# Explicit inventory-only exceptions for the reserved calendar prefix.
+# Adding an installed plugin or a bundled source cannot extend this set.
+_CALENDAR_PLUGIN_SOURCES = frozenset({"calendar.lark"})
 CHANNELS = (*_COMPARABLE, *_INDEX, "im", "plugins")
 _KINDS = {
     "ai_chat": ("chat_turn",),
@@ -279,8 +282,9 @@ def _selections(channels: Iterable[str], providers: Iterable[str], plugin_source
                 yield channel, channel, provider, None
         elif channel == "plugins":
             for slot, namespace in enumerate(plugins, 1):
+                reserved = namespace.partition(".")[0] in {"vault", *_COMPARABLE, *_INDEX}
                 if (len(namespace) > 100 or not re.fullmatch(r"[a-z][a-z0-9_]*(\.[a-z0-9_]+)*", namespace)
-                        or namespace.split(".")[0] in {"vault", *_COMPARABLE, *_INDEX}
+                        or (reserved and namespace not in _CALENDAR_PLUGIN_SOURCES)
                         or namespace in _INDEX.values()):
                     raise ValueError
                 yield channel, namespace, None, slot

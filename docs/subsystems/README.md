@@ -479,6 +479,10 @@ Verify with `uv run pytest tests/test_voice_dream_pipeline.py tests/test_audio_n
 Use [the selected-channel audit](capture-coverage.md) for a read-only, closed-window
 inventory and opt-in upstream comparisons. Run `uv run pytest tests/test_capture_coverage.py`
 to verify counts, status codes, privacy controls and refusal to repair or bootstrap a Hub.
+The calendar selector counts `calendar.local` only. An additional calendar namespace
+needs an explicit, reviewed exception matching the bundle catalog and uses a plugin slot.
+Workbench coverage labels only source and connector pairs already visible in scope.
+Keep labels aligned with the catalog and verify both views in `tests/test_owner_capture.py`.
 
 - `context_collectors/clipcontext.py` validates snapshot shape and checks the entire manifest,
   declared counts, unique IDs and chunk digests before delivery. A missing or inconsistent

@@ -242,6 +242,46 @@ def test_owner_capture_gates_live_workbench(tmp_path, monkeypatch):
         assert called == [(root, "voice")]
 
 
+def test_coverage_uses_reviewed_calendar_names_only_for_exact_visible_pairs(personal):
+    from contextlib import closing
+
+    from context_eval.bundled_connectors import list_bundled
+    from context_eval.plugin_manager import PluginManager
+    from context_hub.models import now_ms
+
+    client, root = personal
+    local, other = "calendar.local", "calendar.lark"
+    catalog = {v["source_namespace"]: v for v in list_bundled(PluginManager(root))}
+    with closing(HubStore(root)) as store:
+        for index, (source, connector, tier) in enumerate([
+            (local, catalog[local]["id"], "shareable"),
+            (other, catalog[other]["id"], "shareable"),
+            (other, "manual-import", "shareable"),
+            ("calendar.custom", catalog[other]["id"], "shareable"),
+            (other, "restricted", "local_only"),
+        ]):
+            store.ingest_event({
+                "source": source, "kind": "task", "t_start": now_ms() - 900_000,
+                "actor": "self", "project": "canvas", "privacy": {"tier": tier},
+                "content": {"text": f"Untrusted sample {index}"},
+                "provenance": {"connector": connector, "source_id": str(index)},
+            })
+    url = "/api/todos/coverage"
+    all_rows = client.get(url).json()["channels"]
+    scoped = client.post(url, json={"project": "canvas"}).json()
+    assert "capture_windows" not in scoped
+    assert len(all_rows) == 5 and len(scoped["channels"]) == 4
+    assert next(r for r in all_rows if r["connector"] == "restricted")["withheld"] == 1
+    for rows in (all_rows, scoped["channels"]):
+        assert sum(r["available"] for r in rows) == 4
+        assert {r["source"]: r["source_label"] for r in rows if "source_label" in r} == {
+            name: catalog[name]["name"] for name in (local, other)
+        }
+        assert all("source_label" not in r for r in rows
+                   if r["connector"] == "manual-import" or r["source"] == "calendar.custom")
+    assert client.post(ENDPOINT, json={"collector": "plugins"}).status_code == 422
+
+
 def test_comparison_is_explicit_and_late_results_do_not_reopen(personal):
     import json
     import subprocess
@@ -276,8 +316,20 @@ const prompt=()=>find("dialog").textContent;
 const next=()=>new Promise(resolve=>setImmediate(resolve));
 (async()=>{
   w.eval(f.script); await next();
+  const sampleChannel={available:1,withheld:0,days_utc:[],unobserved_days_utc:[]};
+  f.coverage.channels.push(
+    {...sampleChannel,source:"calendar.local",source_label:"Local calendar",connector:"calendar-one"},
+    {...sampleChannel,source:"calendar.second",source_label:"Other calendar",connector:"calendar-two"},
+    {...sampleChannel,source:"calendar.unknown",connector:"other <b>import</b>"});
   click("coverage"); await next();
   assert.equal(request.length,0);
+  const rows=[...w.document.querySelectorAll('dialog details.td-coverage')];
+  assert.equal(rows.length,3);
+  assert.match(rows[0].querySelector("summary").textContent,/Local calendar · calendar\.local/);
+  assert.match(rows[1].querySelector("summary").textContent,/Other calendar · calendar\.second/);
+  assert.match(rows[1].textContent,/calendar-two/);
+  assert.match(rows[2].textContent,/calendar\.unknown · other <b>import<\/b>/);
+  assert.equal(rows[2].querySelector('b'),null);
   const select=k=>find('[data-td="compare"][data-collector="'+k+'"]').click();
   assert.equal(w.document.querySelectorAll('[data-td="compare"]').length,4);
   select('browser'); await next();

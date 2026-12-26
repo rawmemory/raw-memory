@@ -22,6 +22,10 @@
 # 指定一个已知插件来源。输出用 slot 表示选择顺序，省略插件名
 .venv/bin/python -IB scripts/audit_capture_coverage.py --source-dir "$HUB" \
   --collector plugins --plugin-source example.activity
+
+# 在相同时间段内分别统计系统日历与飞书日历和任务
+.venv/bin/python -IB scripts/audit_capture_coverage.py --source-dir "$HUB" \
+  --collector calendar,plugins --plugin-source calendar.lark --days 30
 ```
 
 默认回看 7 天，排除最近 10 分钟内可能仍在写入的事件。可指定 `--days` 和 `--settle-minutes`。按绝对时间核对时须成对传入两个端点，跨度最多 90 天。为复核同一窗口，请保存输出中的 `since_ms` 和 `through_ms`。后续补采、删除、过期或来源变化仍可能影响同一窗口的结果。
@@ -42,6 +46,10 @@
 | `notes` | 用户选择的本地 Markdown 目录或 `notes.obsidian` 连接器 | 只统计已入库笔记，未打开目录或触发云端文件下载。不能证明所有文件、历史版本和删除均已同步。 |
 | `github` | 由用户配置的 `dev.github` 连接器及其已有权限 | 按已有 PR、Issue、提交等计数，不调用命令行凭据或远端 API。未授权仓库、分页和远端删除需要独立上游清单。 |
 | `plugins` | [连接器协议](../PLUGIN_SDK.md) 中明确选择的来源命名空间 | 仅按本机索引计数。第三方同步范围、保留期、分页与撤回契约由连接器决定。和其他选择项可能重叠，不能跨行求和。 |
+
+`calendar` 只统计 `calendar.local`。飞书日历与任务使用随附目录中独立的 `calendar.lark`，按插件的选择顺序显示为 `slot`。重复指定同一来源只计一次。插件参数对日历来源只接受 `calendar.lark`，新增连接器不会自动获得例外。Vault 始终排除。上述两项只统计现有索引，返回 `index_only`，不会连接日历或运行插件。
+
+工作台「事项 → 来源覆盖」按来源和连接器分行。两项标识都与随附目录相符时显示连接器卡片名称和来源，展开可查看连接器标识。项目视图只显示该项目可读的来源。这里的可读数与命令行的索引有效数口径不同。
 
 本机 AI 可选 `codex`、`claude`、`antigravity`、`antigravity_cli`、`cursor`、`opencode`、`gemini_cli`、`workbuddy`、`qclaw`、`deepseek`。Codex 支持普通 JSONL 和压缩归档。Python 3.14 起使用标准库解码，3.12 与 3.13 的解码器随项目安装，独立 App 不需要 shell 工具。
 

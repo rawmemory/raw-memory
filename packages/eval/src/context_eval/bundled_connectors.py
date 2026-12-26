@@ -119,6 +119,9 @@ _LABELS = {
 # Available even when a package is temporarily unreadable. Do not derive this
 # ownership index from a community catalog or an installed manifest.
 BUNDLED_SOURCES = {scope.PREFIX + slug: info[1] for slug, info in _LABELS.items()}
+BUNDLED_SOURCE_LABELS = {
+    (scope.PREFIX + slug, info[1]): info[0] for slug, info in _LABELS.items()
+}
 
 
 class BundleError(Exception):

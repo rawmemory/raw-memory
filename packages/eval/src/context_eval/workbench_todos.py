@@ -25,6 +25,7 @@ from context_hub.todo_review import Review
 from context_hub.todo_sources import Sources
 
 from . import workbench_capture_audit as capture
+from .bundled_connectors import BUNDLED_SOURCE_LABELS
 from .codex_resume import CodexResume
 
 
@@ -175,17 +176,25 @@ def build_todo_router(
     def brief_read(body: BriefCitation) -> dict[str, Any]:
         return read_citation(todos.hub, body.id, body.stamp, offset=body.offset, project=body.project)
 
+    def coverage_labels(result: dict[str, Any]) -> dict[str, Any]:
+        # Label only channels already returned for this scope. A connector
+        # sharing just the namespace must retain its own identity.
+        for row in result["channels"]:
+            if label := BUNDLED_SOURCE_LABELS.get((row["connector"], row["source"])):
+                row["source_label"] = label
+        return result
+
     @api.get("/coverage")
     def coverage(request: Request) -> dict[str, Any]:
         check_query(request)
-        result = todos.stream.coverage(owner=True)
+        result = coverage_labels(todos.stream.coverage(owner=True))
         return {**result, "capture_windows": capture.capture_windows(todos.hub, source_checks)}
 
     @api.post("/coverage")
     def project_coverage(body: BriefScope) -> dict[str, Any]:
         # Only the evidence visible in this project. No device-wide
         # collector activity, exclusions, batch metadata or audit controls.
-        return todos.stream.coverage(project=body.project)
+        return coverage_labels(todos.stream.coverage(project=body.project))
 
     @api.get("/batches")
     def batches(request: Request, offset: int = 0, limit: int = 30) -> dict[str, Any]:

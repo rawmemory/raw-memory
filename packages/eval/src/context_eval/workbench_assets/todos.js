@@ -1141,6 +1141,10 @@
       }
     }
   }
+  const coverageTitle = ch => ch.source_label
+    ? `${e(ch.source_label)} · ${e(ch.source)}`
+    : `${e(source(ch.source))} · ${e(ch.connector)}`;
+  const coverageConnector = ch => ch.source_label ? `<p>连接器 ${e(ch.connector)}</p>` : "";
   async function coverage(scope) {
     if (!scope && !data) {
       modal("来源覆盖",loading("请先读取事项清单。"),button("reload","重试","tonal"));
@@ -1168,8 +1172,9 @@
         <div class="td-stats">${stat("可读记录",readable)}
           ${stat("来源",sourceCount)}${stat("有记录日",days)}</div>
         <section class="td-section"><h3>近 30 天的项目记录</h3>
-        ${channels.map(ch=>`<details class="td-coverage"><summary>${e(source(ch.source))} · ${e(ch.connector)}
+        ${channels.map(ch=>`<details class="td-coverage"><summary>${coverageTitle(ch)}
           <span>${fmt(ch.available)} 可读${ch.days_utc?.length?` · ${fmt(ch.days_utc.length)} 天有记录`:""}</span></summary>
+          ${coverageConnector(ch)}
           <p>最早可读 ${date(ch.first_ms,true)} · 最近可读 ${date(ch.latest_ms,true)}</p>
           </details>`).join("")||"<p>该项目在这段时间内没有可读记录，可查看全库来源或检查项目归属。</p>"}</section>`,
         button("coverage-all","查看全库来源","outlined")+button("close","返回","tonal"));
@@ -1194,8 +1199,9 @@
         ${batches.items.map(b=>`<p>${date(b.at,true)} · ${fmt(b.count)} 条 · 撤回 ${fmt(b.withdrawn)}
           <br>${e(Object.entries(b.channels).map(([k,v])=>source(k)+" "+fmt(v)).join(" · "))}</p>`).join("")}</details></div>
       <section class="td-section"><h3>近 30 天的记录</h3>
-      ${cov.channels.map(ch=>`<details class="td-coverage"><summary>${e(source(ch.source))} · ${e(ch.connector)}
+      ${cov.channels.map(ch=>`<details class="td-coverage"><summary>${coverageTitle(ch)}
         <span>${fmt(ch.available)} 可读 · ${fmt(ch.withheld)} 受限</span></summary>
+        ${coverageConnector(ch)}
         <p>最早可读 ${date(ch.first_ms,true)} · 最近可读 ${date(ch.latest_ms,true)} · 最近观测 ${date(ch.latest_observed_ms,true)}</p>
         <p>未观测到记录的日期（UTC） ${ch.unobserved_days_utc.map(day=>new Date(day*86400000).toISOString().slice(5,10)).join("、")||"无"}</p>
         </details>`).join("")||"<p>范围内没有观测到记录，覆盖情况未知。</p>"}</section>

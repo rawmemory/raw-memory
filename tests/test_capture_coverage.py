@@ -188,6 +188,59 @@ def test_index_only_channels_count_utc_dates_and_hide_custom_names(tmp_path):
         }
 
 
+def test_cli_counts_all_reviewed_connectors_once_and_keeps_calendars_separate(tmp_path):
+    from context_eval.bundled_connectors import BUNDLED_SOURCES
+
+    root = tmp_path / "hub"
+    root.mkdir()
+    dedicated = ("calendar.local", "notes.obsidian", "dev.github")
+    plugins = [ns for ns in BUNDLED_SOURCES.values() if ns not in dedicated]
+    assert len(set(BUNDLED_SOURCES.values())) == 13 and len(plugins) == 10
+    calendars = {ns for ns in plugins if ns.startswith("calendar.")}
+    assert calendars == capture_coverage._CALENDAR_PLUGIN_SOURCES == {"calendar.lark"}
+    at = 20_000 * _DAY
+    with closing(sqlite3.connect(root / "hub.sqlite3")) as db:
+        db.execute("""CREATE TABLE raw_events(source TEXT, connector TEXT, kind TEXT, t_start INTEGER,
+                      deleted INTEGER, valid_until INTEGER)""")
+        db.executemany("INSERT INTO raw_events VALUES (?,?,?,?,0,NULL)", [
+            (ns, pid, "calendar_event" if ns.startswith("calendar.") else _MARKER, at)
+            for pid, ns in BUNDLED_SOURCES.items()
+        ])
+        db.executemany("INSERT INTO raw_events VALUES (?,?,'task',?,?,?)", [
+            ("calendar.lark", _MARKER, at, 0, None),
+            ("calendar.lark", _MARKER, at, 1, None),
+            ("calendar.lark", _MARKER, at, 0, at + 1),
+            ("calendar.unreviewed", _MARKER, at, 0, None),
+        ])
+        db.commit()
+    args = ["--since-ms", at, "--through-ms", at, "--compare"]
+    local, = _audit(tmp_path, "--collector", "calendar", *args)["channels"]
+    assert local["indexed_events"]["active_by_kind"] == {"calendar_event": 1}
+    report = _audit(tmp_path, "--collector", "calendar,notes,github,plugins",
+                    "--plugin-source", ",".join(plugins), "--plugin-source", "calendar.lark", *args)
+    assert report["status"] == "index_only" and len(report["channels"]) == 13
+    assert report["channels"][0] == local
+    assert all(row["status"] == "index_only" and "sources" not in row for row in report["channels"])
+    assert [row["slot"] for row in report["channels"][3:]] == list(range(1, 11))
+    assert not any(ns in json.dumps(report) for ns in BUNDLED_SOURCES.values())
+    for row, ns in zip(report["channels"], [*dedicated, *plugins], strict=True):
+        assert row["indexed_events"]["active"] == (2 if ns == "calendar.lark" else 1)
+    extra = report["channels"][3 + plugins.index("calendar.lark")]["indexed_events"]
+    assert extra["expired"] == extra["withdrawn"] == 1
+    (root / "privacy_pause.json").write_text('{"paused":true}')
+    paused = _audit(tmp_path, "--collector", "plugins", "--plugin-source", "calendar.lark", *args, code=2)
+    assert paused == {"since_ms": at, "through_ms": at, "status": "disabled_or_paused"}
+
+
+@pytest.mark.parametrize("namespace", [
+    "calendar", "calendar.local", "calendar.lark.private", "calendar.unreviewed", "Calendar.lark",
+    "notes.manual", "notes.obsidian", "dev.github", "vault.private", "browser.history",
+])
+def test_plugin_selection_does_not_accept_lookalikes_or_reserved_sources(namespace):
+    with pytest.raises(ValueError):
+        list(capture_coverage._selections(["plugins"], [], ["calendar.lark", namespace]))
+
+
 def test_expired_receipts_never_count_as_active_or_matched(archive):
     root, _, at = archive
     with closing(HubStore(root)) as store, store._tx(True) as db:
@@ -206,6 +259,15 @@ def test_expired_receipts_never_count_as_active_or_matched(archive):
 ])
 def test_invalid_selections_do_not_echo_input(tmp_path, args):
     assert _audit(tmp_path, *args, code=2) == {"status": "invalid_request"}
+
+
+def test_unreviewed_calendar_manifest_cannot_enroll_itself_in_coverage(tmp_path):
+    folder = tmp_path / "hub" / "plugins" / "demo"
+    folder.mkdir(parents=True)
+    (folder / "manifest.json").write_text('{"source_namespace":"calendar.unreviewed"}')
+    response = _audit(tmp_path, "--collector", "plugins", "--plugin-source",
+                      "calendar.lark,calendar.unreviewed", code=2)
+    assert response == {"status": "invalid_request"}
 
 
 def test_unavailable_index_never_bootstraps(tmp_path):
