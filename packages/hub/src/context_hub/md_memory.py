@@ -56,6 +56,7 @@ from .evidence_visibility import (
     visible_profiles,
     withheld_project_refs,
 )
+from .memory_layout import ACTIVE_DIRS
 from .models import new_ulid, now_ms
 from .privacy import detect_outbound_sensitive, redact_sensitive_text
 from .project_resolver import normalize_project_slug
@@ -67,7 +68,6 @@ LOCK_FILENAME = ".md_memory.lock"
 MANIFEST_SCHEMA_VERSION = 1
 LAYOUT_VERSION = "plan-d-shallow"
 
-ACTIVE_DIRS: tuple[str, ...] = ("user", "projects", "decisions")
 ARCHIVE_DIR = "archive"
 ALLOWED_TOP_DIRS: frozenset[str] = frozenset((*ACTIVE_DIRS, ARCHIVE_DIR))
 VALID_KINDS: frozenset[str] = frozenset(
@@ -1201,6 +1201,7 @@ class MarkdownMemoryStore:
         card_id: str | None = None,
         rel_path: str | None = None,
         supersedes: str | None = None,
+        supersedes_sha256: str | None = None,
         superseded_by: str | None = None,
         expected_sha256: str | None = None,
         reindex: bool = True,
@@ -1373,6 +1374,11 @@ class MarkdownMemoryStore:
                     if c.id == supersedes or c.rel_path == supersedes:
                         old_target = c
                         break
+                if supersedes_sha256 is not None and (
+                    not old_target or old_target.sha256 != supersedes_sha256 or not old_target.available()
+                    or old_target.status != "active" or old_target.project != norm_proj or old_target.kind != norm_kind
+                ):
+                    raise MarkdownConflictError("Superseded card changed, is unavailable, or has a different scope")
                 if old_target is not None and old_target.id != eff_id:
                     self._move_to_archive_locked(
                         manifest,
@@ -2312,7 +2318,7 @@ def migrate_sqlite_to_markdown_memory(
 
         # 4. Shareable decisions (active + superseded for archive; retracted excluded per visibility policy)
         dec_rows = conn.execute(
-            f"""SELECT id, project, topic, statement, status, valid_at, invalid_at,
+            f"""SELECT id, project, topic, statement, status, authority, valid_at, invalid_at,
                        superseded_by, privacy_tier, updated_at
                 FROM decisions
                 WHERE privacy_tier IN ('shareable', 'redacted')
@@ -2349,6 +2355,7 @@ def migrate_sqlite_to_markdown_memory(
         # Deduplicate active decisions ONLY on identical normalized statement (never by topic alone!).
         active_project_decs: dict[str, list[dict[str, Any]]] = defaultdict(list)
         active_global_decs: list[dict[str, Any]] = []
+        pending_decs: list[dict[str, Any]] = []
         archived_decs: list[dict[str, Any]] = []
         seen_active_dec_stmts: set[str] = set()
 
@@ -2367,6 +2374,7 @@ def migrate_sqlite_to_markdown_memory(
                 tier = "shareable"
             rec = {
                 "id": did,
+                "authority": str(dr["authority"] or "observed"),
                 "project": proj_slug,
                 "topic": topic,
                 "statement": stmt,
@@ -2379,6 +2387,9 @@ def migrate_sqlite_to_markdown_memory(
             }
             if rec["status"] != "active":
                 archived_decs.append(rec)
+                continue
+            if rec["authority"] != "user_confirmed":
+                pending_decs.append(rec)
                 continue
             stmt_norm = _dedupe_norm(stmt)
             if stmt_norm and stmt_norm in seen_active_dec_stmts:
@@ -2466,6 +2477,7 @@ def migrate_sqlite_to_markdown_memory(
         "project_decisions_folded": sum(len(v) for v in active_project_decs.values()),
         "project_memories_folded": sum(len(v) for v in project_mems.values()),
         "global_decisions": len(active_global_decs),
+        "pending_review_decisions": len(pending_decs),
         "archived_decisions": len(archived_decs),
         "excluded_local_only": excluded_local_only,
         "deduped_decisions": deduped_decisions,
@@ -2631,15 +2643,17 @@ def migrate_sqlite_to_markdown_memory(
                 "folded_decision_ids": [d["id"] for d in pdecs],
             }
 
-        # 5. Standalone cross-project active decisions
-        for rec in active_global_decs:
+        # 5. Keep unconfirmed assertions out of project summaries and agent context.
+        for rec in [*active_global_decs, *pending_decs]:
             gd_card = ms.upsert_card(
                 card_id=rec["id"],
                 title=rec["topic"],
                 body=rec["statement"],
                 kind="decision",
-                scope="global",
-                status="active",
+                scope="project" if rec["project"] else "global",
+                project=rec["project"],
+                status="active" if rec["authority"] == "user_confirmed" else "needs_review",
+                tags=[rec["authority"]],
                 as_of=rec["as_of"],
                 summary=_one_line(rec["statement"], 100),
                 author="migrated",

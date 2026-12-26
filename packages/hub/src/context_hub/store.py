@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterable
 from contextlib import contextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from . import (
@@ -99,9 +99,6 @@ from .markdown_sync import (
 from .markdown_sync import (
     render_hot_memory_index as _render_hot_memory_index,
 )
-from .md_curation import MarkdownDraft, review_bound
-from .md_memory import MarkdownConflictError, MarkdownMemoryStore
-from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
 from .meeting_context import (
     VOICE_CONTROL_KINDS,
     build_voice_speaker_context_bundle,
@@ -112,6 +109,7 @@ from .meeting_context import (
     is_meeting_candidate_row,
     is_meeting_source,
 )
+from .memory_layout import is_markdown_memory_active, memory_root_dir
 from .models import (
     CollectorStatusIn,
     CurationBatchIn,
@@ -168,6 +166,9 @@ from .tool_signal import (
 )
 from .voice_calendar import MemoryDateClaim, date_conflicts
 from .voice_quality import RECORDING_TRANSPORTS, capture_score, coverage_by_windows, covered
+
+if TYPE_CHECKING:
+    from .md_curation import MarkdownDraft
 
 _current_now_ms = now_ms
 
@@ -1032,8 +1033,6 @@ class HubStore:
             raise FileNotFoundError(f"Hub SQLite database not found: {self.db_path}")
         create_markdown = False
         if initialize:
-            from .md_memory_bridge import is_markdown_memory_active
-
             create_markdown = not initialize_memory and not is_markdown_memory_active(self.data_dir)
         self.raw_log = RawLog(self.data_dir / "raw", create=initialize)
         self.blobs = BlobStore(self.data_dir / "blobs", create=initialize)
@@ -1077,6 +1076,8 @@ class HubStore:
             )):
                 self.markdown = MarkdownSync(self.data_dir / "markdown", create=True)
                 return
+            from .md_memory import MarkdownMemoryStore
+
             ms = MarkdownMemoryStore(memory_root_dir(self.data_dir))
             ms.reindex_toc()
 
@@ -1422,12 +1423,12 @@ class HubStore:
             self._batch.privacy_rules = None
             try:
                 yield self
-                # Wait until the replacement and the old row's withdrawal
-                # both succeeded. A log failure still aborts the SQLite commit.
-                for quote in self._batch.manual_quotes:
-                    self.raw_log.append(quote)
+                if self._batch.md_draft is None:
+                    for quote in self._batch.manual_quotes:
+                        self.raw_log.append(quote)
             finally:
-                self._batch.manual_quotes = []
+                if self._batch.md_draft is None:
+                    self._batch.manual_quotes = []
                 self._batch.conn = None
                 self._batch.privacy_rules = None
                 self._batch.publish = []
@@ -1446,11 +1447,16 @@ class HubStore:
         if self._batch.conn is None or not self.markdown_authority:
             raise HubStoreError("Markdown changes require an active file-backed curation batch", 409)
         if self._batch.md_draft is None:
+            from .md_curation import MarkdownDraft
+
             self._batch.md_draft = MarkdownDraft(self.data_dir)
         return self._batch.md_draft
 
     def review_sources(self, conn: sqlite3.Connection, refs: set[str]) -> set[str]:
         if self.markdown_authority:
+            from .md_curation import review_bound
+            from .md_memory import MarkdownMemoryStore
+
             draft = self._batch.md_draft
             ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
             return review_bound(ms, refs)
@@ -1458,6 +1464,8 @@ class HubStore:
 
     @contextmanager
     def _curation_write(self):
+        from .md_memory import MarkdownConflictError
+
         if not self.markdown_authority:
             with self._tx(True) as conn:
                 if self.markdown_authority:
@@ -1503,7 +1511,7 @@ class HubStore:
 
     def _append_raw_event(self, event: dict[str, Any]) -> None:
         if (self._batch.conn is not None and event["source"] == "notes.manual"
-                and event["kind"] == "agent_memory_quote"):
+                and event["kind"] in {"agent_memory_quote", "manual_memory_note"}):
             self._batch.manual_quotes.append(dict(event))
         else:
             self.raw_log.append(event)
@@ -1810,6 +1818,10 @@ class HubStore:
             yield conn
             if batch and self._batch.md_draft is not None:
                 with self._batch.md_draft.publish():
+                    # File publication may still fail on a concurrent edit. Append
+                    # manual evidence only after it succeeded, inside rollback scope.
+                    for quote in self._batch.manual_quotes:
+                        self.raw_log.append(quote)
                     conn.commit()
             else:
                 conn.commit()
@@ -1825,6 +1837,7 @@ class HubStore:
             conn.close()
             if batch and self._batch.md_draft is not None:
                 draft, self._batch.md_draft = self._batch.md_draft, None
+                self._batch.manual_quotes = []
                 draft.close()
 
     @classmethod
@@ -7946,7 +7959,7 @@ class HubStore:
     ) -> list[dict[str, Any]]:
         """Expose the legacy result shape without consulting or filling legacy L3 tables."""
         from .md_curation import protected
-        from .md_memory import _norm_project_key
+        from .md_memory import MarkdownMemoryStore, _norm_project_key
         from .md_memory_bridge import (
             _filter_l0_visible_cards,
             _map_sqlite_memory_kind,
@@ -8484,7 +8497,7 @@ class HubStore:
                             raise HubStoreError("Superseded decision is unavailable", 403)
                     card = draft.decision(
                         dec_in, ev_ids, tier, valid=valid_at, author=model.curator_agent,
-                        pending=injected or (trust_level == "untrusted_external" and dec_in.authority == "user_confirmed"),
+                        pending=injected or trust_level == "untrusted_external" or dec_in.authority != "user_confirmed",
                     )
                     if card:
                         results["decisions"].append(card.id)
@@ -9197,7 +9210,6 @@ class HubStore:
             self._invalidate_entity_df_cache()
             self._invalidate_semantic_cache()
             withdrawal.plan_decision_updates(self, conn, decision_id, now)
-        from .md_memory_bridge import is_markdown_memory_active
 
         if is_markdown_memory_active(self.data_dir):
             self._after_commit(self.sync_markdown_memory_layer)
@@ -9229,11 +9241,8 @@ class HubStore:
             self._invalidate_semantic_cache()
             if sync_md:
                 withdrawal.plan_memory_updates(self, conn, {project}, now)
-        if sync_md:
-            from .md_memory_bridge import is_markdown_memory_active
-
-            if is_markdown_memory_active(self.data_dir):
-                self._after_commit(self.sync_markdown_memory_layer)
+        if sync_md and is_markdown_memory_active(self.data_dir):
+            self._after_commit(self.sync_markdown_memory_layer)
         return {"id": memory_id, "deleted": True}
 
     def _sync_curated_change(self, project: str | None) -> None:
@@ -9279,6 +9288,7 @@ class HubStore:
 
     def _markdown_cards(self, conn: sqlite3.Connection, *, status: str = "active", kind: str | None = None,
                         include_expired: bool = False) -> list[Any]:
+        from .md_memory import MarkdownMemoryStore
         from .md_memory_bridge import _filter_l0_visible_cards
 
         draft = self._batch.md_draft
@@ -12186,7 +12196,6 @@ class HubStore:
     ) -> str | None:
         if self.read_only or self.in_memory:
             return None
-        from .md_memory_bridge import is_markdown_memory_active
 
         if not allow_legacy_scrub and is_markdown_memory_active(self.data_dir):
             return None
@@ -12247,7 +12256,6 @@ class HubStore:
     ) -> str | None:
         if self.read_only or self.in_memory:
             return None
-        from .md_memory_bridge import is_markdown_memory_active
 
         if not allow_legacy_scrub and is_markdown_memory_active(self.data_dir):
             return None
@@ -12296,7 +12304,6 @@ class HubStore:
     ) -> str | None:
         if self.read_only or self.in_memory:
             return None
-        from .md_memory_bridge import is_markdown_memory_active
 
         if not allow_legacy_scrub and is_markdown_memory_active(self.data_dir):
             return None
@@ -12332,12 +12339,13 @@ class HubStore:
         """Reindex `memory/MEMORY.md` in Markdown-First mode, or fall back to legacy `markdown/` views."""
         if self.read_only or self.in_memory:
             return []
-        from .md_memory_bridge import is_markdown_memory_active
 
         if not allow_legacy_scrub and is_markdown_memory_active(self.data_dir):
             try:
                 if self._batch.md_draft is not None:
                     return list(self._batch.md_draft.changed)
+                from .md_memory import MarkdownMemoryStore
+
                 MarkdownMemoryStore(memory_root_dir(self.data_dir)).reindex_toc()
                 return ["MEMORY.md"]
             except (ValueError, OSError) as exc:
@@ -12442,7 +12450,6 @@ class HubStore:
         target_path = Path(out_dir).expanduser()
         resolved_target = target_path.resolve()
         if not self.in_memory:
-            from .md_memory_bridge import memory_root_dir
 
             data_resolved = self.data_dir.resolve()
             md_resolved = self.markdown.root.resolve()
@@ -12511,7 +12518,6 @@ class HubStore:
             return {**ep, "highlights": highlights}
 
         from .md_memory import MarkdownMemoryStore, _is_expired_date
-        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
 
         md_first_active = not self.in_memory and is_markdown_memory_active(self.data_dir)
 
@@ -23401,7 +23407,6 @@ class HubStore:
                     or 0
                 )
 
-        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
 
         mem_dir_for_health = (
             memory_root_dir(self.data_dir)

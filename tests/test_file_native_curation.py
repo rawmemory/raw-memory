@@ -183,6 +183,57 @@ def test_publish_failure_reverses_files_and_database(hub, monkeypatch):
         assert not conn.execute("SELECT 1 FROM curation_runs").fetchall()
 
 
+def test_failed_markdown_publish_does_not_append_manual_evidence(hub, monkeypatch):
+    from context_hub.md_memory_bridge import remember_to_markdown
+
+    store, ms, _ = hub
+    written = []
+    before = snapshot(ms)
+    monkeypatch.setattr(store.raw_log, "append", written.append)
+
+    def fail(*args):
+        raise OSError("simulated unavailable volume")
+
+    monkeypatch.setattr(md_curation, "_replace", fail)
+    with pytest.raises(OSError, match="volume"):
+        remember_to_markdown(store, title="Preference", body="Morning", source_quote="Prefer morning departures")
+    assert snapshot(ms) == before and not written
+    with store._tx(False) as conn:
+        assert not conn.execute("SELECT 1 FROM raw_events WHERE kind='agent_memory_quote'").fetchall()
+
+
+@pytest.mark.parametrize("authority", ["observed", "assistant_suggested"])
+def test_unconfirmed_decisions_require_explicit_owner_review(hub, authority):
+    from context_hub import context_brief
+    from context_hub.md_memory_bridge import expand_markdown_card
+
+    store, ms, ref = hub
+    proposal = {**batch(ref)["decisions"][0], "authority": authority}
+    data = store.commit_curation_batch({"curator_agent": "owner", "decisions": [proposal]})
+    [did] = data["committed"]["decisions"]
+    assert ms.get_card(did).status == "needs_review"
+    assert did in data["committed"]["pending_review"]
+    assert proposal["statement"] not in (ms.root / "MEMORY.md").read_text()
+    assert not store.list_decisions(agent=True)
+    assert not any(item["type"] == "decision" for item in context_brief.build_brief(store)["items"])
+    with pytest.raises(HubStoreError):
+        expand_markdown_card(store, did)
+
+
+@pytest.mark.parametrize("state", ["archived", "retracted"])
+def test_forgotten_card_cannot_be_reopened_by_id_in_agent_mode(hub, state):
+    from context_hub.md_memory_bridge import expand_markdown_card
+
+    store, ms, ref = hub
+    entry = ms.upsert_card(title="Reminder", body="Private draft", kind="fact", evidence_ids=[ref])
+    assert expand_markdown_card(store, entry.id)["record"]["body"] == "Private draft"
+    removed = ms.archive_card(entry.id, status=state)
+    assert ms.get_card(entry.id).rel_path == removed.rel_path
+    for key in [entry.id, removed.rel_path]:
+        with pytest.raises(HubStoreError):
+            expand_markdown_card(store, key)
+
+
 def test_commit_failure_after_file_publication_rolls_back_both(hub):
     store, ms, ref = hub
     before = snapshot(ms)

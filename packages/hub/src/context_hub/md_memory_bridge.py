@@ -38,7 +38,6 @@ from .evidence_visibility import (
     register_evidence_policy,
 )
 from .md_memory import (
-    ACTIVE_DIRS,
     ARCHIVE_DIR,
     INACTIVE_STATUSES,
     MEMORY_TOC_MAX_LINES,
@@ -65,6 +64,7 @@ from .md_memory import (
     _sha256_text,
     _today_iso,
 )
+from .memory_layout import is_markdown_memory_active, memory_root_dir
 from .models import RawEventIn, now_ms
 from .privacy import detect_outbound_sensitive, redact_agent_payload, redact_sensitive_text
 from .project_resolver import normalize_project_slug
@@ -73,32 +73,6 @@ from .tokenizer import _WORD_RUN, _en_stem, extract_salient_query_units, normali
 from .voice_calendar import MemoryDateClaim, date_conflicts
 
 logger = logging.getLogger(__name__)
-
-
-def memory_root_dir(data_dir: Path | str) -> Path:
-    return Path(data_dir).expanduser() / "memory"
-
-
-def is_markdown_memory_active(data_dir: Path | str) -> bool:
-    """Return True iff `<data_dir>/memory/` is a real (non-symlink) initialized plan-d-shallow store."""
-    mem_dir = memory_root_dir(data_dir)
-    if mem_dir.is_symlink() or not mem_dir.is_dir():
-        return False
-    toc = mem_dir / "MEMORY.md"
-    if toc.is_file() and not toc.is_symlink():
-        return True
-    manifest = mem_dir / ".raw-memory-manifest.json"
-    if manifest.is_file() and not manifest.is_symlink():
-        return True
-    for sub in ACTIVE_DIRS:
-        sub_dir = mem_dir / sub
-        if (
-            sub_dir.is_dir()
-            and not sub_dir.is_symlink()
-            and any(p.is_file() and not p.is_symlink() for p in sub_dir.rglob("*.md"))
-        ):
-            return True
-    return False
 
 
 def _infer_md_project_from_cwd(ms: MarkdownMemoryStore, cwd: Path | str | None) -> str | None:
@@ -1175,10 +1149,13 @@ def expand_markdown_card(
     if card is None:
         return None
 
-    # Block unreviewed or expired cards in agent expand mode.
-    if card.status == "needs_review" or not card.available():
+    # Historical supersessions are available by ID. A withdrawal or archival
+    # must also stop a direct ID lookup, even if the source is still visible.
+    if (card.status not in {"active", "superseded"}
+            or (card.status == "active" and card.rel_path.startswith(f"{ARCHIVE_DIR}/"))
+            or not card.available()):
         raise HubStoreError(
-            "Markdown card is pending review, restricted or outside its validity dates",
+            "Markdown card is inactive, pending review, restricted or outside its validity dates",
             403,
         )
 
@@ -1789,7 +1766,7 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 kind=kind,
                 scope=norm_scope,
                 project=norm_proj,
-                status="active",
+                status="needs_review" if kind == "decision" and {"assistant_suggested", "observed"}.intersection(tags) else "active",
                 as_of=(as_of or _today_iso())[:10],
                 updated_at=_now_iso(),
                 expires_at=expires_at[:10] if expires_at else None,
@@ -1874,7 +1851,7 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 project=dec.get("project"),
                 as_of=_ms_to_date(dec.get("valid_at") or dec.get("created_at")),
                 expires_at=None,
-                tags=[],
+                tags=[str(dec.get("authority") or "observed")],
                 author=str(dec.get("curated_by") or "autodream"),
                 evidence_ids=evs,
                 privacy_tier=str(dec.get("privacy_tier") or "shareable"),

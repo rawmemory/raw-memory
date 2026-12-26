@@ -252,7 +252,7 @@ def seed_demo_data(store: HubStore) -> dict[str, Any]:
             project="context-os",
             content={
                 "title": "散步灵感 · 整理算力架构讨论",
-                "text": "我们不要在 Hub 里内置付费 API Key 跑摘要，改成 Agent-as-Curator，直接让用户已有的 Antigravity、Codex 或 WorkBuddy 来拉队列按规则整理。",
+                "text": "我们之前定的是让 Hub 调用本地 Ollama 或外部 API 跑摘要。现在不要在 Hub 里内置付费 API Key 跑摘要，改成 Agent-as-Curator，直接让用户已有的 Antigravity、Codex 或 WorkBuddy 来拉队列按规则整理。",
                 "lang": "zh",
             },
             provenance={
@@ -362,12 +362,12 @@ def seed_demo_data(store: HubStore) -> dict[str, Any]:
                         "project": "context-os",
                         "topic": "记忆整理算力策略",
                         "statement": "旧方案：在 Hub 服务端内置本地 Ollama 或外部 LLM API Key 自动跑摘要。",
-                        "authority": "assistant_suggested",
+                        "authority": "user_confirmed",
                         "valid_at": base - 3_600_000,
                         "evidence_ids": ["ev_demo_voice_01"],
                     }
                 ],
-                notes="Initial baseline before user confirmation",
+                notes="Prior decision, replaced by the later instruction",
             ),
             allow_local_only=True,
         )

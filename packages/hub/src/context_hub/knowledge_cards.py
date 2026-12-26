@@ -3269,6 +3269,25 @@ class KnowledgeCardStore:
             body = "\n".join(dict.fromkeys(line for line in body_lines if line))
             tags = ["knowledge", *(card.get("tags") or [])[:4]]
 
+            # Look for the first canonical file before applying the held-evidence gate.
+            # A repeated click must never bypass its trust gate via a second manual save.
+            if store.markdown_authority and card.get("synced_artifact_ids"):
+                from .md_memory import MarkdownMemoryStore
+                from .memory_layout import memory_root_dir
+
+                ms = MarkdownMemoryStore(memory_root_dir(self.root))
+                for previous_id in card.get("synced_artifact_ids") or []:
+                    prev = ms.get_card(str(previous_id))
+                    if (
+                        prev and prev.status in {"active", "needs_review"} and prev.available()
+                        and (prev.project or "") == (proj or "")
+                        and prev.kind == ("decision" if proj else "fact")
+                        and prev.title == str(card["title"]).strip()
+                        and prev.body.strip() == str(card["conclusion"] if proj else body).strip()
+                        and set(prev.evidence_ids) == set(ev_ids[:8])
+                    ):
+                        return [prev.id]
+
             if proj:
                 batch = CurationBatchIn(
                     curator_agent="owner",
@@ -3304,42 +3323,6 @@ class KnowledgeCardStore:
                 )
                 res = store.commit_curation_batch(batch, allow_local_only=True)
                 created_ids = [str(x) for x in (res.get("committed", {}).get("memories") or [])]
-
-            # Mirror into Markdown-First `<data_dir>/memory/` when active (strictly shareable-only).
-            from .md_memory import MarkdownMemoryStore
-            from .md_memory_bridge import (
-                is_markdown_memory_active,
-                memory_root_dir,
-                remember_to_markdown,
-            )
-
-            if is_markdown_memory_active(self.root) and str(card.get("privacy_tier") or "") != "local_only":
-                with contextlib.suppress(Exception):
-                    ms = MarkdownMemoryStore(memory_root_dir(self.root))
-                    already_mirrored = False
-                    for cid in created_ids:
-                        if not cid:
-                            continue
-                        try:
-                            if ms.get_card(cid) is not None:
-                                already_mirrored = True
-                                break
-                        except ValueError:
-                            continue
-                    if not already_mirrored:
-                        md_saved = remember_to_markdown(
-                            store,
-                            title=redact_sensitive_text(str(card["title"]))[0],
-                            body=redact_sensitive_text(str(card["conclusion"] if proj else body))[0],
-                            kind="decision" if proj else "fact",
-                            project=proj,
-                            tags=[redact_sensitive_text(str(t))[0] for t in tags],
-                            evidence_ids=ev_ids[:8],
-                            author="owner",
-                        )
-                        md_id = str((md_saved.get("memory") or {}).get("id") or "")
-                        if md_id and md_id not in created_ids:
-                            created_ids.append(md_id)
 
             if created_ids:
                 with self._tx(True) as conn:

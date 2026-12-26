@@ -352,52 +352,16 @@ def _card_valid_at_ms(card: Any, fallback_ms: int) -> int:
     return fallback_ms
 
 
-def _has_markdown_memory_dir(data_dir: Path | str) -> bool:
-    """Stdlib-only check matching `is_markdown_memory_active` so cold-start reads skip YAML/bridge imports."""
-    mem_dir = Path(data_dir).expanduser() / "memory"
-    if mem_dir.is_symlink() or not mem_dir.is_dir():
-        return False
-    for marker in ("MEMORY.md", ".raw-memory-manifest.json"):
-        p = mem_dir / marker
-        if p.is_file() and not p.is_symlink():
-            return True
-    for sub in ("user", "projects", "decisions"):
-        sub_dir = mem_dir / sub
-        if (
-            sub_dir.is_dir()
-            and not sub_dir.is_symlink()
-            and any(p.is_file() and not p.is_symlink() for p in sub_dir.rglob("*.md"))
-        ):
-            return True
-    return False
-
-
 def _decisions(store: HubStore, conn: sqlite3.Connection, now: int, project: str | None, cloud: bool, query: str):
     from .evidence_visibility import lookup_only_ids
 
     candidates: list[dict[str, Any]] = []
-    md_cards: list[Any] | None = None
-    if not store.in_memory and _has_markdown_memory_dir(store.data_dir):
-        from .md_memory_bridge import is_markdown_memory_active, load_active_markdown_cards
+    if store.markdown_authority:
+        from .md_memory_bridge import load_active_markdown_cards
 
-        if is_markdown_memory_active(store.data_dir):
-            md_cards = load_active_markdown_cards(
-                store.data_dir,
-                kind="decision",
-                allow_local_only=False,
-                conn=conn,
-            )
-    if md_cards is not None:
-        sql_by_id: dict[str, sqlite3.Row] = {}
-        if md_cards:
-            card_ids = [c.id for c in md_cards]
-            for r in conn.execute(
-                """SELECT id, authority, valid_at, invalid_at, superseded_by, status, privacy_tier
-                   FROM decisions
-                   WHERE id IN (SELECT value FROM json_each(?))""",
-                (compact_json(card_ids),),
-            ).fetchall():
-                sql_by_id[str(r["id"])] = r
+        md_cards = load_active_markdown_cards(
+            store.data_dir, kind="decision", allow_local_only=False, conn=conn,
+        )
         for card in md_cards:
             if cloud and str(card.privacy_tier or "").strip().lower() != "shareable":
                 continue
@@ -405,23 +369,11 @@ def _decisions(store: HubStore, conn: sqlite3.Connection, now: int, project: str
                 c_proj = store.project_resolver.resolve_scope(card.project) if card.project else None
                 if c_proj != project and card.project != project:
                     continue
-            sql_row = sql_by_id.get(card.id)
-            if sql_row is not None:
-                if (
-                    sql_row["authority"] != "user_confirmed"
-                    or sql_row["status"] != "active"
-                    or sql_row["valid_at"] > now
-                    or sql_row["superseded_by"]
-                    or (sql_row["invalid_at"] is not None and sql_row["invalid_at"] <= now)
-                    or (cloud and sql_row["privacy_tier"] != "shareable")
-                ):
-                    continue
-                valid_at_val: int | None = int(sql_row["valid_at"])
-                sort_ts = valid_at_val
-            else:
-                # Manual / Markdown-only decision cards are owner/agent-recorded; require non-future timestamp.
-                valid_at_val = None
-                sort_ts = _card_valid_at_ms(card, 0)
+            # A disabled/retired SQL mirror must never grant or revoke file access.
+            if {"observed", "assistant_suggested"}.intersection(card.tags):
+                continue
+            valid_at_val = card.valid_at_ms
+            sort_ts = valid_at_val if valid_at_val is not None else _card_valid_at_ms(card, 0)
             stmt = (card.body or card.summary or card.title or "").strip()
             candidates.append(
                 {
