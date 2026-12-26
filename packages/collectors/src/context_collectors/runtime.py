@@ -538,7 +538,7 @@ class HttpHubSink:
             self.spool_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def _request_json(self, method: str, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = None if method == "GET" else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self.owner_token:
             headers["Authorization"] = f"Bearer {self.owner_token}"
@@ -619,6 +619,12 @@ class HttpHubSink:
             path.unlink(missing_ok=True)
 
     def _post_events(self, events: list[dict[str, Any]]) -> dict[str, int]:
+        if any((ev.get("privacy") or {}).get("device_bound") for ev in events):
+            if not is_loopback_url(self.hub_url):
+                raise OSError("Device-bound captures require the Hub on this Mac")
+            health = self._request_json("GET", "/api/v2/health", {})
+            if not isinstance(health, dict) or health.get("device_bound_supported") is not True:
+                raise OSError("Update Raw Memory before transferring these captures")
         res = self._request_json("POST", "/api/v2/events/batch", {"events": events})
         if not isinstance(res, dict) or res.get("ok") is False:
             raise OSError("Invalid Hub receipt")

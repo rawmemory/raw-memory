@@ -17,10 +17,9 @@ Implements strict privacy-by-default ingestion of user-owned exported chat archi
       `(session, timestamp, sender, content, occurrence)` fingerprints when only batch-local
       sequential `localId` (1..N) exists, preventing collisions across overlapping exports while
       preserving `import_batch_sha256` and `record_index` provenance.
-  - Privacy-by-Default Boundary:
-      Every imported conversation defaults to `privacy.tier = "local_only"` unless its
-      session ID or group name appears explicitly in `chat_allowlist.json` (e.g. an opted-in
-      project group), protecting personal DMs from ever leaking into Agent context packs.
+  - Capture boundary:
+      Imports apply exclusions before storage. A manually connected device agent
+      can use new records. Project mappings have no effect on access.
 """
 
 from __future__ import annotations
@@ -157,7 +156,9 @@ def _valid_chat_policy(data: dict[str, Any]) -> bool:
     tiers = ("local_only", "redacted", "shareable")
     if data.get("default_allowed_tier", "shareable") not in tiers:
         return False
-    for key in ("allow_sessions", "ambient_watch_titles", "ambient_exclude_titles", "self_names", "watch_dirs"):
+    if data.get("config_error"):
+        return False
+    for key in ("allow_sessions", "exclude_sessions", "ambient_watch_titles", "ambient_exclude_titles", "self_names", "watch_dirs"):
         value = data.get(key, [])
         if not isinstance(value, list) or not all(isinstance(entry, str) for entry in value):
             return False
@@ -169,6 +170,7 @@ def _valid_chat_policy(data: dict[str, Any]) -> bool:
         return False
     return all(isinstance(data.get(flag, False), bool) for flag in (
         "ambient_ocr_enabled", "ocr_capture_all_local_only", "ambient_notif_enabled",
+        "ocr_capture_all", "notif_capture_all",
         "notif_capture_all_local_only", "enable_clipboard_bridge", "capture_moments_enabled",
         "capture_articles_enabled", "articles_default_shareable", "capture_favorites_enabled",
         "capture_channels_enabled", "capture_miniprogram_enabled",
@@ -176,9 +178,10 @@ def _valid_chat_policy(data: dict[str, Any]) -> bool:
 
 
 def load_chat_allowlist(path: Path | None) -> dict[str, Any]:
-    """Load optional `chat_allowlist.json` controlling which IM sessions may leave `local_only`."""
+    """Read exclusions, attribution and capture controls, including earlier settings."""
     default: dict[str, Any] = {
         "allow_sessions": [],
+        "exclude_sessions": [],
         "default_allowed_tier": "shareable",
         "session_tiers": {},
         "project_map": {},
@@ -186,11 +189,11 @@ def load_chat_allowlist(path: Path | None) -> dict[str, Any]:
         "watch_dirs": [],
         "enable_clipboard_bridge": False,
         "ambient_ocr_enabled": False,
-        "ocr_capture_all_local_only": False,
+        "ocr_capture_all": False,
         "ambient_notif_enabled": False,
         "ambient_watch_titles": [],
         "ambient_exclude_titles": [],
-        "notif_capture_all_local_only": False,
+        "notif_capture_all": False,
         "capture_moments_enabled": True,
         "capture_articles_enabled": True,
         "articles_default_shareable": False,
@@ -206,9 +209,10 @@ def load_chat_allowlist(path: Path | None) -> dict[str, Any]:
     if corrupt or not isinstance(data, dict) or not _valid_chat_policy(data):
         if not corrupt and path.is_file():
             backup_corrupt_file(path)
-        return {k: False if isinstance(v, bool) else v for k, v in default.items()}
+        return {**{k: False if isinstance(v, bool) else v for k, v in default.items()}, "config_error": True}
     return {
         "allow_sessions": [str(x) for x in (data.get("allow_sessions") or []) if str(x).strip()],
+        "exclude_sessions": [x.strip() for x in data.get("exclude_sessions", []) if x.strip()],
         "default_allowed_tier": str(data.get("default_allowed_tier") or "shareable"),
         "session_tiers": {
             str(k): str(v)
@@ -224,7 +228,7 @@ def load_chat_allowlist(path: Path | None) -> dict[str, Any]:
         "watch_dirs": [str(x).strip() for x in (data.get("watch_dirs") or []) if str(x).strip()],
         "enable_clipboard_bridge": bool(data.get("enable_clipboard_bridge", False)),
         "ambient_ocr_enabled": bool(data.get("ambient_ocr_enabled", False)),
-        "ocr_capture_all_local_only": bool(data.get("ocr_capture_all_local_only", False)),
+        "ocr_capture_all": data.get("ocr_capture_all", data.get("ocr_capture_all_local_only", False)),
         "ambient_notif_enabled": bool(data.get("ambient_notif_enabled", False)),
         "ambient_watch_titles": [
             str(x).strip() for x in (data.get("ambient_watch_titles") or []) if str(x).strip()
@@ -232,7 +236,7 @@ def load_chat_allowlist(path: Path | None) -> dict[str, Any]:
         "ambient_exclude_titles": [
             str(x).strip() for x in (data.get("ambient_exclude_titles") or []) if str(x).strip()
         ],
-        "notif_capture_all_local_only": bool(data.get("notif_capture_all_local_only", False)),
+        "notif_capture_all": data.get("notif_capture_all", data.get("notif_capture_all_local_only", False)),
         "capture_moments_enabled": bool(data.get("capture_moments_enabled", True)),
         "capture_articles_enabled": bool(data.get("capture_articles_enabled", True)),
         "articles_default_shareable": bool(data.get("articles_default_shareable", False)),
@@ -260,6 +264,7 @@ def save_chat_allowlist(path: Path, allowlist: dict[str, Any]) -> dict[str, Any]
         raise ValueError("Invalid chat consent configuration")
     default_tier = str(allowlist.get("default_allowed_tier") or "shareable")
     normalized = {
+        "exclude_sessions": sorted({x.strip() for x in allowlist.get("exclude_sessions", []) if x.strip()}),
         "allow_sessions": sorted(
             {str(x).strip() for x in (allowlist.get("allow_sessions") or []) if str(x).strip()}
         ),
@@ -282,7 +287,7 @@ def save_chat_allowlist(path: Path, allowlist: dict[str, Any]) -> dict[str, Any]
         ),
         "enable_clipboard_bridge": bool(allowlist.get("enable_clipboard_bridge", False)),
         "ambient_ocr_enabled": bool(allowlist.get("ambient_ocr_enabled", False)),
-        "ocr_capture_all_local_only": bool(allowlist.get("ocr_capture_all_local_only", False)),
+        "ocr_capture_all": allowlist.get("ocr_capture_all", allowlist.get("ocr_capture_all_local_only", False)),
         "ambient_notif_enabled": bool(allowlist.get("ambient_notif_enabled", False)),
         "ambient_watch_titles": sorted(
             {str(x).strip() for x in (allowlist.get("ambient_watch_titles") or []) if str(x).strip()}
@@ -290,7 +295,7 @@ def save_chat_allowlist(path: Path, allowlist: dict[str, Any]) -> dict[str, Any]
         "ambient_exclude_titles": sorted(
             {str(x).strip() for x in (allowlist.get("ambient_exclude_titles") or []) if str(x).strip()}
         ),
-        "notif_capture_all_local_only": bool(allowlist.get("notif_capture_all_local_only", False)),
+        "notif_capture_all": allowlist.get("notif_capture_all", allowlist.get("notif_capture_all_local_only", False)),
         "capture_moments_enabled": bool(allowlist.get("capture_moments_enabled", True)),
         "capture_articles_enabled": bool(allowlist.get("capture_articles_enabled", True)),
         "articles_default_shareable": bool(allowlist.get("articles_default_shareable", False)),
@@ -647,18 +652,17 @@ def _resolve_session_policy(
     session_name: str,
     allowlist: dict[str, Any],
     explicit_project: str | None = None,
-) -> tuple[PrivacyTier, str | None]:
-    allowed_set = {x.casefold() for x in (allowlist.get("allow_sessions") or [])}
+) -> tuple[PrivacyTier | None, str | None]:
     keys = {session_id.casefold(), session_name.casefold()}
-    tier: PrivacyTier = "local_only"
-
-    session_tiers = allowlist.get("session_tiers") or {}
-    tier_map = {str(k).casefold(): str(v) for k, v in session_tiers.items()}
-    explicit_tier = tier_map.get(session_id.casefold(), tier_map.get(session_name.casefold()))
-
-    if keys & allowed_set:
-        cand = explicit_tier or str(allowlist.get("default_allowed_tier", "shareable"))
-        tier = cand if cand in {"local_only", "redacted", "shareable"} else "local_only"  # type: ignore[assignment]
+    aliases = allowlist.get("session_aliases") or {}
+    keys.update(v.strip().casefold() for k, v in aliases.items() if k.strip().casefold() in keys)
+    excluded = {v.strip().casefold() for v in allowlist.get("exclude_sessions", [])}
+    tiers = {tier for k, tier in allowlist.get("session_tiers", {}).items() if k.strip().casefold() in keys}
+    if not tiers and any(item.casefold() in keys for item in allowlist.get("allow_sessions", [])):
+        tiers.add(allowlist.get("default_allowed_tier", "shareable"))
+    if keys & excluded or "local_only" in tiers:
+        return None, None
+    tier: PrivacyTier = "redacted" if "redacted" in tiers else "shareable"
 
     project = explicit_project
     if not project:
@@ -1116,6 +1120,8 @@ def _records_to_raw_events(
 ) -> list[RawEventIn]:
     events: list[RawEventIn] = []
     source_name = "wechat" if detected_platform == "wechat" else f"im.{detected_platform}"
+    if not _valid_chat_policy(policy):
+        raise ValueError("Chat capture settings are unavailable. Repair the exclusions before importing.")
     connector = connector_override or f"chat-for-agent/{detected_platform}"
     device_id = default_device_id()
     occurrence_counter: dict[tuple[str, int, str, str], int] = {}
@@ -1146,6 +1152,8 @@ def _records_to_raw_events(
             allowlist=policy,
             explicit_project=explicit_project,
         )
+        if tier is None and not recall:
+            continue
 
         # Overlap-safe deterministic ID strategy (Issue #7):
         # 1) Genuine platform/server ID -> stable across overlapping exports.
@@ -1243,8 +1251,9 @@ def _records_to_raw_events(
                 },
                 privacy={
                     "tier": tier,
+                    "device_bound": True,
                     "locked": tier != "shareable",
-                    "pii_tags": [] if tier != "local_only" else ["unlisted_im_chat"],
+                    "pii_tags": [],
                 },
             )
         )
@@ -1712,7 +1721,7 @@ def promote_clipboard_chat_threads(
 ) -> dict[str, int]:
     """Opt-in bridge: parse structured multi-message chat threads already in Clip for Agent.
 
-    All promoted messages strictly obey Privacy-by-Default (`local_only` unless session allowlisted)
+    Promoted messages follow the same session exclusions as file imports
     and link back to the originating clipboard event via `relation='derived_from'`.
     """
     policy = allowlist or load_chat_allowlist(None)
@@ -1903,9 +1912,11 @@ class ChatInboxCollector:
             "inbox_dir": str(self.inbox_dir),
             "watch_dirs": list(allowlist.get("watch_dirs") or []),
             "export_files_found": len(files),
-            "allowlisted_sessions": len(allowlist.get("allow_sessions") or []),
+            "excluded_sessions": len(allowlist.get("exclude_sessions") or []),
+            "config_error": bool(allowlist.get("config_error")),
             "supported_formats": sorted(_SUPPORTED_CHAT_SUFFIXES),
-            "privacy_default": "local_only",
+            "privacy_default": "shareable",
+            "device_bound": True,
         }
 
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport:
@@ -1918,6 +1929,11 @@ class ChatInboxCollector:
 
         allowlist = load_chat_allowlist(self.allowlist_path)
         files = self._discover_files(allowlist)
+        if allowlist.get("config_error"):
+            report.status = "degraded"
+            report.errors.append("Chat exclusions unavailable. Capture paused until settings are repaired.")
+            report.skipped_errors = 1
+            return report
         if not files:
             report.status = "unconfigured" if not self.inbox_dir.is_dir() else "ok"
             report.message = "No chat export archives available"

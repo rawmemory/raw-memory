@@ -197,11 +197,11 @@ def test_browser_multi_engine_discovery_wal_searches_bookmarks_and_config(tmp_pa
     bm = next(e for e in all_events if e["kind"] == "bookmark")
     assert "AI Research" in bm["context"]["folder"]
 
-    # Blocked domain & AUTO_SUBFRAME dropped; local_only hidden from Agent
+    # Exclude legacy domain restrictions at the same stage as blocked domains.
     urls_owner = {e["content"]["url"] for e in all_events}
     assert not any("blocked.noise.test" in u for u in urls_owner)
     assert not any("ads.tracker.example" in u for u in urls_owner)
-    assert any("internal.secret.test" in u for u in urls_owner)
+    assert not any("internal.secret.test" in u for u in urls_owner)
     assert any("zen-browser.app" in u for u in urls_owner)
 
     agent_urls = {e["content"]["url"] for e in store.list_raw(sources=["browser"], agent=True, limit=50)}
@@ -363,7 +363,7 @@ def test_wechat_issue7_overlapping_exports_rich_fields_and_cross_channel_link(tm
         )
     )
 
-    # First sync WITHOUT allowlist -> all 4 unique messages ingested as local_only (overlap deduped!)
+    # Four unique messages are available on the first authorized sync.
     col = ChatInboxCollector(inbox_dir=inbox)
     rep = run_collector(col, DirectHubSink(store), HubCheckpointStore(store))
     assert rep.status == "ok"
@@ -372,7 +372,8 @@ def test_wechat_issue7_overlapping_exports_rich_fields_and_cross_channel_link(tm
 
     owner_msgs = store.list_raw(sources=["wechat"], agent=False, limit=20)
     assert len(owner_msgs) == 4
-    assert len(store.list_raw(sources=["wechat"], agent=True, limit=20)) == 0  # Strictly local_only!
+    assert len(store.list_raw(sources=["wechat"], agent=True, limit=20)) == 4
+    assert all(event["privacy"]["device_bound"] for event in owner_msgs)
     assert any("语音转写" in m["body_text"] and "十点拉齐测试包" in m["body_text"] for m in owner_msgs)
     assert any("回复「政哥: 建议周五做手表端验收」" in m["body_text"] for m in owner_msgs)
     assert all(m["context"]["import_batch_sha256"] and m["context"]["record_index"] >= 1 for m in owner_msgs)
@@ -434,7 +435,7 @@ def test_wechat_chatlab_paste_html_zip_clipboard_bridge_and_ax(tmp_path: Path) -
     assert len(cl_events) == 2
     assert cl_events[0].actor == "老王"
     assert cl_events[1].actor == "self"
-    assert all(e.privacy.tier == "local_only" for e in cl_events)
+    assert all(e.privacy.tier == "shareable" and e.privacy.device_bound for e in cl_events)
 
     # 2. WeChat copy-paste & merged-forward text parser
     pasted = (
@@ -488,8 +489,7 @@ def test_wechat_chatlab_paste_html_zip_clipboard_bridge_and_ax(tmp_path: Path) -
     assert bridge_res["clipboard_wechat_scanned"] == 1
     assert bridge_res["threads_matched"] == 1
     assert bridge_res["created"] == 2
-    # Must default to local_only
-    assert len(hub.list_raw(sources=["wechat"], agent=True)) == 0
+    assert len(hub.list_raw(sources=["wechat"], agent=True)) == 2
     assert len(hub.list_raw(sources=["wechat"], agent=False)) == 2
 
 
@@ -635,7 +635,7 @@ def test_wechat_native_export_formats_route_b(tmp_path: Path) -> None:
     assert wf_evs[1].content["text"] == "确认零落盘截图"
     assert wf_evs[0].content["text"] not in wf_evs[1].model_dump_json()
     assert "[位置] 中关村软件园" in wf_evs[2].content["text"]
-    assert all(e.privacy.tier == "local_only" for e in wf_evs)
+    assert all(e.privacy.tier == "shareable" and e.privacy.device_bound for e in wf_evs)
 
     # 2. Arkme-JSON (senders[] -> senderID resolution)
     arkme_json = tmp_path / "arkme_schema.json"
@@ -782,7 +782,7 @@ def test_wechat_native_export_formats_route_b(tmp_path: Path) -> None:
     assert delta_evs[0].context["session_id"] == "777@chatroom"
     assert delta_evs[0].context["is_group"] is True
     assert delta_evs[0].content["text"] == "归档增量同步测试消息"
-    assert delta_evs[0].privacy.tier == "local_only"
+    assert delta_evs[0].privacy.tier == "shareable" and delta_evs[0].privacy.device_bound
 
 
 def test_chat_sibling_stem_dedup_focus_periodic_flush_and_launchd_service(tmp_path: Path) -> None:
@@ -859,7 +859,7 @@ def test_chat_sibling_stem_dedup_focus_periodic_flush_and_launchd_service(tmp_pa
     assert [p.name for p in discovered] == ["session_a.jsonl", "session_b.txt"]
     rep = run_collector(col, DirectHubSink(store), HubCheckpointStore(store))
     assert rep.created == 2
-    assert len(store.list_raw(sources=["wechat"], agent=True)) == 0
+    assert len(store.list_raw(sources=["wechat"], agent=True)) == 2
 
     # 2. WindowFocusCollector periodic flush when staying in one window >= max_open_session_ms
     if platform.system() == "Darwin":
@@ -927,7 +927,8 @@ def test_chat_sibling_stem_dedup_focus_periodic_flush_and_launchd_service(tmp_pa
     # 4. Readiness snapshot runs cleanly against temp Hub
     readiness = build_readiness_report(data_dir=tmp_path / "hub", workbench_port=18765)
     assert readiness["hub"]["db_exists"] is True
-    assert readiness["hub"]["by_source"]["wechat"]["local_only"] == 2
+    assert readiness["hub"]["by_source"]["wechat"]["shareable"] == 2
+    assert readiness["hub"]["by_source"]["wechat"]["local_only"] == 0
 
 
 def test_timeline_memory_types_annotation_and_closed_loop_feedback(tmp_path: Path) -> None:

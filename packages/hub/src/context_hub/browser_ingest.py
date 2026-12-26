@@ -86,6 +86,11 @@ def load_domain_policy(path: Path | None, *, read_only: bool = False) -> dict[st
         if not read_only:
             backup_corrupt_file(path)
         return error
+    # Read older user restrictions as exclusions. Never import their content
+    # under a broader default, including via alternate/markdown source URLs.
+    if raw.get("local_only_domains"):
+        raw["blocked_domains"] = sorted(set(raw.get("blocked_domains", [])) | set(raw["local_only_domains"]))
+        raw.pop("local_only_domains")
     return raw
 
 
@@ -400,10 +405,6 @@ def prepare_events(events: list[RawEventIn], store: HubStore, origin: str) -> li
                 _reject("Inconsistent browser page URL")
             if any(host_matches_rule(host, rule) for host in hosts for rule in policy.get("blocked_domains", [])):
                 _reject("Browser capture is blocked by domain policy", 403)
-            if any(host_matches_rule(host, rule) for host in hosts for rule in policy.get("local_only_domains", [])):
-                tags = list(dict.fromkeys([*ev.privacy.pii_tags, "user_local_only_domain"]))
-                privacy = ev.privacy.model_copy(update={"tier": "local_only", "locked": True, "pii_tags": tags})
-                ev = ev.model_copy(update={"privacy": privacy})
         ev = validate_capture(ev)
         if _is_capture(ev) and ev.context.get("capture_method") == "mv3":
             binding = (ev.context["page_ref"], ev.content["url"].partition("?")[0])

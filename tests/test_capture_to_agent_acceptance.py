@@ -154,7 +154,7 @@ def _capture(data, client, agent, cli):
     stamp = datetime.datetime.fromtimestamp(at / 1000).strftime("%Y-%m-%d %H:%M")
     chat = cli("paste-chat", "--project", PROJECT, "--text",
                f"[{stamp}] Ada: {QUERY} private {PRIVATE}", collector=True)
-    assert chat["created"] == 1 and chat["privacy_default"] == "local_only"
+    assert chat["created"] == 1 and chat["device_bound"] is True
 
     all_events = client.get("/api/v2/events").json()["items"]
     assert len(all_events) == 5
@@ -166,7 +166,11 @@ def _capture(data, client, agent, cli):
     assert first["provenance"]["connector"] == "chat-history/codex"
     assert first["locator"].startswith("codex://")
     hidden = next(e for e in all_events if e["source"] == "wechat")
-    assert hidden["privacy"]["tier"] == "local_only"
+    assert hidden["privacy"]["tier"] == "shareable" and hidden["privacy"]["device_bound"]
+    assert PRIVATE in client.get(f"/api/v2/events/{hidden['id']}", headers=agent).text
+    # Simulate the historical restriction retained on upgrade. It continues
+    # to suppress the record and any derivative in every interface below.
+    assert client.patch(f"/api/v2/events/{hidden['id']}/privacy", json={"tier": "local_only"}).is_success
     assert client.get(f"/api/v2/events/{hidden['id']}", headers=agent).status_code == 404
     public = client.get("/api/v2/events", headers=agent).json()["items"]
     assert len(public) == 4 and PRIVATE not in str(public)
@@ -174,7 +178,10 @@ def _capture(data, client, agent, cli):
         json.loads(line) for path in (data / "raw").rglob("*.jsonl")
         for line in path.read_text().splitlines()
     ]
-    assert len(archived) == 5 and {e["id"] for e in archived} == {e["id"] for e in all_events}
+    raw = [e for e in archived if "source" in e]
+    assert len(raw) == 5 and {e["id"] for e in raw} == {e["id"] for e in all_events}
+    assert len(archived) == 6
+    assert any(e["id"] == hidden["id"] and e.get("tier") == "local_only" for e in archived)
     return first, second, hidden["id"], args
 
 

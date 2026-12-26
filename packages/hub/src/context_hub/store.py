@@ -130,6 +130,7 @@ from .models import (
 from .privacy import (
     DEFAULT_CHANNEL_POLICIES,
     DEVICE_BOUND_CHANNELS,
+    DEVICE_BOUND_SOURCES,
     HARD_SECRET_PII_TAGS,
     PRIVATE_BROWSER_KINDS,
     detect_secrets,
@@ -2536,7 +2537,10 @@ class HubStore:
             # A replay uses the audience recorded in the archive, never today's
             # capture defaults. New entries from older clients get the same ceiling.
             if privacy.get("device_bound") or (
-                write_l0 and event["source"].partition(".")[0] in DEVICE_BOUND_CHANNELS
+                write_l0 and (
+                    event["source"].partition(".")[0] in DEVICE_BOUND_CHANNELS
+                    or event["source"] in DEVICE_BOUND_SOURCES
+                )
             ):
                 event["privacy"]["device_bound"] = True
             if privacy_is_locked(privacy):

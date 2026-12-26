@@ -72,10 +72,9 @@ def test_batch_browser_boundary_and_policy(tmp_path: Path, factory: Any) -> None
     assert list(store.raw_log.iter_events()) == []
 
     cfg.write_text(json.dumps({"local_only_domains": ["example.test"]}))
-    assert client.post(_BATCH, json={"events": [event]}).json()["created"] == 1
-    assert client.post(_BATCH, json={"events": [event]}).json()["existing"] == 1
-    [stored] = store.list_raw(agent=False)
-    assert stored["privacy"]["tier"] == "local_only" and stored["privacy"]["locked"]
+    assert client.post(_BATCH, json={"events": [event]}).status_code == 403
+    assert list(store.raw_log.iter_events()) == []
+    assert not store.list_raw(agent=False)
     assert not store.list_raw(agent=True)
     assert client.post("/api/v2/events/revoke", json={
         "source": "clipboard", "connector": "other", "source_id": "a",

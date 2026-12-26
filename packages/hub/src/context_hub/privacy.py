@@ -313,7 +313,10 @@ LEGACY_CAPTURE_DEFAULTS = {
     "default-im": "所有 IM 聊天渠道默认仅本机可见，按白名单群组放行",
     "default-email": "邮件通道默认仅本机可见，按发件人/主题白名单放行",
 }
-DEVICE_BOUND_CHANNELS = frozenset({"im", "email", "location", "calendar"})
+DEVICE_BOUND_CHANNELS = frozenset({"im", "email", "location", "calendar", "wechat"})
+DEVICE_BOUND_SOURCES = frozenset(
+    {"files.local", "dev.git", "dev.linear", "dev.releases", "docs.lark", "meetings.lark"}
+)
 
 
 def legacy_capture_default(row: tuple[Any, ...]) -> bool:
