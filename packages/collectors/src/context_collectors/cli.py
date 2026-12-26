@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,6 +25,7 @@ from context_hub.diagnostics_log import (
     scrub_secrets_only,
 )
 from context_hub.mcp_server import default_data_dir
+from context_hub.models import now_ms
 from context_hub.store import HubStore, HubStoreError
 
 from .ai_chat import AIChatCollector, parse_export_file
@@ -56,7 +58,9 @@ from .runtime import (
     HubCheckpointStore,
     HubSink,
     StandaloneCheckpointStore,
+    is_loopback_url,
     is_privacy_paused,
+    open_loopback_aware,
     run_collector,
     watch_collectors,
 )
@@ -356,6 +360,90 @@ def _build_collectors(
     return [mapping[name] for name in names]
 
 
+def _resolve_workbench_proposal_endpoint(workbench_url: str | None = None) -> str | None:
+    """Return a validated loopback `/api/v2/vault/api-key/propose` URL, or `None`."""
+    raw = (
+        workbench_url
+        or os.environ.get("RAW_MEMORY_WORKBENCH_URL")
+        or os.environ.get("CONTEXT_HUB_WORKBENCH_URL")
+        or ""
+    ).strip().rstrip("/")
+    if not raw or not is_loopback_url(raw):
+        return None
+    return f"{raw}/api/v2/vault/api-key/propose"
+
+
+def _make_workbench_secret_detector_hook(
+    workbench_url: str | None = None,
+    *,
+    timeout_seconds: float = 2.0,
+) -> Callable[[list[dict[str, str]], dict[str, Any]], None] | None:
+    """Build a fail-safe RAM-only `HubStore` secret hook forwarding proposals to loopback Workbench."""
+    endpoint = _resolve_workbench_proposal_endpoint(workbench_url)
+    if endpoint is None:
+        return None
+
+    def _on_hub_secret_detected(
+        candidates: list[dict[str, str]],
+        event_meta: dict[str, Any],
+    ) -> None:
+        if not candidates:
+            return
+        meta = event_meta if isinstance(event_meta, dict) else {}
+        t_start = meta.get("t_start")
+        t_obs = meta.get("t_observed")
+        try:
+            eff_ts = (
+                int(t_start)
+                if t_start is not None and int(t_start) > 0
+                else (int(t_obs) if t_obs is not None and int(t_obs) > 0 else now_ms())
+            )
+        except (TypeError, ValueError):
+            eff_ts = now_ms()
+        src_url = str(meta.get("source_url") or "").strip() or None
+        src_app = str(meta.get("source_app") or meta.get("source") or "").strip() or None
+        win_title = str(meta.get("source_window_title") or "").strip() or None
+        concealed = bool(meta.get("concealed", False))
+        vault_blind_copy = bool(meta.get("vault_blind_copy", False))
+        for cand in candidates:
+            if not isinstance(cand, dict):
+                continue
+            secret_val = str(cand.get("value") or "")
+            key_tag = str(cand.get("tag") or "").strip() or None
+            if not secret_val:
+                continue
+            payload: dict[str, Any] = {
+                "secret": secret_val,
+                "key_type": key_tag,
+                "source_url": src_url,
+                "source_app": src_app,
+                "source_window_title": win_title,
+                "copied_at_ms": eff_ts,
+                "concealed": concealed,
+                "vault_blind_copy": vault_blind_copy,
+            }
+            try:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                req = urllib.request.Request(
+                    endpoint,
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with open_loopback_aware(req, timeout=timeout_seconds) as resp:
+                    resp.read(4096)
+            except Exception:  # noqa: BLE001
+                # Fail-safe & zero-plaintext guarantee: never break ingest, never spool to disk,
+                # and never log plaintext secrets when Workbench is down or busy.
+                pass
+            finally:
+                payload["secret"] = ""
+                payload.clear()
+                secret_val = ""
+
+    return _on_hub_secret_detected
+
+
 def _build_sink_and_checkpoints(args: argparse.Namespace) -> tuple[HubSink, CheckpointBackend]:
     data_dir = Path(args.data_dir).expanduser() if args.data_dir else default_data_dir()
     if args.hub_url:
@@ -374,6 +462,9 @@ def _build_sink_and_checkpoints(args: argparse.Namespace) -> tuple[HubSink, Chec
         )
         return sink, checkpoints
     store = HubStore(data_dir)
+    secret_hook = _make_workbench_secret_detector_hook(getattr(args, "workbench_url", None))
+    if secret_hook is not None:
+        store.set_secret_detector_hook(secret_hook)
     return DirectHubSink(store), HubCheckpointStore(store)
 
 

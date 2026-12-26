@@ -1,11 +1,12 @@
 import { validReceipt } from './ai_receipt';
 import { backfillSite, backfillPath, siteHome, type HistorySite } from './ai_backfill';
 import { mergeArchive } from './ai_history_inventory';
-import { ARCHIVED, ACTIONS, HISTORY_ALARM, HISTORY_KEY, HOME, LIMIT, isHistoryStart, reasonOf, validListing,
+import { ARCHIVED, ACTIONS, HISTORY_ALARM, HISTORY_KEY, HOME, LIMIT, isHistoryStart, reasonOf, validJob, validListing,
   type HistoryAction, type Listing, type HistoryJob } from './ai_history';
 import { HistorySync, type HistoryIO } from './ai_history_sync';
 import { siteEnabled } from './ai_routes';
-import type { ExtensionSettings } from './types';
+import { storeQueue } from './queue_storage';
+import { LOCAL_HUB, isLocalHubUrl, type ExtensionSettings } from './types';
 import type { AiPage } from './ai_sites';
 import type { Discovery } from './ai_history_list';
 
@@ -15,9 +16,17 @@ type Lease = {id:number; url:string; key:string};
 type Active = Lease & {base:string; checkedAt:number; current:()=>boolean; progress?:(list:Listing[])=>Promise<void>};
 type Settings = () => Promise<ExtensionSettings>;
 
+export function needsHistoryAlarm(j?: HistoryJob): boolean {
+  if (!j) return false;
+  if (j.phase === 'discovering' || j.phase === 'reading') return true;
+  if (j.phase === 'done' && j.automatic) return true;
+  if (j.phase === 'blocked' && j.reason === 'offline') return true;
+  return false;
+}
+
 function baseFor(cfg:ExtensionSettings, site:HistorySite) {
-  const base = cfg.hubUrl.replace(/\/$/, '');
-  if (!siteEnabled(siteHome(site),cfg) || !/^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/.test(base)) throw Error('disabled');
+  const base = cfg.hubUrl.trim().replace(/\/$/, '');
+  if (!siteEnabled(siteHome(site),cfg) || !LOCAL_HUB.test(base) || !isLocalHubUrl(base)) throw Error('disabled');
   return base;
 }
 
@@ -38,20 +47,39 @@ async function post(base:string, body?:object) {
 export class HistoryWorker implements HistoryIO {
   readonly sync = new HistorySync(this);
   private lease?: Active;
+  private readonly ownedTabs = new Set<number>();
   constructor(private settings:Settings,readonly site:HistorySite='chatgpt') {}
   private key(name:string){return this.site==='chatgpt'?name:name+'_'+this.site;}
   private allows(url:string){return this.site==='chatgpt'?isHistoryStart(url):backfillSite(url)===this.site;}
   private payload(){return this.site==='chatgpt'?{}:{site:this.site};}
   get alarm(){return this.key(HISTORY_ALARM);}
 
+  private async reconcileAlarm(j?: HistoryJob) {
+    if (needsHistoryAlarm(j)) {
+      if (!(await chrome.alarms?.get?.(this.alarm))) {
+        await chrome.alarms?.create?.(this.alarm, { periodInMinutes: 1 });
+      }
+    } else {
+      await chrome.alarms?.clear?.(this.alarm);
+    }
+  }
+
   async load() {
     return (await chrome.storage.local.get(this.key(HISTORY_KEY)))[this.key(HISTORY_KEY)];
   }
   async store(j?:HistoryJob) {
-    if (j) await chrome.storage.local.set({[this.key(HISTORY_KEY)]:j});
-    else {
+    if (j) {
+      const bytes = new TextEncoder().encode(JSON.stringify(j)).length;
+      try {
+        await storeQueue(this.key(HISTORY_KEY), j, bytes);
+      } catch (e) {
+        await chrome.alarms?.clear?.(this.alarm).catch(() => {});
+        throw e;
+      }
+      await this.reconcileAlarm(j);
+    } else {
       await chrome.storage.local.remove(this.key(HISTORY_KEY));
-      await chrome.alarms.clear(this.alarm);
+      await chrome.alarms?.clear?.(this.alarm);
     }
   }
   async authorize(previous?:string) {
@@ -96,25 +124,29 @@ export class HistoryWorker implements HistoryIO {
   // Session storage can survive an MV3 worker restart, unlike tab IDs across a
   // browser restart. Do not navigate or close a user tab on a stale local ID.
   async cancel() {
-    const held: Lease | undefined = this.lease ?? (await chrome.storage.session.get(this.key(MANAGED)))[this.key(MANAGED)];
+    const held: Lease | undefined = this.lease ?? (await chrome.storage.session?.get(this.key(MANAGED)))?.[this.key(MANAGED)];
     this.lease = undefined;
     if (held) await this.release(held);
   }
   private async release(held:Lease) {
+    const owned = this.ownedTabs.delete(held.id);
     if (this.lease?.key === held.key) this.lease = undefined;
     const tab = await chrome.tabs.get(held.id).catch(()=>null);
     const destination = tab?.pendingUrl || tab?.url;
-    if (tab && !tab.active && !tab.incognito && (destination === held.url || destination === 'about:blank')) {
+    if (tab && !tab.active && !tab.incognito && (owned || destination === held.url || destination === 'about:blank')) {
       await chrome.tabs.remove(held.id).catch(()=>{});
     }
-    const old = (await chrome.storage.session.get(this.key(MANAGED)))[this.key(MANAGED)];
-    if (old?.key === held.key) await chrome.storage.session.remove(this.key(MANAGED));
+    const old = (await chrome.storage.session?.get(this.key(MANAGED)))?.[this.key(MANAGED)];
+    if (old?.key === held.key) await chrome.storage.session?.remove(this.key(MANAGED));
   }
 
   private async verify(held:Active) {
     if (this.lease !== held || !held.current()) throw Error('cancelled');
     const tab = await chrome.tabs.get(held.id).catch(()=>null);
-    if (!tab || tab.incognito || tab.active) throw Error('interrupted');
+    if (!tab || tab.incognito || tab.active) {
+      this.ownedTabs.delete(held.id);
+      throw Error('interrupted');
+    }
     const url = tab.pendingUrl || tab.url;
     if (url !== held.url && url !== 'about:blank') {
       if (url && /^https:\/\/(?:auth\.openai\.com\/|chatgpt\.com\/(?:auth|login))/.test(url)) throw Error('login');
@@ -151,7 +183,11 @@ export class HistoryWorker implements HistoryIO {
     if (!current() || (!archive && !this.allows(url))) throw Error('cancelled');
     const base = baseFor(await this.settings(),this.site);
     const tab = await chrome.tabs.create({active:false,url:'about:blank'}).catch(()=>null);
-    if (tab?.id === undefined || tab.incognito || tab.active) throw Error('tab');
+    if (tab?.id === undefined || tab.incognito || tab.active) {
+      if (tab?.id !== undefined) await chrome.tabs.remove(tab.id).catch(()=>{});
+      throw Error('tab');
+    }
+    this.ownedTabs.add(tab.id);
     const held:Active = {id:tab.id,url,key:crypto.randomUUID(),base,checkedAt:0,current,progress};
     if (!current()) { await this.release(held); throw Error('cancelled'); }
     this.lease = held;
@@ -212,15 +248,25 @@ export class HistoryWorker implements HistoryIO {
   async control(msg:{action:HistoryAction;tabId?:number;automatic?:boolean;extended?:boolean},sender:chrome.runtime.MessageSender) {
     if (sender.id !== chrome.runtime.id || sender.tab || sender.url !== chrome.runtime.getURL('popup.html')
       || !ACTIONS.includes(msg.action)) return {ok:false,error:'invalid'};
-    if (['start','resume','retry','refresh','rescan'].includes(msg.action)) {
-      await chrome.alarms.create(this.alarm,{periodInMinutes:1});
-    }
     return this.sync.control(msg.action,msg.tabId,msg.automatic===true,msg.extended===true);
   }
-  async startup() {
-    if (await this.load() !== undefined) {
-      await chrome.alarms.create(this.alarm,{periodInMinutes:1});
+  async onAlarm() {
+    try {
       await this.sync.wake();
+    } finally {
+      const stored = await this.load().catch(() => undefined);
+      if (!validJob(stored, this.site) || !needsHistoryAlarm(stored)) {
+        await chrome.alarms?.clear?.(this.alarm).catch(() => {});
+      }
     }
+  }
+  async startup() {
+    const stored = await this.load();
+    if (!validJob(stored, this.site) || !needsHistoryAlarm(stored)) {
+      await chrome.alarms?.clear?.(this.alarm);
+      return;
+    }
+    await this.reconcileAlarm(stored);
+    await this.sync.wake();
   }
 }

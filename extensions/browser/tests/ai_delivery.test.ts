@@ -147,3 +147,49 @@ it('bounds the aggregate preview budget independently of the text budget', () =>
   s.observe(photos,url,1);
   expect(s.observe(photos,url,2000).map(b=>b.turns.length)).toEqual(Array(8).fill(1));
 });
+
+it.each(['http://LOCALHOST:8765', 'http://[::1]:8765'])('accepts %s loopback destinations across delivery and pruneAi', async hubUrl => {
+  const db = mockQueue();
+  const seenUrls: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (targetUrl: string, init: RequestInit) => {
+    seenUrls.push(targetUrl);
+    return Response.json(init.body ? { accepted: 2, filtered: 0 } : { ready: true });
+  }));
+  const loopbackCfg = { ...cfg, hubUrl };
+  const res = await acceptAi(batch, sender, async () => loopbackCfg);
+  expect(res).toEqual({ ok: true, queued: false });
+  expect(seenUrls).toEqual([hubUrl + '/api/v2/ai-chat/capture', hubUrl + '/api/v2/ai-chat/capture']);
+
+  // Legacy unbound queue row pinned against uppercase LOCALHOST / IPv6 [::1] during pruneAi
+  db.raw_ai_local_queue_v1 = [{ id: 'legacy-1', batch }];
+  await pruneAi({ ...loopbackCfg, hubUrl: 'http://127.0.0.1:8741' }, false, { key: 'settings', previous: loopbackCfg });
+  expect((db.raw_ai_local_queue_v1 as Array<{ base?: string }>)[0].base).toBe(hubUrl);
+  expect((db.settings as { hubUrl: string }).hubUrl).toBe('http://127.0.0.1:8741');
+});
+
+it('reports queued: false when the submitted or coalesced batch is delivered despite unrelated queued entries', async () => {
+  const db = mockQueue();
+  // Seed unrelated rejected and mismatched-destination entries in the queue.
+  db.raw_ai_local_queue_v1 = [
+    { id: 'older-rejected', batch: { ...batch, session: 'other', turns: [{ ...batch.turns[0], text: 'bad' }] }, base: cfg.hubUrl, rejected: true },
+    { id: 'other-dest', batch: { ...batch, session: 'dest' }, base: 'http://127.0.0.1:8741' },
+  ];
+  vi.stubGlobal('fetch', vi.fn(async (_u: string, init: RequestInit) =>
+    Response.json(init.body ? { accepted: 2, filtered: 0 } : { ready: true })));
+
+  const delivered = await acceptAi(batch, sender, async () => cfg);
+  expect(delivered).toEqual({ ok: true, queued: false });
+  expect((db.raw_ai_local_queue_v1 as unknown[]).length).toBe(2);
+
+  // Coalesced entry still pending while offline -> queued: true; delivered on retry -> queued: false
+  let online = false;
+  vi.stubGlobal('fetch', vi.fn(async (_u: string, init: RequestInit) => {
+    if (!online) throw new Error('offline');
+    return Response.json(init.body ? { accepted: 2, filtered: 0 } : { ready: true });
+  }));
+  expect(await acceptAi({ ...batch, observed_at: 200 }, sender, async () => cfg)).toEqual({ ok: true, queued: true });
+  expect(await acceptAi({ ...batch, observed_at: 250 }, sender, async () => cfg)).toEqual({ ok: true, queued: true });
+  online = true;
+  expect(await acceptAi({ ...batch, observed_at: 260 }, sender, async () => cfg)).toEqual({ ok: true, queued: false });
+  expect((db.raw_ai_local_queue_v1 as unknown[]).length).toBe(2);
+});

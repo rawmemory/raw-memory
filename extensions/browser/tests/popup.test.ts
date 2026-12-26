@@ -988,3 +988,16 @@ it.each([
   await settle();
   expect(runtime).toHaveBeenCalledWith({ ...control('start'), tabId: 7, automatic: false, site });
 });
+
+it.each(['http://LOCALHOST:8765', 'http://[::1]:8765'])('accepts %s custom loopback endpoint when saving settings', async hubUrl => {
+  const { runtime } = await mount();
+  el('settingsBtn').click();
+  const endpoint = el('endpoint') as HTMLSelectElement;
+  const address = el('hubUrl') as HTMLInputElement;
+  endpoint.value = '';
+  endpoint.dispatchEvent(new Event('change'));
+  address.value = hubUrl;
+  el('saveBtn').click();
+  await settle();
+  expect(runtime).toHaveBeenCalledWith({ type: 'SAVE_CONFIG', patch: { hubUrl } });
+});

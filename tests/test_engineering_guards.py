@@ -197,6 +197,8 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
         _REPO_ROOT / "packages/eval/src/context_eval/workbench_channels_vault.py",
         _REPO_ROOT / "packages/eval/src/context_eval/workbench_diagnostics.py",
         _REPO_ROOT / "packages/eval/src/context_eval/workbench_knowledge.py",
+        _REPO_ROOT / "packages/eval/src/context_eval/frozen_bench.py",
+        _REPO_ROOT / "packages/hub/src/context_hub/store.py",
         _REPO_ROOT / "packages/hub/src/context_hub/knowledge_cards.py",
         _REPO_ROOT / "packages/hub/src/context_hub/live_state.py",
         _REPO_ROOT / "packages/hub/src/context_hub/work_lifecycle.py",

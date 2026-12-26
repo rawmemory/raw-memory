@@ -1711,7 +1711,8 @@ def backfill_relations_incremental(
                 if cursor_rowid is None:
                     cand_rows = rconn.execute(
                         f"""SELECT r.rowid AS _rid, r.id, r.source, r.kind, r.project,
-                                   r.privacy_tier, r.curation_tier, r.body_text{blob_col}, r.event_json
+                                   r.privacy_tier, r.curation_tier, r.revision, r.updated_at,
+                                   r.body_text{blob_col}, r.event_json
                             FROM raw_events r NOT INDEXED
                             WHERE {vis_sql}{share_sql}{unindexed_sql}
                             ORDER BY r.rowid DESC
@@ -1721,7 +1722,8 @@ def backfill_relations_incremental(
                 else:
                     cand_rows = rconn.execute(
                         f"""SELECT r.rowid AS _rid, r.id, r.source, r.kind, r.project,
-                                   r.privacy_tier, r.curation_tier, r.body_text{blob_col}, r.event_json
+                                   r.privacy_tier, r.curation_tier, r.revision, r.updated_at,
+                                   r.body_text{blob_col}, r.event_json
                             FROM raw_events r NOT INDEXED
                             WHERE r.rowid < ? AND {vis_sql}{share_sql}{unindexed_sql}
                             ORDER BY r.rowid DESC
@@ -1732,7 +1734,8 @@ def backfill_relations_incremental(
                 mode = "forward"
                 cand_rows = rconn.execute(
                     f"""SELECT r.rowid AS _rid, r.id, r.source, r.kind, r.project,
-                               r.privacy_tier, r.curation_tier, r.body_text{blob_col}, r.event_json
+                               r.privacy_tier, r.curation_tier, r.revision, r.updated_at,
+                               r.body_text{blob_col}, r.event_json
                         FROM raw_events r NOT INDEXED
                         WHERE r.rowid > ? AND {vis_sql}{share_sql}{unindexed_sql}
                         ORDER BY r.rowid ASC
@@ -1797,14 +1800,52 @@ def backfill_relations_incremental(
         chunk_advanced = False
         try:
             with store._tx(True) as wconn:
+                # Re-verify current row visibility, privacy_tier, valid_until, revision,
+                # and curation_tier atomically inside the write txn so concurrent deletes,
+                # downgrades to local_only, expirations, or edits never resurrect.
+                write_now = now_ms()
+                write_vis_sql = _visible_raw_sql(
+                    "r",
+                    write_now,
+                    agent=True,
+                    has_blob_col=has_blob,
+                    shareable_only=shareable_only,
+                )
+                chunk_ids = [str(r["id"]) for r in chunk]
+                live_by_id = {
+                    str(lr["id"]): lr
+                    for lr in wconn.execute(
+                        f"""SELECT r.id, r.deleted, r.privacy_tier, r.valid_until,
+                                   r.revision, r.updated_at, r.curation_tier, r.project
+                            FROM json_each(?) x
+                            CROSS JOIN raw_events r ON r.id = x.value
+                            WHERE {write_vis_sql}""",
+                        (json.dumps(chunk_ids),),
+                    ).fetchall()
+                }
                 for row in chunk:
                     if _monotonic() >= deadline:
                         budget_exhausted = True
                         break
                     rid_int = int(row["_rid"])
+                    live = live_by_id.get(str(row["id"]))
+                    if (
+                        live is None
+                        or int(live["deleted"] or 0) != 0
+                        or str(live["privacy_tier"] or "") != str(row["privacy_tier"] or "")
+                        or int(live["revision"] or 0) != int(row["revision"] or 0)
+                        or int(live["updated_at"] or 0) != int(row["updated_at"] or 0)
+                        or str(live["curation_tier"] or "") != str(row["curation_tier"] or "")
+                        or live["project"] != row["project"]
+                    ):
+                        skipped_ineligible += 1
+                        last_rowid = rid_int
+                        max_batch_rowid = max(max_batch_rowid, rid_int)
+                        chunk_advanced = True
+                        continue
                     source = str(row["source"] or "")
                     kind = str(row["kind"] or "")
-                    tier = str(row["privacy_tier"] or "")
+                    tier = str(live["privacy_tier"] or "")
                     if (
                         tier == "local_only"
                         or (shareable_only and tier != "shareable")
@@ -1974,7 +2015,14 @@ def history_scope_sql(alias: str, at_ms: int, *, meeting: bool = False) -> str:
 
 
 def _visible_raw_sql(
-    alias: str, at_ms: int, *, agent: bool, has_blob_col: bool = False
+    alias: str,
+    at_ms: int,
+    *,
+    agent: bool,
+    has_blob_col: bool = False,
+    shareable_only: bool = False,
+    exclude_inferred_for_project: bool = False,
+    exclude_needs_review: bool = False,
 ) -> str:
     p = f"{alias}." if alias else ""
     if not agent:
@@ -1984,10 +2032,24 @@ def _visible_raw_sql(
         if has_blob_col
         else f"rm_voice_allowed({p}event_json, {p}body_text, {p}privacy_tier)"
     )
-    return (
-        f"{p}deleted = 0 AND {history_scope_sql(alias, at_ms)} "
-        f"AND ({p}source != 'voice' OR {voice_call} >= 1)"
-    )
+    clauses = [
+        f"{p}deleted = 0",
+        history_scope_sql(alias, at_ms),
+        f"({p}source != 'voice' OR {voice_call} >= 1)",
+    ]
+    if shareable_only:
+        clauses.append(f"{p}privacy_tier = 'shareable'")
+    if exclude_needs_review:
+        clauses.append(
+            f"(json_valid({p}event_json) AND json_type({p}event_json, '$.context') = 'object' "
+            f"AND COALESCE(json_extract({p}event_json, '$.context.needs_review'), 0) = 0)"
+        )
+    if exclude_inferred_for_project:
+        clauses.append(
+            f"(json_valid({p}event_json) "
+            f"AND COALESCE(json_extract({p}event_json, '$.context.project_inferred'), 0) = 0)"
+        )
+    return " AND ".join(clauses)
 
 
 def _fetch_visible_raw_map(
@@ -1996,11 +2058,26 @@ def _fetch_visible_raw_map(
     *,
     at_ms: int,
     agent: bool,
+    blobs: Any = None,
+    shareable_only: bool = False,
+    exclude_inferred_project: bool = False,
+    resolved_project: str | None = None,
+    exclude_needs_review: bool = False,
+    verify_blobs: bool = False,
 ) -> dict[str, sqlite3.Row]:
     if not raw_ids:
         return {}
     has_blob = has_raw_blob_col(conn)
-    scope_sql = _visible_raw_sql("r", at_ms, agent=agent, has_blob_col=has_blob)
+    strict_proj = bool(exclude_inferred_project and resolved_project)
+    scope_sql = _visible_raw_sql(
+        "r",
+        at_ms,
+        agent=agent,
+        has_blob_col=has_blob,
+        shareable_only=shareable_only,
+        exclude_inferred_for_project=strict_proj,
+        exclude_needs_review=exclude_needs_review,
+    )
     blob_col = ", r.body_blob_sha256" if has_blob else ""
     out: dict[str, sqlite3.Row] = {}
     ordered = sorted(raw_ids)
@@ -2016,6 +2093,27 @@ def _fetch_visible_raw_map(
             (json.dumps(chunk),),
         ).fetchall()
         for r in rows:
+            if (
+                agent
+                and verify_blobs
+                and has_blob
+                and blobs is not None
+                and r["body_blob_sha256"]
+                and blobs.verify_blob_text(str(r["body_blob_sha256"])) is None
+            ):
+                continue
+            if agent and (exclude_needs_review or strict_proj):
+                try:
+                    ev_payload = json.loads(r["event_json"] or "{}")
+                except (TypeError, ValueError):
+                    continue
+                ctx_p = ev_payload.get("context") if isinstance(ev_payload, dict) else None
+                if not isinstance(ctx_p, dict):
+                    continue
+                if exclude_needs_review and ctx_p.get("needs_review"):
+                    continue
+                if strict_proj and (r["project"] != resolved_project or bool(ctx_p.get("project_inferred"))):
+                    continue
             out[str(r["id"])] = r
     return out
 
@@ -2042,6 +2140,11 @@ def _filter_visible_edges(
     *,
     at_ms: int,
     agent: bool,
+    shareable_only: bool = False,
+    exclude_inferred_project: bool = False,
+    resolved_project: str | None = None,
+    exclude_needs_review: bool = False,
+    verify_blobs: bool = False,
 ) -> list[dict[str, Any]]:
     """Enforce live double-endpoint visibility across raw, decision, memory, episode & project refs."""
     if not edges or not agent:
@@ -2066,39 +2169,117 @@ def _filter_visible_edges(
                 if slug:
                     proj_slugs.add(slug)
 
+    strict_endpoints = bool(
+        shareable_only
+        or exclude_needs_review
+        or verify_blobs
+        or (exclude_inferred_project and resolved_project)
+    )
+    blobs = getattr(store, "blobs", None)
+
+    def _verify_backing_links(table: str, id_col: str, cand_ids: set[str]) -> set[str]:
+        if not cand_ids:
+            return set()
+        link_map: dict[str, set[str]] = defaultdict(set)
+        all_raw_refs: set[str] = set()
+        for obj_id, raw_id in conn.execute(
+            f"""SELECT {id_col}, raw_id FROM {table}
+                WHERE {id_col} IN (SELECT value FROM json_each(?))""",
+            (json.dumps(sorted(cand_ids)),),
+        ).fetchall():
+            oid = str(obj_id)
+            rid = str(raw_id)
+            link_map[oid].add(rid)
+            all_raw_refs.add(rid)
+        if not all_raw_refs:
+            return set()
+        ok_raw = _fetch_visible_raw_map(
+            conn,
+            all_raw_refs,
+            at_ms=at_ms,
+            agent=True,
+            blobs=blobs,
+            shareable_only=shareable_only,
+            exclude_inferred_project=exclude_inferred_project,
+            resolved_project=resolved_project,
+            exclude_needs_review=exclude_needs_review,
+            verify_blobs=verify_blobs,
+        )
+        ok_raw_ids = set(ok_raw.keys())
+        return {
+            oid
+            for oid in cand_ids
+            if link_map.get(oid) and link_map[oid].issubset(ok_raw_ids)
+        }
+
     vis_decs: set[str] = set()
     if dec_ids:
+        dec_tier_sql = "d.privacy_tier = 'shareable'" if shareable_only else "d.privacy_tier IN ('shareable','redacted')"
         vis_decs = {
             str(r[0])
             for r in conn.execute(
                 f"""SELECT d.id FROM json_each(?) x CROSS JOIN decisions d ON d.id = x.value
-                    WHERE d.privacy_tier IN ('shareable','redacted')
+                    WHERE {dec_tier_sql}
                       AND {evidence_sql('decision', 'd', at_ms=at_ms)}""",
                 (json.dumps(sorted(dec_ids)),),
             ).fetchall()
         }
+        if strict_endpoints and vis_decs:
+            vis_decs = _verify_backing_links("decision_evidence", "decision_id", vis_decs)
+
     vis_mems: set[str] = set()
     if mem_ids:
         mem_scope = store._active_memory_sql(conn, at_ms=at_ms, agent=True)
+        mem_share_sql = " AND memories.privacy_tier = 'shareable'" if shareable_only else ""
+        mem_nr_sql = " AND COALESCE(memories.needs_review, 0) = 0" if exclude_needs_review else ""
         vis_mems = {
             str(r[0])
             for r in conn.execute(
                 f"""SELECT memories.id FROM json_each(?) x CROSS JOIN memories ON memories.id = x.value
-                    WHERE {mem_scope}""",
+                    WHERE {mem_scope}{mem_share_sql}{mem_nr_sql}""",
                 (json.dumps(sorted(mem_ids)),),
             ).fetchall()
         }
+        if strict_endpoints and vis_mems:
+            vis_mems = _verify_backing_links("memory_evidence", "memory_id", vis_mems)
+
     vis_eps: set[str] = set()
     if ep_ids:
+        ep_share_sql = " AND e.privacy_tier = 'shareable'" if shareable_only else ""
         vis_eps = {
             str(r[0])
             for r in conn.execute(
                 f"""SELECT e.id FROM json_each(?) x CROSS JOIN episodes e ON e.id = x.value
-                    WHERE {episode_scope_sql('e', at_ms=at_ms)}""",
+                    WHERE {episode_scope_sql('e', at_ms=at_ms)}{ep_share_sql}""",
                 (json.dumps(sorted(ep_ids)),),
             ).fetchall()
         }
+        if strict_endpoints and vis_eps:
+            vis_eps = _verify_backing_links("episode_events", "episode_id", vis_eps)
+
     hidden_projs = withheld_project_refs(conn, proj_slugs) if proj_slugs else set()
+    if strict_endpoints and proj_slugs:
+        has_blob = has_raw_blob_col(conn)
+        proj_vis_sql = _visible_raw_sql(
+            "r",
+            at_ms,
+            agent=True,
+            has_blob_col=has_blob,
+            shareable_only=shareable_only,
+            exclude_inferred_for_project=exclude_inferred_project,
+            exclude_needs_review=exclude_needs_review,
+        )
+        for slug in proj_slugs - hidden_projs:
+            if exclude_inferred_project and resolved_project and slug != resolved_project:
+                hidden_projs.add(slug)
+                continue
+            if shareable_only:
+                ok_proj = conn.execute(
+                    f"SELECT 1 FROM raw_events r WHERE r.project = ? AND {proj_vis_sql} LIMIT 1",
+                    (slug,),
+                ).fetchone()
+                if ok_proj is None:
+                    hidden_projs.add(slug)
 
     def _endpoint_ok(kind: str, eid: str) -> bool:
         if kind == "raw":
@@ -2116,7 +2297,8 @@ def _filter_visible_edges(
     return [
         e
         for e in edges
-        if _endpoint_ok(e["src_kind"], str(e["src_id"]))
+        if str(e["evidence_raw_id"]) in all_visible_raw
+        and _endpoint_ok(e["src_kind"], str(e["src_id"]))
         and _endpoint_ok(e["dst_kind"], str(e["dst_id"]))
     ]
 
@@ -2149,6 +2331,10 @@ def query_cross_channel_relations(
     include_superseded: bool = True,
     limit: int = 50,
     agent: bool = True,
+    shareable_only: bool = False,
+    exclude_inferred_project: bool = False,
+    exclude_needs_review: bool = False,
+    verify_blobs: bool = False,
 ) -> dict[str, Any]:
     """Query unified cross-channel timeline, latest effective state, causal provenance & execution trace.
 
@@ -2242,7 +2428,33 @@ def query_cross_channel_relations(
                 "people_summary": [],
             }
 
-        vis_sql = _visible_raw_sql("r", now, agent=agent)
+        has_blob = has_raw_blob_col(conn)
+        blobs = getattr(store, "blobs", None)
+        strict_proj = bool(exclude_inferred_project and resolved_project)
+        vis_sql = _visible_raw_sql(
+            "r",
+            now,
+            agent=agent,
+            has_blob_col=has_blob,
+            shareable_only=shareable_only,
+            exclude_inferred_for_project=strict_proj,
+            exclude_needs_review=exclude_needs_review,
+        )
+
+        def _fetch_raw(raw_id_set: set[str]) -> dict[str, sqlite3.Row]:
+            return _fetch_visible_raw_map(
+                conn,
+                raw_id_set,
+                at_ms=now,
+                agent=agent,
+                blobs=blobs,
+                shareable_only=shareable_only,
+                exclude_inferred_project=exclude_inferred_project,
+                resolved_project=resolved_project,
+                exclude_needs_review=exclude_needs_review,
+                verify_blobs=verify_blobs,
+            )
+
         filter_sets: list[set[str]] = []
 
         # Guard against explicit filters that fail normalization/resolution falling back to global!
@@ -2360,7 +2572,8 @@ def query_cross_channel_relations(
         if item_id:
             seed_ids: set[str] = set()
             if item_id.startswith("ep_"):
-                ep_gate = f"AND {episode_scope_sql('e', at_ms=now)}" if agent else ""
+                ep_share = "AND e.privacy_tier = 'shareable'" if (agent and shareable_only) else ""
+                ep_gate = f"AND {episode_scope_sql('e', at_ms=now)} {ep_share}" if agent else ""
                 ep_rows = conn.execute(
                     f"""SELECT ee.raw_id
                         FROM episodes e
@@ -2369,10 +2582,27 @@ def query_cross_channel_relations(
                         WHERE e.id = ? {ep_gate} AND {vis_sql}""",
                     (item_id,),
                 ).fetchall()
-                seed_ids.update(str(r[0]) for r in ep_rows)
+                ep_raw_ids = {str(r[0]) for r in ep_rows}
+                if ep_raw_ids and (shareable_only or exclude_needs_review or verify_blobs or strict_proj):
+                    total_ep_raw = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT raw_id FROM episode_events WHERE episode_id = ?", (item_id,)
+                        ).fetchall()
+                    }
+                    ok_ep_raw = set(_fetch_raw(total_ep_raw).keys())
+                    if total_ep_raw and total_ep_raw.issubset(ok_ep_raw):
+                        seed_ids.update(ok_ep_raw)
+                else:
+                    seed_ids.update(ep_raw_ids)
             elif item_id.startswith("dec_"):
+                dec_tier_sql = (
+                    "d.privacy_tier = 'shareable'"
+                    if shareable_only
+                    else "d.privacy_tier IN ('shareable','redacted')"
+                )
                 dec_gate = (
-                    f"AND d.privacy_tier IN ('shareable','redacted') "
+                    f"AND {dec_tier_sql} "
                     f"AND {evidence_sql('decision', 'd', at_ms=now)}"
                     if agent
                     else ""
@@ -2382,17 +2612,31 @@ def query_cross_channel_relations(
                     (item_id,),
                 ).fetchone()
                 if dec_ok is not None:
-                    seed_decision_ids.add(item_id)
-                    dec_rows = conn.execute(
-                        f"""SELECT de.raw_id FROM decision_evidence de
-                            JOIN raw_events r ON r.id = de.raw_id
-                            WHERE de.decision_id = ? AND {vis_sql}""",
-                        (item_id,),
-                    ).fetchall()
-                    seed_ids.update(str(r[0]) for r in dec_rows)
+                    total_dec_raw = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT raw_id FROM decision_evidence WHERE decision_id = ?", (item_id,)
+                        ).fetchall()
+                    }
+                    if agent and (shareable_only or exclude_needs_review or verify_blobs or strict_proj):
+                        ok_dec_raw = set(_fetch_raw(total_dec_raw).keys())
+                        if total_dec_raw and total_dec_raw.issubset(ok_dec_raw):
+                            seed_decision_ids.add(item_id)
+                            seed_ids.update(ok_dec_raw)
+                    else:
+                        seed_decision_ids.add(item_id)
+                        dec_rows = conn.execute(
+                            f"""SELECT de.raw_id FROM decision_evidence de
+                                JOIN raw_events r ON r.id = de.raw_id
+                                WHERE de.decision_id = ? AND {vis_sql}""",
+                            (item_id,),
+                        ).fetchall()
+                        seed_ids.update(str(r[0]) for r in dec_rows)
             elif item_id.startswith("mem_"):
+                mem_share = "AND privacy_tier = 'shareable'" if shareable_only else ""
+                mem_nr = "AND COALESCE(needs_review, 0) = 0" if exclude_needs_review else ""
                 mem_gate = (
-                    f"AND {store._active_memory_sql(conn, at_ms=now, agent=True)}"
+                    f"AND {store._active_memory_sql(conn, at_ms=now, agent=True)} {mem_share} {mem_nr}"
                     if agent
                     else "AND deleted=0"
                 )
@@ -2401,15 +2645,26 @@ def query_cross_channel_relations(
                     (item_id,),
                 ).fetchone()
                 if mem_ok is not None:
-                    mem_rows = conn.execute(
-                        f"""SELECT me.raw_id FROM memory_evidence me
-                            JOIN raw_events r ON r.id = me.raw_id
-                            WHERE me.memory_id = ? AND {vis_sql}""",
-                        (item_id,),
-                    ).fetchall()
-                    seed_ids.update(str(r[0]) for r in mem_rows)
+                    total_mem_raw = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT raw_id FROM memory_evidence WHERE memory_id = ?", (item_id,)
+                        ).fetchall()
+                    }
+                    if agent and (shareable_only or exclude_needs_review or verify_blobs or strict_proj):
+                        ok_mem_raw = set(_fetch_raw(total_mem_raw).keys())
+                        if total_mem_raw and total_mem_raw.issubset(ok_mem_raw):
+                            seed_ids.update(ok_mem_raw)
+                    else:
+                        mem_rows = conn.execute(
+                            f"""SELECT me.raw_id FROM memory_evidence me
+                                JOIN raw_events r ON r.id = me.raw_id
+                                WHERE me.memory_id = ? AND {vis_sql}""",
+                            (item_id,),
+                        ).fetchall()
+                        seed_ids.update(str(r[0]) for r in mem_rows)
             else:
-                if _fetch_visible_raw_map(conn, {item_id}, at_ms=now, agent=agent):
+                if _fetch_raw({item_id}):
                     seed_ids.add(item_id)
 
             # Expand seed_ids to directly connected temporal/causal/work-item neighbors (strictly visible!)
@@ -2444,7 +2699,7 @@ def query_cross_channel_relations(
                     (seed_json,),
                 ).fetchall():
                     expanded.add(str(eid))
-                seed_ids = set(_fetch_visible_raw_map(conn, expanded, at_ms=now, agent=agent).keys())
+                seed_ids = set(_fetch_raw(expanded).keys())
             filter_sets.append(seed_ids)
 
         # 1. Project filter (avoid pre-truncation when narrower filters are already present!)
@@ -2539,7 +2794,7 @@ def query_cross_channel_relations(
                         }
                     )
 
-        visible_raw = _fetch_visible_raw_map(conn, matched_ids, at_ms=now, agent=agent)
+        visible_raw = _fetch_raw(matched_ids)
         # Enforce limit on newest events while keeping chronological ascending timeline output
         if len(visible_raw) > eff_limit:
             newest_ids = [
@@ -2609,16 +2864,15 @@ def query_cross_channel_relations(
                     ORDER BY e.t_event ASC, e.id ASC""",
                 (vis_ids_json, vis_ids_json, vis_ids_json, wk_json, wk_json),
             ).fetchall()
-            # Collect any extra referenced raw endpoints to verify visibility in one batch!
+            # Collect all referenced raw endpoints + evidence_raw_id to verify visibility & blobs in one batch!
             endpoint_raw_ids: set[str] = set()
             for er in edge_rows:
+                endpoint_raw_ids.add(str(er["evidence_raw_id"]))
                 if er["src_kind"] == "raw":
                     endpoint_raw_ids.add(str(er["src_id"]))
                 if er["dst_kind"] == "raw":
                     endpoint_raw_ids.add(str(er["dst_id"]))
-            extra_raw = _fetch_visible_raw_map(
-                conn, endpoint_raw_ids - visible_ids, at_ms=now, agent=agent
-            )
+            extra_raw = _fetch_raw(endpoint_raw_ids - visible_ids)
             all_visible_raw = {**visible_raw, **extra_raw}
 
             candidate_edges: list[dict[str, Any]] = []
@@ -2644,7 +2898,17 @@ def query_cross_channel_relations(
                 )
             raw_edges.extend(
                 _filter_visible_edges(
-                    conn, candidate_edges, all_visible_raw, store, at_ms=now, agent=agent
+                    conn,
+                    candidate_edges,
+                    all_visible_raw,
+                    store,
+                    at_ms=now,
+                    agent=agent,
+                    shareable_only=shareable_only,
+                    exclude_inferred_project=exclude_inferred_project,
+                    resolved_project=resolved_project,
+                    exclude_needs_review=exclude_needs_review,
+                    verify_blobs=verify_blobs,
                 )
             )
         else:
@@ -2703,16 +2967,13 @@ def query_cross_channel_relations(
             ).fetchall()
             hop_raw_ids: set[str] = set()
             for hr in hop_rows:
+                hop_raw_ids.add(str(hr["evidence_raw_id"]))
                 if hr["src_kind"] == "raw":
                     hop_raw_ids.add(str(hr["src_id"]))
                 if hr["dst_kind"] == "raw":
                     hop_raw_ids.add(str(hr["dst_id"]))
             if hop_raw_ids - set(all_visible_raw.keys()):
-                all_visible_raw.update(
-                    _fetch_visible_raw_map(
-                        conn, hop_raw_ids - set(all_visible_raw.keys()), at_ms=now, agent=agent
-                    )
-                )
+                all_visible_raw.update(_fetch_raw(hop_raw_ids - set(all_visible_raw.keys())))
             hop_candidates: list[dict[str, Any]] = []
             for hr in hop_rows:
                 try:
@@ -2735,7 +2996,17 @@ def query_cross_channel_relations(
                     }
                 )
             vis_hop_edges = _filter_visible_edges(
-                conn, hop_candidates, all_visible_raw, store, at_ms=now, agent=agent
+                conn,
+                hop_candidates,
+                all_visible_raw,
+                store,
+                at_ms=now,
+                agent=agent,
+                shareable_only=shareable_only,
+                exclude_inferred_project=exclude_inferred_project,
+                resolved_project=resolved_project,
+                exclude_needs_review=exclude_needs_review,
+                verify_blobs=verify_blobs,
             )
             next_raw: set[str] = set()
             next_wk: set[str] = set()
@@ -2768,8 +3039,13 @@ def query_cross_channel_relations(
         # Fetch decisions tied to `visible_ids` / `seed_decision_ids` inside the same read tx (no global 100-row scan)
         scoped_decisions_by_status: dict[str, list[dict[str, Any]]] = {"active": [], "superseded": []}
         if not resolved_project and (visible_ids or seed_decision_ids):
+            dec_tier_priv = (
+                "d.privacy_tier = 'shareable'"
+                if shareable_only
+                else "d.privacy_tier IN ('shareable','redacted')"
+            )
             dec_priv = (
-                f"AND d.privacy_tier IN ('shareable','redacted') AND {evidence_sql('decision', 'd', at_ms=now)}"
+                f"AND {dec_tier_priv} AND {evidence_sql('decision', 'd', at_ms=now)}"
                 if agent
                 else ""
             )
@@ -2787,6 +3063,17 @@ def query_cross_channel_relations(
                     (st, json.dumps(sorted(seed_decision_ids)), vis_ids_json),
                 ).fetchall()
                 items_d = [store._decision_dict(conn, dr) for dr in d_rows]
+                if agent and (shareable_only or exclude_needs_review or verify_blobs):
+                    all_d_raw = {
+                        str(eid) for d_it in items_d for eid in (d_it.get("evidence_ids") or []) if eid
+                    }
+                    ok_d_raw = set(_fetch_raw(all_d_raw).keys()) if all_d_raw else set()
+                    items_d = [
+                        d_it
+                        for d_it in items_d
+                        if d_it.get("evidence_ids")
+                        and set(str(e) for e in d_it["evidence_ids"]).issubset(ok_d_raw)
+                    ]
                 if agent:
                     hide_withheld_successors(conn, items_d)
                 scoped_decisions_by_status[st] = items_d
@@ -2895,17 +3182,23 @@ def query_cross_channel_relations(
             (e["metadata"].get("stage") for e in ents if e["entity_type"] == "work_item" and e["metadata"].get("stage")),
             None,
         )
+        row_event: dict[str, Any] = {}
+        if exclude_inferred_project or (row_wks and (row["kind"] in {"release", "deployment"} or row_stage == "released")):
+            try:
+                parsed_ev = json.loads(row["event_json"] or "{}")
+                if isinstance(parsed_ev, dict):
+                    row_event = parsed_ev
+            except (TypeError, ValueError):
+                row_event = {}
+        row_ctx = row_event.get("context") if isinstance(row_event.get("context"), dict) else {}
+        row_project = None if (exclude_inferred_project and bool(row_ctx.get("project_inferred"))) else row["project"]
         # Old indexed stages can predate destination/production checks. Recompute only
         # from the current visible receipt without rewriting the event or index.
         if row_wks and (row["kind"] in {"release", "deployment"} or row_stage == "released"):
-            try:
-                event = json.loads(row["event_json"] or "{}")
-            except (TypeError, ValueError):
-                event = {}
             row_stage = infer_work_item_stage({
                 "kind": row["kind"],
-                "context": event.get("context") if isinstance(event, dict) else None,
-                "links": event.get("links") if isinstance(event, dict) else None,
+                "context": row_event.get("context"),
+                "links": row_event.get("links"),
             })
             for ent in ents:
                 if ent["entity_type"] == "work_item" and "stage" in ent["metadata"]:
@@ -2937,8 +3230,8 @@ def query_cross_channel_relations(
                     },
                 )
                 p_bucket["roles"].add(e["role"])
-                if row["project"]:
-                    p_bucket["projects"].add(str(row["project"]))
+                if row_project:
+                    p_bucket["projects"].add(str(row_project))
                 p_bucket["work_items"].update(row_wks)
                 if rid not in p_bucket["evidence_ids"]:
                     p_bucket["evidence_ids"].append(rid)
@@ -3005,7 +3298,7 @@ def query_cross_channel_relations(
                 wk,
                 {
                     "work_item_key": wk,
-                    "project": row["project"],
+                    "project": row_project,
                     "latest_stage": None,
                     "effective_status": "active",
                     "due_at": None,
@@ -3017,8 +3310,8 @@ def query_cross_channel_relations(
                     "evidence_ids": [],
                 },
             )
-            if not wb["project"] and row["project"]:
-                wb["project"] = row["project"]
+            if not wb["project"] and row_project:
+                wb["project"] = row_project
             wk_ent = next((e for e in ents if e["entity_type"] == "work_item" and e["entity_key"] == wk), None)
             wk_stage = wk_ent["metadata"].get("stage") if wk_ent else row_stage
             wk_due = wk_ent["metadata"].get("due_at") if wk_ent else None
@@ -3054,7 +3347,7 @@ def query_cross_channel_relations(
             "evidence_id": rid,
             "source": row["source"],
             "kind": row["kind"],
-            "project": row["project"],
+            "project": row_project,
             "episode_id": row["episode_id"],
             "t_start": int(row["t_start"] or 0),
             "t_end": int(row["t_end"] or row["t_start"] or 0),
@@ -3154,6 +3447,37 @@ def query_cross_channel_relations(
             superseded_decisions = store.list_decisions(
                 project=resolved_project, status="superseded", limit=25, agent=agent
             )
+        if agent and (shareable_only or exclude_needs_review or verify_blobs or exclude_inferred_project):
+            def _filter_decisions_strict(d_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                if not d_list:
+                    return []
+                cand = [d for d in d_list if not shareable_only or d.get("privacy_tier") == "shareable"]
+                if not cand:
+                    return []
+                all_ev = {str(eid) for d in cand for eid in (d.get("evidence_ids") or []) if eid}
+                with store._tx(False) as dconn:
+                    ok_ev = set(
+                        _fetch_visible_raw_map(
+                            dconn,
+                            all_ev,
+                            at_ms=now,
+                            agent=True,
+                            blobs=getattr(store, "blobs", None),
+                            shareable_only=shareable_only,
+                            exclude_inferred_project=exclude_inferred_project,
+                            resolved_project=resolved_project,
+                            exclude_needs_review=exclude_needs_review,
+                            verify_blobs=verify_blobs,
+                        ).keys()
+                    )
+                return [
+                    d
+                    for d in cand
+                    if d.get("evidence_ids") and set(str(e) for e in d["evidence_ids"]).issubset(ok_ev)
+                ]
+
+            active_decisions = _filter_decisions_strict(active_decisions)
+            superseded_decisions = _filter_decisions_strict(superseded_decisions)
     elif visible_ids or seed_decision_ids:
         active_decisions = scoped_decisions_by_status["active"]
         superseded_decisions = scoped_decisions_by_status["superseded"]
@@ -3571,13 +3895,23 @@ def recall_compact_relations(
                 return {}
 
         has_blob = has_raw_blob_col(conn)
-        vis_sql = _visible_raw_sql("r", now, agent=agent, has_blob_col=has_blob)
-        share_sql = " AND r.privacy_tier = 'shareable'" if shareable_only else ""
-        inferred_sql = (
-            " AND COALESCE(json_extract(r.event_json, '$.context.project_inferred'), 0) = 0"
-            if (exclude_inferred_project and resolved_project)
-            else ""
+        vis_sql = _visible_raw_sql(
+            "r",
+            now,
+            agent=agent,
+            has_blob_col=has_blob,
+            shareable_only=shareable_only,
+            exclude_inferred_for_project=bool(exclude_inferred_project and resolved_project),
+            exclude_needs_review=True,
         )
+        share_sql = ""
+        inferred_sql = ""
+        rel_query_kw: dict[str, Any] = {
+            "shareable_only": shareable_only,
+            "exclude_inferred_project": exclude_inferred_project,
+            "exclude_needs_review": True,
+            "verify_blobs": True,
+        }
 
         # 1. Extract deterministic structured relation cues from query (work items, anchors, emails, people)
         structured_results: list[dict[str, Any]] = []
@@ -3605,6 +3939,7 @@ def recall_compact_relations(
                     work_item=wk,
                     limit=max(16, eff_limit * 2),
                     agent=agent,
+                    **rel_query_kw,
                 )
                 if res.get("timeline"):
                     structured_results.append(res)
@@ -3617,6 +3952,7 @@ def recall_compact_relations(
                     anchor=anc,
                     limit=max(16, eff_limit * 2),
                     agent=agent,
+                    **rel_query_kw,
                 )
                 if res.get("timeline"):
                     structured_results.append(res)
@@ -3629,6 +3965,7 @@ def recall_compact_relations(
                     person=person_cue,
                     limit=max(16, eff_limit * 2),
                     agent=agent,
+                    **rel_query_kw,
                 )
                 if res.get("status") == "ok" and res.get("timeline"):
                     structured_results.append(res)
@@ -3639,10 +3976,16 @@ def recall_compact_relations(
                 proj_sql = " AND r.project = ?" if resolved_project else ""
                 proj_args: list[Any] = [resolved_project] if resolved_project else []
                 seed_event_ids: list[str] = []
+                cand_proj_expr = (
+                    "CASE WHEN COALESCE(json_extract(r.event_json, '$.context.project_inferred'), 0) != 0 "
+                    "THEN NULL ELSE r.project END AS project"
+                    if exclude_inferred_project
+                    else "r.project AS project"
+                )
                 # Bounded candidate search over visible events that participate in relation_entities
                 cand_q = conn.execute(
                     f"""SELECT DISTINCT re.event_id, re.entity_type, re.entity_key,
-                                        r.title, r.project,
+                                        r.title, {cand_proj_expr},
                                         CASE WHEN ? THEN '' ELSE substr(COALESCE(r.body_text, ''), 1, 320) END AS snippet
                         FROM relation_entities re
                         JOIN raw_events r ON r.id = re.event_id
@@ -3698,6 +4041,7 @@ def recall_compact_relations(
                         work_item=wk,
                         limit=max(16, eff_limit * 2),
                         agent=agent,
+                        **rel_query_kw,
                     )
                     if res.get("timeline"):
                         structured_results.append(res)
@@ -3709,6 +4053,7 @@ def recall_compact_relations(
                             item_id=eid,
                             limit=max(16, eff_limit * 2),
                             agent=agent,
+                            **rel_query_kw,
                         )
                         if res.get("timeline"):
                             structured_results.append(res)
@@ -3719,6 +4064,7 @@ def recall_compact_relations(
                 project=resolved_project,
                 limit=max(20, eff_limit * 2),
                 agent=agent,
+                **rel_query_kw,
             )
             if base_res.get("timeline"):
                 structured_results.append(base_res)
@@ -3875,13 +4221,24 @@ def recall_compact_relations(
             if latest_title:
                 entry["latest_title"] = latest_title
             if w.get("due_at") is not None:
-                entry["due_at"] = w["due_at"]
+                entry["due_at"] = (
+                    _compact_clean(w["due_at"], 64) if isinstance(w["due_at"], str) else w["due_at"]
+                )
             if w.get("assignees"):
-                entry["assignees"] = [str(a) for a in w["assignees"][:3]]
+                clean_assignees = [_compact_clean(a, 96) for a in w["assignees"][:3]]
+                clean_assignees = [a for a in clean_assignees if a]
+                if clean_assignees:
+                    entry["assignees"] = clean_assignees
             if w.get("sessions"):
-                entry["sessions"] = [str(s) for s in w["sessions"][:2]]
+                clean_sessions = [_compact_clean(s, 96) for s in w["sessions"][:2]]
+                clean_sessions = [s for s in clean_sessions if s]
+                if clean_sessions:
+                    entry["sessions"] = clean_sessions
             if w.get("artifacts"):
-                entry["artifacts"] = [_compact_clean(a, 96) for a in w["artifacts"][:3]]
+                clean_arts = [_compact_clean(a, 96) for a in w["artifacts"][:3]]
+                clean_arts = [a for a in clean_arts if a]
+                if clean_arts:
+                    entry["artifacts"] = clean_arts
             work_items_out.append(entry)
             if len(work_items_out) >= min(6, eff_limit):
                 break
@@ -3933,12 +4290,12 @@ def recall_compact_relations(
             ev_ids = [str(eid) for eid in (ex.get("evidence_ids") or []) if str(eid) in allowed_raw]
             if not ev_ids:
                 continue
-            latest_status = str(ex.get("latest_status") or "observed")
+            latest_status = _compact_clean(ex.get("latest_status") or "observed", 32) or "observed"
             stopped_at = _compact_clean(ex.get("stopped_at") or "", 96)
             next_step = _compact_clean(ex.get("next_step") or "", 96)
-            ex_wks = [str(w) for w in (ex.get("work_items") or [])[:4]]
-            ex_arts = [_compact_clean(a, 96) for a in (ex.get("produced_artifacts") or [])[:3]]
-            ex_handoffs = [str(h) for h in (ex.get("handed_off_to") or [])[:2]]
+            ex_wks = [c for c in (_compact_clean(w, 96) for w in (ex.get("work_items") or [])[:4]) if c]
+            ex_arts = [c for c in (_compact_clean(a, 96) for a in (ex.get("produced_artifacts") or [])[:3]) if c]
+            ex_handoffs = [c for c in (_compact_clean(h, 96) for h in (ex.get("handed_off_to") or [])[:2]) if c]
             is_substantive = bool(
                 ex_wks
                 or stopped_at
@@ -4036,7 +4393,7 @@ def recall_compact_relations(
                 {
                     "person_key": _compact_clean(pk, 96),
                     "display_name": disp,
-                    "roles": [str(r) for r in (p.get("roles") or [])[:3]],
+                    "roles": [c for c in (_compact_clean(r, 48) for r in (p.get("roles") or [])[:3]) if c],
                     "evidence_ids": ev_ids[:3],
                 }
             )

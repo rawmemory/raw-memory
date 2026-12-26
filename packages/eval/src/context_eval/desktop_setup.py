@@ -67,18 +67,33 @@ def _cli_skill_for_client(data_dir: Path | None) -> str:
 
 
 def check_sample() -> bool:
-    # Even modules that look for the default Hub at import time see a disposable home.
-    with tempfile.TemporaryDirectory(prefix="raw-memory-demo-") as sample:
-        root = Path(sample) / "hub"
-        os.environ.update(HOME=sample, CONTEXT_HUB_DATA_DIR=str(root))
-        from context_hub.api import seed_demo_data
-        from context_hub.mcp_server import execute_recall
-        from context_hub.store import HubStore
+    from context_hub.atomic_io import ensure_valid_tempdir
 
-        with closing(HubStore(root)) as store:
-            seed_demo_data(store)
-            result = execute_recall(store, query="Defuddle", max_tokens=600)
-            return any(row["id"] == "ev_demo_browser_01" for row in result["raw_evidence"])
+    ensure_valid_tempdir()
+    # Even modules that look for the default Hub at import time see a disposable home.
+    prev_home = os.environ.get("HOME")
+    prev_data_dir = os.environ.get("CONTEXT_HUB_DATA_DIR")
+    try:
+        with tempfile.TemporaryDirectory(prefix="raw-memory-demo-") as sample:
+            root = Path(sample) / "hub"
+            os.environ.update(HOME=sample, CONTEXT_HUB_DATA_DIR=str(root))
+            from context_hub.api import seed_demo_data
+            from context_hub.mcp_server import execute_recall
+            from context_hub.store import HubStore
+
+            with closing(HubStore(root)) as store:
+                seed_demo_data(store)
+                result = execute_recall(store, query="Defuddle", max_tokens=600)
+                return any(row["id"] == "ev_demo_browser_01" for row in result["raw_evidence"])
+    finally:
+        if prev_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = prev_home
+        if prev_data_dir is None:
+            os.environ.pop("CONTEXT_HUB_DATA_DIR", None)
+        else:
+            os.environ["CONTEXT_HUB_DATA_DIR"] = prev_data_dir
 
 
 def connect_codex(home: Path, data_dir: Path) -> int:
@@ -165,6 +180,7 @@ def run_collect_only_watch(argv: list[str]) -> int:
     )
     parser.add_argument("--interval", type=float, default=60.0)
     parser.add_argument("--max-ticks", type=int, default=None)
+    parser.add_argument("--workbench-url", type=str, default=None)
     args = parser.parse_args(argv)
 
     from context_collectors import cli as collectors_cli
@@ -173,11 +189,17 @@ def run_collect_only_watch(argv: list[str]) -> int:
 
     ensure_valid_tempdir()
     resolved_data_dir = (args.data_dir if args.data_dir is not None else default_data_dir()).expanduser()
+    wb_url = (
+        args.workbench_url
+        or os.environ.get("RAW_MEMORY_WORKBENCH_URL")
+        or os.environ.get("CONTEXT_HUB_WORKBENCH_URL")
+        or ""
+    ).strip() or None
     sink_args = argparse.Namespace(
         data_dir=resolved_data_dir,
         hub_url=None,
         token=None,
-        workbench_url=None,
+        workbench_url=wb_url,
     )
     sink, checkpoints = collectors_cli._build_sink_and_checkpoints(sink_args)
     cols = collectors_cli._build_collectors(
@@ -185,6 +207,7 @@ def run_collect_only_watch(argv: list[str]) -> int:
         background=True,
         asr_mode=args.asr_mode,
         data_dir=resolved_data_dir,
+        workbench_url=wb_url,
     )
     log_tick = collectors_cli.make_watch_tick_logger(resolved_data_dir, stream=sys.stderr)
     collectors_cli.watch_collectors(

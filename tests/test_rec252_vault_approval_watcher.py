@@ -87,6 +87,12 @@ def _extract_swift_function(src: str, signature_regex: str) -> str:
 
 def test_bootstrap_starts_vault_approval_watcher_unconditionally() -> None:
     src = _APP_STATE_SWIFT.read_text(encoding="utf-8")
+    helper = _extract_swift_function(src, r"private\s+func\s+startVaultApprovalsIfAllowed\s*\(\s*\)\s*\{")
+    assert "!isShuttingDown" in helper
+    assert "!isAnySleepActive" in helper
+    assert "!isStandaloneEngineBlocked" in helper
+    assert "vaultApprovals.start()" in helper
+
     bootstrap = _extract_swift_function(src, r"func\s+bootstrap\s*\(\s*\)\s*\{")
 
     task_m = re.search(r"Task\s*\{", bootstrap)
@@ -97,36 +103,36 @@ def test_bootstrap_starts_vault_approval_watcher_unconditionally() -> None:
     assert if_ok_m is not None
     if_ok_block = _extract_brace_block(task_block, if_ok_m.end() - 1)
 
-    # Remove the `if ok { ... }` block and verify `vaultApprovals.start()` is invoked unconditionally outside it.
+    # Remove the `if ok { ... }` block and verify the non-conflict fallback still starts the watcher
+    # (so cold-start health timeouts in non-standalone builds never leave approval popups disconnected).
     outside_if_ok = task_block[: if_ok_m.start()] + task_block[if_ok_m.start() + len(if_ok_block) :]
-    assert "vaultApprovals.start()" in outside_if_ok, (
-        "AppState.bootstrap() must call vaultApprovals.start() unconditionally outside `if ok`"
+    assert "startVaultApprovalsIfAllowed()" in outside_if_ok, (
+        "AppState.bootstrap() must invoke startVaultApprovalsIfAllowed() in the non-conflict fallback outside `if ok`"
     )
-    assert "isAnySleepActive" in outside_if_ok, (
-        "AppState.bootstrap() must guard unconditional watcher start with !isAnySleepActive"
-    )
-    assert "vaultApprovals.start()" not in if_ok_block, (
-        "vaultApprovals.start() should not be gated solely inside `if ok`"
+    assert "enterStandaloneConflictState()" in outside_if_ok, (
+        "AppState.bootstrap() must enter standalone conflict isolation when port 8765 is occupied externally"
     )
 
 
 def test_recovery_restart_and_wake_paths_keep_vault_watcher_alive() -> None:
     src = _APP_STATE_SWIFT.read_text(encoding="utf-8")
+    helper = _extract_swift_function(src, r"private\s+func\s+startVaultApprovalsIfAllowed\s*\(\s*\)\s*\{")
+    assert "!isAnySleepActive" in helper
+    assert "vaultApprovals.start()" in helper
 
     refresh_step = _extract_swift_function(
         src, r"private\s+func\s+performSingleRefreshStep\s*\(\s*mode\s*:\s*String\s*\)\s*async\s*\{"
     )
-    # Must ensure vaultApprovals.start() across pulse-ok, health-ok fallback, and ensureRunning auto-recovery paths.
-    assert refresh_step.count("vaultApprovals.start()") >= 3, (
-        "performSingleRefreshStep() must idempotently ensure vaultApprovals.start() in all online/recovery branches"
+    # Must ensure startVaultApprovalsIfAllowed() across pulse-ok, health-ok fallback, and ensureRunning auto-recovery paths.
+    assert refresh_step.count("startVaultApprovalsIfAllowed()") >= 3, (
+        "performSingleRefreshStep() must idempotently ensure startVaultApprovalsIfAllowed() in all online/recovery branches"
     )
     assert "ensureCollectorsRunning()" in refresh_step
 
     restart_fn = _extract_swift_function(src, r"func\s+restartEngineNow\s*\(\s*\)\s*\{")
-    assert "vaultApprovals.start()" in restart_fn, (
-        "restartEngineNow() must idempotently ensure vaultApprovals.start()"
+    assert restart_fn.count("startVaultApprovalsIfAllowed()") >= 2, (
+        "restartEngineNow() must idempotently ensure startVaultApprovalsIfAllowed() on both ok and non-conflict recovery"
     )
-    assert "isAnySleepActive" in restart_fn
 
     sleep_fn = _extract_swift_function(
         src,
@@ -134,7 +140,7 @@ def test_recovery_restart_and_wake_paths_keep_vault_watcher_alive() -> None:
     )
     assert "vaultApprovals.setSleeping(true)" in sleep_fn
     assert "vaultApprovals.setSleeping(false)" in sleep_fn
-    assert "vaultApprovals.start()" in sleep_fn
+    assert "startVaultApprovalsIfAllowed()" in sleep_fn
 
 
 def test_engine_manager_cold_start_health_wait_budget_relaxed() -> None:

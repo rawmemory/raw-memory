@@ -1074,9 +1074,12 @@ def execute_recall(
     sc = (scope or "auto").strip().lower()
     total_budget = max(64, int(max_tokens or 1000))
     if sc == "brief":
-        from .context_brief import build_brief
+        from .context_brief import build_brief, scrub_brief_payload
 
-        return build_brief(store, query=query, project=project, minutes=minutes, max_tokens=total_budget, transport=True)
+        brief_payload = build_brief(
+            store, query=query, project=project, minutes=minutes, max_tokens=total_budget, transport=True
+        )
+        return scrub_brief_payload(brief_payload) if redact_outbound else brief_payload
     wb_url = (workbench_url or default_workbench_url()).rstrip("/")
     q_str = (query or "").strip()
     p_str = store.project_resolver.resolve_scope(project) or ""

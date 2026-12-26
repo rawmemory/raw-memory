@@ -7,6 +7,7 @@ import SwiftUI
 final class AppState: ObservableObject {
     @Published private(set) var showWelcome = EngineManager.isStandalone
     @Published private(set) var standalonePortBusy = false
+    @Published private(set) var collectionEnabled: Bool = !EngineManager.isStandalone
     @Published var engineOnline: Bool = false
     @Published var engineHostMode: String = "unknown"
     @Published var permissions: PermissionStatus = PermissionStatus()
@@ -87,6 +88,48 @@ final class AppState: ObservableObject {
         engineHostMode == "app-owned" || engine.isAppOwned
     }
 
+    var isStandaloneCollectionPaused: Bool {
+        EngineManager.isStandalone && !collectionEnabled
+    }
+
+    private var isStandaloneEngineBlocked: Bool {
+        EngineManager.isStandalone
+            && (standalonePortBusy
+                || engineHostMode == "conflict"
+                || engine.hostMode == "conflict"
+                || !engine.canContactWorkbench)
+    }
+
+    private func startVaultApprovalsIfAllowed() {
+        guard !isShuttingDown, !isAnySleepActive, !isStandaloneEngineBlocked else { return }
+        vaultApprovals.start()
+    }
+
+    private func ensureFocusSensorStartedIfAllowed() {
+        guard engine.collectionEnabled, !isShuttingDown, !isStandaloneEngineBlocked else { return }
+        guard focusSensor == nil else { return }
+        let focus = NativeFocusSensor(
+            engine: engine,
+            isPaused: { [weak self] in self?.isPrivacyPaused ?? false },
+            onEventsIngested: { [weak self] created in
+                self?.sessionCapturedCount += created
+            }
+        )
+        self.focusSensor = focus
+        focus.start()
+    }
+
+    private func enterStandaloneConflictState() {
+        standalonePortBusy = true
+        engineOnline = false
+        engineHostMode = "conflict"
+        collectorProcessRunning = engine.isCollectorsRunning
+        vaultApprovals.stop()
+        focusSensor?.stop()
+        focusSensor = nil
+        statusNote = "本机 \(engine.port) 端口已被其他服务占用，独立版不会接管已有服务，请关闭占用端口的服务后重试"
+    }
+
     var vaultApprovalWatcherStatus: String {
         vaultApprovals.watcherStatus
     }
@@ -97,6 +140,10 @@ final class AppState: ObservableObject {
 
     func ensureVaultApprovalWatcherRunning(forceWake: Bool = false) {
         guard !isShuttingDown else { return }
+        if isStandaloneEngineBlocked {
+            vaultApprovals.stop()
+            return
+        }
         if forceWake && isAnySleepActive {
             handleSleepChange(screenAsleep: false, systemAsleep: false)
             return
@@ -147,6 +194,7 @@ final class AppState: ObservableObject {
         guard showWelcome, !StandaloneSetup.mustMove else { return }
         standalonePortBusy = !StandaloneSetup.canStartWorkbench(port: engine.port)
         guard !standalonePortBusy else { return }
+        collectionEnabled = allowCollection
         engine.collectionEnabled = allowCollection
         loadPersistedPrivacyPause()
         showWelcome = false
@@ -159,16 +207,10 @@ final class AppState: ObservableObject {
         if engine.collectionEnabled { refreshPermissions() }
         refreshLoginState()
 
-        if engine.collectionEnabled {
-            let focus = NativeFocusSensor(
-                engine: engine,
-                isPaused: { [weak self] in self?.isPrivacyPaused ?? false },
-                onEventsIngested: { [weak self] created in
-                    self?.sessionCapturedCount += created
-                }
-            )
-            self.focusSensor = focus
-            focus.start()
+        // In standalone mode, defer NativeFocusSensor until our own workbench starts cleanly
+        // so a TOCTOU port conflict can never post focus events to an external core service.
+        if !EngineManager.isStandalone {
+            ensureFocusSensorStartedIfAllowed()
         }
 
         bootstrapTask = Task { @MainActor [weak self] in
@@ -179,21 +221,26 @@ final class AppState: ObservableObject {
             self.engineOnline = ok
             self.engineHostMode = self.engine.hostMode
             self.collectorProcessRunning = self.engine.isCollectorsRunning
-            // Always start the approval watcher outside `if ok` so a cold-start health timeout
-            // never leaves native Vault approval popups permanently disconnected.
-            if !self.isAnySleepActive {
-                self.vaultApprovals.start()
-            }
             if ok {
+                self.standalonePortBusy = false
+                self.ensureFocusSensorStartedIfAllowed()
+                self.startVaultApprovalsIfAllowed()
                 self.statusNote = self.engine.isAppOwned
                     ? "Raw Memory 应用托管引擎在线 · 127.0.0.1:\(self.engine.port)"
                     : "本地引擎在线 · 127.0.0.1:\(self.engine.port)"
                 await self.applyPulseRefresh()
                 self.maybeRunPeriodicCalendarSync()
-            } else if self.engine.runtimeBin("raw-memory-eval") != nil {
-                self.statusNote = "本地引擎启动中，正在后台持续重试连接…"
+            } else if EngineManager.isStandalone && self.engine.hostMode == "conflict" {
+                self.enterStandaloneConflictState()
             } else {
-                self.statusNote = "未找到本地 runtime，请前往 rawmemory.app/beta 运行一键安装命令"
+                // Start the approval watcher outside `if ok` for non-standalone builds so a cold-start
+                // health timeout never leaves native Vault approval popups permanently disconnected.
+                self.startVaultApprovalsIfAllowed()
+                if self.engine.runtimeBin(EngineManager.isStandalone ? "python3.12" : "raw-memory-eval") != nil {
+                    self.statusNote = "本地引擎启动中，正在后台持续重试连接…"
+                } else {
+                    self.statusNote = "未找到本地 runtime，请前往 rawmemory.app/beta 运行一键安装命令"
+                }
             }
         }
 
@@ -274,14 +321,18 @@ final class AppState: ObservableObject {
         }
 
         if wasAsleep && !nowAsleep {
-            vaultApprovals.setSleeping(false)
+            if isStandaloneEngineBlocked {
+                vaultApprovals.stop()
+            } else {
+                vaultApprovals.setSleeping(false)
+            }
             focusSensor?.onSystemSleepChanged(sleeping: false)
             scheduleRefreshTimer()
             pendingWakeTask?.cancel()
             pendingWakeTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 guard !Task.isCancelled, let self, !self.isShuttingDown, !self.isAnySleepActive else { return }
-                self.vaultApprovals.start()
+                self.startVaultApprovalsIfAllowed()
                 self.periodicRefresh(
                     mode: self.isPopoverVisible ? "full" : "lite",
                     checkSystemState: false
@@ -365,6 +416,7 @@ final class AppState: ObservableObject {
         }
         vaultApprovals.stop()
         focusSensor?.stop()
+        StandaloneSetup.cancelActiveProcesses()
         engine.stopOwnedProcesses()
     }
 
@@ -418,6 +470,10 @@ final class AppState: ObservableObject {
     }
 
     func refreshLoginState() {
+        guard !EngineManager.isStandalone else {
+            launchAtLogin = false
+            return
+        }
         let wasEnabled = launchAtLogin
         launchAtLogin = SMAppService.mainApp.status == .enabled
         // Only clean up conflicting LaunchAgents on a fresh transition to .enabled or when a conflicting
@@ -500,32 +556,35 @@ final class AppState: ObservableObject {
             }
             if !self.engineOnline {
                 self.engineOnline = true
+                self.standalonePortBusy = false
                 self.statusNote = self.isAppOwnedEngine
                     ? "Raw Memory 应用托管引擎在线 · 127.0.0.1:\(engine.port)"
                     : "本地引擎在线 · 127.0.0.1:\(engine.port)"
             }
             self.collectorProcessRunning = engine.isCollectorsRunning
-            if self.isAppOwnedEngine && !engine.isCollectorsRunning {
+            if self.isAppOwnedEngine && engine.collectionEnabled && !engine.isCollectorsRunning {
                 await engine.ensureCollectorsRunning()
                 guard !Task.isCancelled, !self.isShuttingDown else { return }
                 self.collectorProcessRunning = engine.isCollectorsRunning
             }
-            if !self.isAnySleepActive {
-                self.vaultApprovals.start()
-            }
+            self.startVaultApprovalsIfAllowed()
             self.applyPulsePayload(p, mode: mode, epoch: epoch)
             self.maybeRunPeriodicCalendarSync()
         } else {
             let health = await engine.fetchHealth()
             guard !Task.isCancelled, !self.isShuttingDown else { return }
+            if EngineManager.isStandalone && health.hostMode == "conflict" {
+                self.enterStandaloneConflictState()
+                return
+            }
             if health.ok {
                 self.consecutiveHealthFailures = 0
+                self.standalonePortBusy = false
                 self.engineHostMode = health.hostMode
                 self.engineOnline = true
                 self.collectorProcessRunning = engine.isCollectorsRunning
-                if !self.isAnySleepActive {
-                    self.vaultApprovals.start()
-                }
+                self.ensureFocusSensorStartedIfAllowed()
+                self.startVaultApprovalsIfAllowed()
                 return
             }
             self.consecutiveHealthFailures += 1
@@ -536,14 +595,17 @@ final class AppState: ObservableObject {
                 guard !Task.isCancelled, !self.isShuttingDown else { return }
                 if recovered {
                     self.consecutiveHealthFailures = 0
+                    self.standalonePortBusy = false
                     self.engineOnline = true
                     self.engineHostMode = engine.hostMode
                     self.collectorProcessRunning = engine.isCollectorsRunning
                     self.statusNote = "已自动恢复本地引擎 · 127.0.0.1:\(engine.port)"
-                    if !self.isAnySleepActive {
-                        self.vaultApprovals.start()
-                    }
+                    self.ensureFocusSensorStartedIfAllowed()
+                    self.startVaultApprovalsIfAllowed()
                     await self.applyPulseRefresh(mode: mode)
+                    return
+                } else if EngineManager.isStandalone && engine.hostMode == "conflict" {
+                    self.enterStandaloneConflictState()
                     return
                 }
             }
@@ -640,13 +702,16 @@ final class AppState: ObservableObject {
             self.engineOnline = ok
             self.engineHostMode = self.engine.hostMode
             self.collectorProcessRunning = self.engine.isCollectorsRunning
-            if !self.isAnySleepActive {
-                self.vaultApprovals.start()
-            }
             if ok {
+                self.standalonePortBusy = false
+                self.ensureFocusSensorStartedIfAllowed()
+                self.startVaultApprovalsIfAllowed()
                 self.statusNote = "本地引擎已重启并恢复在线"
                 await self.applyPulseRefresh()
+            } else if EngineManager.isStandalone && self.engine.hostMode == "conflict" {
+                self.enterStandaloneConflictState()
             } else {
+                self.startVaultApprovalsIfAllowed()
                 self.statusNote = "重启未成功，请检查 runtime 日志"
             }
         }
@@ -1002,6 +1067,7 @@ final class AppState: ObservableObject {
     }
 
     func launchAtLoginStatusString() -> String {
+        guard !EngineManager.isStandalone else { return "unsupported" }
         switch SMAppService.mainApp.status {
         case .enabled: return "enabled"
         case .requiresApproval: return "requiresApproval"
@@ -1012,6 +1078,11 @@ final class AppState: ObservableObject {
     }
 
     func toggleLaunchAtLogin(_ enabled: Bool) {
+        guard !EngineManager.isStandalone else {
+            launchAtLogin = false
+            statusNote = "独立试用版不支持管理开机自启，以免影响既有后台服务"
+            return
+        }
         do {
             if enabled {
                 try SMAppService.mainApp.register()
@@ -1118,7 +1189,7 @@ final class AppState: ObservableObject {
             "privacyPaused": isPrivacyPaused,
             "launchAtLogin": launchAtLogin,
             "launchAtLoginStatus": launchAtLoginStatusString(),
-            "canManageLaunchAtLogin": true,
+            "canManageLaunchAtLogin": !EngineManager.isStandalone,
             "vaultApprovalWatcher": [
                 "active": isVaultApprovalWatcherActive,
                 "watching": vaultApprovals.isWatching,

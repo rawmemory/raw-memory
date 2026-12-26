@@ -177,8 +177,11 @@ final class EngineManager {
     private static let supervisorMaxRestartsPerWindow: Int = 5
 
     static let isStandalone = Bundle.main.object(forInfoDictionaryKey: "RawMemoryEmbeddedEngine") as? Bool == true
-    // Set once on the welcome screen before bootstrap starts any workers.
-    var collectionEnabled = !EngineManager.isStandalone
+    private var _collectionEnabled: Bool = !EngineManager.isStandalone
+    var collectionEnabled: Bool {
+        get { processStateLock.withLock { _collectionEnabled } }
+        set { processStateLock.withLock { _collectionEnabled = newValue } }
+    }
     let dataDir: URL
     let port: Int
     private var workbenchProcess: Process?
@@ -212,8 +215,23 @@ final class EngineManager {
 
     var isAppOwned: Bool {
         processStateLock.withLock {
-            (workbenchProcess?.isRunning == true) || _hostMode == "app-owned"
+            (workbenchProcess?.isRunning == true) || (!Self.isStandalone && _hostMode == "app-owned")
         }
+    }
+
+    private func ownedWorkbenchPid() -> Int? {
+        processStateLock.withLock {
+            guard let proc = workbenchProcess, proc.isRunning, proc.processIdentifier > 0 else {
+                return nil
+            }
+            return Int(proc.processIdentifier)
+        }
+    }
+
+    /// In standalone mode, NEVER send HTTP traffic to `127.0.0.1:<port>` unless our own spawned
+    /// workbench child process is running (prevents hijacking or mutating an external core service).
+    var canContactWorkbench: Bool {
+        !Self.isStandalone || ownedWorkbenchPid() != nil
     }
 
     var isCollectorsRunning: Bool {
@@ -279,10 +297,22 @@ final class EngineManager {
             let service = (obj["service"] as? String) ?? ""
             // Reject unrelated local servers returning 200 on :8765
             if !service.isEmpty && service != "raw-memory-workbench" {
+                self.setHostMode("conflict")
                 return EngineHealth(ok: false, hostMode: "conflict", pid: nil, service: service)
             }
             let mode = (obj["engine_host_mode"] as? String) ?? "standalone"
             let pid = obj["pid"] as? Int
+            if Self.isStandalone {
+                // Standalone builds must ONLY treat their own spawned workbench process as healthy;
+                // never silently attach to a concurrently started external core service on the same port.
+                guard let expectedPid = ownedWorkbenchPid(),
+                      let reportedPid = pid,
+                      reportedPid == expectedPid
+                else {
+                    self.setHostMode("conflict")
+                    return EngineHealth(ok: false, hostMode: "conflict", pid: pid, service: service)
+                }
+            }
             self.setHostMode(mode)
             return EngineHealth(ok: true, hostMode: mode, pid: pid, service: service)
         } catch {
@@ -318,6 +348,41 @@ final class EngineManager {
         }
         defer {
             processStateLock.withLock { isBootingEngine = false }
+        }
+
+        if Self.isStandalone {
+            if let running = processStateLock.withLock({ workbenchProcess }), running.isRunning {
+                let ok = await waitForHealth(ownedProcess: running)
+                if ok {
+                    setHostMode("app-owned")
+                    await ensureCollectorsRunning()
+                }
+                return ok
+            }
+            // Refuse to silently attach to a concurrently started external service on the same port
+            // (closing the TOCTOU window between StandaloneSetup.canStartWorkbench and spawn).
+            guard StandaloneSetup.canStartWorkbench(port: port) else {
+                setHostMode("conflict")
+                appendSupervisorLog(
+                    "workbench.err.log",
+                    message: "standalone port \(port) already in use; refusing to attach to external service"
+                )
+                return false
+            }
+            guard let bin = runtimeBin("python3.12") else {
+                return false
+            }
+            let started = spawnOwnedWorkbench(bin: bin)
+            guard started else { return false }
+            let spawned = processStateLock.withLock { workbenchProcess }
+            let ok = await waitForHealth(ownedProcess: spawned)
+            if ok {
+                setHostMode("app-owned")
+                await ensureCollectorsRunning()
+            } else if hostMode != "conflict", !StandaloneSetup.canStartWorkbench(port: port) {
+                setHostMode("conflict")
+            }
+            return ok
         }
 
         let initial = await fetchHealth()
@@ -448,6 +513,7 @@ final class EngineManager {
     }
 
     func isConnectorEnabled(_ sourceNamespace: String) async -> Bool {
+        guard canContactWorkbench else { return false }
         let url = baseURL.appendingPathComponent("api/plugins")
         do {
             let (data, resp) = try await session.data(from: url)
@@ -964,6 +1030,7 @@ final class EngineManager {
     /// Fast check for leftover conflicting Workbench/Collectors LaunchAgent plists so steady-state
     /// refreshes do not spawn `launchctl` subprocesses when no conflict exists.
     func hasConflictingBackgroundLaunchAgentPlists() -> Bool {
+        guard !Self.isStandalone else { return false }
         let agentsDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
         for label in [Self.workbenchAgentLabel, Self.collectorsAgentLabel] {
@@ -980,6 +1047,7 @@ final class EngineManager {
     /// Prevent port :8765 / collector double-start races on macOS login when Raw Memory.app
     /// manages login auto-start via SMAppService.mainApp (keeps nightly AutoDream plist intact).
     func disableConflictingBackgroundLaunchAgents() async {
+        guard !Self.isStandalone else { return }
         let agentsDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
         for label in [Self.workbenchAgentLabel, Self.collectorsAgentLabel] {
@@ -1111,6 +1179,7 @@ final class EngineManager {
     }
 
     func fetchChannelCounts() async -> ChannelCountsSummary? {
+        guard canContactWorkbench else { return nil }
         let url = baseURL.appendingPathComponent("api/channels/status")
         do {
             let (data, resp) = try await session.data(from: url)
@@ -1146,6 +1215,7 @@ final class EngineManager {
     }
 
     func fetchMenuBarPulse(recentLimit: Int = 3, mode: String = "full") async -> MenuBarPulse? {
+        guard canContactWorkbench else { return nil }
         var comps = URLComponents(url: baseURL.appendingPathComponent("api/menubar/pulse"), resolvingAgainstBaseURL: false)
         comps?.queryItems = [
             URLQueryItem(name: "recent_limit", value: String(recentLimit)),
@@ -1317,6 +1387,7 @@ final class EngineManager {
     }
 
     func checkAppUpdate(force: Bool = false) async -> PulseAppUpdate? {
+        guard canContactWorkbench else { return nil }
         var comps = URLComponents(url: baseURL.appendingPathComponent("api/v1/app/update"), resolvingAgainstBaseURL: false)
         comps?.queryItems = [URLQueryItem(name: "force", value: force ? "true" : "false")]
         guard let url = comps?.url else { return nil }
@@ -1334,6 +1405,7 @@ final class EngineManager {
     }
 
     func dismissAppUpdate(version: String) async -> PulseAppUpdate? {
+        guard canContactWorkbench else { return nil }
         let url = baseURL.appendingPathComponent("api/v1/app/update/dismiss")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1351,6 +1423,7 @@ final class EngineManager {
     }
 
     func setEventPrivacy(eventId: String, tier: String) async -> Bool {
+        guard canContactWorkbench else { return false }
         let url = baseURL.appendingPathComponent("api/channels/source/event/privacy")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1365,6 +1438,7 @@ final class EngineManager {
     }
 
     func startPluginDaemon(pluginId: String) async -> Bool {
+        guard canContactWorkbench else { return false }
         let url = baseURL.appendingPathComponent("api/plugins/\(pluginId)/daemon/start")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1377,6 +1451,7 @@ final class EngineManager {
     }
 
     func stopPluginDaemon(pluginId: String) async -> Bool {
+        guard canContactWorkbench else { return false }
         let url = baseURL.appendingPathComponent("api/plugins/\(pluginId)/daemon/stop")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1395,6 +1470,9 @@ final class EngineManager {
     }
 
     func testAgentMCPHandshake() async -> AgentHandshakeResult {
+        guard canContactWorkbench else {
+            return AgentHandshakeResult(ok: false, toolCount: 0, latencyMs: 0, error: "独立版未连接自有引擎", checkedAt: Date())
+        }
         let url = baseURL.appendingPathComponent("api/agents/test")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1426,6 +1504,7 @@ final class EngineManager {
     }
 
     func triggerCollectorSync(_ collector: String) async -> Bool {
+        guard canContactWorkbench else { return false }
         let url = baseURL.appendingPathComponent("api/channels/sync")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1442,6 +1521,9 @@ final class EngineManager {
 
     /// Push native sensor RawEvents directly to local `:8765/api/v2/events/batch` in safe chunks.
     func ingestBatchWithStats(_ events: [[String: Any]], chunkSize: Int = 100) async -> BatchIngestStats {
+        guard canContactWorkbench else {
+            return BatchIngestStats(ok: false, created: 0, existing: 0)
+        }
         guard !events.isEmpty else {
             return BatchIngestStats(ok: true, created: 0, existing: 0)
         }

@@ -218,10 +218,14 @@ async function writeSettings(change: SettingsChange): Promise<ExtensionSettings>
       await chrome.storage.local.set({ [SETTINGS_KEY]: next });
     }
     if (next.enabled && policyChange) void flushAi(loadSettings);
-    await Promise.all(histories.map(async worker => {
+    await Promise.allSettled(histories.map(async worker => {
       if (!next.enabled || !next.aiSites?.includes(worker.site) || isAiDomainBlocked(siteHome(worker.site), next.blockedDomains)
         || current?.hubUrl !== next.hubUrl || (current?.aiImages && (!next.aiImages || !!patch.blockedDomains))) {
-        await worker.sync.settingsChanged();
+        try {
+          await worker.sync.settingsChanged();
+        } catch {
+          await chrome.alarms?.clear?.(worker.alarm).catch(() => {});
+        }
       }
     }));
     return next;
@@ -933,7 +937,7 @@ if (typeof chrome !== 'undefined' && chrome.alarms?.onAlarm) {
   chrome.alarms.onAlarm.addListener((alarm) => {
     const historyWorker = !__READER_STORE__ ? histories.find(w => w.alarm === alarm.name) : undefined;
     if (historyWorker) {
-      void historyWorker.sync.wake().catch(() => {});
+      void historyWorker.onAlarm().catch(() => {});
     } else if (alarm.name === FLUSH_ALARM) {
       void loadSettings().then(s => reportPresence(s)).catch(() => {});
       void flushSpool();

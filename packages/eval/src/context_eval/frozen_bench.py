@@ -1301,7 +1301,7 @@ _KNOWN_FAILURE_LAYERS: frozenset[str] = frozenset(
 )
 _KNOWN_ADVISORY_NOTICES: frozenset[str] = frozenset({"semantic_warmup"})
 _IM_ALIAS_SOURCES: frozenset[str] = frozenset(
-    {"im", "wechat", "im.wechat", "im.desktop", "im.private", "telegram", "slack", "lark", "feishu"}
+    {"im", "chat", "im_chat", "im.desktop", "im.private"}
 )
 _LATIN_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,}")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
@@ -1499,10 +1499,8 @@ def _source_matches_channel(
         return True
     norm_chat = {str(cs).strip().lower() for cs in (chat_sources or ())}
     if c == "im":
-        return s in norm_chat or s in _IM_ALIAS_SOURCES or s.startswith("im.")
-    if c == "wechat":
-        return s in ("wechat", "im.wechat")
-    return False
+        return s in norm_chat or s in _IM_ALIAS_SOURCES or s.startswith(("im.", "chat."))
+    return s == f"im.{c}" or (c.startswith("im.") and s == c[3:] and s in norm_chat)
 
 
 def _channel_has_active_rows(
@@ -5278,7 +5276,7 @@ def scaffold_personal_bench_v2(
                 category="channel_im",
                 eval_tier="core",
                 channels=[im_label],
-                hint="Author shareable IM/WeChat thread recall (>=80 chars, 0 local_only leaks).",
+                hint="Author shareable IM thread recall (>=80 chars, 0 local_only leaks).",
                 sampled=_pop_row(im_rows),
             )
         )
@@ -5289,7 +5287,7 @@ def scaffold_personal_bench_v2(
                 category="channel_im",
                 eval_tier="core",
                 channels=[im_label],
-                hint="Author recent 14-day shareable IM/WeChat message recall.",
+                hint="Author recent 14-day shareable IM message recall.",
                 sampled=_pop_row(im_rows),
             )
         )

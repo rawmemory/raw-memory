@@ -2,9 +2,10 @@
  * cookies, user names or raw account identifiers in the checkpoint. */
 import { backfillPath, type HistorySite } from './ai_backfill';
 import { aiSession } from './ai_routes';
+import { LOCAL_HUB, isLocalHubUrl } from './types';
 
 export const HOME = 'https://chatgpt.com/';
-export const ARCHIVED = HOME + 'settings/archived-chats';
+export const ARCHIVED = 'https://chatgpt.com/settings/archived-chats';
 export const LIMIT = 20_000;
 export const HISTORY_KEY = 'raw_ai_history_v1';
 export const HISTORY_ALARM = 'raw_ai_history_watch';
@@ -121,7 +122,7 @@ export function validScan(s?: Scan): s is Scan {
 export function validJob(x: unknown,site:HistorySite='chatgpt'): x is HistoryJob {
   const j = x as HistoryJob;
   if (!j || j.version !== 1 || !hash(j.scope) || typeof j.base !== 'string'
-    || !/^http:\/\/(127\.0\.0\.1|localhost)(:\d{1,5})?$/.test(j.base)
+    || !LOCAL_HUB.test(j.base) || !isLocalHubUrl(j.base)
     || !phases.includes(j.phase) || j.phase === 'off' || !reasons.includes(j.reason)
     || typeof j.automatic !== 'boolean' || typeof j.scanned !== 'boolean' || typeof j.listing !== 'boolean'
     || (j.extended !== undefined && typeof j.extended !== 'boolean')

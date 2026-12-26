@@ -622,6 +622,10 @@ final class VaultApprovalCoordinator: ObservableObject {
     }
 
     func start() {
+        guard engine.canContactWorkbench else {
+            updateWatcherState(status: "stopped", watching: false, reason: "start_skipped_unowned_standalone")
+            return
+        }
         guard !isSleeping else {
             updateWatcherState(status: "sleeping", watching: false, reason: "start_skipped_sleeping")
             return

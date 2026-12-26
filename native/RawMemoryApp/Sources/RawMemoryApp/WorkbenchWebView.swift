@@ -460,6 +460,18 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                 deliverNativeResult(["requestId": requestId, "ok": ok])
 
             case "setLaunchAtLogin":
+                if EngineManager.isStandalone {
+                    state.toggleLaunchAtLogin(false)
+                    deliverNativeResult([
+                        "requestId": requestId,
+                        "ok": false,
+                        "error": "unsupported_in_standalone",
+                        "launchAtLogin": false,
+                        "launchAtLoginStatus": state.launchAtLoginStatusString(),
+                        "statusNote": state.statusNote,
+                    ])
+                    return
+                }
                 let enabled = (body["enabled"] as? Bool) ?? true
                 state.toggleLaunchAtLogin(enabled)
                 deliverNativeResult([

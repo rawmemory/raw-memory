@@ -5,7 +5,14 @@ from __future__ import annotations
 import secrets
 from typing import Any
 
-from .context_brief import MAX_BRIEF_ITEMS, TextPins, build_brief, paused, read_citation
+from .context_brief import (
+    MAX_BRIEF_BROWSER_ITEMS,
+    MAX_BRIEF_ITEMS,
+    TextPins,
+    build_brief,
+    paused,
+    read_citation,
+)
 from .store import HubStore, HubStoreError
 
 
@@ -77,17 +84,29 @@ def build_brief_server(store: HubStore):
         scope, tokens = project or None, budget
         # Clients may forward only content.text to the model. Never alias a
         # row by ordinal alone. Price the exact fallback in the wire budget.
-        text_pins = tuple((f"b{i + 1}", secrets.token_hex(8)) for i in range(MAX_BRIEF_ITEMS))
+        text_pins = tuple(
+            (f"b{i + 1}", secrets.token_hex(8))
+            for i in range(MAX_BRIEF_ITEMS + MAX_BRIEF_BROWSER_ITEMS)
+        )
         result = build_brief(
             store, project=scope, max_tokens=tokens, transport=True, text_pins=text_pins,
         )
         if paused(store.data_dir):
             result = {"paused": True, "items": []}
         reply = _brief_result(result, text_pins=text_pins)
+        item_count = len(result["items"])
         for index, item in enumerate(result["items"]):
             pin = item["id"], item["stamp"]
             pins.add(pin)
             aliases[text_pins[index]] = pin
+        for b_index, b_item in enumerate(result.get("browser_context") or []):
+            ev_id = b_item.get("evidence_id")
+            st = b_item.get("stamp")
+            if isinstance(ev_id, str) and ev_id and isinstance(st, str) and st:
+                pin = (ev_id, st)
+                pins.add(pin)
+                if item_count + b_index < len(text_pins):
+                    aliases[text_pins[item_count + b_index]] = pin
         return reply
 
     @server.tool(annotations=read)

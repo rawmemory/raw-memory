@@ -1079,3 +1079,61 @@ describe('P2 #8, #10, #11: Spool binary-split withdraw race, delayed revokeObjec
     expect(mayDeliver(goodPage, settings)).toBe(true);
   });
 });
+
+describe('Round 2 P1-10: Desktop vs Store content entry isolation', () => {
+  it('blocks every AI_HOSTS domain via generic isDomainBlocked without importing ai_sites in content.ts', async () => {
+    const { AI_HOSTS } = await import('../src/ai_routes');
+    const { isDomainBlocked } = await import('../src/sanitizer');
+    for (const hosts of Object.values(AI_HOSTS)) {
+      for (const host of hosts) {
+        expect(isDomainBlocked(`https://${host}/c/sample`, []), host).toBe(true);
+      }
+    }
+  });
+
+  it('content_desktop.ts handles AI pages with AI_HISTORY_READ passthrough, APPLY_BLIND_FILL checks, and no generic reading init', async () => {
+    vi.resetModules();
+    const origHref = window.location.href;
+    const listeners: Array<(msg: Record<string, unknown>, sender: unknown, sendResponse: (r: unknown) => void) => boolean> = [];
+    const sendMessage = vi.fn(async () => ({
+      settings: { ...DEFAULT_SETTINGS, enabled: true, aiSites: ['chatgpt'] },
+      historyManaged: false,
+      incognito: false,
+    }));
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: 'test-ext-id',
+        onMessage: { addListener: (fn: (msg: Record<string, unknown>, sender: unknown, sendResponse: (r: unknown) => void) => boolean) => listeners.push(fn) },
+        sendMessage,
+      },
+      storage: { onChanged: { addListener: vi.fn() } },
+      extension: { inIncognitoContext: false },
+    });
+    const origLocation = Object.getOwnPropertyDescriptor(window, 'location');
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: new URL('https://chatgpt.com/c/demo-thread'),
+    });
+    try {
+      await import('../src/content_desktop');
+      expect(listeners.length).toBeGreaterThanOrEqual(1);
+      // AI_HISTORY_READ must fall through (return false) to the dedicated history listener.
+      expect(listeners[0]({ type: 'AI_HISTORY_READ' }, { id: 'test-ext-id' }, () => {})).toBe(false);
+
+      // Non-AI capture commands must be rejected with ai_conversation.
+      const noteReply = await new Promise<unknown>(resolve =>
+        listeners[0]({ type: 'CAPTURE_NOW' }, { id: 'test-ext-id' }, resolve),
+      );
+      expect(noteReply).toEqual({ ok: false, reason: 'ai_conversation' });
+
+      // APPLY_BLIND_FILL enforces origin binding on AI sites too.
+      const badFill = await new Promise<unknown>(resolve =>
+        listeners[0]({ type: 'APPLY_BLIND_FILL', boundOrigin: 'https://other.invalid', fields: {} }, { id: 'test-ext-id' }, resolve),
+      );
+      expect(badFill).toBeNull();
+    } finally {
+      if (origLocation) Object.defineProperty(window, 'location', origLocation);
+      else window.history.replaceState({}, '', origHref);
+    }
+  });
+});

@@ -106,19 +106,43 @@ def install_packages(runtime: Path) -> None:
     (runtime / ".raw-memory-bundled").write_text("1\n")
 
 
+MACHO_MAGICS = frozenset(
+    {
+        b"\xcf\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xce",
+        b"\xca\xfe\xba\xbe",
+        b"\xbe\xba\xfe\xca",
+        b"\xca\xfe\xba\xbf",
+        b"\xbf\xba\xfe\xca",
+    }
+)
+
+
+def is_macho_binary(path: Path) -> bool:
+    """Return True if regular file begins with a 4-byte Mach-O or universal binary magic."""
+    if not path.is_file() or path.is_symlink():
+        return False
+    with path.open("rb") as fh:
+        return fh.read(4) in MACHO_MAGICS
+
+
 def sign_nested(runtime: Path) -> None:
-    for item in runtime.rglob("*"):
+    runtime_resolved = runtime.resolve()
+    targets: list[Path] = []
+    for item in sorted(runtime.rglob("*")):
         if item.is_symlink():
             if (
-                not item.resolve(strict=True).is_relative_to(runtime)
+                not item.resolve(strict=True).is_relative_to(runtime_resolved)
                 or item.readlink().is_absolute()
             ):
                 raise RuntimeError(f"Non-portable symlink {item.relative_to(runtime)}")
             continue
-        if item.suffix not in (".dylib", ".so") and item.name != "python3.12":
+        if not item.is_file() or not is_macho_binary(item):
             continue
-        if not item.is_file():
-            continue
+        targets.append(item)
+    for item in targets:
         item.chmod(0o755)
         run("/usr/bin/codesign", "--force", "--sign", "-", item)
         run("/usr/bin/codesign", "--verify", "--strict", item)
