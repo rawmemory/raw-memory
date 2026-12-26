@@ -17962,6 +17962,67 @@ class HubStore:
             },
         }
 
+    @staticmethod
+    def _list_untracked_fts_rowids(
+        conn: sqlite3.Connection,
+        tbl: str,
+    ) -> list[int] | None:
+        """Return exact FTS rowids present in `{tbl}` but absent from `raw_fts_rowids`.
+
+        Uses FTS5's compact `{tbl}_docsize` shadow table (`id INTEGER PRIMARY KEY`) with exact
+        set difference (`EXCEPT`) against `raw_fts_rowids(tbl, fts_rowid)`. Unlike naive count
+        parity, exact set difference cannot be fooled when orphan `raw_fts_rowids` entries and
+        genuine untracked FTS rows coexist. Returns `None` if `{tbl}_docsize` is unavailable so
+        callers can fall back to bounded keyset scanning over `{tbl}`.
+        """
+        if tbl not in ("raw_fts", "raw_chunks_fts"):
+            raise ValueError(f"Unsupported FTS table: {tbl!r}")
+        docsize_tbl = f"{tbl}_docsize"
+        has_docsize = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (docsize_tbl,),
+            ).fetchone()
+            is not None
+        )
+        if not has_docsize:
+            return None
+        try:
+            return [
+                int(row[0])
+                for row in conn.execute(
+                    f"""SELECT id FROM {docsize_tbl}
+                        EXCEPT
+                        SELECT fts_rowid FROM raw_fts_rowids WHERE tbl = ?""",
+                    (tbl,),
+                ).fetchall()
+            ]
+        except sqlite3.OperationalError:
+            return None
+
+    @classmethod
+    def _has_untracked_fts_rows(
+        cls,
+        conn: sqlite3.Connection,
+        tbl: str,
+    ) -> bool:
+        """Return True iff `{tbl}` contains at least one row not tracked in `raw_fts_rowids`."""
+        untracked = cls._list_untracked_fts_rowids(conn, tbl)
+        if untracked is not None:
+            return bool(untracked)
+        return bool(
+            conn.execute(
+                f"""SELECT EXISTS(
+                        SELECT 1 FROM {tbl} f
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM raw_fts_rowids m
+                            WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
+                        )
+                    )""",
+                (tbl,),
+            ).fetchone()[0]
+        )
+
     def prune_mechanical_tool_derived_bloat(
         self,
         dry_run: bool = True,
@@ -17982,8 +18043,10 @@ class HubStore:
              `semantic_vectors` rows via indexed `IN (...)` chunks (`<= 400` params/chunk) —
              also catching already-tagged `tool_trace` rows that still carry leftover derived rows.
           3. When `prune_fts=True`, removing tracked `raw_fts` / `raw_chunks_fts` and
-             `raw_fts_rowids` rows per batch, followed by a bounded untracked legacy FTS sweep
-             once the keyset scan reaches the high-water `rowid`.
+             `raw_fts_rowids` rows per batch, followed by a Phase-2 untracked legacy FTS sweep
+             once the keyset scan reaches the high-water `rowid` — short-circuiting immediately
+             via exact `{tbl}_docsize EXCEPT raw_fts_rowids` parity when zero untracked FTS rows
+             exist, and otherwise inspecting only the untracked FTS rowids in bounded chunks.
 
         Pass `start_after_rowid=result["next_after_rowid"]` to resume multi-call bounded runs in
         O(1) B-tree seek time. Strictly idempotent: acquires zero write locks and performs zero
@@ -18010,14 +18073,6 @@ class HubStore:
         window_step = max(bsize * 25, 50_000)
         protected_tiers = frozenset({"tool_trace", "curated", "manual", "pinned"})
         mech_r = mechanical_ai_tool_sql("r")
-        trimmed_body_r = "LTRIM(COALESCE(r.body_text,''), ' ' || char(9) || char(10) || char(13))"
-        non_prefix_mech_r = (
-            f"({mech_r} AND NOT ("
-            f"{trimmed_body_r} LIKE '[tool_call:%' "
-            f"OR {trimmed_body_r} LIKE '[tool_result:%' "
-            f"OR {trimmed_body_r} LIKE '[tool_result]%' "
-            f"OR {trimmed_body_r} LIKE '[tool_result (%'))"
-        )
 
         with self._tx(False) as conn:
             has_rel = cc_relations.has_relations_tables(conn)
@@ -18033,72 +18088,74 @@ class HubStore:
                 conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()[0] or 0
             )
 
-        def _find_nonprefix_fts_hits(
+        def _filter_untracked_fts_mech_chunk(
+            conn: sqlite3.Connection,
+            tbl: str,
+            fts_rowids: list[int],
+            *,
+            min_raw_rowid: int = 0,
+            limit: int | None = None,
+        ) -> list[tuple[int, str]]:
+            """Return `(fts_rowid, raw_id)` mechanical hits for candidate untracked FTS rowids."""
+            if not fts_rowids:
+                return []
+            ph = ",".join("?" for _ in fts_rowids)
+            rowid_clause = "r.rowid > ? AND " if min_raw_rowid > 0 else ""
+            limit_clause = " LIMIT ?" if limit is not None else ""
+            params: list[Any] = [*fts_rowids]
+            if min_raw_rowid > 0:
+                params.append(min_raw_rowid)
+            params.append(tbl)
+            if limit is not None:
+                params.append(limit)
+            rows = conn.execute(
+                f"""SELECT f.rowid AS _rowid, f.raw_id
+                    FROM {tbl} f
+                    CROSS JOIN raw_events r ON r.id = f.raw_id
+                    WHERE f.rowid IN ({ph})
+                      AND {rowid_clause}{mech_r}
+                      AND NOT EXISTS (
+                          SELECT 1 FROM raw_fts_rowids m
+                          WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
+                      ){limit_clause}""",
+                params,
+            ).fetchall()
+            hits = [(int(row["_rowid"]), str(row["raw_id"])) for row in rows]
+            hits.sort()
+            return hits
+
+        def _scan_untracked_fts_mech_range(
             conn: sqlite3.Connection,
             tbl: str,
             *,
-            limit: int | None,
-            min_rowid: int = 0,
+            after_fts_rowid: int,
+            max_fts_rowid: int,
+            min_raw_rowid: int = 0,
+            limit: int | None = None,
         ) -> list[tuple[int, str]]:
-            if min_rowid > 0:
-                cand_rows = conn.execute(
-                    f"""SELECT r.id, r.title, r.body_text, r.project
-                        FROM raw_events r NOT INDEXED
-                        WHERE r.rowid > ? AND {non_prefix_mech_r}
-                          AND NOT EXISTS (
-                              SELECT 1 FROM raw_fts_rowids m
-                              WHERE m.raw_id = r.id AND m.tbl = ?
-                          )""",
-                    (min_rowid, tbl),
-                ).fetchall()
-            else:
-                cand_rows = conn.execute(
-                    f"""SELECT r.id, r.title, r.body_text, r.project
-                        FROM raw_events r NOT INDEXED
-                        WHERE {non_prefix_mech_r}
-                          AND NOT EXISTS (
-                              SELECT 1 FROM raw_fts_rowids m
-                              WHERE m.raw_id = r.id AND m.tbl = ?
-                          )""",
-                    (tbl,),
-                ).fetchall()
-            if not cand_rows:
-                return []
-            hits: list[tuple[int, str]] = []
-            seen_pairs: set[tuple[int, str]] = set()
-            for crow in cand_rows:
-                rid = str(crow["id"])
-                probes = self._fts_probe_queries(
-                    str(crow["title"] or ""),
-                    str(crow["body_text"] or ""),
-                    str(crow["project"] or ""),
-                )
-                matched = False
-                for pq in probes:
-                    with suppress(sqlite3.OperationalError):
-                        for frow in conn.execute(
-                            f"SELECT rowid FROM {tbl} WHERE {tbl} MATCH ? AND raw_id=?",
-                            (pq, rid),
-                        ).fetchall():
-                            pair = (int(frow[0]), rid)
-                            if pair not in seen_pairs:
-                                seen_pairs.add(pair)
-                                hits.append(pair)
-                                matched = True
-                                if limit is not None and len(hits) >= limit:
-                                    return hits
-                if not matched:
-                    for frow in conn.execute(
-                        f"SELECT rowid FROM {tbl} WHERE raw_id=?",
-                        (rid,),
-                    ).fetchall():
-                        pair = (int(frow[0]), rid)
-                        if pair not in seen_pairs:
-                            seen_pairs.add(pair)
-                            hits.append(pair)
-                            if limit is not None and len(hits) >= limit:
-                                return hits
-            return hits
+            """Bounded keyset fallback driving from `{tbl}` when `{tbl}_docsize` is unavailable."""
+            rowid_clause = "r.rowid > ? AND " if min_raw_rowid > 0 else ""
+            limit_clause = " LIMIT ?" if limit is not None else ""
+            params: list[Any] = [after_fts_rowid, max_fts_rowid]
+            if min_raw_rowid > 0:
+                params.append(min_raw_rowid)
+            params.append(tbl)
+            if limit is not None:
+                params.append(limit)
+            rows = conn.execute(
+                f"""SELECT f.rowid AS _rowid, f.raw_id
+                    FROM {tbl} f
+                    CROSS JOIN raw_events r ON r.id = f.raw_id
+                    WHERE f.rowid > ? AND f.rowid <= ?
+                      AND {rowid_clause}{mech_r}
+                      AND NOT EXISTS (
+                          SELECT 1 FROM raw_fts_rowids m
+                          WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
+                      )
+                    ORDER BY f.rowid ASC{limit_clause}""",
+                params,
+            ).fetchall()
+            return [(int(row["_rowid"]), str(row["raw_id"])) for row in rows]
 
         if dry_run:
             rel_ent_expr = (
@@ -18116,6 +18173,20 @@ class HubStore:
                 if has_sem
                 else "0"
             )
+            raw_fts_expr = (
+                "COALESCE(SUM((SELECT COUNT(*) FROM raw_fts_rowids m "
+                "CROSS JOIN raw_fts f ON f.rowid = m.fts_rowid AND f.raw_id = m.raw_id "
+                "WHERE m.raw_id = r.id AND m.tbl = 'raw_fts')), 0)"
+                if prune_fts
+                else "0"
+            )
+            chunks_fts_expr = (
+                "COALESCE(SUM((SELECT COUNT(*) FROM raw_fts_rowids m "
+                "CROSS JOIN raw_chunks_fts f ON f.rowid = m.fts_rowid AND f.raw_id = m.raw_id "
+                "WHERE m.raw_id = r.id AND m.tbl = 'raw_chunks_fts')), 0)"
+                if prune_fts and has_chunks_fts
+                else "0"
+            )
             rowid_prefix = "r.rowid > ? AND " if cursor_rowid > 0 else ""
             rowid_params: tuple[Any, ...] = (cursor_rowid,) if cursor_rowid > 0 else ()
             with self._tx(False) as conn:
@@ -18126,7 +18197,9 @@ class HubStore:
                                 THEN 1 ELSE 0 END), 0),
                             {rel_ent_expr},
                             {rel_edge_expr},
-                            {sem_vec_expr}
+                            {sem_vec_expr},
+                            {raw_fts_expr},
+                            {chunks_fts_expr}
                         FROM raw_events r NOT INDEXED
                         WHERE {rowid_prefix}{mech_r}""",
                     rowid_params,
@@ -18135,35 +18208,38 @@ class HubStore:
                 deleted_relation_entities = int(summary[1] or 0)
                 deleted_relation_edges = int(summary[2] or 0)
                 deleted_semantic_vectors = int(summary[3] or 0)
-                deleted_fts_rows = 0
+                deleted_fts_rows = int(summary[4] or 0) + int(summary[5] or 0)
                 if prune_fts:
                     for tbl in fts_tables:
-                        deleted_fts_rows += int(
-                            conn.execute(
-                                f"""SELECT COUNT(*) FROM raw_fts_rowids m
-                                    JOIN raw_events r ON r.id = m.raw_id
-                                    CROSS JOIN {tbl} f ON f.rowid = m.fts_rowid AND f.raw_id = m.raw_id
-                                    WHERE m.tbl = ? AND {rowid_prefix}{mech_r}""",
-                                (tbl, *rowid_params),
-                            ).fetchone()[0]
-                            or 0
-                        )
-                        deleted_fts_rows += int(
-                            conn.execute(
-                                f"""SELECT COUNT(*) FROM {tbl} f
-                                    JOIN raw_events r ON r.id = f.raw_id
-                                    WHERE {tbl} MATCH 'tool_call OR tool_result' AND {rowid_prefix}{mech_r}
-                                      AND NOT EXISTS (
-                                          SELECT 1 FROM raw_fts_rowids m
-                                          WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
-                                      )""",
-                                (*rowid_params, tbl),
-                            ).fetchone()[0]
-                            or 0
-                        )
-                        deleted_fts_rows += len(
-                            _find_nonprefix_fts_hits(conn, tbl, limit=None, min_rowid=cursor_rowid)
-                        )
+                        untracked_fids = self._list_untracked_fts_rowids(conn, tbl)
+                        if untracked_fids is not None:
+                            for start in range(0, len(untracked_fids), in_chunk_size):
+                                chunk = untracked_fids[start : start + in_chunk_size]
+                                deleted_fts_rows += len(
+                                    _filter_untracked_fts_mech_chunk(
+                                        conn, tbl, chunk, min_raw_rowid=cursor_rowid
+                                    )
+                                )
+                        else:
+                            max_fts_rid = int(
+                                conn.execute(f"SELECT COALESCE(MAX(rowid), 0) FROM {tbl}").fetchone()[
+                                    0
+                                ]
+                                or 0
+                            )
+                            fts_cursor = 0
+                            while fts_cursor < max_fts_rid:
+                                fts_end = min(max_fts_rid, fts_cursor + window_step)
+                                deleted_fts_rows += len(
+                                    _scan_untracked_fts_mech_range(
+                                        conn,
+                                        tbl,
+                                        after_fts_rowid=fts_cursor,
+                                        max_fts_rowid=fts_end,
+                                        min_raw_rowid=cursor_rowid,
+                                    )
+                                )
+                                fts_cursor = fts_end
 
             total_pending = (
                 tagged_events
@@ -18358,81 +18434,160 @@ class HubStore:
             last_rowid = batch_last_rowid if len(rows) == bsize else window_end
 
         # 2. Optional untracked legacy FTS cleanup (pre-`raw_fts_rowids` rows) once keyset reaches `max_rowid`.
+        #    Short-circuits immediately per table via exact `{tbl}_docsize EXCEPT raw_fts_rowids` parity
+        #    when zero untracked FTS rows exist, and otherwise inspects only untracked FTS rowids in
+        #    bounded chunks (catching both prefix and non-prefix mechanical tool rows without scanning `raw_events`).
+        phase2_clean_tables: set[str] = set()
+        phase2_pending_more = False
         if prune_fts and last_rowid >= max_rowid:
-            for tbl in fts_tables:
-                while _budget_available():
-                    with self._tx(False) as conn:
-                        legacy = conn.execute(
-                            f"""SELECT f.rowid AS _rowid, f.raw_id
-                                FROM {tbl} f
-                                JOIN raw_events r ON r.id = f.raw_id
-                                WHERE {tbl} MATCH 'tool_call OR tool_result' AND {mech_r}
-                                  AND NOT EXISTS (
-                                      SELECT 1 FROM raw_fts_rowids m
-                                      WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
-                                  )
-                                LIMIT ?""",
-                            (tbl, bsize),
-                        ).fetchall()
-                    if not legacy:
-                        break
-                    with self._tx(True) as conn:
-                        for lrow in legacy:
-                            fts_rid = int(lrow["_rowid"])
-                            rid = str(lrow["raw_id"])
-                            cur = conn.execute(
-                                f"DELETE FROM {tbl} WHERE rowid=? AND raw_id=?",
-                                (fts_rid, rid),
-                            )
-                            deleted_fts_rows += max(0, int(cur.rowcount or 0))
-                            conn.execute(
-                                "DELETE FROM raw_fts_rowids WHERE raw_id=? AND tbl=? AND fts_rowid=?",
-                                (rid, tbl, fts_rid),
-                            )
-                    batches_written += 1
-                    _passive_wal_checkpoint()
-                    if len(legacy) < bsize:
-                        break
+            def _flush_untracked_batch(tbl_name: str, batch: list[tuple[int, str]]) -> None:
+                nonlocal deleted_fts_rows, batches_written
+                with self._tx(True) as wconn:
+                    for fts_rid, rid in batch:
+                        cur = wconn.execute(
+                            f"DELETE FROM {tbl_name} WHERE rowid=? AND raw_id=?",
+                            (fts_rid, rid),
+                        )
+                        deleted_fts_rows += max(0, int(cur.rowcount or 0))
+                        wconn.execute(
+                            "DELETE FROM raw_fts_rowids WHERE raw_id=? AND tbl=? AND fts_rowid=?",
+                            (rid, tbl_name, fts_rid),
+                        )
+                batches_written += 1
+                _passive_wal_checkpoint()
 
-                while _budget_available():
-                    with self._tx(False) as conn:
-                        nonprefix_hits = _find_nonprefix_fts_hits(conn, tbl, limit=bsize)
-                    if not nonprefix_hits:
+            for tbl in fts_tables:
+                if deadline is not None and time.monotonic() >= deadline:
+                    stopped_early = True
+                    break
+                with self._tx(False) as conn:
+                    untracked_fids = self._list_untracked_fts_rowids(conn, tbl)
+                if untracked_fids is not None:
+                    if not untracked_fids:
+                        phase2_clean_tables.add(tbl)
+                        continue
+                    if not _budget_available():
                         break
-                    with self._tx(True) as conn:
-                        for fts_rid, rid in nonprefix_hits:
-                            cur = conn.execute(
-                                f"DELETE FROM {tbl} WHERE rowid=? AND raw_id=?",
-                                (fts_rid, rid),
+                    pending_hits: list[tuple[int, str]] = []
+                    pos = 0
+                    n_untracked = len(untracked_fids)
+                    while pos < n_untracked or pending_hits:
+                        probing_more = (
+                            eff_max_batches is not None and batches_written >= eff_max_batches
+                        )
+                        target_hits = 1 if probing_more else bsize
+                        while pos < n_untracked and len(pending_hits) < target_hits:
+                            if deadline is not None and time.monotonic() >= deadline:
+                                stopped_early = True
+                                break
+                            chunk = untracked_fids[pos : pos + in_chunk_size]
+                            pos += len(chunk)
+                            with self._tx(False) as conn:
+                                hits = _filter_untracked_fts_mech_chunk(
+                                    conn,
+                                    tbl,
+                                    chunk,
+                                    limit=1 if probing_more else None,
+                                )
+                            if hits:
+                                pending_hits.extend(hits)
+                        if pending_hits:
+                            if not _budget_available():
+                                phase2_pending_more = True
+                                break
+                            batch = pending_hits[:bsize]
+                            pending_hits = pending_hits[bsize:]
+                            _flush_untracked_batch(tbl, batch)
+                        elif stopped_early:
+                            break
+                    if pos >= n_untracked and not pending_hits and not stopped_early:
+                        phase2_clean_tables.add(tbl)
+                    if stopped_early:
+                        break
+                else:
+                    if not _budget_available():
+                        break
+                    with self._tx(False) as conn:
+                        max_fts_rid = int(
+                            conn.execute(f"SELECT COALESCE(MAX(rowid), 0) FROM {tbl}").fetchone()[0]
+                            or 0
+                        )
+                    fts_cursor = 0
+                    while fts_cursor < max_fts_rid:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            stopped_early = True
+                            break
+                        fts_end = min(max_fts_rid, fts_cursor + window_step)
+                        probing_more = (
+                            eff_max_batches is not None and batches_written >= eff_max_batches
+                        )
+                        with self._tx(False) as conn:
+                            hits = _scan_untracked_fts_mech_range(
+                                conn,
+                                tbl,
+                                after_fts_rowid=fts_cursor,
+                                max_fts_rowid=fts_end,
+                                limit=1 if probing_more else bsize,
                             )
-                            deleted_fts_rows += max(0, int(cur.rowcount or 0))
-                            conn.execute(
-                                "DELETE FROM raw_fts_rowids WHERE raw_id=? AND tbl=? AND fts_rowid=?",
-                                (rid, tbl, fts_rid),
-                            )
-                    batches_written += 1
-                    _passive_wal_checkpoint()
-                    if len(nonprefix_hits) < bsize:
+                            if not hits:
+                                fts_cursor = fts_end
+                                if fts_cursor < max_fts_rid:
+                                    next_frow = conn.execute(
+                                        f"SELECT rowid FROM {tbl} WHERE rowid > ? ORDER BY rowid ASC LIMIT 1",
+                                        (fts_cursor,),
+                                    ).fetchone()
+                                    if next_frow is None:
+                                        fts_cursor = max_fts_rid
+                                    else:
+                                        next_fid = int(next_frow[0])
+                                        if next_fid > fts_cursor + 1:
+                                            fts_cursor = next_fid - 1
+                                continue
+                        if not _budget_available():
+                            phase2_pending_more = True
+                            break
+                        _flush_untracked_batch(tbl, hits)
+                        fts_cursor = hits[-1][0] if len(hits) == bsize else fts_end
+                    if fts_cursor >= max_fts_rid and not stopped_early:
+                        phase2_clean_tables.add(tbl)
+                    if stopped_early:
                         break
 
         def _has_remaining_untracked_fts(conn: sqlite3.Connection) -> bool:
+            if phase2_pending_more:
+                return True
             for tbl in fts_tables:
-                if (
-                    conn.execute(
-                        f"""SELECT 1 FROM {tbl} f
-                            JOIN raw_events r ON r.id = f.raw_id
-                            WHERE {tbl} MATCH 'tool_call OR tool_result' AND {mech_r}
-                              AND NOT EXISTS (
-                                  SELECT 1 FROM raw_fts_rowids m
-                                  WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
-                              )
-                            LIMIT 1""",
-                        (tbl,),
-                    ).fetchone()
-                    is not None
-                    or bool(_find_nonprefix_fts_hits(conn, tbl, limit=1))
-                ):
+                if tbl in phase2_clean_tables:
+                    continue
+                if deadline is not None and time.monotonic() >= deadline:
                     return True
+                untracked_fids = self._list_untracked_fts_rowids(conn, tbl)
+                if untracked_fids is not None:
+                    for start in range(0, len(untracked_fids), in_chunk_size):
+                        if deadline is not None and time.monotonic() >= deadline:
+                            return True
+                        chunk = untracked_fids[start : start + in_chunk_size]
+                        if _filter_untracked_fts_mech_chunk(conn, tbl, chunk, limit=1):
+                            return True
+                else:
+                    max_fts_rid = int(
+                        conn.execute(f"SELECT COALESCE(MAX(rowid), 0) FROM {tbl}").fetchone()[0]
+                        or 0
+                    )
+                    fts_cursor = 0
+                    while fts_cursor < max_fts_rid:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            return True
+                        fts_end = min(max_fts_rid, fts_cursor + window_step)
+                        if _scan_untracked_fts_mech_range(
+                            conn,
+                            tbl,
+                            after_fts_rowid=fts_cursor,
+                            max_fts_rowid=fts_end,
+                            limit=1,
+                        ):
+                            return True
+                        fts_cursor = fts_end
             return False
 
         has_more = False
@@ -18470,8 +18625,8 @@ class HubStore:
                                 has_more = True
                         else:
                             last_rowid = max_rowid
-            if not has_more and prune_fts:
-                if deadline_hit:
+            if not has_more and prune_fts and len(phase2_clean_tables) < len(fts_tables):
+                if phase2_pending_more or deadline_hit:
                     has_more = True
                 else:
                     with self._tx(False) as conn:
