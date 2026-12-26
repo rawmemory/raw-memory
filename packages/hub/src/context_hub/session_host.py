@@ -11,6 +11,21 @@ from .store import HubStoreError
 Progress = Callable[[str, str], bool]
 
 
+@dataclass(frozen=True)
+class GuardedProgress:
+    """Keep a delivery revocable even while the host is waiting without events.
+
+    The first check precedes writing any prompt bytes. A later revocation
+    cannot undo delivery and must leave the outcome open for reconciliation.
+    """
+
+    report: Progress
+    check: Callable[[bool], None]
+
+    def __call__(self, state: str, thread: str) -> bool:
+        return self.report(state, thread)
+
+
 class Unavailable(HubStoreError):
     """Stable, non-sensitive reason a target could not be verified."""
 

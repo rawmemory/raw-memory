@@ -153,8 +153,7 @@ def build_todo_router(
     @api.get("")
     def listing(request: Request, history: bool = False) -> dict[str, Any]:
         check_query(request, "history")
-        handoff.recover()
-        return todos.listing(history=history)
+        return handoff.listing(history=history)
 
     @api.post("/reviews")
     def reviews(body: ReviewScope) -> dict[str, Any]:
