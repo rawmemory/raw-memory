@@ -9,7 +9,10 @@ import {
   normalizeResource,
   normalizeScopes,
   parseCookies,
+  PayloadTooLargeError,
   randomToken,
+  readBoundedFormData,
+  readBoundedJson,
   readBoundedText,
   sha256Hex,
   SUPPORTED_SCOPES,
@@ -22,6 +25,8 @@ export { McpAuthStore, McpWorkspaceStore };
 const SESSION_COOKIE = "rm_mcp_session";
 const CSRF_COOKIE = "rm_mcp_csrf";
 const CIMD_MAX_BYTES = 64 * 1024;
+const AUTH_BODY_MAX_BYTES = 64 * 1024;
+const MCP_BODY_MAX_BYTES = 256 * 1024;
 const ALLOWED_CONSENT_ACTIONS = new Set([
   "approve",
   "deny",
@@ -225,7 +230,12 @@ function extractClientCredentials(request, formParams) {
   const bodyClientSecret = formParams.get("client_secret") || null;
   const authHeader = request.headers.get("authorization") || "";
   if (!authHeader) {
-    return { ok: true, clientId: bodyClientId, clientSecret: bodyClientSecret };
+    return {
+      ok: true,
+      clientId: bodyClientId,
+      clientSecret: bodyClientSecret,
+      authMethod: bodyClientSecret !== null ? "client_secret_post" : "none",
+    };
   }
   if (!authHeader.toLowerCase().startsWith("basic ")) {
     return { ok: false, error: "Unsupported authorization scheme on token endpoint." };
@@ -245,7 +255,12 @@ function extractClientCredentials(request, formParams) {
     if (bodyClientId && bodyClientId !== basicId) {
       return { ok: false, error: "Conflicting client_id in header and body." };
     }
-    return { ok: true, clientId: basicId, clientSecret: basicSecret };
+    return {
+      ok: true,
+      clientId: basicId,
+      clientSecret: basicSecret,
+      authMethod: "client_secret_basic",
+    };
   } catch {
     return { ok: false, error: "Malformed Basic authorization header." };
   }
@@ -332,7 +347,7 @@ export default {
       const provided = authHeader.toLowerCase().startsWith("bearer ")
         ? authHeader.slice(7).trim()
         : "";
-      if (!secret || !provided || !timingSafeEqual(provided, secret)) {
+      if (!secret || !provided || !(await timingSafeEqual(provided, secret))) {
         return jsonResp({ error: "unauthorized" }, 401);
       }
       const demoEmail = String(env.REVIEWER_DEMO_EMAIL || "reviewer@rawmemory.app").trim();
@@ -355,17 +370,31 @@ export default {
 
     // 6. RFC 7591 Dynamic Client Registration
     if (url.pathname === "/oauth/register" && request.method === "POST") {
-      const payload = await request.json().catch(() => null);
-      if (!payload || typeof payload !== "object") {
+      let payload;
+      try {
+        payload = await readBoundedJson(request, AUTH_BODY_MAX_BYTES);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          return jsonResp(
+            { error: "payload_too_large", error_description: "Request body exceeds maximum allowed size." },
+            413,
+          );
+        }
+        return jsonResp({ error: "invalid_client_metadata" }, 400);
+      }
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
         return jsonResp({ error: "invalid_client_metadata" }, 400);
       }
       const regResp = await authStub.fetch("https://do.internal/clients/register", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, client_ip: getClientIp(request) }),
       });
       const data = await regResp.json();
-      return jsonResp(data, regResp.status);
+      const extra = {};
+      const retryAfter = regResp.headers.get("retry-after");
+      if (retryAfter) extra["retry-after"] = retryAfter;
+      return jsonResp(data, regResp.status, extra);
     }
 
     // 7. OAuth 2.1 Authorization Endpoint (GET + POST with server-side consent binding)
@@ -499,7 +528,15 @@ export default {
       if (!isSameOriginPost(request, origin)) {
         return htmlResp("<h1>Forbidden</h1><p>Cross-origin form submission rejected.</p>", 403);
       }
-      const form = await request.formData().catch(() => null);
+      let form;
+      try {
+        form = await readBoundedFormData(request, AUTH_BODY_MAX_BYTES);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          return htmlResp("<h1>Payload Too Large</h1><p>Request body exceeds maximum allowed size.</p>", 413);
+        }
+        form = null;
+      }
       if (!form) {
         return htmlResp("<h1>Bad Request</h1><p>Expected form submission.</p>", 400);
       }
@@ -568,6 +605,9 @@ export default {
               return "";
             }
           })();
+          const extraHeaders = {};
+          const retryAfter = authResp.headers.get("retry-after");
+          if (retryAfter) extraHeaders["retry-after"] = retryAfter;
           return htmlResp(
             renderAuthorizePage({
               clientName: consent.client_name,
@@ -584,7 +624,7 @@ export default {
               },
             }),
             authResp.status === 429 ? 429 : 401,
-            {},
+            extraHeaders,
             nextCsrf.setCookie ? [nextCsrf.setCookie] : [],
             { formActionOrigin: consent.redirect_uri },
           );
@@ -638,17 +678,34 @@ export default {
     // 8. OAuth 2.1 Token Endpoint
     if (url.pathname === "/oauth/token" && request.method === "POST") {
       const contentType = (request.headers.get("content-type") || "").toLowerCase();
+      let rawBody;
+      try {
+        rawBody = await readBoundedText(request, AUTH_BODY_MAX_BYTES);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          return jsonResp(
+            { error: "payload_too_large", error_description: "Request body exceeds maximum allowed size." },
+            413,
+          );
+        }
+        return jsonResp({ error: "invalid_request" }, 400);
+      }
       let formParams;
       if (contentType.includes("application/json")) {
-        const obj = await request.json().catch(() => null);
-        if (!obj || typeof obj !== "object") {
+        let obj = null;
+        try {
+          obj = JSON.parse(rawBody);
+        } catch {
+          obj = null;
+        }
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
           return jsonResp({ error: "invalid_request" }, 400);
         }
         formParams = new URLSearchParams(
           Object.entries(obj).map(([k, v]) => [k, String(v ?? "")]),
         );
       } else {
-        formParams = new URLSearchParams(await request.text());
+        formParams = new URLSearchParams(rawBody);
       }
       const grantType = formParams.get("grant_type") || "";
       const cred = extractClientCredentials(request, formParams);
@@ -676,6 +733,7 @@ export default {
             code: formParams.get("code") || "",
             client_id: cred.clientId,
             client_secret: cred.clientSecret,
+            token_endpoint_auth_method: cred.authMethod,
             redirect_uri: formParams.get("redirect_uri") || "",
             code_verifier: formParams.get("code_verifier") || "",
             resource: rawResource,
@@ -694,6 +752,7 @@ export default {
             refresh_token: formParams.get("refresh_token") || "",
             client_id: cred.clientId,
             client_secret: cred.clientSecret,
+            token_endpoint_auth_method: cred.authMethod,
             resource: rawResource,
           }),
         });
@@ -735,7 +794,15 @@ export default {
       if (!isSameOriginPost(request, origin)) {
         return htmlResp("<h1>Forbidden</h1><p>Cross-origin form submission rejected.</p>", 403);
       }
-      const form = await request.formData().catch(() => null);
+      let form;
+      try {
+        form = await readBoundedFormData(request, AUTH_BODY_MAX_BYTES);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          return htmlResp("<h1>Payload Too Large</h1><p>Request body exceeds maximum allowed size.</p>", 413);
+        }
+        form = null;
+      }
       if (!form) {
         return htmlResp("<h1>Bad Request</h1><p>Expected form submission.</p>", 400);
       }
@@ -760,6 +827,9 @@ export default {
         const data = await authResp.json();
         if (!authResp.ok) {
           const nextCsrf = await ensureCsrfContext(request, authStub);
+          const extraHeaders = {};
+          const retryAfter = authResp.headers.get("retry-after");
+          if (retryAfter) extraHeaders["retry-after"] = retryAfter;
           return htmlResp(
             renderAccountPage({
               userEmail: null,
@@ -768,7 +838,7 @@ export default {
               csrfToken: nextCsrf.nonce,
             }),
             authResp.status === 429 ? 429 : 401,
-            {},
+            extraHeaders,
             nextCsrf.setCookie ? [nextCsrf.setCookie] : [],
           );
         }
@@ -889,8 +959,19 @@ export default {
         return jsonResp({ error: "Method Not Allowed" }, 405, { allow: "POST, DELETE, OPTIONS" });
       }
 
-      const payload = await request.json().catch(() => null);
-      if (!payload) {
+      let payload;
+      try {
+        payload = await readBoundedJson(request, MCP_BODY_MAX_BYTES);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          return jsonResp(
+            { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Request payload too large" } },
+            413,
+          );
+        }
+        payload = null;
+      }
+      if (!payload || typeof payload !== "object") {
         return jsonResp(
           { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } },
           400,

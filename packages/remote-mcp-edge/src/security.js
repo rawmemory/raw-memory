@@ -8,19 +8,32 @@ const enc = new TextEncoder();
 export const SUPPORTED_SCOPES = ["memories:read", "knowledge:read", "memories:write"];
 export const DEFAULT_SCOPES = ["memories:read", "knowledge:read"];
 
+const REDACTED_SECRET = "[REDACTED_SECRET]";
+
 const SECRET_PATTERNS = [
-  /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9_-]{12,}\b/i,
-  /\bsk-[A-Za-z0-9_-]{16,}\b/,
-  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b/,
-  /\bgithub_pat_[A-Za-z0-9_]{22,}\b/,
-  /\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b/,
-  /\blin_api_[A-Za-z0-9]{20,}\b/,
-  /\bsbp_[A-Za-z0-9_-]{20,}\b/,
-  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}\b/,
-  /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/i,
-  /\bAIza[0-9A-Za-z_-]{20,}\b/,
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
-  /\b(?:password|passwd|passphrase|secret[\s_-]*key|api[\s_-]*key|access[\s_-]*token|cvv|cvc)\s*[:=]\s*\S+/i,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/i,
+  /(?<![A-Za-z0-9])(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9_-]{12,}/i,
+  /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}/,
+  /(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}/,
+  /(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{22,}/,
+  /(?<![A-Za-z0-9])(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}(?![A-Za-z0-9])/,
+  /(?<![A-Za-z0-9])lin_api_[A-Za-z0-9]{20,}/,
+  /(?<![A-Za-z0-9])sbp_[A-Za-z0-9_-]{20,}/,
+  /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}/,
+  /(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{12,}/i,
+  /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}/,
+  /\bauthorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}["']?/i,
+  /\b(?:password|passwd|passphrase|secret[\s_-]*key|api[\s_-]*key|access[\s_-]*token|refresh[\s_-]*token|auth[\s_-]*token|client[\s_-]*secret|private[\s_-]*key|cvv|cvc)["']?\s*[:=]\s*(?:"[^"\n]+"|'[^'\n]+'|\S+)/i,
+];
+
+const PEM_BLOCK_REDACT_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gi;
+
+const SECRET_REDACT_PATTERNS = [
+  PEM_BLOCK_REDACT_RE,
+  ...SECRET_PATTERNS.slice(1).map(
+    (re) => new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`),
+  ),
 ];
 
 const CARD_CANDIDATE_RE = /(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g;
@@ -96,13 +109,19 @@ export async function sha256Base64Url(text) {
   return base64UrlEncode(digest);
 }
 
-export function timingSafeEqual(a, b) {
-  const sa = String(a ?? "");
-  const sb = String(b ?? "");
-  const maxLen = Math.max(sa.length, sb.length);
-  let diff = sa.length ^ sb.length;
-  for (let i = 0; i < maxLen; i += 1) {
-    diff |= (sa.charCodeAt(i) || 0) ^ (sb.charCodeAt(i) || 0);
+export async function timingSafeEqual(a, b) {
+  const [digestA, digestB] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(String(a ?? ""))),
+    crypto.subtle.digest("SHA-256", enc.encode(String(b ?? ""))),
+  ]);
+  if (typeof crypto.subtle.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(digestA, digestB);
+  }
+  const bytesA = new Uint8Array(digestA);
+  const bytesB = new Uint8Array(digestB);
+  let diff = 0;
+  for (let i = 0; i < bytesA.length; i += 1) {
+    diff |= bytesA[i] ^ bytesB[i];
   }
   return diff === 0;
 }
@@ -137,14 +156,14 @@ export async function verifyPassword(password, stored) {
     key,
     256,
   );
-  return timingSafeEqual(base64UrlEncode(new Uint8Array(bits)), expected);
+  return await timingSafeEqual(base64UrlEncode(new Uint8Array(bits)), expected);
 }
 
 export async function verifyPkceS256(codeVerifier, codeChallenge) {
   if (!codeVerifier || !codeChallenge) return false;
   if (!/^[A-Za-z0-9._~-]{43,128}$/.test(codeVerifier)) return false;
   const derived = await sha256Base64Url(codeVerifier);
-  return timingSafeEqual(derived, codeChallenge);
+  return await timingSafeEqual(derived, codeChallenge);
 }
 
 export function normalizeScopes(rawScope) {
@@ -228,24 +247,39 @@ export function isSafePublicHttpsUrl(rawUrl, selfOrigin = "") {
   return true;
 }
 
-export async function readBoundedText(response, maxBytes) {
-  const lenHeader = response.headers.get("content-length");
-  if (lenHeader && Number(lenHeader) > maxBytes) {
-    throw new Error("Response exceeds maximum allowed byte size.");
+export class PayloadTooLargeError extends Error {
+  constructor(maxBytes) {
+    super(`Payload exceeds maximum allowed byte size (${maxBytes} bytes).`);
+    this.name = "PayloadTooLargeError";
+    this.maxBytes = maxBytes;
   }
-  if (!response.body) return "";
-  const reader = response.body.getReader();
+}
+
+export async function readBoundedBytes(message, maxBytes) {
+  const lenHeader = message?.headers?.get("content-length");
+  if (lenHeader !== null && lenHeader !== undefined && lenHeader !== "") {
+    const declaredLen = Number(lenHeader.trim());
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      if (message.body) {
+        await message.body.cancel().catch(() => {});
+      }
+      throw new PayloadTooLargeError(maxBytes);
+    }
+  }
+  if (!message?.body) return new Uint8Array(0);
+  const reader = message.body.getReader();
   const chunks = [];
   let total = 0;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    total += value.byteLength;
+    const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+    total += chunk.byteLength;
     if (total > maxBytes) {
       await reader.cancel().catch(() => {});
-      throw new Error("Response exceeds maximum allowed byte size.");
+      throw new PayloadTooLargeError(maxBytes);
     }
-    chunks.push(value);
+    chunks.push(chunk);
   }
   const merged = new Uint8Array(total);
   let offset = 0;
@@ -253,7 +287,32 @@ export async function readBoundedText(response, maxBytes) {
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(merged);
+  return merged;
+}
+
+export async function readBoundedText(response, maxBytes) {
+  const bytes = await readBoundedBytes(response, maxBytes);
+  return new TextDecoder().decode(bytes);
+}
+
+export async function readBoundedJson(message, maxBytes) {
+  const text = await readBoundedText(message, maxBytes);
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+export async function readBoundedFormData(request, maxBytes) {
+  const bytes = await readBoundedBytes(request, maxBytes);
+  const contentType = request.headers.get("content-type");
+  if (!contentType) return null;
+  try {
+    return await new Response(bytes, { headers: { "content-type": contentType } }).formData();
+  } catch {
+    return null;
+  }
 }
 
 export function containsSensitiveSecret(text) {
@@ -268,10 +327,45 @@ export function containsSensitiveSecret(text) {
   return false;
 }
 
+export function redactSensitiveSecrets(text) {
+  let out = String(text ?? "");
+  if (!out) return "";
+  for (const re of SECRET_REDACT_PATTERNS) {
+    re.lastIndex = 0;
+    out = out.replace(re, REDACTED_SECRET);
+  }
+  CARD_CANDIDATE_RE.lastIndex = 0;
+  out = out.replace(CARD_CANDIDATE_RE, (match) => {
+    const digits = match.replace(/[ -]/g, "");
+    return isPlausiblePaymentCard(digits) ? REDACTED_SECRET : match;
+  });
+  return out;
+}
+
 export function scrubOutboundText(text) {
-  return String(text || "")
+  const pathScrubbed = String(text ?? "")
     .replace(LOCAL_HOME_PATH_RE, "/Users/<redacted>")
     .replace(WIN_HOME_PATH_RE, "C:\\Users\\<redacted>");
+  return redactSensitiveSecrets(pathScrubbed);
+}
+
+export function scrubOutboundValue(value, stack = new WeakSet()) {
+  if (typeof value === "string") return scrubOutboundText(value);
+  if (value === null || value === undefined || typeof value !== "object") return value;
+  if (stack.has(value)) return null;
+  stack.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => scrubOutboundValue(item, stack));
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[scrubOutboundText(k)] = scrubOutboundValue(v, stack);
+    }
+    return out;
+  } finally {
+    stack.delete(value);
+  }
 }
 
 export function escapeHtml(str) {

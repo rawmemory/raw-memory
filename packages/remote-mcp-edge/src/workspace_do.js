@@ -368,7 +368,7 @@ export class McpWorkspaceStore {
             rel_path: String(r.rel_path),
             title: scrubOutboundText(r.title),
             category: String(r.category),
-            excerpt: scrubOutboundText(String(r.body).slice(0, 600)),
+            excerpt: scrubOutboundText(String(r.body)).slice(0, 600),
             updated_at: Number(r.updated_at),
           },
         });
