@@ -163,6 +163,23 @@ def check_engine(app, home):
         return result.stdout
 
     setup = (bin_dir / "python3.12", "-IB", "-m", "context_eval.desktop_setup")
+    # Finder supplies no Homebrew commands. Read a real, compressed, synthetic
+    # rollout with the same parser the released collector will use.
+    invoke(bin_dir / "python3.12", "-IB", "-c", r"""
+import tempfile
+from pathlib import Path
+from backports import zstd
+from context_collectors.ai_chat.parsers import parse_codex_file
+with tempfile.TemporaryDirectory(dir=".") as folder:
+    path = Path(folder) / "rollout-preview.jsonl.zst"
+    path.write_bytes(zstd.compress(
+        b'{"type":"session_meta","payload":{"id":"preview"}}\n'
+        b'{"type":"event_msg","timestamp":1791000000000,"payload":{"type":"user_message","message":"Unit example"}}\n'
+    ))
+    events = parse_codex_file(path)
+    assert len(events) == 1 and events[0].content["text"] == "Unit example"
+""")
+    print("Bundled Codex archive decoder passed without shell tools")
     invoke(*setup, "sample")
     check(not any(home.iterdir()), "Sample modified the user's home")
     invoke(*setup, "connect-codex")

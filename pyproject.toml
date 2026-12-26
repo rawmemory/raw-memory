@@ -10,6 +10,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
+    "backports.zstd>=1.0,<2; python_version < '3.14'",
     "fastapi>=0.115,<1",
     "uvicorn>=0.32,<1",
     "pydantic>=2.10,<3",

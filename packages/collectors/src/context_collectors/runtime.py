@@ -17,7 +17,7 @@ import os
 import signal
 import socket
 import sqlite3
-import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -774,20 +774,19 @@ def open_maybe_zstd(path: Path) -> Iterator[Any]:
         with path.open("rb") as fh:
             yield fh
         return
-    with path.open("rb") as src:
-        proc = subprocess.Popen(
-            ["zstd", "-dc"], stdin=src, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-        )
-        assert proc.stdout is not None
-        try:
-            yield proc.stdout
-            if proc.wait() != 0:
-                raise ValueError(f"Incomplete or invalid zstd stream: {path}")
-        finally:
-            proc.stdout.close()
-            if proc.poll() is None:
-                proc.terminate()
-            proc.wait()
+    # Finder and standalone installs do not inherit a shell toolchain. Decode
+    # complete frames in-process, with a bounded 128 MiB decompression window.
+    if sys.version_info >= (3, 14):
+        from compression import zstd
+    else:
+        from backports import zstd
+
+    try:
+        options = {zstd.DecompressionParameter.window_log_max: 27}
+        with zstd.ZstdFile(path, "rb", options=options) as stream:
+            yield stream
+    except (zstd.ZstdError, EOFError) as exc:
+        raise ValueError("Incomplete or invalid zstd stream") from exc
 
 
 @dataclass

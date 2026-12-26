@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from contextlib import closing
 
@@ -12,6 +13,11 @@ from context_collectors import capture_audit
 from context_collectors.ai_chat import AIChatCollector, AIChatPaths
 from context_collectors.runtime import DirectHubSink, HubCheckpointStore
 from context_hub.store import HubStore
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 
 def _line(file, outer, now, **payload):
@@ -38,6 +44,29 @@ def _native(file, now, body, role="user"):
     _line(file, "event_msg", now, type="item_completed", thread_id="private-session",
           item={"type": "UserMessage" if role == "user" else "AgentMessage", "id": "native-id",
                 "content": [{"type": "text", "text": body}]})
+
+
+@pytest.mark.parametrize("suffix", [".zst", ".zstd"])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_compressed_rollout_needs_no_shell_decoder_and_rejects_partial_frames(history, monkeypatch, suffix, parallel):
+    now, file, store, sync = history
+    compressed = file.with_name(file.name + suffix)
+    first = zstd.compress(file.read_bytes())
+    file.write_bytes(b"")
+    _line(file, "event_msg", now, type="user_message", message="Local frame")
+    second = zstd.compress(file.read_bytes())
+    file.unlink()
+    monkeypatch.setenv("PATH", "/nonexistent")
+    monkeypatch.setattr(capture_audit, "_parallel", lambda jobs: parallel)
+    compressed.write_bytes(first + second[:-1])
+    assert sync().skipped_errors == 1
+    assert not store.list_raw() and not HubCheckpointStore(store).get_all("ai_chat")
+    compressed.write_bytes(first + second)
+    assert sync().created == 1
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat")
+    assert result["status"] == "compared" and result["sources"]["fully_matched"] == 1
+    assert result["counts"]["eligible"] == result["counts"]["matched"] == 1
+    assert sync().events_emitted == 0
 
 
 @pytest.mark.parametrize("role", ["user", "assistant"])
