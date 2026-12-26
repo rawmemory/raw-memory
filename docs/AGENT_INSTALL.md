@@ -22,7 +22,7 @@ Help the user install or reuse **Raw Memory** on their computer. Start with a sa
 - Keep raw logs and the SQLite search index on disk. Curated memories are editable Markdown files. Credentials use the separate encrypted Vault. Search runs on the computer. Folder sync follows the user’s storage settings.
 - The user selects sources, then manually connects each local assistant. Enabling capture never connects an assistant or uploads the archive. After connection, the assistant can request collected context and may send retrieved excerpts to a hosted model. Explain how to pause capture, exclude a site or conversation, and withdraw stored records. Previously restricted history remains protected. Keep recall output out of chat unless the user wants it shared.
 - The app includes 13 optional connectors. Select each source and its scope with the user before starting it. WeChat is a separate extension and stays out of both installers.
-- The [default AutoDream configuration](https://github.com/rawmemory/raw-memory/blob/main/packages/hub/src/context_hub/dream_runner.py) enables scheduling. In `auto` mode only a manually connected, supported CLI or an explicitly configured loopback model is eligible. When neither is ready, curation waits. A connected CLI may send a brief to its provider. Direct cloud endpoints need explicit selection and exclude device-bound records. The [macOS installer](https://github.com/rawmemory/raw-memory/blob/main/scripts/install-beta.sh) can register the nightly job. Check the settings before syncing and explain the manual option in Step 8.
+- The [default AutoDream configuration](https://github.com/rawmemory/raw-memory/blob/main/packages/hub/src/context_hub/dream_runner.py) enables scheduling. In `auto` mode only a manually connected, supported CLI or an explicitly configured loopback model is eligible. When neither is ready, curation waits. A connected CLI may send a brief to its provider. Direct cloud endpoints need explicit selection and exclude device-bound records. The [macOS installer](https://github.com/rawmemory/raw-memory/blob/main/scripts/install-beta.sh) can register a nightly job when scheduling is requested. Step 1A skips new schedules and preserves existing ones. Check the settings before syncing and explain the manual option in Step 8.
 - [Remote MCP](https://github.com/rawmemory/raw-memory/blob/main/packages/hub/src/context_hub/remote_mcp.py) requires separate authorization. Device-bound records, restricted history and encrypted Vault secrets stay out of Remote MCP. A client with `knowledge:read` can still request Markdown summaries.
 
 The optional [edge bridge](https://github.com/rawmemory/raw-memory/blob/main/docs/context-brief.md) accepts cited reads only when both endpoints
@@ -62,7 +62,7 @@ RM_BIN="$RM_DATA/runtime/bin"
   setup="$(mktemp -d)" || exit 1
   trap 'rm -rf "$setup"' EXIT
   installer="$setup/install-beta.sh"
-  expected_sha256="e1518e045bbc10a64f0d93d49453e111aaa11c80b1b69cb532f671da49c2f079"
+  expected_sha256="1a5719fcc35d74d1ee4f34daaf667cec63f087a1f38c5d75ef128afb1cb7c052"
   curl -q --proto '=https' --proto-redir '=https' -fsSL --max-time 90 \
     -o "$installer" https://rawmemory.app/install || exit 1
   actual="$(shasum -a 256 < "$installer")" || exit 1
@@ -135,16 +135,23 @@ Opening the menu bar app or starting collectors can read multiple sources. Expla
 
 Confirm the source and date range **before** running a collector or inspecting private history. Use the installed collector's help to check filters. If a requested provider cannot be isolated from other providers, stop and offer a narrower file import. For a one-time import, keep background collection off.
 
-If `"$RM_BIN/raw-memory" dream --help` succeeds, inspect `"$RM_BIN/raw-memory" dream config` and `"$RM_BIN/raw-memory" dream detect`. Explain the runner and data flow before sync. For manual-only maintenance, use the setting in Step 8 before collecting history.
+Check `"$RM_BIN/raw-memory" dream-status` first. If `"$RM_BIN/raw-memory" dream --help` succeeds, inspect `"$RM_BIN/raw-memory" dream config` and `"$RM_BIN/raw-memory" dream detect`. Explain which connected assistant or endpoint could receive excerpts under the current schedule. Paused assistants are excluded. If the user prefers manual maintenance, apply that choice in Step 8 before collecting history.
 
 The [AI chat collector](https://github.com/rawmemory/raw-memory/blob/main/channels/ai-chat/README.md) supports incremental local providers and separate file imports. Choose only the authorized example and replace the lookback with the agreed range. Keep the resulting record counts local unless the user wants them shared.
 
+For local AI conversations, a 30-day import looks like this.
+
 ```bash
 "$RM_BIN/raw-collectors" sync --collector ai_chat --since-days 30
-# Separate browser example, only when selected
-"$RM_BIN/raw-collectors" sync --collector browser --since-days 7
-"$RM_BIN/raw-memory" status
 ```
+
+Browser history has its own scope. Use this separate example only for an approved seven-day browser import.
+
+```bash
+"$RM_BIN/raw-collectors" sync --collector browser --since-days 7
+```
+
+Run `"$RM_BIN/raw-memory" status` to check the result.
 
 If a sync yields zero records, report that result. Widening the range to `--since-days 180` needs specific approval. Leave unavailable permissions alone.
 
@@ -338,7 +345,7 @@ Then ask **at most 3 short, low-pressure, skippable questions** in the user's la
    - *(If they already have existing memories, ask whether they'd like a quick refresh of recent sessions instead.)*
 2. **How should we keep your memory updated going forward?**
    - If an automated runner is ready, explain the current schedule and whether automatic selection may switch providers. Ask whether the user wants nightly AutoDream (default `23:30`), a specific runner or manual maintenance.
-   - Otherwise: *"Going forward, whenever you want to organize recent sessions, just tell me '整理一下我的记忆 / organize my memory' — or tell me '记住 / remember' anytime in chat."*
+   - If no runner is ready, offer to save a confirmed preference using `remember`. Offer interactive consolidation only when the connected profile exposes `consolidate_memory`, as Compact MCP does.
 3. **Any optional extra sources you'd like to explore later? (pick 0 or more — totally optional)**
    - Browser reading (`Read for Agent` Chrome/Arc/Edge extension)
    - Mac clipboard archive (`Clip for Agent`)
@@ -370,13 +377,7 @@ If the runner fails, report that outcome. Use Path 7B only if the user also agre
 
 - **Save onboarding preferences immediately (even before MCP reload)**:
   - Use the user's verbatim words with `raw-memory remember "<title>" --body "<fact>" --quote "<user words>"` (CLI Skill), `remember` with `quote` (Lite MCP), or `remember` with `source_quote` (Compact MCP).
-  - If MCP tools require a window reload first and Workbench `:8765` is running, you can save the user's confirmed preferences immediately via the local Workbench API and rebuild `MEMORY.md`:
-    ```bash
-    curl -q --noproxy '*' -fsS -X POST http://127.0.0.1:8765/api/timeline/memory/create \
-      -H "Content-Type: application/json" \
-      -d '{"target_type":"fact","title":"<short title>","body":"<user confirmed preference>","scope":"global","privacy_tier":"shareable","tags":["onboarding"]}'
-    curl -q --noproxy '*' -fsS -X POST http://127.0.0.1:8765/api/agents/dream/reindex
-    ```
+  - If MCP needs a reload, use the local CLI above with the user's exact quote or wait for the client. Preserve the evidence link. Check the resulting card and `$RM_DATA/memory/MEMORY.md` in a Markdown library. For an older library, offer the Workbench migration preview before changing storage.
 - **Distill synced raw episodes via 4-Phase AutoDream**:
   - Run `"$RM_BIN/raw-memory" dream-prompt --agent "<CLIENT_ID>" --limit 15` to view the curation workflow (`status` → `rules` → `queue` → `commit` → `finish_dream`).
   - Use `consolidate_memory` only when the client exposes it, such as with Compact MCP. CLI Skill and Lite MCP do not provide this tool. If unavailable, offer Path 7A or leave consolidation pending.
@@ -391,9 +392,9 @@ Check `"$RM_BIN/raw-memory" status` afterward to confirm the new memory & decisi
 
 Apply the user's preference from Step 6:
 
-- **Nightly AutoDream with automatic runner selection** (replace `auto` with the chosen runner if the user wants to restrict provider selection)
+- **Nightly AutoDream with a chosen runner.** Replace `<runner>` with the connected runner. Use `auto` only if the user accepts switching between eligible assistants and a configured loopback model.
   ```bash
-  "$RM_BIN/raw-memory" dream config --enable --hour 23 --minute 30 --runner auto
+  "$RM_BIN/raw-memory" dream config --enable --hour 23 --minute 30 --runner "<runner>"
   ```
 - **Or use a local Ollama / LM Studio OpenAI-compatible model (optional)**:
   ```bash
