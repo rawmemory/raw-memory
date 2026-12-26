@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import datetime
 import json
+import logging
 import os
 import shutil
 import urllib.error
@@ -86,7 +87,9 @@ from .speaker_review import (
     finish_voice_reviews,
     render_sample,
 )
-from .store import HubStore
+from .store import HubStore, HubStoreError
+
+logger = logging.getLogger(__name__)
 
 VOICE_FAST_PATH_STATE_FILENAME = "voice_fast_path_state.json"
 
@@ -125,6 +128,7 @@ _FAILURE_STATUSES = frozenset(
         "stale_voice_input",
         "runner_missing",
         "privacy_blocked",
+        "io_error",
     }
 )
 
@@ -804,18 +808,32 @@ def _commit_voice_fast_path(
                         episodes_finished += 1
 
     moment_drop_reasons: dict[str, int] = {}
-    moments_saved = save_audio_moments(
-        store,
-        parsed,
-        moment_ev,
-        expected_revisions=updated_revisions,
-        drop_reasons=moment_drop_reasons,
-    )
+    post_commit_warnings: list[str] = []
+    moments_saved = 0
+    try:
+        moments_saved = save_audio_moments(
+            store,
+            parsed,
+            moment_ev,
+            expected_revisions=updated_revisions,
+            drop_reasons=moment_drop_reasons,
+        )
+    except OSError as exc:
+        warn_msg = f"save_audio_moments failed: {_clean_excerpt(str(exc), 160)}"
+        logger.warning("voice_fast_path post-commit warning: %s", warn_msg)
+        post_commit_warnings.append(warn_msg)
     clips_reviewed = sum(verdicts_count.values())
 
     mobile_res: dict[str, Any] | None = None
     if clips_reviewed > 0 or moments_saved > 0:
-        mobile_res = sync_if_enabled(store, force_export=True)
+        try:
+            mobile_res = sync_if_enabled(store, force_export=True)
+        except (OSError, HubStoreError) as exc:
+            err_txt = _clean_excerpt(str(exc), 160)
+            warn_msg = f"sync_if_enabled failed: {err_txt}"
+            logger.warning("voice_fast_path post-commit warning: %s", warn_msg)
+            post_commit_warnings.append(warn_msg)
+            mobile_res = {"ok": False, "error": err_txt}
 
     return {
         "clips_selected": len(selected_ids),
@@ -826,6 +844,7 @@ def _commit_voice_fast_path(
         "moment_drop_reasons": moment_drop_reasons,
         "episodes_finished": episodes_finished,
         "mobile_sync": mobile_res,
+        "post_commit_warnings": post_commit_warnings,
     }
 
 
@@ -1271,7 +1290,8 @@ def run_voice_fast_path(
             _record_failure_state(
                 data_dir, prev_state, finished_ms=finished_ms, status="stale_voice_input", message=str(exc)
             )
-            _prune_old_fast_path_run_dirs(data_dir)
+            with contextlib.suppress(OSError):
+                _prune_old_fast_path_run_dirs(data_dir)
             return {
                 "ok": False,
                 "status": "stale_voice_input",
@@ -1284,7 +1304,8 @@ def run_voice_fast_path(
             _record_failure_state(
                 data_dir, prev_state, finished_ms=finished_ms, status="invalid_output", message=str(exc)
             )
-            _prune_old_fast_path_run_dirs(data_dir)
+            with contextlib.suppress(OSError):
+                _prune_old_fast_path_run_dirs(data_dir)
             return {
                 "ok": False,
                 "status": "invalid_output",
@@ -1292,9 +1313,26 @@ def run_voice_fast_path(
                 "message": str(exc),
                 "duration_ms": max(0, finished_ms - started_ms),
             }
+        except OSError as exc:
+            finished_ms = now_ms()
+            err_msg = _clean_excerpt(str(exc), 200)
+            with contextlib.suppress(OSError):
+                _record_failure_state(
+                    data_dir, prev_state, finished_ms=finished_ms, status="io_error", message=err_msg
+                )
+            with contextlib.suppress(OSError):
+                _prune_old_fast_path_run_dirs(data_dir)
+            return {
+                "ok": False,
+                "status": "io_error",
+                "run_key": run_key,
+                "message": err_msg,
+                "duration_ms": max(0, finished_ms - started_ms),
+            }
 
         finished_ms = now_ms()
-        _prune_old_fast_path_run_dirs(data_dir)
+        with contextlib.suppress(OSError):
+            _prune_old_fast_path_run_dirs(data_dir)
         if stats["clips_selected"] > 0 and stats["clips_reviewed"] == 0:
             msg = f"本批 {stats['clips_selected']} 段语音未产成任何有效核验判定（已转入重试退避）"
             _record_failure_state(

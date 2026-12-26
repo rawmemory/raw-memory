@@ -96,10 +96,13 @@ def test_p0_1_direct_on_bound_preserves_always_confirm_and_empty_allowlists_fail
     )
     rid = api_rec["id"]
 
-    # 1. Tighten record to always_confirm=True -> agent calling direct_on_bound MUST NOT clear always_confirm!
+    # Explicitly opt into natural_language mode (new vaults default to strict touch_id)
+    vault.update_blind_settings(blind_approval_mode="natural_language")
+
+    # 1. Tighten record to always_confirm=True -> direct_on_bound MUST NOT clear always_confirm (even with owner_verified=True)!
     vault.set_record_always_confirm(rid, True, actor="owner")
     assert vault.any_record_always_confirm([rid]) is True
-    with pytest.raises(PermissionError, match="always_confirm"):
+    with pytest.raises(PermissionError, match="owner authentication"):
         vault.apply_natural_language_preference(
             preference="direct_on_bound",
             user_intent_quote="ok",
@@ -107,16 +110,36 @@ def test_p0_1_direct_on_bound_preserves_always_confirm_and_empty_allowlists_fail
             delegate_passphrase=pw,
             actor="mcp_agent",
         )
+    with pytest.raises(PermissionError, match="always_confirm"):
+        vault.apply_natural_language_preference(
+            preference="direct_on_bound",
+            user_intent_quote="ok",
+            record_id=rid,
+            delegate_passphrase=pw,
+            actor="owner",
+            owner_verified=True,
+        )
     assert vault.any_record_always_confirm([rid]) is True
     assert vault.are_records_auto_blind([rid]) is False
 
-    # 2. Even after owner clears always_confirm and enables auto_blind, empty allowed_commands MUST FAIL CLOSED on blind_exec!
+    # 2. Even after owner clears always_confirm, unverified agent STILL cannot relax direct_on_bound;
+    #    once owner verifies & enables auto_blind, empty allowed_commands MUST STILL FAIL CLOSED on blind_exec!
     vault.set_record_always_confirm(rid, False, passphrase=pw, actor="owner")
+    with pytest.raises(PermissionError, match="owner authentication"):
+        vault.apply_natural_language_preference(
+            preference="direct_on_bound",
+            user_intent_quote="use directly on api.example.com",
+            record_id=rid,
+            delegate_passphrase=pw,
+            actor="mcp_agent",
+        )
     vault.apply_natural_language_preference(
         preference="direct_on_bound",
         user_intent_quote="use directly on api.example.com",
         record_id=rid,
         delegate_passphrase=pw,
+        actor="owner",
+        owner_verified=True,
     )
     assert vault.are_records_auto_blind([rid]) is True
 
@@ -514,7 +537,7 @@ def test_p1_2_scoped_trusted_hosts_and_chat_confirm_fail_closed(tmp_path: Path) 
             delegate_passphrase=pw,
             trust_origin=True,
         )
-    # Without trust_origin=True, bound chat confirmation succeeds cleanly
+    # Without trust_origin=True, bound chat confirmation succeeds cleanly (with grant_token withheld on auto_dispatch=True)
     done = broker.confirm_in_chat(
         req_bound["id"],
         user_confirmation_quote="confirmed",
@@ -522,7 +545,9 @@ def test_p1_2_scoped_trusted_hosts_and_chat_confirm_fail_closed(tmp_path: Path) 
         trust_origin=False,
     )
     assert done["consumed"] is True
-    assert done["delivery"]["grant_token"].startswith("vgr_")
+    assert done["delivery"]["grant_id"].startswith("vgrant_")
+    assert "grant_token" not in done["delivery"]
+    assert done["delivery"]["grant_token_withheld"] is True
 
 
 # ---------------------------------------------------------------------------

@@ -52,6 +52,7 @@ from .md_memory import (
     _extract_markdown_section_bullets,
     _format_bullet_body,
     _is_expired_date,
+    _is_local_only_card,
     _load_user_profile_from_conn,
     _manifest_entry_for_card,
     _migrate_project_slug,
@@ -662,6 +663,7 @@ def load_active_markdown_cards(
             project=project,
             kind=kind if isinstance(kind, str) else None,
             include_archived=False,
+            allow_local_only=allow_local_only,
         )
     except (ValueError, OSError):
         return []
@@ -674,7 +676,7 @@ def load_active_markdown_cards(
             continue
         if kind_set is not None and c.kind not in kind_set:
             continue
-        if not allow_local_only and str(c.privacy_tier or "").strip().lower() == "local_only":
+        if not allow_local_only and _is_local_only_card(c):
             continue
         active.append(c)
     if not allow_local_only:
@@ -690,6 +692,7 @@ def recall_markdown_memory(
     scope: str = "auto",
     limit: int = 8,
     max_tokens: int = 1000,
+    allow_local_only: bool = False,
 ) -> dict[str, Any]:
     """Read bounded durable memories, decisions, user profile, and project READMEs directly from `memory/`."""
     from .markdown_sync import estimate_text_tokens
@@ -712,23 +715,43 @@ def recall_markdown_memory(
 
     user_prof_card = ms.get_card("user/profile.md")
     if user_prof_card is not None and (
-        user_prof_card.status != "active" or _is_expired_date(user_prof_card.expires_at)
+        user_prof_card.status != "active"
+        or _is_expired_date(user_prof_card.expires_at)
+        or (not allow_local_only and _is_local_only_card(user_prof_card))
     ):
         user_prof_card = None
 
     proj_readme_card: MarkdownCard | None = None
     if p_str:
-        p_cards = ms.list_cards(project=p_str, kind="project")
+        p_cards = ms.list_cards(
+            project=p_str,
+            kind="project",
+            allow_local_only=allow_local_only,
+        )
         proj_readme_card = p_cards[0] if p_cards else None
+        if proj_readme_card is not None and not allow_local_only and _is_local_only_card(proj_readme_card):
+            proj_readme_card = None
 
     raw_cards: list[tuple[MarkdownCard, float | None, float | None, bool | None]] = []
     if q_str:
         md_q_profile = _prepare_md_query_profile(q_str, p_str)
-        hits = ms.search(q_str, project=p_str, limit=fetch_cap, include_archived=False)
+        hits = ms.search(
+            q_str,
+            project=p_str,
+            limit=fetch_cap,
+            include_archived=False,
+            allow_local_only=allow_local_only,
+        )
         cand_hits = list(hits)
         if p_str and len(cand_hits) < fetch_cap:
             seen_ids = {h.card.id for h in cand_hits}
-            for h in ms.search(q_str, project=None, limit=fetch_cap, include_archived=False):
+            for h in ms.search(
+                q_str,
+                project=None,
+                limit=fetch_cap,
+                include_archived=False,
+                allow_local_only=allow_local_only,
+            ):
                 if h.card.project is None and h.card.id not in seen_ids:
                     cand_hits.append(h)
                     seen_ids.add(h.card.id)
@@ -751,11 +774,17 @@ def recall_markdown_memory(
             )
         )
     elif p_str or scope == "project":
-        raw_cards = [(c, None, None, None) for c in ms.list_cards(project=p_str)[:fetch_cap]]
+        raw_cards = [
+            (c, None, None, None)
+            for c in ms.list_cards(project=p_str, allow_local_only=allow_local_only)[:fetch_cap]
+        ]
     else:
-        raw_cards = [(c, None, None, None) for c in ms.list_cards()[:fetch_cap]]
+        raw_cards = [
+            (c, None, None, None)
+            for c in ms.list_cards(allow_local_only=allow_local_only)[:fetch_cap]
+        ]
 
-    all_project_cards = ms.list_cards(kind="project")
+    all_project_cards = ms.list_cards(kind="project", allow_local_only=allow_local_only)
 
     # Single batched read-only L0 visibility/valid_until verification across all candidate cards.
     check_pool: list[MarkdownCard] = [c for c, _, _, _ in raw_cards]
@@ -764,9 +793,12 @@ def recall_markdown_memory(
     if proj_readme_card is not None:
         check_pool.append(proj_readme_card)
     check_pool.extend(all_project_cards)
-    allowed_keys = {
-        (c.id, c.rel_path) for c in _filter_l0_visible_cards(data_dir, check_pool)
-    }
+    if not allow_local_only:
+        check_pool = [c for c in check_pool if not _is_local_only_card(c)]
+        visible_pool = _filter_l0_visible_cards(data_dir, check_pool)
+    else:
+        visible_pool = check_pool
+    allowed_keys = {(c.id, c.rel_path) for c in visible_pool}
 
     if user_prof_card is not None and (user_prof_card.id, user_prof_card.rel_path) not in allowed_keys:
         user_prof_card = None
@@ -929,6 +961,11 @@ def remember_to_markdown(
             raise HubStoreError(f"Invalid replace_memory_id: {exc}", 400) from exc
         if prev_card is None:
             raise HubStoreError(f"Target memory card not found for replace_memory_id={replace_id!r}", 404)
+        if _is_local_only_card(prev_card):
+            raise HubStoreError(
+                "Cannot replace a privacy-protected (local_only) memory card",
+                403,
+            )
         if prev_card.rel_path.startswith(f"{ARCHIVE_DIR}/") or prev_card.status != "active":
             raise HubStoreError(
                 f"Cannot replace inactive or unreviewed card ({prev_card.status}): {replace_id}",
@@ -1116,6 +1153,7 @@ def expand_markdown_card(
     limit: int = 4000,
     context_before: int = 1,
     context_after: int = 1,
+    allow_local_only: bool = False,
 ) -> dict[str, Any] | None:
     """Drill down from a Markdown card ID or rel_path into full Markdown + verified L0 evidence."""
     from .store import HubStoreError
@@ -1131,7 +1169,12 @@ def expand_markdown_card(
     if card is None:
         return None
 
-    # Block unreviewed or expired cards in agent expand mode.
+    # Block local_only, unreviewed, or expired cards in agent expand mode.
+    if not allow_local_only and _is_local_only_card(card):
+        raise HubStoreError(
+            "Markdown card is privacy-protected (local_only) and cannot be expanded in agent mode",
+            403,
+        )
     if card.status == "needs_review" or _is_expired_date(card.expires_at):
         raise HubStoreError(
             "Markdown card is pending review or expired and cannot be expanded in agent mode",

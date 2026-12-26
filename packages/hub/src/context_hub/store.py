@@ -4777,9 +4777,19 @@ class HubStore:
     )
 
     @classmethod
+    def _fast_norm_text(cls, text: str) -> str:
+        """Exact `normalize_text(text)` with ASCII fast-path (ASCII is already NFKC-normal)."""
+        if text.isascii():
+            return text.casefold()
+        return normalize_text(text)
+
+    @classmethod
     def _dedup_norm_title(cls, title: Any) -> str:
         """Return normalized non-generic title suitable for dedup/clustering, else empty string."""
-        norm_title = normalize_text(str(title or "")).strip()
+        raw = str(title or "").strip()
+        if not raw:
+            return ""
+        norm_title = cls._fast_norm_text(raw).strip()
         if norm_title and len(norm_title) >= 4 and norm_title not in cls._GENERIC_DEDUP_TITLES:
             return norm_title
         return ""
@@ -4835,6 +4845,7 @@ class HubStore:
         use_snippet_prefix: bool,
         locator: Any = None,
         kind: Any = None,
+        compute_body_exact: bool = True,
     ) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
         """Return `(hard_keys, soft_keys)` for raw candidate deduplication.
 
@@ -4850,24 +4861,212 @@ class HubStore:
         if sha:
             hard_keys.append(("blob", sha))
         src = str(source or "").strip().casefold()
-        norm_title = cls._dedup_norm_title(title)
-        if norm_title and src in cls._TITLE_DEDUP_SOURCES:
-            soft_keys.append(("title", src, norm_title))
+        if src in cls._TITLE_DEDUP_SOURCES:
+            norm_title = cls._dedup_norm_title(title)
+            if norm_title:
+                soft_keys.append(("title", src, norm_title))
         if src == "browser":
             canon_url = cls._normalize_browser_dedup_url(locator, text=text, kind=kind)
             if canon_url:
                 soft_keys.append(("url", src, canon_url))
-        raw_txt = str(text or "").strip()
-        if raw_txt:
-            norm_txt = normalize_text(raw_txt).strip()
-            if use_snippet_prefix:
-                if len(norm_txt) >= 40:
-                    soft_keys.append(("snip120", norm_txt[:120]))
-                elif len(norm_txt) >= 20:
-                    soft_keys.append(("snip_exact", src, norm_txt))
-            elif not sha and len(norm_txt) >= 20:
-                soft_keys.append(("body_exact", src, norm_txt))
+        if use_snippet_prefix:
+            raw_txt = str(text or "").strip()
+            if raw_txt and not (raw_txt.isascii() and len(raw_txt) < 20):
+                if len(raw_txt) > 512:
+                    norm_pref = cls._fast_norm_text(raw_txt[:512]).strip()
+                    if len(norm_pref) >= 120:
+                        soft_keys.append(("snip120", norm_pref[:120]))
+                    else:
+                        norm_txt = cls._fast_norm_text(raw_txt).strip()
+                        if len(norm_txt) >= 40:
+                            soft_keys.append(("snip120", norm_txt[:120]))
+                        elif len(norm_txt) >= 20:
+                            soft_keys.append(("snip_exact", src, norm_txt))
+                else:
+                    norm_txt = cls._fast_norm_text(raw_txt).strip()
+                    if len(norm_txt) >= 40:
+                        soft_keys.append(("snip120", norm_txt[:120]))
+                    elif len(norm_txt) >= 20:
+                        soft_keys.append(("snip_exact", src, norm_txt))
+        elif not sha and compute_body_exact:
+            raw_txt = str(text or "").strip()
+            if raw_txt and not (raw_txt.isascii() and len(raw_txt) < 20):
+                norm_txt = cls._fast_norm_text(raw_txt).strip()
+                if len(norm_txt) >= 20:
+                    soft_keys.append(("body_exact", src, norm_txt))
         return hard_keys, soft_keys
+
+    class _LazyExactBodyDedup:
+        """Exact `('body_exact', src, normalize_text(body).strip())` tracker that avoids full-body
+        Unicode NFKC normalization unless two same-source candidates share a 16-char normalized prefix."""
+
+        __slots__ = ("_buckets",)
+
+        def __init__(self) -> None:
+            self._buckets: dict[tuple[str, str], str | set[str]] = {}
+
+        @staticmethod
+        def _norm(raw_txt: str) -> str:
+            if raw_txt.isascii():
+                return raw_txt.casefold().strip()
+            return normalize_text(raw_txt).strip()
+
+        @classmethod
+        def _bucket_for(cls, src: str, raw_txt: str) -> tuple[tuple[str, str], str | None] | None:
+            if not raw_txt:
+                return None
+            if raw_txt.isascii():
+                if len(raw_txt) < 20:
+                    return None
+                return (src, raw_txt[:16].casefold()), None
+            if len(raw_txt) < 20:
+                norm_full = normalize_text(raw_txt).strip()
+                if len(norm_full) < 20:
+                    return None
+                return (src, norm_full[:16]), norm_full
+            pref = normalize_text(raw_txt[:48]).strip()
+            if len(pref) >= 16:
+                return (src, pref[:16]), None
+            norm_full = normalize_text(raw_txt).strip()
+            if len(norm_full) < 20:
+                return None
+            return (src, norm_full[:16]), norm_full
+
+        def contains(self, src: str, raw_txt: str) -> bool:
+            info = self._bucket_for(src, raw_txt)
+            if info is None:
+                return False
+            bucket, norm_full = info
+            existing = self._buckets.get(bucket)
+            if existing is None:
+                return False
+            if isinstance(existing, str):
+                if raw_txt == existing and (raw_txt.isascii() or len(raw_txt) >= 40):
+                    return True
+                existing_norm = self._norm(existing)
+                norm_set: set[str] = {existing_norm} if len(existing_norm) >= 20 else set()
+                self._buckets[bucket] = norm_set
+                existing = norm_set
+            if not existing:
+                return False
+            cand_norm = norm_full if norm_full is not None else self._norm(raw_txt)
+            return len(cand_norm) >= 20 and cand_norm in existing
+
+        def add(self, src: str, raw_txt: str) -> None:
+            info = self._bucket_for(src, raw_txt)
+            if info is None:
+                return
+            bucket, norm_full = info
+            existing = self._buckets.get(bucket)
+            if existing is None:
+                self._buckets[bucket] = raw_txt
+                return
+            if isinstance(existing, str):
+                if raw_txt == existing:
+                    return
+                existing_norm = self._norm(existing)
+                norm_set: set[str] = {existing_norm} if len(existing_norm) >= 20 else set()
+                self._buckets[bucket] = norm_set
+                existing = norm_set
+            cand_norm = norm_full if norm_full is not None else self._norm(raw_txt)
+            if len(cand_norm) >= 20:
+                existing.add(cand_norm)
+
+    @classmethod
+    def _interleave_soft_candidates(
+        cls,
+        soft_ids: list[str],
+        row_by_id: dict[str, sqlite3.Row],
+        *,
+        demote_tool_traces: bool = True,
+    ) -> tuple[list[str], list[str]]:
+        """Interleave demoted soft-duplicate candidates across episode, browser kind, and
+        `ai_chat` title clusters, returning `(primary, overflow)`.
+
+        - Preserves best-first BM25 order within each cluster.
+        - Places substantive non-`search_query` items ahead of `browser/search_query` clones.
+        - Caps each `(source, kind, episode)` and `(ai_chat, title)` cluster at 1 item in
+          `primary` so `soft_and` never dumps 5 consecutive same-episode clones into top slots.
+        - Keeps low-signal browser records and mechanical tool traces strictly at the tail.
+        """
+        if len(soft_ids) <= 1:
+            return list(soft_ids), []
+
+        substantive: list[str] = []
+        search_clones: list[str] = []
+        tail_low: list[str] = []
+        for rid in soft_ids:
+            row = row_by_id[rid]
+            if is_low_signal_browser_record(row) or (
+                demote_tool_traces and is_mechanical_ai_tool_record(row)
+            ):
+                tail_low.append(rid)
+                continue
+            src = str(row["source"] or "").strip().casefold()
+            kind = str(row["kind"] or "").strip().casefold()
+            if src == "browser" and kind == "search_query":
+                search_clones.append(rid)
+            else:
+                substantive.append(rid)
+
+        def _round_robin_group(group_ids: list[str]) -> tuple[list[str], list[str]]:
+            if not group_ids:
+                return [], []
+            buckets: dict[tuple[str, ...], list[str]] = {}
+            bucket_order: list[tuple[str, ...]] = []
+            for rid in group_ids:
+                row = row_by_id[rid]
+                src = str(row["source"] or "").strip().casefold()
+                kind = str(row["kind"] or "").strip().casefold()
+                ep = str(row["episode_id"] or "").strip()
+                if src == "ai_chat":
+                    ai_t = cls._dedup_norm_title(row["title"])
+                    key: tuple[str, ...] = ("ai_title", ai_t) if ai_t else ("ai_ep", ep or rid)
+                elif src == "browser":
+                    key = ("browser", kind, ep or rid)
+                else:
+                    key = (src, kind, ep or rid)
+                if key not in buckets:
+                    buckets[key] = []
+                    bucket_order.append(key)
+                buckets[key].append(rid)
+
+            primary: list[str] = []
+            overflow: list[str] = []
+            seen_ep_in_primary: set[tuple[str, str]] = set()
+            cursors: dict[tuple[str, ...], int] = {k: 0 for k in bucket_order}
+
+            for key in bucket_order:
+                bucket = buckets[key]
+                rid = bucket[0]
+                row = row_by_id[rid]
+                src = str(row["source"] or "").strip().casefold()
+                kind = str(row["kind"] or "").strip().casefold()
+                ep = str(row["episode_id"] or "").strip()
+                ep_key = (src, f"{kind}:{ep}") if ep else None
+                if ep_key is not None and ep_key in seen_ep_in_primary:
+                    continue
+                primary.append(rid)
+                cursors[key] = 1
+                if ep_key is not None:
+                    seen_ep_in_primary.add(ep_key)
+
+            while True:
+                progressed = False
+                for key in bucket_order:
+                    pos = cursors[key]
+                    bucket = buckets[key]
+                    if pos < len(bucket):
+                        overflow.append(bucket[pos])
+                        cursors[key] = pos + 1
+                        progressed = True
+                if not progressed:
+                    break
+            return primary, overflow
+
+        sub_prim, sub_over = _round_robin_group(substantive)
+        sq_prim, sq_over = _round_robin_group(search_clones)
+        return sub_prim + sq_prim, sub_over + sq_over + tail_low
 
     @classmethod
     def _deduplicate_raw_candidates(
@@ -4888,6 +5087,7 @@ class HubStore:
         cross_prot = cross_source_protected_ids or set()
         seen_hard: set[tuple[Any, ...]] = set()
         seen_soft: set[tuple[Any, ...]] = set()
+        seen_exact_bodies = None if use_snippet_prefix else cls._LazyExactBodyDedup()
         seen_sources: set[str] = set()
         unique: list[dict[str, Any]] = []
         soft_dupes: list[dict[str, Any]] = []
@@ -4908,10 +5108,17 @@ class HubStore:
                 use_snippet_prefix=use_snippet_prefix,
                 locator=cand.get("locator"),
                 kind=cand.get("kind"),
+                compute_body_exact=use_snippet_prefix,
             )
             if hkeys and any(k in seen_hard for k in hkeys):
                 continue
-            is_soft_dup = bool(skeys and any(k in seen_soft for k in skeys))
+            raw_body_stripped = ""
+            is_body_dup = False
+            if seen_exact_bodies is not None and not str(sha or "").strip():
+                raw_body_stripped = str(txt or "").strip()
+                if raw_body_stripped:
+                    is_body_dup = seen_exact_bodies.contains(src, raw_body_stripped)
+            is_soft_dup = bool((skeys and any(k in seen_soft for k in skeys)) or is_body_dup)
             keep_protected = bool(
                 rid in prot or (rid in cross_prot and src and src not in seen_sources)
             )
@@ -4921,6 +5128,8 @@ class HubStore:
                     soft_dupes.append(cand)
                 continue
             seen_soft.update(skeys)
+            if seen_exact_bodies is not None and raw_body_stripped:
+                seen_exact_bodies.add(src, raw_body_stripped)
             if src:
                 seen_sources.add(src)
             unique.append(cand)
@@ -5804,6 +6013,7 @@ class HubStore:
             list[str],
             set[tuple[Any, ...]],
             set[tuple[Any, ...]],
+            HubStore._LazyExactBodyDedup,
             Counter[str],
             Counter[tuple[str, str]],
         ]:
@@ -5830,6 +6040,7 @@ class HubStore:
             )
             s_hard: set[tuple[Any, ...]] = set()
             s_soft: set[tuple[Any, ...]] = set()
+            s_body = self._LazyExactBodyDedup()
             s_ep: Counter[str] = Counter()
             s_ai_t: Counter[tuple[str, str]] = Counter()
             u_and: list[str] = []
@@ -5838,18 +6049,27 @@ class HubStore:
                 for rid in sorted_ids:
                     row = row_by_id[rid]
                     is_mech_tool = demote_tool_traces and is_mechanical_ai_tool_record(row)
+                    blob_sha = row["body_blob_sha256"]
                     hkeys, skeys = self._raw_dedup_keys(
                         source=row["source"],
                         title=row["title"],
-                        blob_sha=row["body_blob_sha256"],
+                        blob_sha=blob_sha,
                         text=row["body_text"],
                         use_snippet_prefix=False,
                         locator=row["locator"],
                         kind=row["kind"],
+                        compute_body_exact=False,
                     )
                     if hkeys and any(k in s_hard for k in hkeys):
                         continue
-                    is_soft = bool(skeys and any(k in s_soft for k in skeys))
+                    src_cf = str(row["source"] or "").strip().casefold()
+                    raw_body_stripped = ""
+                    is_body_dup = False
+                    if not str(blob_sha or "").strip():
+                        raw_body_stripped = str(row["body_text"] or "").strip()
+                        if raw_body_stripped:
+                            is_body_dup = s_body.contains(src_cf, raw_body_stripped)
+                    is_soft = bool((skeys and any(k in s_soft for k in skeys)) or is_body_dup)
                     ep_val = str(row["episode_id"] or "").strip()
                     is_ep_capped = bool(
                         agent
@@ -5858,7 +6078,6 @@ class HubStore:
                         and ep_val
                         and s_ep[ep_val] >= stage1_max_per_ep
                     )
-                    src_cf = str(row["source"] or "").strip().casefold()
                     ai_title_norm = self._dedup_norm_title(row["title"]) if src_cf == "ai_chat" else ""
                     is_ai_title_capped = bool(
                         agent
@@ -5873,6 +6092,8 @@ class HubStore:
                     else:
                         if not is_mech_tool:
                             s_soft.update(skeys)
+                            if raw_body_stripped:
+                                s_body.add(src_cf, raw_body_stripped)
                             if ep_val:
                                 s_ep[ep_val] += 1
                             if ai_title_norm:
@@ -5880,13 +6101,14 @@ class HubStore:
                         u_and.append(rid)
             else:
                 u_and = sorted_ids
-            return u_and, sf_and, s_hard, s_soft, s_ep, s_ai_t
+            return u_and, sf_and, s_hard, s_soft, s_body, s_ep, s_ai_t
 
         (
             unique_and,
             soft_and,
             seen_hard_dedup,
             seen_soft_dedup,
+            seen_exact_bodies,
             seen_ep_counts,
             seen_ai_title_counts,
         ) = _partition_stage1_and()
@@ -6097,18 +6319,27 @@ class HubStore:
                     for item in scored_or:
                         row = row_by_id[item[4]]
                         is_mech_tool = demote_tool_traces and is_mechanical_ai_tool_record(row)
+                        blob_sha = row["body_blob_sha256"]
                         hkeys, skeys = self._raw_dedup_keys(
                             source=row["source"],
                             title=row["title"],
-                            blob_sha=row["body_blob_sha256"],
+                            blob_sha=blob_sha,
                             text=row["body_text"],
                             use_snippet_prefix=False,
                             locator=row["locator"],
                             kind=row["kind"],
+                            compute_body_exact=False,
                         )
                         if hkeys and any(k in seen_hard_dedup for k in hkeys):
                             continue
-                        is_soft = bool(skeys and any(k in seen_soft_dedup for k in skeys))
+                        src_cf = str(row["source"] or "").strip().casefold()
+                        raw_body_stripped = ""
+                        is_body_dup = False
+                        if not str(blob_sha or "").strip():
+                            raw_body_stripped = str(row["body_text"] or "").strip()
+                            if raw_body_stripped:
+                                is_body_dup = seen_exact_bodies.contains(src_cf, raw_body_stripped)
+                        is_soft = bool((skeys and any(k in seen_soft_dedup for k in skeys)) or is_body_dup)
                         ep_val = str(row["episode_id"] or "").strip()
                         is_ep_capped = bool(
                             agent
@@ -6117,7 +6348,6 @@ class HubStore:
                             and ep_val
                             and seen_ep_counts[ep_val] >= stage2_or_max_per_ep
                         )
-                        src_cf = str(row["source"] or "").strip().casefold()
                         ai_title_norm = (
                             self._dedup_norm_title(row["title"]) if src_cf == "ai_chat" else ""
                         )
@@ -6134,6 +6364,8 @@ class HubStore:
                         else:
                             if not is_mech_tool:
                                 seen_soft_dedup.update(skeys)
+                                if raw_body_stripped:
+                                    seen_exact_bodies.add(src_cf, raw_body_stripped)
                                 if ep_val:
                                     seen_ep_counts[ep_val] += 1
                                 if ai_title_norm:
@@ -6159,24 +6391,43 @@ class HubStore:
                 unique_or_ids = [item[4] for item in scored_or]
                 soft_or_ids = [item[4] for item in soft_or_dupes]
 
-        # Strict priority order: unique_and -> unique scored_or -> soft_and -> soft_or_dupes
+        # Interleave & bound `soft_and` / `soft_or_ids` by episode, browser kind, and `ai_chat`
+        # title so demoted clones never dump 5+ consecutive same-episode repeats into top slots.
+        if agent and dedup_candidates and episode_id is None and (len(soft_and) > 1 or len(soft_or_ids) > 1):
+            soft_and_prim, soft_and_over = self._interleave_soft_candidates(
+                soft_and, row_by_id, demote_tool_traces=demote_tool_traces
+            )
+            soft_or_prim, soft_or_over = self._interleave_soft_candidates(
+                soft_or_ids, row_by_id, demote_tool_traces=demote_tool_traces
+            )
+            merged_tiers: tuple[list[str], ...] = (
+                unique_and,
+                unique_or_ids,
+                soft_and_prim,
+                soft_or_prim,
+                soft_and_over,
+                soft_or_over,
+            )
+        else:
+            merged_tiers = (unique_and, unique_or_ids, soft_and, soft_or_ids)
+
+        # Strict priority order: unique_and -> unique scored_or -> soft_and(interleaved) -> soft_or_dupes
         if demote_tool_traces:
-            tiers = (unique_and, unique_or_ids, soft_and, soft_or_ids)
             non_tool_merged = [
                 rid
-                for tier in tiers
+                for tier in merged_tiers
                 for rid in tier
                 if not is_mechanical_ai_tool_record(row_by_id[rid])
             ]
             tool_merged = [
                 rid
-                for tier in tiers
+                for tier in merged_tiers
                 for rid in tier
                 if is_mechanical_ai_tool_record(row_by_id[rid])
             ]
             ordered_ids = non_tool_merged + tool_merged
         else:
-            ordered_ids = unique_and + unique_or_ids + soft_and + soft_or_ids
+            ordered_ids = [rid for tier in merged_tiers for rid in tier]
 
         if clean:
             # Within each match-quality tier keep real bodies ahead of title-only
@@ -7623,6 +7874,19 @@ class HubStore:
     # ------------------------------------------------------------------
     # Episodes, Decisions, Memories Reads
     # ------------------------------------------------------------------
+    @staticmethod
+    def _voice_child_filter_sql(conn: sqlite3.Connection, alias: str = "r") -> str:
+        """Keep non-voice rows and agent-recallable voice rows (`rm_voice_allowed >= 1`)."""
+        if alias and not alias.isidentifier():
+            raise ValueError("Invalid SQL alias")
+        p = f"{alias}." if alias else ""
+        voice_pred = (
+            f"rm_voice_allowed({p}event_json,{p}body_text,{p}privacy_tier,{p}body_blob_sha256)"
+            if has_raw_blob_col(conn)
+            else f"rm_voice_allowed({p}event_json,{p}body_text,{p}privacy_tier)"
+        )
+        return f"({p}source != 'voice' OR {voice_pred} >= 1)"
+
     def _episode_dict(
         self, conn: sqlite3.Connection, row: sqlite3.Row, *, agent: bool = False,
         discover_titles: bool | None = None,
@@ -7630,11 +7894,29 @@ class HubStore:
         # Exact expansion and curation see the original membership. Discovery
         # removes noise only after the whole episode has passed access checks.
         scope = ""
+        voice_filter = self._voice_child_filter_sql(conn, "r") if agent else ""
+        if agent:
+            scope = f" AND {voice_filter}"
         if (agent and discover_titles is not None and row["status"] != "curated"
                 and not row["summary"] and not row["overview"]):
-            scope = " AND " + browser_discovery.raw_filter(include_titles=discover_titles)
-        refresh_title = scope and row["primary_source"] == "browser"
-        heading = ",r.title,r.source" if refresh_title else ""
+            scope += " AND " + browser_discovery.raw_filter(include_titles=discover_titles)
+        refresh_browser_title = bool(
+            agent
+            and discover_titles is not None
+            and row["status"] != "curated"
+            and not row["summary"]
+            and not row["overview"]
+            and row["primary_source"] == "browser"
+        )
+        check_voice_title = bool(
+            agent
+            and row["primary_source"] == "voice"
+            and not (row["summary"] or "").strip()
+            and not (row["overview"] or "").strip()
+        )
+        heading = ",r.title,r.source,r.body_text" if check_voice_title else (
+            ",r.title,r.source" if refresh_browser_title else ""
+        )
         members = conn.execute(
             f"""SELECT ee.raw_id{heading} FROM episode_events ee
                 CROSS JOIN raw_events r ON r.id=ee.raw_id
@@ -7644,10 +7926,43 @@ class HubStore:
         ).fetchall()
         ev_ids = [r[0] for r in members]
         title = agent_episode_title(row["title"], row["primary_source"]) if agent else row["title"]
-        if refresh_title:
+        if refresh_browser_title:
             # The auto-heading may have come from an excluded first visit.
             title = next((agent_episode_title(r["title"][:120], r["source"]) for r in members
                           if not is_placeholder(r["title"])), "浏览器活动")
+        elif check_voice_title:
+            has_suppressed_voice = (
+                conn.execute(
+                    f"""SELECT 1 FROM episode_events ee
+                        CROSS JOIN raw_events r ON r.id=ee.raw_id
+                        WHERE ee.episode_id=? AND r.deleted=0
+                          AND r.source='voice' AND NOT {voice_filter}
+                        LIMIT 1""",
+                    (row["id"],),
+                ).fetchone()
+                is not None
+            )
+            if has_suppressed_voice:
+                # Auto-generated episode headings often copy the first raw clip; when any
+                # suppressed voice sibling exists, derive the heading strictly from eligible clips.
+                fallback_title = next(
+                    (
+                        str(r["title"] or "").strip()[:120]
+                        for r in members
+                        if str(r["title"] or "").strip() and not is_placeholder(str(r["title"] or ""))
+                    ),
+                    "",
+                )
+                if not fallback_title:
+                    fallback_title = next(
+                        (
+                            re.sub(r"\s+", " ", str(r["body_text"] or "").strip())[:120]
+                            for r in members
+                            if str(r["body_text"] or "").strip()
+                        ),
+                        "",
+                    )
+                title = fallback_title or "语音记录"
         markdown_path = row["markdown_path"]
         if agent and markdown_path and not self.markdown.matches_generated(
             Path(markdown_path), "episode", id=row["id"],
@@ -7772,6 +8087,7 @@ class HubStore:
                 " AND r.privacy_tier != 'local_only'"
                 " AND r.source != 'vault' COLLATE NOCASE"
                 " AND r.source NOT LIKE 'vault.%'"
+                f" AND {self._voice_child_filter_sql(conn, 'r')}"
                 if agent
                 else ""
             )
@@ -7996,10 +8312,13 @@ class HubStore:
             bundle: list[dict[str, Any]] = []
             for row in ep_rows:
                 ep = self._episode_dict(conn, row, agent=not include_local_only)
+                queue_voice_clause = (
+                    "" if include_local_only else f" AND {self._voice_child_filter_sql(conn, 'r')}"
+                )
                 ev_rows = conn.execute(
-                    """SELECT r.* FROM raw_events r
+                    f"""SELECT r.* FROM raw_events r
                        JOIN episode_events ee ON ee.raw_id = r.id
-                       WHERE ee.episode_id=? AND r.deleted=0
+                       WHERE ee.episode_id=? AND r.deleted=0{queue_voice_clause}
                        ORDER BY r.t_start ASC, r.id LIMIT 60""",
                     (row["id"],),
                 ).fetchall()
@@ -10318,7 +10637,7 @@ class HubStore:
                             src_pred = "e.primary_source=?"
                             base_params = [model, src]
                         unindexed = conn.execute(
-                            f"""SELECT e.id, e.title, e.summary, e.overview, e.revision, e.updated_at,
+                            f"""SELECT e.id, e.primary_source, e.title, e.summary, e.overview, e.revision, e.updated_at,
                                        sv.text_hash AS existing_hash
                                 FROM episodes e
                                 LEFT JOIN semantic_vectors sv
@@ -10332,12 +10651,12 @@ class HubStore:
                             return unindexed
                         rem = lim - len(unindexed)
                         updated = conn.execute(
-                            f"""SELECT e.id, e.title, e.summary, e.overview, e.revision, e.updated_at,
+                            f"""SELECT e.id, e.primary_source, e.title, e.summary, e.overview, e.revision, e.updated_at,
                                        sv.text_hash AS existing_hash
-                                FROM episodes e
-                                JOIN semantic_vectors sv
-                                  ON sv.item_kind='episode' AND sv.item_id=e.id AND sv.model=?
-                                WHERE {ep_scope_e} AND {src_pred} AND e.updated_at > sv.updated_at
+                                FROM semantic_vectors sv
+                                CROSS JOIN episodes e ON e.id = sv.item_id
+                                WHERE sv.item_kind='episode' AND sv.model=?
+                                  AND {ep_scope_e} AND {src_pred} AND e.updated_at > sv.updated_at
                                 ORDER BY e.t_end DESC, e.id DESC
                                 LIMIT ?""",
                             [*base_params, rem],
@@ -10375,7 +10694,7 @@ class HubStore:
                     existing_map = {str(r["id"]): r["existing_hash"] for r in ep_rows if r["existing_hash"]}
                 else:
                     ep_rows = conn.execute(
-                        f"""SELECT e.id, e.title, e.summary, e.overview, e.revision, e.updated_at
+                        f"""SELECT e.id, e.primary_source, e.title, e.summary, e.overview, e.revision, e.updated_at
                             FROM episodes e WHERE {ep_scope_e} ORDER BY e.t_end DESC, e.id DESC"""
                     ).fetchall()
                     existing_map = {
@@ -10390,8 +10709,14 @@ class HubStore:
                 for er in ep_rows:
                     eid = str(er["id"])
                     src_upd = int(er["updated_at"] or 0)
-                    txt = f"{er['title']}\n{er['summary']}\n{er['overview']}".strip()
-                    if len(txt) < 120:
+                    voice_summary_free = bool(
+                        agent
+                        and str(er["primary_source"] or "") == "voice"
+                        and not str(er["summary"] or "").strip()
+                        and not str(er["overview"] or "").strip()
+                    )
+                    txt = "" if voice_summary_free else f"{er['title']}\n{er['summary']}\n{er['overview']}".strip()
+                    if voice_summary_free or len(txt) < 120:
                         turn_rows = conn.execute(
                             f"""SELECT r.actor, r.body_text FROM raw_events r
                                JOIN episode_events ee ON ee.raw_id = r.id
@@ -10410,7 +10735,7 @@ class HubStore:
                             if str(tr["actor"] or "").lower() not in ("self", "user")
                         ]
                         joined = "\n".join(user_parts + other_parts)
-                        txt = f"{txt}\n{joined}".strip()
+                        txt = f"{txt}\n{joined}".strip() if txt else joined.strip()
                     if not txt:
                         continue
                     clipped = txt[:2000]
@@ -10436,7 +10761,7 @@ class HubStore:
                             src_pred = "e.primary_source=?"
                             params = [src, model, model, lim]
                         return conn.execute(
-                            f"""SELECT e.id, e.title, e.summary, e.overview, e.revision, e.updated_at
+                            f"""SELECT e.id, e.primary_source, e.title, e.summary, e.overview, e.revision, e.updated_at
                                 FROM episodes e
                                 WHERE {ep_scope_e} AND {src_pred} AND (
                                     NOT EXISTS (
@@ -10495,7 +10820,7 @@ class HubStore:
                             existing_map[str(sr["item_id"])] = str(sr["text_hash"])
                 else:
                     ep_rows = conn.execute(
-                        f"""SELECT e.id, e.title, e.summary, e.overview, e.revision, e.updated_at
+                        f"""SELECT e.id, e.primary_source, e.title, e.summary, e.overview, e.revision, e.updated_at
                             FROM episodes e WHERE {ep_scope_e} ORDER BY e.t_end DESC, e.id DESC"""
                     ).fetchall()
                     existing_map = {
@@ -10511,8 +10836,14 @@ class HubStore:
                     eid = str(er["id"])
                     src_upd = int(er["updated_at"] or 0)
                     ep_chunks: list[tuple[str, str]] = []
-                    summary_txt = f"{er['title']}\n{er['summary']}\n{er['overview']}".strip()
-                    if len(summary_txt) >= 120:
+                    voice_summary_free = bool(
+                        agent
+                        and str(er["primary_source"] or "") == "voice"
+                        and not str(er["summary"] or "").strip()
+                        and not str(er["overview"] or "").strip()
+                    )
+                    summary_txt = "" if voice_summary_free else f"{er['title']}\n{er['summary']}\n{er['overview']}".strip()
+                    if not voice_summary_free and len(summary_txt) >= 120:
                         ep_chunks.append((f"{eid}::s0", summary_txt[:1500]))
                     else:
                         turn_rows = conn.execute(
@@ -10534,13 +10865,14 @@ class HubStore:
                             if str(tr["actor"] or "").lower() not in ("self", "user")
                             and (tr["body_text"] or "").strip()
                         ]
+                        heading_prefix = "" if voice_summary_free else f"{er['title']}\n"
                         step = 3
                         for cidx in range(0, len(user_turns), step):
                             grp = user_turns[cidx : cidx + step]
-                            chunk_txt = f"{er['title']}\n" + "\n".join(grp)
+                            chunk_txt = heading_prefix + "\n".join(grp)
                             ep_chunks.append((f"{eid}::u{cidx // step}", chunk_txt[:1400]))
                         if asst_turns:
-                            asst_txt = f"{er['title']}\n" + "\n".join(asst_turns[:4])
+                            asst_txt = heading_prefix + "\n".join(asst_turns[:4])
                             ep_chunks.append((f"{eid}::a0", asst_txt[:1400]))
                         elif not user_turns and summary_txt:
                             ep_chunks.append((f"{eid}::s0", summary_txt[:1400]))
@@ -10655,10 +10987,10 @@ class HubStore:
                         updated = conn.execute(
                             f"""SELECT r.id, r.episode_id, r.t_start, r.actor, r.title, r.body_text,
                                        r.revision, r.updated_at, sv.text_hash AS existing_hash
-                                FROM raw_events r
-                                JOIN semantic_vectors sv
-                                  ON sv.item_kind='raw' AND sv.item_id=r.id AND sv.model=?
-                                WHERE {raw_scope_r} AND {src_pred} AND {len_pred}
+                                FROM semantic_vectors sv
+                                CROSS JOIN raw_events r ON r.id = sv.item_id
+                                WHERE sv.item_kind='raw' AND sv.model=?
+                                  AND {raw_scope_r} AND {src_pred} AND {len_pred}
                                   AND r.updated_at > sv.updated_at
                                 ORDER BY r.t_start DESC, r.id DESC
                                 LIMIT ?""",
@@ -11375,7 +11707,11 @@ class HubStore:
         summary_txt = f"{ep.get('title') or ''}\n{ep.get('summary') or ''}\n{ep.get('overview') or ''}".strip()
         if len(summary_txt) >= 120:
             return summary_txt[:1100]
-        priv_c = "AND " + raw_scope_sql("r") if agent else ""
+        priv_c = (
+            f"AND {raw_scope_sql('r')} AND {self._voice_child_filter_sql(conn, 'r')}"
+            if agent
+            else ""
+        )
         turn_rows = conn.execute(
             f"""SELECT r.actor, r.body_text FROM raw_events r
                 JOIN episode_events ee ON ee.raw_id = r.id
@@ -11840,7 +12176,11 @@ class HubStore:
                     "turns": [_compact(row, "cited")],
                 }
 
-            priv_clause = "AND " + raw_scope_sql("r") if agent else ""
+            priv_clause = (
+                f"AND {raw_scope_sql('r')} AND {self._voice_child_filter_sql(conn, 'r')}"
+                if agent
+                else ""
+            )
             siblings = conn.execute(
                 f"""SELECT r.* FROM raw_events r
                     JOIN episode_events ee ON ee.raw_id = r.id
@@ -11904,15 +12244,16 @@ class HubStore:
             ).fetchone()
             if ep_row is None:
                 return None
-            ep = self._episode_dict(conn, ep_row)
+            ep = self._episode_dict(conn, ep_row, agent=True)
             stale_rel = str(ep.get("markdown_path") or "").strip()
             if not ep_row["available"]:
                 stale_restricted = True
             else:
                 ev_rows = conn.execute(
-                    """SELECT r.* FROM raw_events r
+                    f"""SELECT r.* FROM raw_events r
                        JOIN episode_events ee ON ee.raw_id = r.id
                        WHERE ee.episode_id=? AND r.deleted=0 AND r.privacy_tier != 'local_only'
+                         AND {self._voice_child_filter_sql(conn, 'r')}
                        ORDER BY r.t_start ASC""",
                     (episode_id,),
                 ).fetchall()
@@ -12188,6 +12529,7 @@ class HubStore:
                    JOIN raw_events r ON r.id = ee.raw_id
                    WHERE ee.episode_id = ? AND r.deleted = 0
                      AND {raw_scope_sql('r', at_ms=now)}
+                     AND {self._voice_child_filter_sql(conn, 'r')}
                    ORDER BY r.t_start ASC
                    LIMIT 5""",
                 (ep["id"],),
