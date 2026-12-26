@@ -66,6 +66,28 @@ mkdir -p "${MACOS_DIR}" "${RES_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/${EXECUTABLE_NAME}"
 chmod 755 "${MACOS_DIR}/${EXECUTABLE_NAME}"
 
+# Sanitize only the packaged copy before signing. SwiftPM may embed an absolute
+# search path to the build Mac's mounted Xcode in addition to /usr/lib/swift.
+PACKAGED_BIN="${MACOS_DIR}/${EXECUTABLE_NAME}"
+/usr/bin/strip -S "$PACKAGED_BIN"
+RPATHS="$(/usr/bin/otool -l "$PACKAGED_BIN" | /usr/bin/awk '
+  $1 == "cmd" { rpath = ($2 == "LC_RPATH") }
+  rpath && $1 == "path" {
+    sub(/^[[:space:]]*path /, ""); sub(/ \(offset [0-9]+\)$/, "")
+    print; rpath = 0
+  }
+')"
+while IFS= read -r path; do
+  case "$path" in
+    /*/XcodeDefault.xctoolchain/usr/lib/swift*/macosx)
+      /usr/bin/install_name_tool -delete_rpath "$path" "$PACKAGED_BIN" ;;
+  esac
+done <<< "$RPATHS"
+if LC_ALL=C /usr/bin/grep -aFq -- "$REPO_ROOT/" "$PACKAGED_BIN"; then
+  echo "[RawMemoryApp] Refusing to package an executable containing the checkout path." >&2
+  exit 1
+fi
+
 # Generate macOS AppIcon.icns from official brand icon if present
 BRAND_DIR="${REPO_ROOT}/assets/brand"
 ICON_SRC="${BRAND_DIR}/raw-memory-macos-1024.png"
@@ -146,7 +168,6 @@ EOF
 if [[ "$STANDALONE" -eq 1 ]]; then
   /usr/bin/plutil -insert RawMemoryEmbeddedEngine -bool YES "${CONTENTS}/Info.plist"
   /usr/bin/plutil -insert RawMemoryInstallationCheck -integer 1 "${CONTENTS}/Info.plist"
-  /usr/bin/strip -S "${MACOS_DIR}/${EXECUTABLE_NAME}"
   (
     cd "${REPO_ROOT}"
     PYTHON="$(uv python find --no-project --system --managed-python 3.12)"
