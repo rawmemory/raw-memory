@@ -91,4 +91,4 @@ Storage and search run on-device by default, including the separate **encrypted 
 
 Optional [Remote MCP](../packages/hub/src/context_hub/remote_mcp.py) supports Streamable HTTP with OAuth 2.1 and PKCE. Remote access requires separate authorization. It excludes device-bound records, previously restricted history and encrypted Vault secrets. Clients granted `knowledge:read` can still retrieve note summaries.
 
-[AutoDream](../packages/hub/src/context_hub/dream_runner.py) can use a configured runner for cloud-lightweight curation. Scheduling defaults to enabled and automatic selection can pick an existing cloud-backed CLI. The walkthrough starts neither Remote MCP nor AutoDream.
+[AutoDream](../packages/hub/src/context_hub/dream_runner.py) schedules curation by default. Automatic selection considers manually connected assistants and a configured loopback model. An assistant may use a hosted provider. Direct cloud endpoints require explicit selection and exclude device-bound evidence. The walkthrough starts neither Remote MCP nor AutoDream.

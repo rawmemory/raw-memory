@@ -47,8 +47,13 @@ def test_agent_install_runbook_matches_real_clients_and_compact_tools() -> None:
     assert "dream config --enable" in runbook
     assert "dream config --disable --runner manual" in runbook
     assert "dream-status" in runbook
-    assert "/api/timeline/memory/create" in runbook
-    assert "/api/agents/dream/reindex" in runbook
+    assert 'raw-memory remember "<title>" --body "<fact>" --quote "<user words>"' in runbook
+    assert "$RM_DATA/memory/MEMORY.md" in runbook
+    assert '"privacy_tier":"shareable"' not in runbook
+    step3 = runbook.split("## Step 3 ·", 1)[1].split("## Step 4 ·", 1)[0]
+    examples = re.findall(r"```bash\n(.*?)```", step3, re.S)
+    assert [block.count("sync --collector") for block in examples] == [1, 1]
+    assert step3.index("dream-status") < step3.index("sync --collector")
     assert "--since-days 180" in runbook
     assert "~/.gemini/settings.json" in runbook
     assert "Friendly Guided Onboarding Check-In" in runbook
