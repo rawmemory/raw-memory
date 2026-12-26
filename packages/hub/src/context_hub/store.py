@@ -1118,7 +1118,8 @@ class HubStore:
 
         if (
             conn.execute(
-                "SELECT 1 FROM context_cursor_key WHERE singleton = 1 LIMIT 1"
+                "SELECT 1 FROM context_cursor_key JOIN aggregate_revisions USING(singleton) "
+                "WHERE singleton = 1 LIMIT 1"
             ).fetchone()
             is None
         ):
@@ -1447,6 +1448,7 @@ class HubStore:
 
     @staticmethod
     def _migrate_schema(conn: sqlite3.Connection) -> list[str]:
+        from .aggregate_changes import install as install_aggregate_changes
         from .context_changes import install as install_context_changes
         cols = {row[1] for row in conn.execute("PRAGMA table_info(raw_events)").fetchall()}
         if "body_blob_sha256" not in cols:
@@ -1637,6 +1639,7 @@ class HubStore:
         cc_relations.ensure_relations_schema(conn)
         desktop_context.install(conn)
         install_context_changes(conn)
+        install_aggregate_changes(conn)
         replay_guards.install(conn)
         return dropped_redundant
 
