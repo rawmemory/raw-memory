@@ -67,16 +67,24 @@ def test_rec266_native_swift_permission_center_contracts_and_zero_jargon() -> No
     assert "func isKnownPermissionKey(" in pm_src
     assert "func scheduleBundleRelaunch(" in pm_src
     assert "private static let cachedSigningStatus" in pm_src
-    assert r'while /bin/kill -0 \"$pid\"' in pm_src
-    assert r'/usr/bin/open \"$bundle\" --args --open-workbench' in pm_src
+    assert 'while /bin/kill -0 "$pid"' in pm_src
+    assert '[ "$remaining" -gt 0 ] || exit 1' in pm_src
+    assert '"/usr/bin/open", "-n", bundlePath, "--args", "--open-workbench"' in pm_src
+    assert 'exec "$@"' in pm_src
 
-    # 2. AppState exposes all 5 permissions + monotonic sequence + requestPermission + relaunch after shutdown
+    # 2. Stage the relaunch first. The app delegate cleans up on actual termination.
     assert "func refreshPermissionsAsync()" in state_src
     assert "permissionCheckSeq" in state_src
     assert "appliedPermissionSeq" in state_src
     assert "func requestPermission(" in state_src
     assert "func relaunchSelfForPermissions()" in state_src
     assert "guard !isShuttingDown, PermissionsManager.canScheduleBundleRelaunch()" in state_src
+    relaunch = state_src.split("func relaunchSelfForPermissions()", 1)[1].split("func setPrivacyPause(", 1)[0]
+    assert relaunch.index("guard let helper = PermissionsManager.scheduleBundleRelaunch()") < relaunch.index("NSApp.terminate")
+    assert "shutdown()" not in relaunch
+    assert "permissionRelaunch?.isRunning" in relaunch
+    delegate = (app_dir / "App.swift").read_text(encoding="utf-8")
+    assert "func applicationWillTerminate" in delegate and "appState.shutdown()" in delegate
     assert "func nativeStatusPayloadFresh()" in state_src
     for field in ('"accessibility":', '"fullDiskAccess":', '"screenRecording":', '"calendar":', '"reminders":'):
         assert field in state_src
@@ -85,7 +93,9 @@ def test_rec266_native_swift_permission_center_contracts_and_zero_jargon() -> No
     assert 'case "requestPermission":' in web_src
     assert 'case "relaunchApp":' in web_src
     assert 'case "screenRecording":' in web_src
-    assert "PermissionsManager.canScheduleBundleRelaunch()" in web_src
+    bridge = web_src.split('case "relaunchApp":', 1)[1].split('case "openPermissionsWindow":', 1)[0]
+    assert "let scheduled = state.relaunchSelfForPermissions()" in bridge
+    assert '"ok": scheduled' in bridge
     assert '"unknown_permission_key"' in web_src
     assert '"unknown_pane"' in web_src
     assert "nativeStatusPayloadFresh()" in web_src

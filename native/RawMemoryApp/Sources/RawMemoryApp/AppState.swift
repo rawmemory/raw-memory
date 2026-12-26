@@ -63,6 +63,7 @@ final class AppState: ObservableObject {
     private var restartEngineTask: Task<Void, Never>? = nil
     private var didBootstrap: Bool = false
     private var isShuttingDown: Bool = false
+    private var permissionRelaunch: Process?
     private var consecutiveHealthFailures: Int = 0
 
     private var pauseFileURL: URL {
@@ -974,17 +975,27 @@ final class AppState: ObservableObject {
 
     @discardableResult
     func relaunchSelfForPermissions() -> Bool {
+        if permissionRelaunch?.isRunning == true { return true }
         guard !isShuttingDown, PermissionsManager.canScheduleBundleRelaunch() else {
             statusNote = "请手动退出并重新打开 Raw Memory 使权限生效"
             return false
         }
-        statusNote = "正在重启 Raw Memory 以使新权限生效…"
-        shutdown()
-        guard PermissionsManager.scheduleBundleRelaunch() else {
-            statusNote = "未能自动重启，请手动重新打开 Raw Memory"
+        guard let helper = PermissionsManager.scheduleBundleRelaunch() else {
+            statusNote = "未能自动重启，请手动退出并重新打开 Raw Memory"
             return false
         }
-        NSApp.terminate(nil)
+        permissionRelaunch = helper
+        statusNote = "正在重启 Raw Memory 以使新权限生效…"
+        // Let the web view acknowledge a real helper launch first. Cleanup is
+        // already handled once in applicationWillTerminate if termination proceeds.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, !self.isShuttingDown else { return }
+            guard self.permissionRelaunch?.isRunning == true else {
+                self.statusNote = "未能自动重启，请手动退出并重新打开 Raw Memory"
+                return
+            }
+            NSApp.terminate(nil)
+        }
         return true
     }
 

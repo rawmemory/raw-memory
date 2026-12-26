@@ -5,7 +5,7 @@ Covers all Round 2 Lane 2 fixes:
   - P1-13: `docs/runbooks/live-fts-vacuum-recovery.md` uses canonical single-row FTS rebuild,
            `_resolve_full_body`, skips `tool_trace`, probes `/api/v2/health`, and cites `logs/ai_diagnostics.jsonl`.
   - P1-14: `scripts/build_deliverables.py` forces `SIGN_IDENTITY="-"` and enforces L8 `codesign -dvv` check.
-  - P2-1:  `StandaloneSetup.canStartWorkbench(port:)` removes `SO_REUSEADDR`, probes IPv4 + IPv6,
+  - P2-1:  `StandaloneSetup.canStartWorkbench(port:)` guards loopback + wildcard on IPv4 + IPv6,
            and `EngineManager` rejects TOCTOU external-service hijacking in standalone mode.
   - P2-2:  Standalone `allowCollection == false` shows neutral/idle "仅按需使用" status instead of amber "采集器恢复中".
   - P2-4:  `Makefile` unloads loaded `app.rawmemory.{workbench,collectors}` LaunchAgents before `find_orphans()`
@@ -398,15 +398,23 @@ def test_p2_1_standalone_port_probe_no_reuseaddr_ipv6_and_toctou_guard() -> None
     state_swift = (SWIFT_DIR / "AppState.swift").read_text(encoding="utf-8")
     vault_swift = (SWIFT_DIR / "VaultApprovalManager.swift").read_text(encoding="utf-8")
 
-    # 1. No SO_REUSEADDR in StandaloneSetup port probe; probes BOTH IPv4 and IPv6
-    assert "setsockopt(fd, SOL_SOCKET, SO_REUSEADDR" not in setup_swift
+    # 1. Probe both families without reuse first. A TIME_WAIT fallback must also
+    # reserve the wildcard address, never just loopback with SO_REUSEADDR.
+    fallback = _extract_swift_func_body(setup_swift, "private static func canReserveAfterClose")
+    assert setup_swift.count("SOL_SOCKET, SO_REUSEADDR") == 1
+    assert "SOL_SOCKET, SO_REUSEADDR" in fallback
+    assert "SO_REUSEPORT" not in setup_swift
+    assert "bindStatus(localFD, &loopback)" in fallback and "bindStatus(anyFD, &wildcard)" in fallback
+    assert "listen(" not in setup_swift and "connect(" not in setup_swift
     v4_fn = _extract_swift_func_body(setup_swift, "private static func canBindIPv4Loopback(port: UInt16)")
     assert "AF_INET" in v4_fn and 'inet_addr("127.0.0.1")' in v4_fn
-    assert "SO_REUSEADDR" not in v4_fn.replace("// Deliberately omit SO_REUSEADDR", "")
+    assert "SO_REUSEADDR" not in v4_fn
+    assert "EADDRINUSE" in v4_fn and "INADDR_ANY" in v4_fn and "canReserveAfterClose(" in v4_fn
 
     v6_fn = _extract_swift_func_body(setup_swift, "private static func canBindIPv6Loopback(port: UInt16)")
     assert "AF_INET6" in v6_fn and "in6addr_loopback" in v6_fn and "IPV6_V6ONLY" in v6_fn
-    assert "SO_REUSEADDR" not in v6_fn.replace("// Deliberately omit SO_REUSEADDR", "")
+    assert "SO_REUSEADDR" not in v6_fn
+    assert "EADDRINUSE" in v6_fn and "in6addr_any" in v6_fn and "canReserveAfterClose(" in v6_fn
 
     can_start_fn = _extract_swift_func_body(setup_swift, "static func canStartWorkbench(port: Int) -> Bool")
     assert "canBindIPv4Loopback(port: portNumber)" in can_start_fn

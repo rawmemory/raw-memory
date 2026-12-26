@@ -160,32 +160,47 @@ enum PermissionsManager {
     static func canScheduleBundleRelaunch() -> Bool {
         let bundlePath = Bundle.main.bundleURL.path
         return bundlePath.hasSuffix(".app") && FileManager.default.fileExists(atPath: bundlePath)
+            && FileManager.default.isExecutableFile(atPath: "/usr/bin/open")
     }
 
-    /// Spawns a detached relauncher that waits until the current process exits cleanly
-    /// before relaunching the `.app` bundle with `--open-workbench`.
-    @discardableResult
-    static func scheduleBundleRelaunch() -> Bool {
-        let bundlePath = Bundle.main.bundleURL.path
-        guard canScheduleBundleRelaunch() else { return false }
-        let pid = ProcessInfo.processInfo.processIdentifier
+    /// Keep the path and launch flags separate from the shell program. Never open a
+    /// second instance while this one is still exiting, even after the wait budget.
+    static func bundleRelaunchArguments(pid: Int32, bundlePath: String) -> [String] {
+        [
+            "-c", """
+            pid="$1"
+            remaining="$2"
+            shift 2
+            while /bin/kill -0 "$pid" 2>/dev/null; do
+                [ "$remaining" -gt 0 ] || exit 1
+                /bin/sleep 0.1 || exit 1
+                remaining=$((remaining - 1))
+            done
+            /bin/sleep 0.25 || exit 1
+            /bin/kill -0 "$pid" 2>/dev/null && exit 1
+            exec "$@"
+            """,
+            "raw-memory-relaunch", String(pid), "100",
+            "/usr/bin/open", "-n", bundlePath, "--args", "--open-workbench",
+        ]
+    }
+
+    static func scheduleBundleRelaunch() -> Process? {
+        guard canScheduleBundleRelaunch() else { return nil }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        proc.arguments = [
-            "-c",
-            "pid=\"$1\"; bundle=\"$2\"; i=0; while /bin/kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do /bin/sleep 0.1; i=$((i + 1)); done; /bin/sleep 0.25; /usr/bin/open \"$bundle\" --args --open-workbench",
-            "_",
-            String(pid),
-            bundlePath,
-        ]
+        proc.arguments = bundleRelaunchArguments(
+            pid: ProcessInfo.processInfo.processIdentifier,
+            bundlePath: Bundle.main.bundleURL.path
+        )
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
-            return true
+            return proc
         } catch {
-            return false
+            return nil
         }
     }
 }

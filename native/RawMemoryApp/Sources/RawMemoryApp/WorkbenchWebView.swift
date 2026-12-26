@@ -456,13 +456,8 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                 deliverNativeResult(["requestId": requestId, "ok": true, "pane": pane])
 
             case "relaunchApp":
-                let canRelaunch = PermissionsManager.canScheduleBundleRelaunch()
-                deliverNativeResult(["requestId": requestId, "ok": canRelaunch])
-                if canRelaunch {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                        self?.state.relaunchSelfForPermissions()
-                    }
-                }
+                let scheduled = state.relaunchSelfForPermissions()
+                deliverNativeResult(["requestId": requestId, "ok": scheduled])
 
             case "openPermissionsWindow":
                 onOpenPermissions()
