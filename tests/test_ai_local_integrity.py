@@ -142,13 +142,19 @@ def test_repair_partial_and_rewrite_even_when_regrown(tmp_path: Path, provider: 
     assert len(store.list_raw(sources=["ai_chat"], agent=True, limit=20)) == 9
 
 
-def test_legacy_checkpoint_replays_once_even_if_file_did_not_change(tmp_path: Path) -> None:
+def test_legacy_checkpoint_upgrades_boundary_in_place_without_replay(tmp_path: Path) -> None:
+    """Wave 3G-4: unchanged pre-96ca15f checkpoints attach a live boundary hash in place.
+
+    Replaying unchanged legacy checkpoints from byte 0 caused mass re-ingestion of
+    historical tool calls and watch-loop starvation. Upgrading the boundary in place
+    preserves zero-replay efficiency while still catching subsequent in-place rewrites.
+    """
     folder = tmp_path / "logs"
     folder.mkdir()
     path = folder / "session.jsonl"
     path.write_text(
         _line("session_meta", id="main")
-        + _line("event_msg", type="user_message", message="missed prompt")
+        + _line("event_msg", type="user_message", message="already ingested prompt")
     )
     _, sink, checkpoints = _db(tmp_path)
     collector = AIChatCollector(AIChatPaths(codex_sessions=folder, enabled_providers={"codex"}))
@@ -162,8 +168,23 @@ def test_legacy_checkpoint_replays_once_even_if_file_did_not_change(tmp_path: Pa
         byte_offset=st.st_size,
         cursor={"state": {"format_version": 1}},
     )
-    assert run_collector(collector, sink, checkpoints).created == 1
+    upgraded = run_collector(collector, sink, checkpoints)
+    assert upgraded.created == 0
+    assert upgraded.sources_unchanged == 1
+    assert upgraded.legacy_checkpoints_upgraded == 1
+    cp_after = checkpoints.get("ai_chat", f"codex:{path}")
+    assert cp_after is not None and cp_after["cursor"].get("boundary")
     assert run_collector(collector, sink, checkpoints).sources_unchanged == 1
+
+    # Subsequent in-place rewrite (same inode, larger size) is caught by the upgraded boundary.
+    path.write_text(
+        _line("session_meta", id="main")
+        + _line("event_msg", type="user_message", message="rewritten prompt 1")
+        + _line("event_msg", type="user_message", message="rewritten prompt 2")
+    )
+    assert path.stat().st_ino == st.st_ino and path.stat().st_size > st.st_size
+    rewritten = run_collector(collector, sink, checkpoints)
+    assert rewritten.created == 2
 
 
 def test_incomplete_delivery_does_not_advance_and_report_has_no_content(tmp_path: Path) -> None:
