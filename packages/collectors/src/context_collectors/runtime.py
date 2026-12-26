@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from context_hub.atomic_io import atomic_write_text, exclusive_file_lock
+from context_hub.intake_boundary import masked_identity, protect_capture
 from context_hub.models import CollectorStatusIn, RawEventIn, now_ms
 from context_hub.store import HubStore, HubStoreError
 
@@ -602,7 +603,11 @@ class HttpHubSink:
             if separator:
                 fh.write("\n")
             for ev in events:
-                fh.write(json.dumps(ev.model_dump(exclude_none=True), ensure_ascii=False) + "\n")
+                # No plaintext retry queue. A disconnected Hub cannot safely
+                # receive a key proposal, but its surrounding record is retained.
+                payload = ev.model_dump(mode="json", exclude_none=True)
+                protect_capture(payload)
+                fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
 
@@ -704,7 +709,7 @@ class HttpHubSink:
     def revoke_many(self, source: str, connector: str, source_ids: list[str]) -> int:
         # Remove all local copies before the first network attempt. A failed
         # withdrawal leaves the source checkpoint in place for retry.
-        ids = set(source_ids)
+        ids = set(source_ids) | {masked_identity(key) for key in source_ids}
         with self._queue(connector) as path:
             if path is not None and path.is_file():
                 lines = self._queued(path)
