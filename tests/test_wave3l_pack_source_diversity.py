@@ -467,6 +467,161 @@ def test_w3l_episode_to_raw_rrf_decay_stops_dominant_episode_leapfrogging_other_
         )
 
 
+def test_w3l_q34_third_turn_of_top_episode_not_evicted_by_two_secondary_sources(
+    tmp_path: Path,
+) -> None:
+    """Regression guard for live Q34 (#365):
+    When raw FTS interleaves the `#1` episode's first 3 `ai_chat` turns with 2 `notes.obsidian`
+    hits (`(0, ai, ep_A), (1, obs, ep_B), (2, ai, ep_A), (3, obs, ep_C), (4, ai[GOLD], ep_A), ...`),
+    the 3rd turn of `ep_A` (`ep_cnt == 2`, `src_cnt == 2`) MUST keep its Step 5 episode boost so
+    the 2 `notes.obsidian` docs cannot jointly push `ai[GOLD]` out of top-4 `raw_evidence`,
+    while trailing turns `#4..#8` of `ep_A` (`ep_cnt >= 3`) still receive `0.0` boost."""
+    base = now_ms() - 700_000
+    with closing(HubStore(tmp_path / "hub_w3l_q34_guard")) as store:
+        # Construct exact interleaved BM25 ranks via controlled document lengths:
+        # idx 0: ai_0 (shortest) -> ep_q34_a
+        # idx 1: obs_b (short)   -> ep_q34_b
+        # idx 2: ai_1 (medium-short) -> ep_q34_a
+        # idx 3: obs_c (medium)  -> ep_q34_c
+        # idx 4: ai_gold (3rd turn of ep_q34_a!) -> ep_q34_a
+        # idx 5..8: ai_tail_0..3 (longer tail turns of ep_q34_a) -> ep_q34_a
+        store.ingest_event(
+            _make_ev(
+                "q34_ai_0",
+                source="ai_chat",
+                kind="chat_turn",
+                title="ZephyrMesh NimbusGate",
+                text="ZephyrMesh NimbusGate 讨论一。",
+                t_start=base + 50_000,
+                episode_id="ep_q34_a",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _make_ev(
+                "q34_obs_b",
+                source="notes.obsidian",
+                kind="note",
+                actor="owner",
+                title="ZephyrMesh NimbusGate 笔记 B",
+                text="ZephyrMesh NimbusGate 笔记摘录 B，记录初步模块拆分。",
+                t_start=base + 48_000,
+                episode_id="ep_q34_b",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _make_ev(
+                "q34_ai_1",
+                source="ai_chat",
+                kind="chat_turn",
+                title="ZephyrMesh NimbusGate 追问",
+                text="ZephyrMesh NimbusGate 第二轮补充说明：核对接口兼容性、限流策略以及错误重试细节。",
+                t_start=base + 46_000,
+                episode_id="ep_q34_a",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _make_ev(
+                "q34_obs_c",
+                source="notes.obsidian",
+                kind="note",
+                actor="owner",
+                title="ZephyrMesh NimbusGate 笔记 C",
+                text=(
+                    "ZephyrMesh NimbusGate 架构备忘录 C：补充说明常规监控面板、依赖版本清单、"
+                    "发布排期以及运维值班手册等背景参考内容。"
+                ),
+                t_start=base + 44_000,
+                episode_id="ep_q34_c",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _make_ev(
+                "q34_ai_gold",
+                source="ai_chat",
+                kind="chat_turn",
+                title="ZephyrMesh NimbusGate 最终结论",
+                text=(
+                    "ZephyrMesh NimbusGate 第三轮最终拍板结论：启用 Q34_GOLD_NEEDLE 双缓冲提交并关闭"
+                    "冗余全表扫描，同时补充常规灰度回滚步骤、日志采样比例、端侧兼容验收标准以及"
+                    "多端同步冲突仲裁基线与离线容错测试步骤说明。"
+                ),
+                t_start=base + 42_000,
+                episode_id="ep_q34_a",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        tail_pad = "补充历史背景记录与常规运维检查项说明，不包含新增核心拍板结论。" * 3
+        for i in range(4):
+            store.ingest_event(
+                _make_ev(
+                    f"q34_ai_tail_{i}",
+                    source="ai_chat",
+                    kind="chat_turn",
+                    title=f"ZephyrMesh 尾轮 {i}",
+                    text=f"ZephyrMesh NimbusGate 第{i}条尾部补充记录：{tail_pad} 编号 {i}。",
+                    t_start=base + i * 1_000,
+                    episode_id="ep_q34_a",
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+
+        # Curate ep_q34_a as the #1 episode (AND curate ep_q34_b/c too so even curated secondary
+        # episodes in top_ep_rank cannot jointly evict the 3rd turn of ep_q34_a!)
+        _curate_episode(
+            store,
+            episode_id="ep_q34_a",
+            title="ZephyrMesh NimbusGate 核心架构拍板",
+            summary="ZephyrMesh NimbusGate 三轮深度讨论并最终敲定双缓冲提交方案。",
+            evidence_ids=["q34_ai_0", "q34_ai_1", "q34_ai_gold", *[f"q34_ai_tail_{i}" for i in range(4)]],
+        )
+        _curate_episode(
+            store,
+            episode_id="ep_q34_b",
+            title="ZephyrMesh 参考笔记 B",
+            summary="记录模块拆分背景。",
+            evidence_ids=["q34_obs_b"],
+        )
+        _curate_episode(
+            store,
+            episode_id="ep_q34_c",
+            title="ZephyrMesh 参考笔记 C",
+            summary="记录运维值班背景。",
+            evidence_ids=["q34_obs_c"],
+        )
+
+        q = "ZephyrMesh NimbusGate"
+        with store._tx(False) as conn:
+            fts_hits, _, _ = store._query_raw_fts_with_chunks(conn, q=q, agent=True, limit=10)
+        fts_ids = [h["id"] for h in fts_hits]
+        # Prove q34_obs_b & q34_obs_c genuinely precede q34_ai_gold in raw FTS!
+        assert fts_ids.index("q34_obs_b") < fts_ids.index("q34_ai_gold"), fts_ids
+        assert fts_ids.index("q34_obs_c") < fts_ids.index("q34_ai_gold"), fts_ids
+
+        # Step 5 must preserve q34_ai_gold in top-4 of pack_candidates AND pack raw_evidence!
+        _, meta = store._search_context_impl(q, agent=True, limit=10, use_semantic=False)
+        cand_top4 = [c["id"] for c in meta["pack_candidates"][:4]]
+        assert "q34_ai_gold" in cand_top4, (
+            f"3rd turn of #1 episode evicted from top-4 pack_candidates by 2 obsidian docs: {cand_top4}"
+        )
+
+        pack = store.get_context_pack(query=q, max_tokens=1400, agent=True)
+        pack_top4 = [r["id"] for r in pack["raw_evidence"][:4]]
+        assert "q34_ai_gold" in pack_top4, (
+            f"3rd turn of #1 episode evicted from top-4 raw_evidence: {pack_top4}"
+        )
+        assert "Q34_GOLD_NEEDLE" in pack["rendered_markdown"]
+
+
 # ---------------------------------------------------------------------------
 # 3. Safety Invariant: Single-Source Focused Query Never Promotes Weak Noise
 # ---------------------------------------------------------------------------

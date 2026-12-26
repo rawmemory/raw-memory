@@ -14742,7 +14742,7 @@ class HubStore:
                     cand = pool[idx]
                     cand_id = str(cand.get("id") or "")
                     cand_src = str(cand.get("source") or "").casefold()
-                    if src_counts[cand_src] >= max_per_source:
+                    if src_counts[cand_src] >= min(max_per_source, max_promotions_per_source):
                         continue
                     if promoted_by_src[cand_src] >= max_promotions_per_source:
                         continue
@@ -16608,7 +16608,7 @@ class HubStore:
                 )
             )
         raw_fetch_limit = (
-            min(50, max(limit, 16))
+            min(50, max(limit, 14))
             if (agent and not sources and query.strip())
             else limit
         )
@@ -16761,9 +16761,10 @@ class HubStore:
                 for idx, ep in enumerate(episodes_out[:10])
                 if (ep.get("summary") or "").strip() or ep.get("primary_source") != "notes.obsidian"
             }
-            # Mirror the `raw -> episode` per-episode cap on the reverse `episode -> raw` boost so
-            # 8-10 turns from one dominant episode (or one dominant channel) cannot all leapfrog
-            # higher-FTS-ranked hits from other threads or channels.
+            # Cap the reverse `episode -> raw` boost at 3 turns per episode and 3 boosted turns
+            # per source (aligned with `max_per_source_before_diversify = 3` / `crowd_threshold = 4`)
+            # so a winning episode's top-3 turns (e.g. Q34's 3rd turn) keep full parity while
+            # trailing turns #4-#10 cannot leapfrog higher-FTS-ranked hits from other threads or channels.
             ep_boost_seen: Counter[str] = Counter()
             src_ep_boost_seen: Counter[str] = Counter()
             distinct_raw_srcs = {
@@ -16786,12 +16787,12 @@ class HubStore:
                 ep_id = item.get("episode_id")
                 if ep_id and ep_id in top_ep_rank and not is_low_r:
                     ep_cnt = ep_boost_seen[ep_id]
-                    ep_decay = 1.0 if ep_cnt == 0 else (0.35 if ep_cnt == 1 else 0.0)
+                    ep_decay = 1.0 if ep_cnt < 3 else 0.0
                     ep_boost_seen[ep_id] = ep_cnt + 1
                     src_key = str(item.get("source") or "").casefold()
                     if cap_ep_boost_by_src:
                         src_cnt = src_ep_boost_seen[src_key]
-                        src_decay = 1.0 if src_cnt < 2 else (0.35 if src_cnt == 2 else 0.0)
+                        src_decay = 1.0 if src_cnt < 3 else 0.0
                         if ep_decay > 0.0:
                             src_ep_boost_seen[src_key] = src_cnt + 1
                     else:
