@@ -9195,7 +9195,64 @@ def build_channels_and_vault_router(
         return {"ok": True, "request": req, "delivery": None, "consumed": False}
 
     @router.get("/api/vault/requests/{request_id}")
-    def vault_get_request(request_id: str, wait_seconds: int = 0) -> dict[str, Any]:
+    def vault_get_request(
+        request_id: str,
+        request: Request,
+        wait_seconds: int = 0,
+        consume: bool = True,
+    ) -> dict[str, Any]:
+        # Defense-in-depth (Wave 3S-1 P1-5): never allow cross-site or browser navigation/subresource
+        # GET requests to destructively consume a single-use RAM delivery.
+        from urllib.parse import urlsplit
+
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        sec_fetch_mode = (request.headers.get("sec-fetch-mode") or "").strip().lower()
+        sec_fetch_dest = (request.headers.get("sec-fetch-dest") or "").strip().lower()
+        referer = (request.headers.get("referer") or "").strip()
+        if sec_fetch_site == "cross-site":
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden cross-site request to Vault delivery endpoint",
+            )
+        if referer:
+            try:
+                ref_host = (urlsplit(referer).hostname or "").lower()
+            except ValueError:
+                ref_host = ""
+            if ref_host not in {"127.0.0.1", "localhost", "::1"}:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Forbidden cross-site Referer on Vault delivery endpoint",
+                )
+        non_api_browser_get = (
+            sec_fetch_mode in {"navigate", "no-cors"}
+            or sec_fetch_dest
+            in {"document", "iframe", "image", "script", "style", "object", "embed", "audio", "video"}
+        )
+        try:
+            if not consume or non_api_browser_get:
+                return {
+                    "ok": True,
+                    "request": broker.get_request(request_id),
+                    "delivery": None,
+                    "consumed": False,
+                    "read_only": True,
+                }
+            if wait_seconds > 0:
+                res = broker.wait_for_request(
+                    request_id, timeout_sec=float(max(0, min(wait_seconds, 120)))
+                )
+            else:
+                res = broker.consume_request_delivery(request_id)
+            return {"ok": True, **res}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+    @router.post("/api/vault/requests/{request_id}/consume")
+    def vault_consume_request(
+        request_id: str,
+        wait_seconds: int = 0,
+    ) -> dict[str, Any]:
         try:
             if wait_seconds > 0:
                 res = broker.wait_for_request(
@@ -9330,7 +9387,29 @@ def build_channels_and_vault_router(
 
     @router.post("/api/vault/grants/redeem")
     def vault_redeem_blind_grant(body: VaultGrantRedeemIn, request: Request) -> dict[str, Any]:
-        _note_paired_extension_activity(request)
+        # Fail-closed (Wave 3S-1 P0-1): redeeming a blind grant returns decrypted T3 plaintext
+        # (`fields`), so unauthenticated loopback agents MUST be rejected with HTTP 403.
+        # Permit ONLY:
+        #   1) Owner-paired MV3 extension (`Origin` + `X-RawMemory-Extension-Token`), OR
+        #   2) Authenticated owner Workbench session (`X-Vault-Owner-Token` / `rm_vault_owner`), OR
+        #   3) Explicit owner Vault passphrase header (`X-Vault-Passphrase`, e.g. CLI `raw-vault redeem-grant`).
+        origin_hdr = (request.headers.get("origin") or "").strip()
+        if origin_hdr and _EXT_ORIGIN_RE.match(origin_hdr):
+            _verify_paired_extension(request)
+        else:
+            raw_hdr_pw = request.headers.get("x-vault-passphrase")
+            hdr_passphrase = raw_hdr_pw if (raw_hdr_pw and raw_hdr_pw.strip()) else None
+            if hdr_passphrase is not None or _has_valid_owner_session(request):
+                _resolve_owner_passphrase(request, hdr_passphrase)
+            else:
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "Blind grant redemption requires a paired browser extension "
+                        "(Origin + X-RawMemory-Extension-Token) or authenticated owner credentials "
+                        "(X-Vault-Owner-Token / X-Vault-Passphrase)."
+                    ),
+                )
         try:
             return broker.redeem_blind_grant(
                 body.grant_token,

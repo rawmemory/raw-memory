@@ -8,6 +8,10 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import ProxyHandler, build_opener
+from urllib.request import Request as UrlRequest
 
 from context_hub.diagnostics_log import package_version
 from context_hub.mcp_server import default_data_dir
@@ -20,8 +24,58 @@ from .doc_discovery import (
     import_discovered_candidates,
 )
 from .entities import VALID_ACCESS_TIERS, attachment_slot_label, normalize_attachment_slot
-from .mcp_server import _local_http_json, default_workbench_url, run_vault_stdio_mcp
-from .store import VaultStore, default_vault_dir
+from .mcp_server import (
+    _local_http_json,
+    _NoRedirect,
+    _validate_loopback_url,
+    default_workbench_url,
+    run_vault_stdio_mcp,
+)
+from .store import DEFAULT_BLIND_APPROVAL_MODE, VaultStore, default_vault_dir
+
+
+def _local_http_json_with_headers(
+    base_url: str,
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    extra_headers: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    origin = _validate_loopback_url(base_url)
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    if extra_headers:
+        headers.update(extra_headers)
+    req = UrlRequest(f"{origin}{path}", data=body, headers=headers, method=method)
+    opener = build_opener(ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+            return json.loads(raw.decode("utf-8"))
+    except HTTPError as exc:
+        err_body = ""
+        try:
+            raw = exc.read(65536).decode("utf-8", errors="replace")
+            parsed = json.loads(raw)
+            err_body = str(parsed.get("detail") or parsed.get("error") or raw)
+        except Exception:
+            err_body = f"HTTP {exc.code}"
+        finally:
+            exc.close()
+        return {"ok": False, "status_code": exc.code, "error": err_body}
+    except (URLError, OSError, TimeoutError) as exc:
+        return {
+            "ok": False,
+            "offline": True,
+            "error": (
+                f"Local Raw Memory Workbench ({origin}) is not reachable ({exc}). "
+                "Open Raw Memory.app or run `raw-memory-eval workbench --port 8765`."
+            ),
+        }
 
 
 def _format_bytes_short(num_bytes: int) -> str:
@@ -442,11 +496,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     if args.command == "redeem-grant":
-        res = _local_http_json(
+        pw = _resolve_passphrase(args)
+        res = _local_http_json_with_headers(
             args.workbench_url or default_workbench_url(),
             "POST",
             "/api/vault/grants/redeem",
             {"grant_token": args.grant_token, "current_origin": args.origin},
+            extra_headers={"X-Vault-Passphrase": pw},
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
@@ -478,7 +534,7 @@ def main(argv: list[str] | None = None) -> int:
                         "record_count": len(records),
                         "subject_count": len(subjects),
                         "t1_field_count": t1_count,
-                        "blind_approval_mode": blind.get("blind_approval_mode", "natural_language"),
+                        "blind_approval_mode": blind.get("blind_approval_mode", DEFAULT_BLIND_APPROVAL_MODE),
                     },
                     ensure_ascii=False,
                     indent=2,
