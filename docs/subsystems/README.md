@@ -613,7 +613,7 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
 - `context_hub/md_memory.py` (`MarkdownMemoryStore`, `migrate_sqlite_to_markdown_memory`) and
   CLI commands `raw-memory migrate-markdown-first` / `raw-memory memory-lint` implement a
   zero-SQLite pure-Markdown memory engine using the `plan-d-shallow` directory layout:
-  `memory/MEMORY.md` (hot TOC hard-capped `<= 50` lines, zero raw `ev_...` IDs),
+  `memory/MEMORY.md` (hot TOC hard-capped `<= 200` lines, zero raw `ev_...` IDs),
   `memory/user/`, `memory/projects/<slug>/README.md` (1-hop canonical project hub),
   `memory/decisions/`, `memory/archive/` (physically isolated superseded/retracted/archived cards),
   `.raw-memory-manifest.json` (externalized `evidence_ids`, SHA-256, privacy metadata, fail-closed

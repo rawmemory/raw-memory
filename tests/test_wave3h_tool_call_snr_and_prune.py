@@ -1311,7 +1311,7 @@ def test_w3i_prune_batch1_combined_no_phase_starvation_and_keyset_resume(tmp_pat
         dry = store.prune_mechanical_tool_derived_bloat(dry_run=True, prune_fts=False)
         assert dry["dry_run"] is True
         assert dry["tagged_events"] == 6  # tool_4..tool_9 (tool_0..tool_3 already tagged; pinned protected)
-        assert dry["deleted_relation_entities"] == 21  # 10 * 2 + 1 pinned
+        assert dry["deleted_relation_entities"] == 20  # 10 * 2 (w3i_tool_pinned protected)
         assert dry["deleted_relation_edges"] == 10
         assert dry["deleted_semantic_vectors"] == 10
         assert dry["has_more"] is True
@@ -1359,7 +1359,8 @@ def test_w3i_prune_batch1_combined_no_phase_starvation_and_keyset_resume(tmp_pat
                 start_after_rowid=cursor,
             )
             assert res["next_after_rowid"] > cursor, "Cursor must strictly advance without revisiting rowids"
-            assert res["deleted_relation_entities"] > 0, "Every active batch must immediately prune relations"
+            if res["batches_written"] > 0 or not res["done"]:
+                assert res["deleted_relation_entities"] > 0, "Every active batch must immediately prune relations"
             for k in totals:
                 totals[k] += res[k]
             cursor = res["next_after_rowid"]
@@ -1372,12 +1373,12 @@ def test_w3i_prune_batch1_combined_no_phase_starvation_and_keyset_resume(tmp_pat
         assert cursors == sorted(set(cursors))
         assert totals == {
             "tagged_events": 6,
-            "deleted_relation_entities": 21,
+            "deleted_relation_entities": 20,
             "deleted_relation_edges": 10,
             "deleted_semantic_vectors": 10,
         }
 
-        # 4. Invariants: zero L0 deletion, pinned tier preserved, prose relations/vectors untouched
+        # 4. Invariants: zero L0 deletion, pinned tier + derived rows preserved, prose relations/vectors untouched
         with store._tx(False) as conn:
             assert int(conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0]) == 14
             pinned_tier = conn.execute(
@@ -1387,7 +1388,16 @@ def test_w3i_prune_batch1_combined_no_phase_starvation_and_keyset_resume(tmp_pat
             assert (
                 int(
                     conn.execute(
-                        "SELECT COUNT(*) FROM relation_entities WHERE event_id LIKE 'w3i_tool_%'"
+                        "SELECT COUNT(*) FROM relation_entities WHERE event_id = 'w3i_tool_pinned'"
+                    ).fetchone()[0]
+                )
+                == 1
+            )
+            assert (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM relation_entities "
+                        "WHERE event_id LIKE 'w3i_tool_%' AND event_id != 'w3i_tool_pinned'"
                     ).fetchone()[0]
                 )
                 == 0

@@ -61,7 +61,12 @@ from .context_pack import (
     query_targets_user_profile,
 )
 from .context_pack import approx_tokens as _approx_tokens
-from .conversation_signals import agent_episode_title, is_pseudo_self_turn, project_reply
+from .conversation_signals import (
+    agent_episode_title,
+    event_context,
+    is_pseudo_self_turn,
+    project_reply,
+)
 from .curation_health import check_generated_index, curation_funnel
 from .curation_safety import derivative_allowed, eligible_annotations, review_bound_sources
 from .device_identity import equivalent_device_ids
@@ -9132,7 +9137,8 @@ class HubStore:
         "browser",
         "email",
         "calendar.local",
-        "wechat",
+        "im",
+        "chat",
     )
     _SEMANTIC_LOW_PRIORITY_SOURCES: frozenset[str] = frozenset({"window"})
     _SEMANTIC_MIN_RICH_CHARS = 24
@@ -9148,7 +9154,7 @@ class HubStore:
     ) -> tuple[bool, float, float]:
         """Return `(enabled, coverage, sem_rrf_weight)` for a single semantic item kind.
 
-        Prevents sparse partial indexes (e.g. 2/371,000 raw rows or 462/6,053 WeChat-heavy
+        Prevents sparse partial indexes (e.g. 2/371,000 raw rows or 462/6,053 IM-heavy
         episodes) from injecting uncorroborated semantic hits above full-corpus FTS winners,
         while keeping calibrated weight strictly <= 0.85 (< FTS 1.0) once coverage is ready.
         """
@@ -9380,10 +9386,20 @@ class HubStore:
                 continue
             present.add(s)
 
-        priority_set = set(self._SEMANTIC_SOURCE_PRIORITY)
         low_set = set(self._SEMANTIC_LOW_PRIORITY_SOURCES)
-        primary = [s for s in self._SEMANTIC_SOURCE_PRIORITY if s in present]
-        primary.extend(sorted(s for s in present if s not in priority_set and s not in low_set))
+        primary: list[str] = []
+        placed: set[str] = set()
+        for entry in self._SEMANTIC_SOURCE_PRIORITY:
+            if entry in present and entry not in placed:
+                primary.append(entry)
+                placed.add(entry)
+            if entry in {"im", "chat"}:
+                prefix = f"{entry}."
+                for src_name in sorted(present):
+                    if src_name.startswith(prefix) and src_name not in placed and src_name not in low_set:
+                        primary.append(src_name)
+                        placed.add(src_name)
+        primary.extend(sorted(s for s in present if s not in placed and s not in low_set))
         low_priority = sorted(s for s in present if s in low_set)
         return primary, low_priority, has_null
 
@@ -14729,16 +14745,20 @@ class HubStore:
         )
 
     @staticmethod
-    def _adjacent_chat_followup_sql(*, at_ms: int) -> str:
+    def _adjacent_chat_followup_sql(*, at_ms: int, has_project: bool = False) -> str:
         """Index-backed per-target SQL for immediate `+1` `ai_chat` follow-ups via `idx_raw_episode_time`."""
+        proj_clause = "AND +project = ? " if has_project else ""
         return (
-            "SELECT id, episode_id, actor, t_start, title, body_text, body_blob_sha256 "
+            "SELECT id, episode_id, source, kind, curation_tier, project, actor, t_start, "
+            "title, body_text, body_blob_sha256, event_json "
             "FROM raw_events "
             "WHERE episode_id = ? "
             "AND t_start >= ? AND t_start <= ? "
             "AND +deleted = 0 "
             "AND +source = 'ai_chat' "
+            f"{proj_clause}"
             f"AND {raw_scope_sql(at_ms=at_ms)} "
+            f"AND NOT {mechanical_ai_tool_sql()} "
             "ORDER BY t_start ASC "
             "LIMIT 24"
         )
@@ -15361,7 +15381,8 @@ class HubStore:
                 q_units_pack = extract_salient_query_units(query or "", project=normalized_project)
                 top_raw_ids_f = {str(r["id"]) for r in raw_snippets[:6] if r.get("id")}
                 now_f = _current_now_ms()
-                followup_sql = self._adjacent_chat_followup_sql(at_ms=now_f)
+                has_proj_f = bool(normalized_project)
+                followup_sql = self._adjacent_chat_followup_sql(at_ms=now_f, has_project=has_proj_f)
                 self_actors = {"self", "owner", "user", "me"}
                 with self._tx(False) as conn:
                     for r in chat_targets:
@@ -15369,19 +15390,45 @@ class HubStore:
                         t0 = int(r.get("t_start") or 0)
                         if t0 <= 0:
                             continue
+                        f_params: tuple[Any, ...] = (
+                            (str(r["episode_id"]), t0, t0 + 900_000, normalized_project)
+                            if has_proj_f
+                            else (str(r["episode_id"]), t0, t0 + 900_000)
+                        )
                         ep_list = sorted(
-                            conn.execute(
-                                followup_sql,
-                                (str(r["episode_id"]), t0, t0 + 900_000),
-                            ).fetchall(),
+                            conn.execute(followup_sql, f_params).fetchall(),
                             key=lambda tr: (int(tr["t_start"] or 0), str(tr["id"])),
                         )
+                        cur_pos = next((i for i, tr in enumerate(ep_list) if str(tr["id"]) == rid_t), -1)
+                        if cur_pos < 0:
+                            continue
+                        cur_row = ep_list[cur_pos]
+                        cur_sess = str(event_context(cur_row["event_json"]).get("session_id") or "").strip()
+                        cur_proj = str(cur_row["project"] or "").strip()
+                        if cur_sess:
+                            ep_list = [
+                                tr
+                                for tr in ep_list
+                                if str(event_context(tr["event_json"]).get("session_id") or "").strip()
+                                == cur_sess
+                            ]
+                        else:
+                            ep_list = [
+                                tr
+                                for tr in ep_list
+                                if not str(event_context(tr["event_json"]).get("session_id") or "").strip()
+                            ]
                         pos = next((i for i, tr in enumerate(ep_list) if str(tr["id"]) == rid_t), -1)
                         if pos < 0 or pos + 1 >= len(ep_list):
                             continue
                         nxt = ep_list[pos + 1]
                         nxt_id = str(nxt["id"])
                         if nxt_id in top_raw_ids_f or nxt["body_blob_sha256"]:
+                            continue
+                        nxt_proj = str(nxt["project"] or "").strip()
+                        if normalized_project and nxt_proj != normalized_project:
+                            continue
+                        if cur_proj and nxt_proj and cur_proj != nxt_proj:
                             continue
                         gap_ms = int(nxt["t_start"] or 0) - t0
                         if gap_ms < 0 or gap_ms > 900_000:
@@ -15390,9 +15437,25 @@ class HubStore:
                         nxt_is_self = str(nxt["actor"] or "").casefold() in self_actors
                         if cur_is_self == nxt_is_self:
                             continue
+                        try:
+                            nxt_ev_obj = json.loads(nxt["event_json"] or "{}")
+                        except (TypeError, ValueError):
+                            nxt_ev_obj = {}
+                        if not isinstance(nxt_ev_obj, dict):
+                            nxt_ev_obj = {}
+                        if is_mechanical_ai_tool_record(nxt) or is_mechanical_ai_tool_record(
+                            {
+                                **nxt_ev_obj,
+                                "source": nxt["source"],
+                                "kind": nxt["kind"],
+                                "curation_tier": nxt["curation_tier"],
+                                "body_text": nxt["body_text"],
+                            }
+                        ):
+                            continue
                         nxt_body = str(nxt["body_text"] or "").strip()
                         if nxt_is_self:
-                            nxt_reply = project_reply(nxt_body, dict(nxt))
+                            nxt_reply = project_reply(nxt_body, nxt_ev_obj)
                             if nxt_reply is not None:
                                 nxt_body = nxt_reply.authored.strip()
                             if is_pseudo_self_turn(nxt_body)[0]:
@@ -18118,22 +18181,226 @@ class HubStore:
                 and not (session and str(session).strip())
             ):
                 dom_src = next(iter(tl_sources))
+                has_anchor = bool(anchor and str(anchor).strip())
+                has_work_item = bool(work_item and str(work_item).strip())
+                has_item_id = bool(item_id and str(item_id).strip())
+                has_explicit_project = bool(project is not None and str(project).strip())
+                norm_anc = cc_relations._normalize_anchor_query(anchor) if has_anchor else None
+                norm_wk = cc_relations.normalize_work_item_key(work_item) if has_work_item else None
+                fallback_blocked = bool(
+                    (has_explicit_project and not resolved_project)
+                    or (has_anchor and not norm_anc)
+                    or (has_work_item and not norm_wk)
+                    or (
+                        has_anchor
+                        and norm_anc
+                        and cc_relations.needs_document_scope(norm_anc)
+                        and not resolved_project
+                    )
+                )
                 extra_tl_rows: list[sqlite3.Row] = []
-                voice_gate_r = (
-                    " AND (r.source != 'voice' OR rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier) >= 1)"
-                    if agent
-                    else ""
-                )
-                proj_clause_r = " AND r.project = ?" if resolved_project else ""
-                proj_params_r: list[Any] = [resolved_project] if resolved_project else []
-                vis_r_scope = (
-                    (f"AND {cc_relations.history_scope_sql('r', now)}{voice_gate_r}" if agent else "")
-                    + proj_clause_r
-                )
-                with self._tx(False) as conn:
-                    if anchor and str(anchor).strip():
-                        norm_anc = cc_relations._normalize_anchor_query(anchor)
-                        if norm_anc:
+                extra_superseded_by: dict[str, str] = {}
+                extra_cancelled_by: dict[str, str] = {}
+                extra_rescheduled_by: dict[str, str] = {}
+                if not fallback_blocked:
+                    with self._tx(False) as conn:
+                        has_blob_r = has_raw_blob_col(conn)
+                        has_rel_tbls = cc_relations.has_relations_tables(conn)
+                        voice_call_r = (
+                            "rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier, r.body_blob_sha256)"
+                            if has_blob_r
+                            else "rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier)"
+                        )
+                        voice_gate_r = (
+                            f" AND (r.source != 'voice' OR {voice_call_r} >= 1)"
+                            if agent
+                            else ""
+                        )
+                        proj_clause_r = " AND r.project = ?" if resolved_project else ""
+                        proj_params_r: list[Any] = [resolved_project] if resolved_project else []
+                        mech_excl_r = f" AND NOT {mechanical_ai_tool_sql('r')}"
+                        vis_r_scope = (
+                            (
+                                f"AND {cc_relations.history_scope_sql('r', now)}{voice_gate_r}"
+                                if agent
+                                else ""
+                            )
+                            + proj_clause_r
+                            + mech_excl_r
+                        )
+
+                        def _work_item_equiv_anchors(wk_key: str) -> list[str]:
+                            equiv = [wk_key]
+                            inner_wk = wk_key.removeprefix("work_item:")
+                            if cc_relations._TRACKER_KEY_RE.fullmatch(inner_wk):
+                                equiv.append(f"issue:{inner_wk.upper()}")
+                            elif inner_wk.startswith(("pr:", "issue:", "release:")):
+                                equiv.append(inner_wk)
+                            return list(dict.fromkeys(equiv))
+
+                        def _anchor_exists_clause(anc_key: str) -> tuple[str, list[Any]]:
+                            parts = [
+                                "EXISTS (SELECT 1 FROM event_anchors ea_f "
+                                "WHERE ea_f.event_id = r.id AND ea_f.anchor = ?)"
+                            ]
+                            params_a: list[Any] = [anc_key]
+                            if has_rel_tbls:
+                                parts.append(
+                                    "EXISTS (SELECT 1 FROM relation_entities re_af "
+                                    "WHERE re_af.event_id = r.id AND re_af.entity_key = ?)"
+                                )
+                                params_a.append(anc_key)
+                                if anc_key.startswith(("issue:", "pr:")):
+                                    wk_eq = cc_relations.normalize_work_item_key(anc_key)
+                                    if wk_eq:
+                                        parts.append(
+                                            "EXISTS (SELECT 1 FROM relation_entities re_aw "
+                                            "WHERE re_aw.event_id = r.id AND re_aw.entity_type = 'work_item' "
+                                            "AND re_aw.entity_key = ?)"
+                                        )
+                                        params_a.append(wk_eq)
+                            return "(" + " OR ".join(parts) + ")", params_a
+
+                        def _work_item_exists_clause(wk_key: str) -> tuple[str, list[Any]]:
+                            parts: list[str] = []
+                            params_w: list[Any] = []
+                            if has_rel_tbls:
+                                parts.append(
+                                    "EXISTS (SELECT 1 FROM relation_entities re_wf "
+                                    "WHERE re_wf.event_id = r.id AND re_wf.entity_type = 'work_item' "
+                                    "AND re_wf.entity_key = ?)"
+                                )
+                                params_w.append(wk_key)
+                            eq_ancs = _work_item_equiv_anchors(wk_key)
+                            ph_eq = ",".join("?" for _ in eq_ancs)
+                            parts.append(
+                                f"EXISTS (SELECT 1 FROM event_anchors ea_wf "
+                                f"WHERE ea_wf.event_id = r.id AND ea_wf.anchor IN ({ph_eq}))"
+                            )
+                            params_w.extend(eq_ancs)
+                            return "(" + " OR ".join(parts) + ")", params_w
+
+                        if has_item_id and item_id is not None:
+                            vis_item_sql = cc_relations._visible_raw_sql(
+                                "r", now, agent=agent, has_blob_col=has_blob_r
+                            )
+                            item_seed_ids: set[str] = set()
+                            if item_id.startswith("ep_"):
+                                ep_gate = f"AND {episode_scope_sql('e', at_ms=now)}" if agent else ""
+                                item_seed_ids.update(
+                                    str(r0[0])
+                                    for r0 in conn.execute(
+                                        f"""SELECT ee.raw_id FROM episodes e
+                                            JOIN episode_events ee ON ee.episode_id = e.id
+                                            JOIN raw_events r ON r.id = ee.raw_id
+                                            WHERE e.id = ? {ep_gate} AND {vis_item_sql}""",
+                                        (item_id,),
+                                    ).fetchall()
+                                )
+                            elif item_id.startswith("dec_"):
+                                dec_gate = (
+                                    f"AND d.privacy_tier IN ('shareable','redacted') "
+                                    f"AND {evidence_sql('decision', 'd', at_ms=now)}"
+                                    if agent
+                                    else ""
+                                )
+                                if conn.execute(
+                                    f"SELECT 1 FROM decisions d WHERE d.id = ? {dec_gate}", (item_id,)
+                                ).fetchone():
+                                    item_seed_ids.update(
+                                        str(r0[0])
+                                        for r0 in conn.execute(
+                                            f"""SELECT de.raw_id FROM decision_evidence de
+                                                JOIN raw_events r ON r.id = de.raw_id
+                                                WHERE de.decision_id = ? AND {vis_item_sql}""",
+                                            (item_id,),
+                                        ).fetchall()
+                                    )
+                            elif item_id.startswith("mem_"):
+                                mem_gate = (
+                                    f"AND {self._active_memory_sql(conn, at_ms=now, agent=True)}"
+                                    if agent
+                                    else "AND deleted=0"
+                                )
+                                if conn.execute(
+                                    f"SELECT 1 FROM memories WHERE id = ? {mem_gate}", (item_id,)
+                                ).fetchone():
+                                    item_seed_ids.update(
+                                        str(r0[0])
+                                        for r0 in conn.execute(
+                                            f"""SELECT me.raw_id FROM memory_evidence me
+                                                JOIN raw_events r ON r.id = me.raw_id
+                                                WHERE me.memory_id = ? AND {vis_item_sql}""",
+                                            (item_id,),
+                                        ).fetchall()
+                                    )
+                            else:
+                                if cc_relations._fetch_visible_raw_map(
+                                    conn, {item_id}, at_ms=now, agent=agent
+                                ):
+                                    item_seed_ids.add(item_id)
+
+                            if item_seed_ids:
+                                expanded_item_ids = set(item_seed_ids)
+                                if has_rel_tbls:
+                                    seed_j = json.dumps(sorted(item_seed_ids))
+                                    for er in conn.execute(
+                                        f"""SELECT e.src_kind, e.src_id, e.dst_kind, e.dst_id, e.evidence_raw_id
+                                            FROM relation_edges e
+                                            JOIN raw_events r ON r.id = e.evidence_raw_id
+                                            WHERE {vis_item_sql}
+                                              AND (e.evidence_raw_id IN (SELECT value FROM json_each(?))
+                                                   OR (e.src_kind='raw' AND e.src_id IN (SELECT value FROM json_each(?)))
+                                                   OR (e.dst_kind='raw' AND e.dst_id IN (SELECT value FROM json_each(?))))""",
+                                        (seed_j, seed_j, seed_j),
+                                    ).fetchall():
+                                        expanded_item_ids.add(str(er["evidence_raw_id"]))
+                                        if er["src_kind"] == "raw":
+                                            expanded_item_ids.add(str(er["src_id"]))
+                                        if er["dst_kind"] == "raw":
+                                            expanded_item_ids.add(str(er["dst_id"]))
+                                    for (eid,) in conn.execute(
+                                        f"""SELECT DISTINCT re2.event_id
+                                            FROM relation_entities re1
+                                            JOIN relation_entities re2
+                                              ON re2.entity_type = re1.entity_type
+                                             AND re2.entity_key = re1.entity_key
+                                            JOIN raw_events r ON r.id = re2.event_id
+                                            WHERE re1.event_id IN (SELECT value FROM json_each(?))
+                                              AND re1.entity_type = 'work_item'
+                                              AND {vis_item_sql}""",
+                                        (seed_j,),
+                                    ).fetchall():
+                                        expanded_item_ids.add(str(eid))
+                                conds_it: list[str] = []
+                                params_it: list[Any] = [
+                                    json.dumps(sorted(expanded_item_ids)),
+                                    dom_src,
+                                    *proj_params_r,
+                                ]
+                                if has_anchor and norm_anc:
+                                    c_a, p_a = _anchor_exists_clause(norm_anc)
+                                    conds_it.append(f"AND {c_a}")
+                                    params_it.extend(p_a)
+                                if has_work_item and norm_wk:
+                                    c_w, p_w = _work_item_exists_clause(norm_wk)
+                                    conds_it.append(f"AND {c_w}")
+                                    params_it.extend(p_w)
+                                extra_tl_rows = conn.execute(
+                                    f"""SELECT r.* FROM json_each(?) x
+                                        CROSS JOIN raw_events r ON r.id = x.value
+                                        WHERE r.deleted = 0 AND r.source != ? {vis_r_scope}
+                                          {' '.join(conds_it)}
+                                        ORDER BY r.t_start DESC LIMIT 12""",
+                                    params_it,
+                                ).fetchall()
+                        elif has_anchor and norm_anc:
+                            extra_conds: list[str] = []
+                            extra_params: list[Any] = [norm_anc, dom_src, *proj_params_r]
+                            if has_work_item and norm_wk:
+                                c_w, p_w = _work_item_exists_clause(norm_wk)
+                                extra_conds.append(f"AND {c_w}")
+                                extra_params.extend(p_w)
                             extra_tl_rows = conn.execute(
                                 f"""WITH recent_anc AS (
                                         SELECT event_id FROM event_anchors
@@ -18142,12 +18409,11 @@ class HubStore:
                                     SELECT r.* FROM recent_anc ra
                                     CROSS JOIN raw_events r ON r.id = ra.event_id
                                     WHERE r.deleted = 0 AND r.source != ? {vis_r_scope}
+                                      {' '.join(extra_conds)}
                                     LIMIT 12""",
-                                (norm_anc, dom_src, *proj_params_r),
+                                extra_params,
                             ).fetchall()
-                    elif work_item and str(work_item).strip() and cc_relations.has_relations_tables(conn):
-                        norm_wk = cc_relations.normalize_work_item_key(work_item)
-                        if norm_wk:
+                        elif has_work_item and norm_wk and has_rel_tbls:
                             extra_tl_rows = conn.execute(
                                 f"""WITH recent_wk AS (
                                         SELECT event_id FROM relation_entities
@@ -18160,19 +18426,101 @@ class HubStore:
                                     LIMIT 12""",
                                 (norm_wk, dom_src, *proj_params_r),
                             ).fetchall()
-                    elif resolved_project and not item_id:
-                        extra_tl_rows = conn.execute(
-                            f"""SELECT r.* FROM raw_events r
-                                WHERE r.project = ? AND r.deleted = 0 AND r.source != ? {vis_r_scope}
-                                ORDER BY r.t_start DESC LIMIT 12""",
-                            (resolved_project, dom_src, *proj_params_r),
-                        ).fetchall()
+                        elif resolved_project:
+                            extra_tl_rows = conn.execute(
+                                f"""SELECT r.* FROM raw_events r
+                                    WHERE r.project = ? AND r.deleted = 0 AND r.source != ? {vis_r_scope}
+                                    ORDER BY r.t_start DESC LIMIT 12""",
+                                (resolved_project, dom_src, *proj_params_r),
+                            ).fetchall()
+
+                        # Filter out JSON-context mechanical tool rows (`role="tool"` / `origin="tool"`).
+                        filtered_extra: list[sqlite3.Row] = []
+                        for row in extra_tl_rows:
+                            if is_mechanical_ai_tool_record(row):
+                                continue
+                            try:
+                                row_ev = json.loads(row["event_json"] or "{}")
+                            except (TypeError, ValueError):
+                                row_ev = {}
+                            if isinstance(row_ev, dict) and is_mechanical_ai_tool_record(
+                                {
+                                    **row_ev,
+                                    "source": row["source"],
+                                    "kind": row["kind"],
+                                    "curation_tier": row["curation_tier"],
+                                    "body_text": row["body_text"],
+                                }
+                            ):
+                                continue
+                            filtered_extra.append(row)
+                        extra_tl_rows = filtered_extra
+
+                        # Compute real `effective_status` from visible temporal `relation_edges`!
+                        if extra_tl_rows and has_rel_tbls:
+                            extra_ids = [str(r["id"]) for r in extra_tl_rows]
+                            vis_ev_sql = cc_relations._visible_raw_sql(
+                                "ev_r", now, agent=agent, has_blob_col=has_blob_r
+                            )
+                            t_edges = conn.execute(
+                                f"""SELECT e.src_kind, e.src_id, e.relation, e.dst_id, e.evidence_raw_id, e.t_event
+                                    FROM relation_edges e
+                                    JOIN raw_events ev_r ON ev_r.id = e.evidence_raw_id
+                                    WHERE e.dimension = 'temporal'
+                                      AND e.dst_kind = 'raw'
+                                      AND e.dst_id IN (SELECT value FROM json_each(?))
+                                      AND {vis_ev_sql}
+                                    ORDER BY e.t_event ASC, e.evidence_raw_id ASC""",
+                                (json.dumps(extra_ids),),
+                            ).fetchall()
+                            src_raw_ids = {
+                                str(te["src_id"]) for te in t_edges if te["src_kind"] == "raw"
+                            }
+                            vis_src_raw = (
+                                cc_relations._fetch_visible_raw_map(
+                                    conn, src_raw_ids, at_ms=now, agent=agent
+                                )
+                                if src_raw_ids
+                                else {}
+                            )
+                            for te in t_edges:
+                                if te["src_kind"] == "raw" and str(te["src_id"]) not in vis_src_raw:
+                                    continue
+                                rel_t = str(te["relation"] or "")
+                                src_ev = (
+                                    str(te["src_id"])
+                                    if te["src_kind"] == "raw"
+                                    else str(te["evidence_raw_id"])
+                                )
+                                dst_ev = str(te["dst_id"])
+                                if rel_t in {"supersedes", "replaces"}:
+                                    extra_superseded_by[dst_ev] = src_ev
+                                elif rel_t == "cancels":
+                                    extra_cancelled_by[dst_ev] = src_ev
+                                elif rel_t == "reschedules":
+                                    extra_rescheduled_by[dst_ev] = src_ev
                 existing_tl_ids = {str(t.get("id") or "") for t in rel_timeline}
                 for row in extra_tl_rows:
                     rid = str(row["id"])
                     if rid in existing_tl_ids:
                         continue
                     existing_tl_ids.add(rid)
+                    if rid in extra_cancelled_by:
+                        eff_st = "cancelled"
+                    elif rid in extra_superseded_by:
+                        eff_st = "superseded"
+                    elif rid in extra_rescheduled_by:
+                        eff_st = "rescheduled"
+                    elif row["valid_until"] is not None and int(row["valid_until"]) <= now:
+                        eff_st = "expired"
+                    else:
+                        eff_st = "active"
+                    tl_title = cc_relations.safe_text(row["title"] or "") if agent else (row["title"] or "")
+                    tl_snip = (
+                        cc_relations.safe_text((row["body_text"] or "")[:280])
+                        if agent
+                        else (row["body_text"] or "")[:280]
+                    )
                     rel_timeline.append(
                         {
                             "id": rid,
@@ -18183,9 +18531,12 @@ class HubStore:
                             "episode_id": row["episode_id"],
                             "t_start": int(row["t_start"] or 0),
                             "t_end": int(row["t_end"] or row["t_start"] or 0),
-                            "title": row["title"] or "",
-                            "snippet": (row["body_text"] or "")[:280],
-                            "effective_status": "active",
+                            "title": tl_title,
+                            "snippet": tl_snip,
+                            "effective_status": eff_st,
+                            "superseded_by": extra_superseded_by.get(rid),
+                            "cancelled_by": extra_cancelled_by.get(rid),
+                            "rescheduled_by": extra_rescheduled_by.get(rid),
                             "work_items": [],
                             "stage": None,
                         }
@@ -19678,7 +20029,9 @@ class HubStore:
         cursor_rowid = max(0, int(start_after_rowid or 0))
         in_chunk_size = 400
         window_step = max(bsize * 25, 50_000)
-        protected_tiers = frozenset({"tool_trace", "curated", "manual", "pinned"})
+        human_protected_tiers = frozenset({"curated", "manual", "pinned"})
+        protected_tiers = frozenset({"tool_trace", *human_protected_tiers})
+        human_protected_sql = "COALESCE(r.curation_tier, '') NOT IN ('curated', 'manual', 'pinned')"
         mech_r = mechanical_ai_tool_sql("r")
 
         with self._tx(False) as conn:
@@ -19721,6 +20074,7 @@ class HubStore:
                     CROSS JOIN raw_events r ON r.id = f.raw_id
                     WHERE f.rowid IN ({ph})
                       AND {rowid_clause}{mech_r}
+                      AND {human_protected_sql}
                       AND NOT EXISTS (
                           SELECT 1 FROM raw_fts_rowids m
                           WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
@@ -19755,6 +20109,7 @@ class HubStore:
                     CROSS JOIN raw_events r ON r.id = f.raw_id
                     WHERE f.rowid > ? AND f.rowid <= ?
                       AND {rowid_clause}{mech_r}
+                      AND {human_protected_sql}
                       AND NOT EXISTS (
                           SELECT 1 FROM raw_fts_rowids m
                           WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
@@ -19808,7 +20163,8 @@ class HubStore:
                             {raw_fts_expr},
                             {chunks_fts_expr}
                         FROM raw_events r NOT INDEXED
-                        WHERE {rowid_prefix}{mech_r}""",
+                        WHERE {rowid_prefix}{mech_r}
+                          AND {human_protected_sql}""",
                     rowid_params,
                 ).fetchone()
                 tagged_events = int(summary[0] or 0)
@@ -19932,6 +20288,7 @@ class HubStore:
                         FROM raw_events r NOT INDEXED
                         WHERE r.rowid > ? AND r.rowid <= ?
                           AND {mech_r}
+                          AND {human_protected_sql}
                           AND ({needs_work_sql})
                         ORDER BY r.rowid ASC
                         LIMIT ?""",
@@ -19952,16 +20309,41 @@ class HubStore:
                                 last_rowid = next_rid - 1
                     continue
 
-            ids = [str(row["id"]) for row in rows]
+            ids = [
+                str(row["id"])
+                for row in rows
+                if str(row["curation_tier"] or "") not in human_protected_tiers
+            ]
             untagged_ids = [
                 str(row["id"])
                 for row in rows
                 if str(row["curation_tier"] or "") not in protected_tiers
             ]
             batch_last_rowid = int(rows[-1]["_rowid"])
+            if not ids:
+                last_rowid = batch_last_rowid if len(rows) == bsize else window_end
+                continue
             batch_sem_deleted = 0
 
             with self._tx(True) as conn:
+                # Re-verify current curation_tier atomically inside write txn so concurrently
+                # curated/manual/pinned rows never lose derived indexes.
+                live_prune_ids: list[str] = []
+                for start in range(0, len(ids), in_chunk_size):
+                    chunk = ids[start : start + in_chunk_size]
+                    ph = ",".join("?" for _ in chunk)
+                    live_prune_ids.extend(
+                        str(lr[0])
+                        for lr in conn.execute(
+                            f"""SELECT id FROM raw_events
+                                WHERE id IN ({ph})
+                                  AND COALESCE(curation_tier, '') NOT IN ('curated', 'manual', 'pinned')""",
+                            chunk,
+                        ).fetchall()
+                    )
+                ids = live_prune_ids
+                live_id_set = set(ids)
+                untagged_ids = [uid for uid in untagged_ids if uid in live_id_set]
                 if untagged_ids:
                     for start in range(0, len(untagged_ids), in_chunk_size):
                         chunk = untagged_ids[start : start + in_chunk_size]
@@ -20050,7 +20432,23 @@ class HubStore:
             def _flush_untracked_batch(tbl_name: str, batch: list[tuple[int, str]]) -> None:
                 nonlocal deleted_fts_rows, batches_written
                 with self._tx(True) as wconn:
+                    batch_rids = sorted({rid for _, rid in batch})
+                    protected_now: set[str] = set()
+                    for start in range(0, len(batch_rids), in_chunk_size):
+                        chunk = batch_rids[start : start + in_chunk_size]
+                        ph = ",".join("?" for _ in chunk)
+                        protected_now.update(
+                            str(pr[0])
+                            for pr in wconn.execute(
+                                f"""SELECT id FROM raw_events
+                                    WHERE id IN ({ph})
+                                      AND COALESCE(curation_tier, '') IN ('curated', 'manual', 'pinned')""",
+                                chunk,
+                            ).fetchall()
+                        )
                     for fts_rid, rid in batch:
+                        if rid in protected_now:
+                            continue
                         cur = wconn.execute(
                             f"DELETE FROM {tbl_name} WHERE rowid=? AND raw_id=?",
                             (fts_rid, rid),

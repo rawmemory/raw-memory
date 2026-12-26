@@ -18,29 +18,72 @@ from .context_stream import RawContext, _eligible, event_stamp, public_id
 from .evidence_visibility import ordinary_source, raw_scope_sql
 from .markdown_sync import estimate_text_tokens
 from .models import now_ms
-from .privacy import redact_sensitive_text
+from .privacy import is_outbound_identifier, redact_sensitive_text
 from .store import HubStore, HubStoreError
 from .work_lifecycle import delivery_stage, normalize_work_lifecycle
 
 MAX_BRIEF_ITEMS = 12
+MAX_BRIEF_BROWSER_ITEMS = 4
 TextPins = tuple[tuple[str, str], ...]
 _DAY = 86_400_000
 _CI = ("workflow_run", "ci_run")
 _DELIVERY = ("issue", "pull_request", "pr", "work_item", "deployment", "release", "milestone", "task", *_CI)
+_HEX64_RE = re.compile(r"[a-fA-F0-9]{64}")
+_HEX32_RE = re.compile(r"[a-fA-F0-9]{32}")
+_OPAQUE_ID_RE = re.compile(r"opaque\.[a-f0-9]{64}")
+_BRIEF_ID_FIELDS = frozenset({
+    "id", "evidence_id", "evidence_ids", "decision_id", "overlaps", "newer_id", "older_id", "src_id", "dst_id",
+})
+_HOME_PATH_RE = re.compile(r"/(?:Users|home)/[^/\s]+")
 
 
 def compact_json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
+def _is_preserved_brief_identifier(field: str, value: str) -> bool:
+    if field == "stamp":
+        return _HEX64_RE.fullmatch(value) is not None
+    if field == "object_id":
+        return _HEX32_RE.fullmatch(value) is not None
+    if field in _BRIEF_ID_FIELDS:
+        return is_outbound_identifier(field, value) or _OPAQUE_ID_RE.fullmatch(value) is not None
+    return False
+
+
+def scrub_brief_payload(obj: Any, field: str = "") -> Any:
+    """Scrub outbound PII/secrets/home paths from brief payloads without corrupting stamps or opaque IDs."""
+    if isinstance(obj, str):
+        if _is_preserved_brief_identifier(field, obj):
+            return obj
+        safe = _HOME_PATH_RE.sub("/<home>", obj)
+        return redact_sensitive_text(safe)[0]
+    if type(obj) is int and 13_000_000_000 <= obj < 20_000_000_000:
+        return redact_sensitive_text(str(obj))[0]
+    if isinstance(obj, list):
+        return [scrub_brief_payload(item, field) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(scrub_brief_payload(item, field) for item in obj)
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            safe_k = redact_sensitive_text(_HOME_PATH_RE.sub("/<home>", str(k)))[0]
+            out[safe_k] = scrub_brief_payload(v, str(k))
+        return out
+    return obj
+
+
 def brief_text(result: dict[str, Any], *, text_pins: TextPins = ()) -> str:
     """Only the session-bound brief can resolve short text pins to structured citations."""
     if result.get("paused"):
         return "Context paused."
-    if result.get("truncated") and not result["items"]:
+    items = result.get("items") or []
+    rel = result.get("cross_channel_relations") or {}
+    browser = result.get("browser_context") or []
+    if result.get("truncated") and not items and not rel and not browser:
         return "Evidence exceeds this budget. Availability unknown. Increase max_tokens."
     rows = ["Evidence only. Availability unknown. Confirm actions."]
-    for index, item in enumerate(result["items"]):
+    for index, item in enumerate(items):
         flag = " [overlapping times]" if item.get("overlaps") else ""
         end = f" to {item['until']}" if item.get("until") else ""
         project = f" project={compact_json(item['project'])}" if item.get("project") else ""
@@ -49,6 +92,42 @@ def brief_text(result: dict[str, Any], *, text_pins: TextPins = ()) -> str:
             ref, version = text_pins[index]
             prefix, title = f"id={ref} stamp={version} ", compact_json(title)
         rows.append(f"{prefix}{item['type']} {item['at']}{end}{flag}{project} {title}")
+    for b_index, b_item in enumerate(browser):
+        b_kind = str(b_item.get("signal_kind") or b_item.get("type") or "page")
+        b_dom = f" {b_item['domain']}" if b_item.get("domain") else ""
+        b_proj = f" project={compact_json(b_item['project'])}" if b_item.get("project") else ""
+        prefix, b_title = "", str(b_item.get("title") or "")
+        pin_idx = len(items) + b_index
+        if text_pins and pin_idx < len(text_pins):
+            ref, version = text_pins[pin_idx]
+            prefix, b_title = f"id={ref} stamp={version} ", compact_json(b_title)
+        rows.append(f"{prefix}browser:{b_kind}{b_dom}{b_proj} {b_title}")
+    if isinstance(rel, dict):
+        for wk in rel.get("work_items") or []:
+            wk_key = str(wk.get("work_item_key") or "")
+            stage = str(wk.get("latest_stage") or "linked")
+            status = str(wk.get("effective_status") or "active")
+            due = f" due={wk['due_at']}" if wk.get("due_at") else ""
+            proj = f" project={compact_json(wk['project'])}" if wk.get("project") else ""
+            title = f" {wk['latest_title']}" if wk.get("latest_title") else ""
+            rows.append(f"relation work_item {wk_key} stage={stage} status={status}{due}{proj}{title}")
+        for ts in rel.get("temporal_supersessions") or []:
+            title = f" {ts['title']}" if ts.get("title") else ""
+            rows.append(f"relation {ts.get('relation', 'supersedes')} {ts.get('older_id', '')}{title}")
+        for ex in rel.get("executions") or []:
+            sk = str(ex.get("session_key") or "")
+            st = str(ex.get("latest_status") or "observed")
+            stopped = f" stopped={ex['stopped_at']}" if ex.get("stopped_at") else ""
+            nxt = f" next={ex['next_step']}" if ex.get("next_step") else ""
+            rows.append(f"relation execution {sk} status={st}{stopped}{nxt}")
+        for cl in rel.get("causal_links") or []:
+            rows.append(
+                f"relation causal {cl.get('src_id', '')} {cl.get('relation', '')} {cl.get('dst_id', '')}"
+            )
+        for person in rel.get("active_people") or []:
+            roles = ",".join(str(r) for r in (person.get("roles") or []))
+            role_part = f" roles={roles}" if roles else ""
+            rows.append(f"relation person {person.get('display_name') or person.get('person_key', '')}{role_part}")
     return "\n".join(rows) if len(rows) > 1 else "No qualifying evidence in the selected window. Availability unknown."
 
 
@@ -603,7 +682,7 @@ def _browser_objects(
         conn,
         query=query or None,
         project=project,
-        limit=4,
+        limit=MAX_BRIEF_BROWSER_ITEMS,
         days=0 if query else 7,
         now=now,
         blobs=store.blobs,
@@ -643,9 +722,16 @@ def build_brief(
     # Keep one current work item near the front. Do not insert historical
     # notes between a collision pair or ahead of the nearest deadline.
     candidates = [
-        *first[:1], *work[:1], *first[1:], *decisions[:1], *signals[:1],
-        *remaining, *work[1:], *decisions[1:], *signals[1:],
+        scrub_brief_payload(entry)
+        for entry in (
+            *first[:1], *work[:1], *first[1:], *decisions[:1], *signals[:1],
+            *remaining, *work[1:], *decisions[1:], *signals[1:],
+        )
     ]
+    if relations_data:
+        relations_data = scrub_brief_payload(relations_data)
+    if browser_items:
+        browser_items = [scrub_brief_payload(b_item) for b_item in browser_items]
     for entry in candidates:
         if len(items) >= MAX_BRIEF_ITEMS:
             result["truncated"] = True
