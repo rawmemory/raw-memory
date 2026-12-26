@@ -276,7 +276,7 @@ def test_worker_reply_is_bounded_to_valid_identity_facts(invalid):
     from context_collectors.capture_rollouts import _validate
 
     with pytest.raises(ValueError):
-        _validate(json.dumps(invalid).encode(), 2, 10)
+        _validate(json.dumps([*invalid, 0, 0]).encode(), 2, 10)
 
 
 def test_buffered_result_is_rechecked_before_counting(archive, monkeypatch):

@@ -414,7 +414,7 @@ def test_real_collector_compares_tracked_synthetic_conversation_in_preview(
         "".join(
             json.dumps(obj) + "\n"
             for obj in (
-                {"type": "session_meta", "timestamp": stamp, "payload": {"id": "fictional-scan"}},
+                {"type": "session_meta", "timestamp": stamp, "payload": {"id": "fictional-scan", "source": "cli"}},
                 {
                     "type": "event_msg",
                     "timestamp": stamp,

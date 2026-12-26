@@ -12,7 +12,7 @@ from pathlib import Path
 from context_hub.cloud_files import safe_directory
 
 from . import capture_audit as audit
-from . import capture_bookmarks, capture_messages
+from . import capture_bookmarks, capture_codex_files, capture_messages
 from .browser import load_browser_config
 from .capture_browser_gaps import GAP_HINTS
 from .capture_conversations import _ALIASES, CONFLICT_FIELDS, PROVIDERS
@@ -45,6 +45,7 @@ _FIELDS = (
     "role_matched", "body_matched", "time_matched", "order_compared", "order_matched",
     "missing_inbox", "no_transcript", "legacy_without_text",
     "manifest_age_minutes", "chunks", "filtered", "retained", "files",
+    *capture_codex_files.FIELDS,
     "unsafe_or_unavailable_database", "permission_denied", "sqlite_read_error", "snapshot_io_error",
     "unsupported_history", "compressed_replacement_candidates", "indexed_only_turns",
     "indexed_only_unseen_session", "indexed_only_pending_session", "indexed_only_other",
@@ -120,6 +121,15 @@ def _projection(raw: dict, source: str, provider: str | None, start: int, end: i
             ):
                 status = "partial"
     if source == "ai_chat":
+        if provider == "codex" and "active_files" in stats and (
+            stats["active_files"] + stats["archived_files"] != stats["files"]
+            or stats["compressed_files"] > stats["files"]
+            or stats.get("indexed_only_enrolled_session", 0) > stats.get("indexed_only_other", 0)
+            or stats.get("compressed_replacement_candidates", 0) != sum(stats.get(k, 0) for k in (
+                "compressed_matching_cursors", "compressed_changed_cursors", "compressed_unverified_cursors",
+            ))
+        ):
+            raise ValueError
         parts = [stats[k] for k in ("role_matched", "time_matched", "body_matched")]
         if (not sum(parts) - 2 * matched <= stats["fully_matched"] <= min(parts) <= max(parts) <= matched
                 or stats["compared"] > stats["files"]

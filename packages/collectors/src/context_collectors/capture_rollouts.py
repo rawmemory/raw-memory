@@ -63,12 +63,12 @@ def _validate(raw: bytearray, start: int, end: int) -> list | str:
         raise _Blocked
     if isinstance(reply, str) and reply in _ERRORS:
         return reply
-    if not isinstance(reply, list) or len(reply) != 4:
+    if not isinstance(reply, list) or len(reply) != 6:
         raise ValueError
-    malformed, turns, pending, undated = reply
+    malformed, turns, pending, undated, unrecognized, uncertain = reply
     if not isinstance(turns, list) or any(
-        type(x) is not int or x < 0 for x in (malformed, pending, undated)
-    ) or pending:
+        type(x) is not int or not 0 <= x < 2**53 for x in (malformed, pending, undated, unrecognized, uncertain)
+    ) or pending or uncertain > len(turns):
         raise ValueError
     for item in turns:
         if not isinstance(item, list) or len(item) not in (7, 8):

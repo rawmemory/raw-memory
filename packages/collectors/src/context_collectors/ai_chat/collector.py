@@ -14,6 +14,7 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
+from context_hub.cloud_files import is_placeholder, safe_directory
 from context_hub.models import RawEventIn
 
 from ..runtime import (
@@ -185,7 +186,7 @@ def _boundary(path: Path, *, inode: int, offset: int) -> str:
 
 def _start_read(path: Path, expected_inode: int | None) -> tuple[os.stat_result, str]:
     before = path.stat(follow_symlinks=False)
-    if not stat.S_ISREG(before.st_mode) or (
+    if not stat.S_ISREG(before.st_mode) or is_placeholder(path, before) or (
         expected_inode is not None and before.st_ino != expected_inode
     ):
         raise OSError("transcript changed since discovery")
@@ -699,6 +700,11 @@ class AIChatCollector:
         files, _ = self._discover_glob_files(root, patterns)
         return files
 
+    def _archived_codex(self, path: Path) -> bool:
+        archive = self.paths.codex_archived
+        active = self.paths.codex_sessions
+        return bool(archive and path.is_relative_to(archive) and not (active and path.is_relative_to(active)))
+
     def _scan_codex_entries(self) -> tuple[list[tuple[int, int, int, Path]], int, int]:
         """Discover Codex rollouts across both active `sessions` and `archived_sessions`.
 
@@ -737,7 +743,7 @@ class AIChatCollector:
     def _scan_suffix_entries_unfiltered(
         self, root: Path | None, suffixes: tuple[str, ...]
     ) -> list[tuple[int, int, int, Path]]:
-        if not root or not root.is_dir():
+        if not root or not safe_directory(root):
             return []
         entries: list[tuple[int, int, int, Path]] = []
         stack: list[str] = [str(root)]
@@ -1222,6 +1228,8 @@ class AIChatCollector:
             return
         report.sources_scanned += 1
         try:
+            if not safe_directory(path.parent):
+                raise OSError("Transcript parent changed after discovery")
             if cp_stats is not None:
                 cp = checkpoints.get(self.name, source_key) if stat_cp is not None else None
                 cursor = (cp or {}).get("cursor")
@@ -1271,6 +1279,7 @@ class AIChatCollector:
                 and isinstance(prev_state, dict)
                 and prev_state.get("format_version") == 1
                 and _can_resume_turns("codex", prev_state)
+                and not prev_state.get("closed_tail")
             )
             start_offset = cp_offset if can_resume else 0
             next_state: dict[str, Any] = {}
@@ -1279,6 +1288,7 @@ class AIChatCollector:
                 byte_offset=start_offset,
                 state=prev_state if can_resume else None,
                 state_out=next_state,
+                allow_complete_tail=self._archived_codex(path),
             )
             raw_next_offset = next_state.get("next_offset")
             saved_offset = (
@@ -1309,6 +1319,7 @@ class AIChatCollector:
                 budget.record_bytes(bytes_read)
                 budget.record_file_done()
             _report_jsonl_gaps(report, "codex", saved_cp)
+            report.gap("codex", "unrecognized_messages", next_state.get("unrecognized_messages", 0))
             if cp_cache is not None:
                 cp_cache[source_key] = saved_cp
             if cp_stats is not None:

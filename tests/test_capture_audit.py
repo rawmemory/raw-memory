@@ -57,7 +57,7 @@ def _tripwire(*args, **kwargs):
 def _jsonl(session: str, at: int) -> str:
     timestamp = datetime.fromtimestamp(at / 1000, UTC).isoformat()
     return "".join(json.dumps(line) + "\n" for line in (
-        {"type": "session_meta", "timestamp": timestamp, "payload": {"id": session}},
+        {"type": "session_meta", "timestamp": timestamp, "payload": {"id": session, "source": "cli"}},
         {"type": "event_msg", "timestamp": timestamp, "payload": {
             "type": "item_completed", "thread_id": session,
             "item": {"id": "m", "type": "UserMessage", "content": [{"type": "text", "text": "Synthetic secret"}]},

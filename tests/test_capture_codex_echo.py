@@ -31,7 +31,7 @@ def history(tmp_path, monkeypatch):
     logs = tmp_path / "source"
     logs.mkdir()
     file = logs / "rollout-sample.jsonl"
-    _line(file, "session_meta", now, id="private-session")
+    _line(file, "session_meta", now, id="private-session", source="cli")
     collector = AIChatCollector(paths=AIChatPaths(codex_sessions=logs, enabled_providers=("codex",)))
     monkeypatch.setattr(capture_audit, "AIChatCollector", lambda **kw: collector)
     with closing(HubStore(tmp_path / "hub")) as store:
@@ -194,7 +194,7 @@ def test_worker_rejects_unbounded_or_unverifiable_echoes(copies):
 
     row = ["a" * 64, 10000, False, True, "b" * 64, "user", 3, copies]
     with pytest.raises(ValueError):
-        _validate(json.dumps([0, [row], 0, 0]).encode(), 1, 10001)
+        _validate(json.dumps([0, [row], 0, 0, 0, 0]).encode(), 1, 10001)
 
 
 def test_two_wire_lines_can_have_the_same_single_withdrawal(history):

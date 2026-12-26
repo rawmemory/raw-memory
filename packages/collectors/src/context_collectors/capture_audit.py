@@ -47,7 +47,8 @@ _INCOMPLETE = (
     "changed_during_read", "read_errors", "incomplete_read", "pending_or_changed",
     "truncated", "backlog", "malformed_lines", "invalid_times", "untracked", "legacy", "duplicate",
     "missing_asset_signature", "pending_bodies", "identity_conflicts", "fidelity_gaps", "order_gaps",
-    "previously_tracked_unseen",
+    "previously_tracked_unseen", "unrecognized_messages",
+    "compressed_changed_cursors", "compressed_unverified_cursors",
 )
 
 
@@ -181,10 +182,12 @@ def _same_file(item: tuple[int, int, int, Path]) -> bool:
 def _inspect_file(item: tuple[int, int, int, Path], start: int, end: int) -> list | str:
     state: dict[str, Any] = {}
     try:
-        if not _same_file(item):
+        if not safe_directory(item[3].parent) or not _same_file(item):
             return "changed_during_read"
         echoes: dict[int, list[tuple[str, int, int]]] = {}
-        turns = parse_codex_file(item[3], state_out=state, receipt_echoes=echoes)
+        # An enrolled job has already acknowledged the entire file, including
+        # a complete final object in a closed archive without a newline.
+        turns = parse_codex_file(item[3], state_out=state, receipt_echoes=echoes, allow_complete_tail=True)
         if not _same_file(item):
             return "changed_during_read"
         if state.get("next_offset") != item[2]:
@@ -193,18 +196,20 @@ def _inspect_file(item: tuple[int, int, int, Path], start: int, end: int) -> lis
 
         facts = []
         missing_clock = 0
+        uncertain = 0
         for turn in turns:
             if turn.provenance.connector != "chat-history/codex" or turn.kind != "chat_turn":
                 return "read_errors"
             if turn.t_start <= 0:
                 missing_clock += 1
             elif start <= turn.t_start <= end:
+                uncertain += int(turn.actor == "unknown" and turn.context.get("role") == "user")
                 entry = fact(turn)
                 copies = echoes.get(entry[6])
                 if copies and len(copies) <= 2 and all(start <= at <= end for _, at, _ in copies):
                     entry.append([[_key(turn.provenance.connector, sid), at, line] for sid, at, line in copies])
                 facts.append(entry)
-        return [state.get("malformed", 0), facts, 0, missing_clock]
+        return [state.get("malformed", 0), facts, 0, missing_clock, state.get("unrecognized_messages", 0), uncertain]
     except FileNotFoundError:
         return "changed_during_read"
     except Exception:

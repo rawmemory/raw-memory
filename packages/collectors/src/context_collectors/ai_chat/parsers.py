@@ -1034,7 +1034,7 @@ def make_chat_event(
     resolved_actor = provider
     if role == "user":
         resolved_actor = "subagent" if effective_is_subagent else (
-            "automation" if effective_origin == "automation" else "self"
+            effective_origin if effective_origin in ("automation", "unknown") else "self"
         )
     if role == "user" and resolved_actor != "self":
         # An agent-to-agent instruction can be phrased as a correction. Only
@@ -1281,9 +1281,6 @@ def parse_antigravity_records(
             event.privacy.tier = "shareable"
             event.privacy.device_bound = True
             event.context["native_session_id"] = conversation_id
-            if role == "user" and origin == "unknown":
-                event.actor = "unknown"
-                event.context.pop("signal_hints", None)
         turn_index += 1
 
     if known_project:
@@ -1312,6 +1309,46 @@ _CODEX_DEDUP_WINDOW_MS = 5_000
 _CODEX_SEEN_TURNS_RETENTION_MS = 2 * _CODEX_DEDUP_WINDOW_MS
 _CODEX_MAX_SEEN_TURNS = 4_000
 _CODEX_UNRESOLVED_TOOL_CALL_MAX = 128
+
+
+def _hidden_codex_message(*parts: dict) -> bool:
+    """Only public conversation messages can supply dialogue or reopen a reply."""
+    for part in parts:
+        metadata = part.get("metadata")
+        if (
+            part.get("recipient") not in (None, "all")
+            or part.get("channel") not in (None, "final", "commentary", "final_answer")
+            or part.get("phase") in ("analysis", "reasoning", "internal", "hidden")
+            or part.get("visibility") in ("hidden", "internal", "private")
+            or part.get("hidden") or part.get("is_hidden") or part.get("is_visually_hidden_from_conversation")
+            or (isinstance(metadata, dict) and metadata.get("is_visually_hidden_from_conversation"))
+        ):
+            return True
+    return False
+
+
+def _codex_text(blocks: Any, allowed: tuple[str, ...]) -> str:
+    if isinstance(blocks, list):
+        blocks = [b for b in blocks if not isinstance(b, dict) or not _hidden_codex_message(b)]
+    return extract_text_blocks(blocks, allowed)
+
+
+def _unrecognized_codex_message(tag: Any, payload: dict, item: dict) -> bool:
+    kind, role = payload.get("type"), payload.get("role")
+    if tag == "response_item" and kind == "message":
+        return role not in ("assistant", "user", "developer", "system", "tool")
+    if tag == "event_msg" and kind == "item_completed":
+        name = item.get("type")
+        if name in ("UserMessage", "AgentMessage"):
+            expected = "user" if name == "UserMessage" else "assistant"
+            return role not in (None, expected) or item.get("role") not in (None, expected)
+        return isinstance(name, str) and name.lower().endswith("message") and name not in (
+            "DeveloperMessage", "SystemMessage", "ToolMessage",
+        )
+    if tag == "event_msg" and kind in ("user_message", "agent_message"):
+        return role not in (None, "user" if kind == "user_message" else "assistant")
+    return (tag in ("event_msg", "response_item") and isinstance(kind, str) and kind.endswith("_message")
+            and kind not in ("developer_message", "system_message", "tool_message"))
 
 
 def _normalize_codex_turn_hash(text: str) -> str:
@@ -1343,6 +1380,7 @@ def parse_codex_file(
     state: dict[str, Any] | None = None,
     state_out: dict[str, Any] | None = None,
     receipt_echoes: dict[int, list[tuple[str, int, int]]] | None = None,
+    allow_complete_tail: bool = False,
 ) -> list[RawEventIn]:
     """Parse a Codex rollout file (full or incremental byte-offset tail) with wire & same-session dedup."""
     is_compressed = path.suffix in {".zst", ".zstd"}
@@ -1381,17 +1419,22 @@ def parse_codex_file(
     raw_last_ts = resume_state.get("last_ts_ms")
     last_ts_ms: int | None = int(raw_last_ts) if isinstance(raw_last_ts, int) else None
 
-    native: dict[str, tuple[str, str, str, int | None, int, bool, str]] = {}
+    native: dict[tuple[int, str], tuple[str, str, str, int | None, int, bool, str]] = {}
     legacy: list[tuple[str, str, str, int | None, int, bool, str]] = []
     messages: list[tuple[str, str, str, int | None, int, bool, str]] = []
     tool_events: list[tuple[str, str, str, int | None, int, bool, str, dict[str, Any]]] = []
     malformed = 0
+    unrecognized_messages = 0
+    closed_tail = False
+    task_lines = [int(resume_state.get("task_line") or 0)]
+    last_task = resume_state.get("task_fingerprint")
     context_lines = [line_no]
-    contexts = [(cwd, model)]
+    contexts = [(cwd, model, origin, is_subagent, parent_session_id)]
 
     def _consume_line(raw_line: bytes, number: int) -> None:
         nonlocal session, origin, cwd, model, parent_session_id, is_subagent, own
         nonlocal saw_tool_call, last_ts_ms, handoff_turn, framed, malformed
+        nonlocal last_task, unrecognized_messages
         if not raw_line.strip():
             return
         try:
@@ -1445,12 +1488,14 @@ def parse_codex_file(
                 ):
                     origin = "subagent"
                     is_subagent = True
-                elif category == "automation" or src == "exec":
+                elif category == "automation" or src in ("exec", "automation"):
                     origin = "automation"
-                elif category == "user" or src in ("vscode", "cli", "desktop"):
+                elif category == "user" or (not category and src in ("vscode", "cli", "desktop")):
                     origin = "user"
+                else:
+                    origin = "unknown"
                 context_lines.append(number)
-                contexts.append((cwd, model))
+                contexts.append((cwd, model, origin, is_subagent, parent_session_id))
             return
         if tag == "turn_context":
             if not own:
@@ -1460,7 +1505,7 @@ def parse_codex_file(
             if isinstance(p.get("cwd"), str) and p["cwd"].strip():
                 cwd = p["cwd"].strip()
             context_lines.append(number)
-            contexts.append((cwd, model))
+            contexts.append((cwd, model, origin, is_subagent, parent_session_id))
             return
 
         item = p.get("item")
@@ -1475,8 +1520,16 @@ def parse_codex_file(
         if in_thread and tag == "event_msg" and p.get("type") == "task_started" and (
             p.get("thread_id") in (None, session)
         ):
-            framed = True
-            handoff_turn = False
+            tid = safe_id(p.get("turn_id"))
+            fingerprint = _normalize_codex_turn_hash(tid) if tid else None
+            if not fingerprint or last_task != fingerprint:
+                task_lines.append(number)
+                last_task = fingerprint
+                framed = True
+                handoff_turn = False
+        message = (tag == "event_msg" or (tag == "response_item" and p.get("type") == "message"))
+        hidden = message and _hidden_codex_message(obj, p, item)
+        unsupported = in_thread and _unrecognized_codex_message(tag, p, item)
         if (
             (own and (
                 (tag == "event_msg" and p.get("type") == "user_message")
@@ -1490,19 +1543,23 @@ def parse_codex_file(
                 and p.get("thread_id") in (None, session)
             )
         ):
-            body = p.get("message") or extract_text_blocks(
+            body = p.get("message") or _codex_text(
                 item.get("content") or p.get("content"), ("text", "Text", "input_text")
             )
             if _is_private_prompt(body):
                 handoff_turn = True
             elif (
-                handoff_turn and not framed and p.get("recipient") in (None, "all")
+                handoff_turn and not framed and not hidden and not unsupported
                 and p.get("thread_id") in (None, session) and sanitize_turn_text("user", body)[0]
             ):
                 # Sparse exports have no explicit task boundary. An empty
                 # envelope or tool notification must not reopen the reply.
                 handoff_turn = False
-        if handoff_turn:
+        if handoff_turn or hidden:
+            return
+        if unsupported:
+            # Report unsupported dialogue envelopes without retaining their labels or bodies.
+            unrecognized_messages += 1
             return
         if (
             tag == "event_msg"
@@ -1512,13 +1569,13 @@ def parse_codex_file(
             if not p.get("thread_id") and not own:
                 return
             role = "user" if item["type"] == "UserMessage" else "assistant"
-            text = extract_text_blocks(item.get("content"), ("text", "Text"))
+            text = _codex_text(item.get("content"), ("text", "Text"))
             cleaned, filtered = sanitize_turn_text(role, text)
             if cleaned:
                 ts_ms = parse_timestamp_ms(obj.get("timestamp"))
                 text_hash = _normalize_codex_turn_hash(cleaned)
                 idx = _codex_turn_id(item.get("id"), role=role, ts_ms=ts_ms, text_hash=text_hash)
-                native[idx] = (idx, role, cleaned, ts_ms, number, filtered, text_hash)
+                native[task_lines[-1], idx] = (idx, role, cleaned, ts_ms, number, filtered, text_hash)
         elif own and tag == "event_msg" and p.get("type") in ("user_message", "agent_message"):
             role = "user" if p["type"] == "user_message" else "assistant"
             text = p.get("message")
@@ -1533,7 +1590,7 @@ def parse_codex_file(
             role = p.get("role")
             if role not in ("assistant", "user") or p.get("recipient") not in (None, "all"):
                 return
-            text = extract_text_blocks(
+            text = _codex_text(
                 p.get("content"), ("output_text",) if role == "assistant" else ("input_text",)
             )
             cleaned, filtered = sanitize_turn_text(role, text)
@@ -1627,7 +1684,14 @@ def parse_codex_file(
                     break
                 # Guard against partial concurrent writes during incremental tailing
                 if state_out is not None and not raw_line.endswith(b"\n"):
-                    break
+                    if not allow_complete_tail:
+                        break
+                    try:
+                        if not isinstance(json.loads(raw_line), dict):
+                            break
+                    except (ValueError, UnicodeError):
+                        break
+                    closed_tail = True
                 cursor_offset += len(raw_line)
                 line_no += 1
                 _consume_line(raw_line, line_no)
@@ -1646,15 +1710,15 @@ def parse_codex_file(
                     stamps_by_role[speaker].append(at)
         for times in stamps_by_role.values():
             times.sort()
-        higher: dict[tuple[str, str, int], list[int]] = defaultdict(list)
-        preferred: dict[tuple[tuple[str, str, int], int], tuple[int, str]] = {}
+        higher: dict[tuple[str, str, int, int], list[int]] = defaultdict(list)
+        preferred: dict[tuple[tuple[str, str, int, int], int], tuple[int, str]] = {}
         for mode, turns in (("native", native.values()), ("legacy", legacy), ("messages", messages)):
-            current: dict[tuple[str, str, int], list[int]] = defaultdict(list)
+            current: dict[tuple[str, str, int, int], list[int]] = defaultdict(list)
             for turn in turns:
                 idx, role, text, ts, number, _, text_hash = turn
                 stamp = ts if ts is not None else -1
                 opposite = "assistant" if role == "user" else "user"
-                key = (role, text_hash, bisect_left(stamps_by_role[opposite], stamp))
+                key = (role, text_hash, bisect_left(stamps_by_role[opposite], stamp), bisect_right(task_lines, number))
                 window = _CODEX_DEDUP_WINDOW_MS if ts is not None else 0
                 stamps = higher.get(key, [])
                 pos = bisect_left(stamps, stamp - window)
@@ -1690,6 +1754,10 @@ def parse_codex_file(
         for idx, role, text, ts_ms, src_line_no, filtered, text_hash, extra_ctx in combined_turns:
             cid = extra_ctx.get("call_id") if extra_ctx else None
             dedup_key = f"{role}:{cid}:{text_hash}" if cid else f"{role}:{text_hash}"
+            # A confirmed task boundary separates even identical prompts when
+            # the previous attempt ended without a visible assistant reply.
+            if extra_ctx is None and (task_line := task_lines[bisect_right(task_lines, src_line_no) - 1]):
+                dedup_key += f":task-{task_line}"
             prev_ts = seen_turns.get(dedup_key)
             dialog = extra_ctx is None and role in {"user", "assistant"}
             same_turn = not dialog or last_dialog_role in (None, role)
@@ -1703,9 +1771,9 @@ def parse_codex_file(
             seen_turns.pop(dedup_key, None)
             seen_turns[dedup_key] = ts_ms if ts_ms is not None else -1
 
-            ev_origin = "subagent" if is_subagent else ("tool" if role == "tool" else origin)
+            message_cwd, message_model, source, child, parent = contexts[bisect_right(context_lines, src_line_no) - 1]
+            ev_origin = "subagent" if child else ("tool" if role == "tool" else source)
             ev_hints: list[str] | None = [] if extra_ctx is not None else None
-            message_cwd, message_model = contexts[bisect_right(context_lines, src_line_no) - 1]
             ev = make_chat_event(
                 provider="codex",
                 session_id=session,
@@ -1716,8 +1784,8 @@ def parse_codex_file(
                 project=project,
                 cwd=message_cwd,
                 origin=ev_origin,
-                parent_session_id=parent_session_id,
-                is_subagent=is_subagent,
+                parent_session_id=parent,
+                is_subagent=child,
                 reflexive_filtered=filtered,
                 signal_hints=ev_hints,
                 locator=f"codex://{path.name}#{idx}",
@@ -1769,6 +1837,10 @@ def parse_codex_file(
                 "line_no": line_no,
                 "turn_index": base_turn_index + len(events),
                 "wire_modes": wire_modes,
+                "task_line": task_lines[-1],
+                "task_fingerprint": last_task,
+                "closed_tail": closed_tail,
+                "unrecognized_messages": unrecognized_messages,
                 "last_dialog_role": last_dialog_role,
                 "seen_turns": seen_turns,
                 "tool_calls_by_id": tool_calls_by_id,

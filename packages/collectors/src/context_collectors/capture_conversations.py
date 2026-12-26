@@ -24,6 +24,7 @@ from context_hub.models import RawEventIn
 from context_hub.raw_log import native_key
 
 from . import capture_audit as audit
+from . import capture_codex_files
 from .ai_chat import AIChatCollector, parsers
 from .ai_chat.collector import _CODEX_SESSION_UUID_RE
 from .runtime import read_incremental_jsonl
@@ -169,6 +170,10 @@ def _enrolled(
     jobs, signatures = [], {}
     files = _files(collector, provider, stats)
     stats["files"] = len(files)
+    if provider == "codex":
+        stats["archived_files"] = sum(collector._archived_codex(j[3]) for j in files)
+        stats["active_files"] = len(files) - stats["archived_files"]
+        stats["compressed_files"] = sum(j[3].suffix in (".zst", ".zstd") for j in files)
     for index, job in enumerate(files):
         if index % 128 == 0:
             audit._check(root, collector.name)
@@ -197,18 +202,11 @@ def _enrolled(
             stats["read_errors"] += 1
             continue
         jobs.append(job)
-    # The host can replace a plain rollout with a compressed sibling. Only
-    # merge the discovery warning when the replacement is itself enrolled.
-    # Its contents still have to pass the full per-turn comparison below.
-    repacked = {
-        f"codex:{job[3].with_suffix('')}" for job in jobs
-        if provider == "codex" and job[3].suffix in (".zst", ".zstd")
-    }
     keys = {f"{provider}:{job[3]}" for job in files}
     unseen = audit._unseen(db, collector.name, provider, keys, start)
-    if replaced := unseen.intersection(repacked):
-        stats["compressed_replacement_candidates"] = len(replaced)
-        unseen.difference_update(replaced)
+    enrolled = {job[3] for job in jobs}
+    if provider == "codex":
+        capture_codex_files.classify(root, db, enrolled, unseen, stats)
     if unseen:
         stats["previously_tracked_unseen"] = len(unseen)
     unavailable = {}
@@ -218,11 +216,10 @@ def _enrolled(
         for key in unseen:
             if match := _CODEX_SESSION_UUID_RE.search(key.rpartition("/")[2]):
                 unavailable[match[1].lower()] = "unseen_session"
-        enrolled = {job[3] for job in jobs}
         for _, _, _, path in files:
             if match := _CODEX_SESSION_UUID_RE.search(path.name):
                 if path in enrolled:
-                    unavailable.pop(match[1].lower(), None)
+                    unavailable[match[1].lower()] = "enrolled_session"
                 else:
                     unavailable[match[1].lower()] = "pending_session"
     return jobs, signatures, unavailable
@@ -504,7 +501,7 @@ def compare(
     db.execute("BEGIN")
     try:
         jobs, signatures, unavailable = _enrolled(root, db, collector, provider, stats, start)
-        known, dates = _index(db, connector, start, end, unavailable) if jobs else ({}, set())
+        known, dates = _index(db, connector, start, end, unavailable) if jobs or unavailable else ({}, set())
     finally:
         db.rollback()
     seen = {}
@@ -526,12 +523,15 @@ def compare(
         if isinstance(receipt, str):
             stats[receipt] += 1
             continue
-        malformed, facts, pending, missing_clock = receipt
+        malformed, facts, pending, missing_clock, *diagnostics = receipt
         stats["compared"] += 1
         stats["malformed_lines"] += malformed
         stats["pending_bodies"] += pending
         stats["invalid_times"] += missing_clock
         if provider == "codex":
+            unrecognized, uncertain = diagnostics
+            stats["unrecognized_messages"] += unrecognized
+            stats["unverified_user_turns"] += uncertain
             _resolve_echoes(facts, known)
         _accept(facts, known, dates, seen, repeats, stats, counts, deferred)
     _accept(deferred, known, dates, seen, repeats, stats, counts)
@@ -539,6 +539,10 @@ def compare(
         if not row.deleted and key not in seen:
             stats["indexed_only_turns"] += 1
             stats["indexed_only_" + row.source_status] += 1
+            if row.source_status == "enrolled_session":
+                # Keep the existing three-way aggregate. The subset has an
+                # enrolled UUID and still lacks evidence of this exact turn.
+                stats["indexed_only_other"] += 1
     if counts["matched"] != stats["fully_matched"] or stats["order_compared"] != stats["order_matched"]:
         stats["fidelity_gaps"] = counts["matched"] - stats["fully_matched"]
         stats["order_gaps"] = stats["order_compared"] - stats["order_matched"]
