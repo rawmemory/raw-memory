@@ -74,7 +74,12 @@ from .dream_checkpoints import (
     clone_hub_for_shadow_dream as clone_hub_for_shadow_dream,
 )
 from .dream_checkpoints import digest, read_checkpoint, run_directory, write_checkpoint
-from .evidence_visibility import curation_rows, evidence_sql, visible_profiles
+from .evidence_visibility import (
+    curation_rows,
+    evidence_sql,
+    visible_profiles,
+    withheld_project_refs,
+)
 from .evidence_withdrawal import plan_decision_updates
 from .models import (
     CurationBatchIn,
@@ -2422,6 +2427,86 @@ def _write_wiki_candidate(
     }
 
 
+def _sanitize_backfill_project_parents(
+    store: HubStore,
+    conn: sqlite3.Connection,
+    profiles: list[ProjectProfileIn],
+) -> list[ProjectProfileIn]:
+    """Strip LLM-selected (or static) parent_project links targeting private-only/withheld projects."""
+    if not profiles:
+        return profiles
+    candidates: set[str] = set()
+    resolved_parents: dict[str, tuple[str | None, str | None]] = {}
+    for pp in profiles:
+        slug = store.project_resolver.resolve({"project": pp.project}) or pp.project.strip()
+        raw_par = (pp.parent_project or "").strip() if pp.parent_project is not None else ""
+        resolved_par = (
+            (store.project_resolver.resolve({"project": raw_par}) or raw_par)
+            if raw_par
+            else None
+        )
+        static_raw = store.project_resolver.parent_of(slug)
+        static_par = (
+            (store.project_resolver.resolve({"project": static_raw}) or static_raw)
+            if static_raw
+            else None
+        )
+        resolved_parents[pp.project] = (resolved_par, static_par)
+        for cand in (raw_par, resolved_par, static_raw, static_par):
+            if cand:
+                candidates.add(cand)
+    hidden = withheld_project_refs(conn, candidates) if candidates else set()
+    if not hidden:
+        return profiles
+    sanitized: list[ProjectProfileIn] = []
+    for pp in profiles:
+        resolved_par, static_par = resolved_parents[pp.project]
+        raw_par = (pp.parent_project or "").strip() if pp.parent_project is not None else ""
+        if (raw_par and raw_par in hidden) or (resolved_par and resolved_par in hidden):
+            # Prefer a visible static parent; otherwise pass "" (not None) so
+            # store.upsert_project_profile will not re-populate a withheld static parent.
+            fallback_par = static_par if (static_par and static_par not in hidden) else ""
+            sanitized.append(pp.model_copy(update={"parent_project": fallback_par}))
+        elif pp.parent_project is None and static_par and static_par in hidden:
+            sanitized.append(pp.model_copy(update={"parent_project": ""}))
+        else:
+            sanitized.append(pp)
+    return sanitized
+
+
+def _sanitize_backfill_user_profile_focus(
+    store: HubStore,
+    conn: sqlite3.Connection,
+    profile: UserProfileIn | None,
+) -> UserProfileIn | None:
+    """Drop LLM-selected dynamic_focus entries linked to private-only/withheld projects."""
+    if profile is None or not profile.dynamic_focus:
+        return profile
+    focus_slugs: set[str] = set()
+    for item in profile.dynamic_focus:
+        if item.project:
+            raw = item.project.strip()
+            resolved = store.project_resolver.resolve({"project": raw}) or raw
+            focus_slugs.add(raw)
+            focus_slugs.add(resolved)
+    hidden = withheld_project_refs(conn, focus_slugs) if focus_slugs else set()
+    if not hidden:
+        return profile
+    kept = [
+        item
+        for item in profile.dynamic_focus
+        if not item.project
+        or (
+            item.project.strip() not in hidden
+            and (store.project_resolver.resolve({"project": item.project.strip()}) or item.project.strip())
+            not in hidden
+        )
+    ]
+    if profile.static_traits or kept:
+        return profile.model_copy(update={"dynamic_focus": kept})
+    return None
+
+
 def _reconcile_rebuild_decisions(
     store: HubStore,
     *,
@@ -4254,8 +4339,18 @@ def run_historical_dream_backfill(
                 protected = {p["project"] for p in store.list_project_profiles()
                              if p["project"] not in visible or str(p.get("updated_by") or "").casefold() in owners}
                 final_project_profiles = [p for p in final_project_profiles if p.project not in protected]
+            if final_project_profiles:
+                with store._tx(False) as conn:
+                    final_project_profiles = _sanitize_backfill_project_parents(
+                        store, conn, final_project_profiles
+                    )
             for pp in final_project_profiles:
                 store.upsert_project_profile(pp)
+            if final_user_profile is not None:
+                with store._tx(False) as conn:
+                    final_user_profile = _sanitize_backfill_user_profile_focus(
+                        store, conn, final_user_profile
+                    )
             if final_user_profile is not None:
                 store.upsert_user_profile(final_user_profile)
 

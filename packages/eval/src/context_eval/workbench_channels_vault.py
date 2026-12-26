@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections import OrderedDict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -94,6 +95,7 @@ from context_hub.privacy import (
     HARD_SECRET_PII_TAGS,
     detect_secrets,
     privacy_is_locked,
+    sanitize_browser_source_id,
     sanitize_http_url,
 )
 from context_hub.store import HubStore, HubStoreError
@@ -5865,6 +5867,101 @@ def build_channels_and_vault_router(
 
     install_ai_capture(router, store, _invalidate_event_caches)
 
+    # Bounded, TTL-expiring per-origin ownership ledger for unpaired `--store` browser
+    # extensions (which intentionally strip Vault pairing & `X-RawMemory-Extension-Token`).
+    # Grants strictly self-revoke capability for `browser/browser-mv3` events newly created
+    # by that exact extension Origin via `POST /api/v2/events/batch` within the Undo window.
+    _EXT_SELF_REVOKE_TTL_MS = 900_000
+    _EXT_SELF_REVOKE_MAX_ORIGINS = 16
+    _EXT_SELF_REVOKE_MAX_PER_ORIGIN = 512
+    ext_recent_ingests_lock = threading.Lock()
+    ext_recent_ingests: OrderedDict[str, OrderedDict[str, int]] = OrderedDict()
+
+    def _prune_recent_ext_ingests_locked(now_val: int) -> None:
+        cutoff = now_val - _EXT_SELF_REVOKE_TTL_MS
+        empty_origins: list[str] = []
+        for orig_key, bucket in ext_recent_ingests.items():
+            while bucket:
+                oldest_sid, oldest_ts = next(iter(bucket.items()))
+                if oldest_ts >= cutoff:
+                    break
+                bucket.pop(oldest_sid, None)
+            if not bucket:
+                empty_origins.append(orig_key)
+        for orig_key in empty_origins:
+            ext_recent_ingests.pop(orig_key, None)
+
+    def _record_recent_ext_browser_ingest(
+        origin_hdr: str,
+        created_sids: list[str],
+        updated_sids: list[str],
+    ) -> None:
+        clean_origin = (origin_hdr or "").strip()
+        if not clean_origin or not _EXT_ORIGIN_RE.fullmatch(clean_origin):
+            return
+        if not created_sids and not updated_sids:
+            return
+        orig_key = clean_origin.lower()
+        now_val = now_ms()
+        with ext_recent_ingests_lock:
+            _prune_recent_ext_ingests_locked(now_val)
+            for sid in created_sids:
+                csid = sanitize_browser_source_id(str(sid or "")).strip()
+                if not csid:
+                    continue
+                bucket = ext_recent_ingests.get(orig_key)
+                if bucket is None:
+                    while len(ext_recent_ingests) >= _EXT_SELF_REVOKE_MAX_ORIGINS:
+                        ext_recent_ingests.popitem(last=False)
+                    bucket = OrderedDict()
+                    ext_recent_ingests[orig_key] = bucket
+                bucket[csid] = now_val
+                bucket.move_to_end(csid)
+                while len(bucket) > _EXT_SELF_REVOKE_MAX_PER_ORIGIN:
+                    bucket.popitem(last=False)
+                ext_recent_ingests.move_to_end(orig_key)
+            # Updates refresh TTL ONLY for the origin that already created the source_id
+            # (never transfer or hijack ownership of pre-existing or another origin's events).
+            bucket = ext_recent_ingests.get(orig_key)
+            if bucket is not None:
+                for sid in updated_sids:
+                    csid = sanitize_browser_source_id(str(sid or "")).strip()
+                    if csid and csid in bucket:
+                        bucket[csid] = now_val
+                        bucket.move_to_end(csid)
+                        ext_recent_ingests.move_to_end(orig_key)
+
+    def _can_self_revoke_browser_event(origin_hdr: str, source_id: str) -> bool:
+        clean_origin = (origin_hdr or "").strip()
+        if not clean_origin or not _EXT_ORIGIN_RE.fullmatch(clean_origin):
+            return False
+        csid = sanitize_browser_source_id(str(source_id or "")).strip()
+        if not csid:
+            return False
+        now_val = now_ms()
+        with ext_recent_ingests_lock:
+            _prune_recent_ext_ingests_locked(now_val)
+            bucket = ext_recent_ingests.get(clean_origin.lower())
+            if not bucket:
+                return False
+            ts = bucket.get(csid)
+            return ts is not None and (now_val - ts) <= _EXT_SELF_REVOKE_TTL_MS
+
+    def _consume_recent_ext_browser_ingest(origin_hdr: str, source_id: str) -> None:
+        clean_origin = (origin_hdr or "").strip()
+        if not clean_origin:
+            return
+        csid = sanitize_browser_source_id(str(source_id or "")).strip()
+        if not csid:
+            return
+        orig_key = clean_origin.lower()
+        with ext_recent_ingests_lock:
+            bucket = ext_recent_ingests.get(orig_key)
+            if bucket is not None:
+                bucket.pop(csid, None)
+                if not bucket:
+                    ext_recent_ingests.pop(orig_key, None)
+
     @router.post("/api/v2/events/batch", status_code=201)
     def v2_ingest_batch(body: BatchIngestV2In, request: Request) -> dict[str, Any]:
         _note_paired_extension_activity(request)
@@ -5875,9 +5972,10 @@ def build_channels_and_vault_router(
         im_session_sources: set[str] = set()
         im_session_updated_sources: set[str] = set()
         event_ids: list[str] = []
+        origin_hdr = request.headers.get("origin", "")
         # Validate the whole delivery before opening chunked L0 writes.
         try:
-            validated_events = prepare_events(body.events, store, request.headers.get("origin", ""))
+            validated_events = prepare_events(body.events, store, origin_hdr)
         except HubStoreError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from None
         if any(event.source == "browser" for event in validated_events):
@@ -5889,6 +5987,8 @@ def build_channels_and_vault_router(
         try:
             for start in range(0, len(validated_events), chunk_size):
                 chunk = validated_events[start : start + chunk_size]
+                chunk_created_browser_sids: list[str] = []
+                chunk_updated_browser_sids: list[str] = []
                 with store.batch_write():
                     for sanitized in chunk:
                         try:
@@ -5905,6 +6005,11 @@ def build_channels_and_vault_router(
                             mutated_sources.add(src_str)
                             if st_key == "updated":
                                 updated_sources.add(src_str)
+                            if src_str == "browser" and sanitized.provenance.connector == "browser-mv3":
+                                if st_key == "created":
+                                    chunk_created_browser_sids.append(sanitized.provenance.source_id)
+                                else:
+                                    chunk_updated_browser_sids.append(sanitized.provenance.source_id)
                             if src_str not in _NON_IM_CORE_SOURCES:
                                 ev_ctx = sanitized.context if isinstance(sanitized.context, dict) else {}
                                 sid_val = ev_ctx.get("session_id")
@@ -5918,6 +6023,12 @@ def build_channels_and_vault_router(
                         ev_obj = res.get("event")
                         if isinstance(ev_obj, dict) and ev_obj.get("id"):
                             event_ids.append(str(ev_obj["id"]))
+                if chunk_created_browser_sids or chunk_updated_browser_sids:
+                    _record_recent_ext_browser_ingest(
+                        origin_hdr,
+                        chunk_created_browser_sids,
+                        chunk_updated_browser_sids,
+                    )
         finally:
             if counts["created"] > 0 or counts["updated"] > 0:
                 _invalidate_event_caches(
@@ -5938,19 +6049,37 @@ def build_channels_and_vault_router(
 
     @router.post("/api/v2/events/revoke")
     def v2_revoke_event_by_source(body: RevokeSourceV2In, request: Request) -> dict[str, Any]:
-        origin = (request.headers.get("origin") or "").strip().lower()
+        origin_hdr = (request.headers.get("origin") or "").strip()
+        origin = origin_hdr.lower()
+        used_self_revoke = False
         if origin.startswith(_EXT_ORIGIN_PREFIXES):
-            _verify_paired_extension(request)
             if body.source != "browser" or body.connector != "browser-mv3":
                 raise HTTPException(
                     status_code=403,
                     detail="Browser extension origin may only revoke browser-mv3 events",
                 )
+            has_ext_token_hdr = "x-rawmemory-extension-token" in request.headers
+            pairing = _load_extension_pairing()
+            is_paired_origin = bool(
+                pairing.get("paired")
+                and origin == str(pairing.get("extension_origin") or "").strip().lower()
+            )
+            if (
+                not has_ext_token_hdr
+                and not is_paired_origin
+                and _can_self_revoke_browser_event(origin_hdr, body.source_id)
+            ):
+                used_self_revoke = True
+                _note_browser_contact(request)
+            else:
+                _verify_paired_extension(request)
         try:
             res = store.delete_raw_by_source(body.source, body.connector, body.source_id)
         except HubStoreError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from None
         if res.get("deleted"):
+            if used_self_revoke:
+                _consume_recent_ext_browser_ingest(origin_hdr, body.source_id)
             _invalidate_event_caches()
         return {"ok": True, **res}
 

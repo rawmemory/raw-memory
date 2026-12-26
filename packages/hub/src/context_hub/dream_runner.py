@@ -33,7 +33,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -4644,6 +4644,146 @@ def _execute_vertex_ai_runner(
 
 DEFAULT_POST_DREAM_SEMANTIC_LIMIT = 128
 DEFAULT_POST_DREAM_SEMANTIC_TIME_BUDGET_S = 8.0
+DEFAULT_DREAM_RUNS_KEEP_LATEST = 14
+DEFAULT_DREAM_RUNS_MAX_AGE_DAYS = 30
+
+
+def _read_active_lock_run_keys(data_dir: Path) -> tuple[set[str], bool]:
+    """Return `(protected_run_keys, fail_closed_abort)` across active dream/voice-fast locks."""
+    protected: set[str] = set()
+    base = Path(data_dir).expanduser()
+    for fname in (DREAM_LOCK_FILENAME, VOICE_FAST_PATH_LOCK_FILENAME):
+        lock_path = base / fname
+        if not is_lock_file_active(lock_path):
+            continue
+        if lock_path.is_symlink() or not lock_path.is_file():
+            return protected, True
+        try:
+            payload = json.loads(lock_path.read_text(encoding="utf-8"))
+            rk = str(payload.get("run_key") or "").strip() if isinstance(payload, dict) else ""
+        except (OSError, ValueError, TypeError, AttributeError):
+            return protected, True
+        if not rk:
+            return protected, True
+        protected.add(rk)
+    return protected, False
+
+
+def _run_dir_recency_mtime(entry: Path) -> float:
+    """Return latest non-symlink mtime across `entry` and its direct children."""
+    try:
+        latest = float(entry.lstat().st_mtime)
+    except OSError:
+        return 0.0
+    with contextlib.suppress(OSError):
+        for child in entry.iterdir():
+            if child.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                cm = float(child.lstat().st_mtime)
+                if cm > latest:
+                    latest = cm
+    return latest
+
+
+def prune_old_dream_runs(
+    data_dir: Path,
+    *,
+    keep_latest: int = DEFAULT_DREAM_RUNS_KEEP_LATEST,
+    max_age_days: int = DEFAULT_DREAM_RUNS_MAX_AGE_DAYS,
+    active_run_keys: Iterable[str] | None = None,
+    now_s: float | None = None,
+) -> dict[str, Any]:
+    """Safely prune stale `dream_runs/<run_dir>` directories while protecting symlinks and active runs.
+
+    Retention rules:
+    - Always refuses symlinked `dream_runs/` root or symlinked child entries (never follows or unlinks).
+    - Always skips directories listed in `active_run_keys` or referenced by an active `dream.lock` /
+      `voice_fast_path.lock` (failing closed if an active lock cannot disclose its `run_key`).
+    - Retains up to `keep_latest` most recently updated run directories that are within `max_age_days`;
+      prunes directories beyond `keep_latest` OR strictly older than `max_age_days`.
+    """
+    base = Path(data_dir).expanduser()
+    runs_root = base / "dream_runs"
+    result: dict[str, Any] = {
+        "ok": True,
+        "pruned": 0,
+        "kept": 0,
+        "skipped_active": 0,
+        "skipped_symlink": 0,
+        "pruned_names": [],
+    }
+    try:
+        if runs_root.is_symlink():
+            result["skipped_symlink"] = 1
+            result["skipped_reason"] = "symlink_root"
+            return result
+        if not runs_root.is_dir():
+            return result
+        runs_root_real = runs_root.resolve()
+    except OSError:
+        result["ok"] = False
+        return result
+
+    lock_keys, abort_unknown_lock = _read_active_lock_run_keys(base)
+    if abort_unknown_lock:
+        result["skipped_reason"] = "active_lock_unknown_run_key"
+        return result
+
+    protected: set[str] = set(lock_keys)
+    if active_run_keys is not None:
+        for rk in active_run_keys:
+            cleaned = str(rk or "").strip()
+            if cleaned:
+                protected.add(cleaned)
+
+    entries: list[tuple[float, str, Path]] = []
+    try:
+        children = list(runs_root.iterdir())
+    except OSError:
+        result["ok"] = False
+        return result
+
+    for entry in children:
+        try:
+            if entry.is_symlink():
+                result["skipped_symlink"] += 1
+                continue
+            if not entry.is_dir():
+                continue
+            if entry.resolve().parent != runs_root_real:
+                result["skipped_symlink"] += 1
+                continue
+        except OSError:
+            continue
+        entries.append((_run_dir_recency_mtime(entry), entry.name, entry))
+
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    keep_cap = max(1, int(keep_latest))
+    age_days = max(0, int(max_age_days))
+    ref_now = time.time() if now_s is None else float(now_s)
+    age_cutoff = (ref_now - age_days * 86_400.0) if age_days > 0 else None
+
+    for mtime_s, name, entry in entries:
+        if name in protected:
+            result["skipped_active"] += 1
+            result["kept"] += 1
+            continue
+        too_old = age_cutoff is not None and mtime_s < age_cutoff
+        beyond_count = result["kept"] >= keep_cap
+        if not too_old and not beyond_count:
+            result["kept"] += 1
+            continue
+        try:
+            if entry.is_symlink() or entry.resolve().parent != runs_root_real:
+                result["skipped_symlink"] += 1
+                continue
+            shutil.rmtree(entry)
+            result["pruned"] += 1
+            result["pruned_names"].append(name)
+        except OSError:
+            result["kept"] += 1
+    return result
 
 
 def _run_post_dream_semantic_index(
@@ -5969,4 +6109,10 @@ def run_daily_dream(
                 )
         raise
     finally:
+        if not dry_run:
+            with contextlib.suppress(Exception):
+                prune_old_dream_runs(
+                    data_dir,
+                    active_run_keys={run_key} if run_key else None,
+                )
         lock.release()

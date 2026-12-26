@@ -6,9 +6,11 @@ import datetime
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 from collections import Counter, defaultdict
@@ -81,6 +83,7 @@ from .evidence_visibility import (
     has_private_evidence,
     has_raw_blob_col,
     hide_withheld_successors,
+    is_voice_recall_eligible,
     link_scope_sql,
     lookup_only_ids,
     ordinary_source,
@@ -227,6 +230,97 @@ class HubStoreError(ValueError):
     def __init__(self, message: str, status: int = 400):
         super().__init__(message)
         self.status = status
+
+
+@contextmanager
+def _offline_hf_env():
+    """Force HuggingFace/fastembed offline mode for the duration of a background indexing call."""
+    prev = os.environ.get("HF_HUB_OFFLINE")
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+        else:
+            os.environ["HF_HUB_OFFLINE"] = prev
+
+
+def is_local_semantic_model_ready(
+    model_name: str | None = None,
+    *,
+    cache_dir: Path | None = None,
+) -> bool:
+    """Return True iff the local ONNX semantic runtime & model files are already cached on disk.
+
+    Strictly offline & read-only: NEVER creates directories, NEVER loads ONNX sessions, and
+    NEVER triggers network downloads.
+    """
+    try:
+        from .semantic import _MODEL_CACHE, DEFAULT_EMBED_MODEL, semantic_available
+    except Exception:
+        return False
+
+    resolved = (model_name or DEFAULT_EMBED_MODEL or "").strip()
+    if not resolved:
+        return False
+    if resolved in _MODEL_CACHE:
+        return True
+    if not semantic_available():
+        return False
+
+    if cache_dir is not None:
+        cache_root = Path(cache_dir).expanduser()
+    else:
+        env_cache = (os.environ.get("FASTEMBED_CACHE_PATH") or "").strip()
+        cache_root = (
+            Path(env_cache).expanduser()
+            if env_cache
+            else (Path(tempfile.gettempdir()) / "fastembed_cache")
+        )
+    try:
+        if not cache_root.is_dir():
+            return False
+    except OSError:
+        return False
+
+    try:
+        from fastembed import TextEmbedding
+
+        descs = TextEmbedding.list_supported_models()
+    except Exception:
+        return False
+
+    desc = next((d for d in descs if str(d.get("model") or "") == resolved), None)
+    if not isinstance(desc, dict):
+        return False
+
+    model_file = str(desc.get("model_file") or "").strip()
+    if not model_file:
+        return False
+    extra_files = [str(f).strip() for f in (desc.get("additional_files") or ()) if str(f).strip()]
+    required_files = [model_file, *extra_files]
+
+    def _has_all_files(base: Path) -> bool:
+        try:
+            return base.is_dir() and all((base / rel).is_file() for rel in required_files)
+        except OSError:
+            return False
+
+    sources = desc.get("sources") if isinstance(desc.get("sources"), dict) else {}
+    hf_repo = str(sources.get("hf") or "").strip()
+    if hf_repo:
+        snapshots_dir = cache_root / f"models--{hf_repo.replace('/', '--')}" / "snapshots"
+        try:
+            if snapshots_dir.is_dir():
+                for snap in snapshots_dir.iterdir():
+                    if _has_all_files(snap):
+                        return True
+        except OSError:
+            pass
+
+    legacy_dir = cache_root / f"fast-{resolved.split('/')[-1]}"
+    return _has_all_files(legacy_dir)
 
 
 _SCHEMA_SQL = """
@@ -4108,12 +4202,19 @@ class HubStore:
         evidence: str,
         method: str,
         now: int,
+        *,
+        allow_local_only: bool = False,
     ) -> int:
         if src_id == dst_id:
             return 0
-        # Ensure both exist
+        # Ensure both exist and neither endpoint is vault (or local_only unless explicitly allowed).
+        priv_guard = "" if allow_local_only else " AND privacy_tier != 'local_only'"
         exists = conn.execute(
-            "SELECT COUNT(*) FROM raw_events WHERE id IN (?, ?) AND deleted = 0",
+            f"""SELECT COUNT(*) FROM raw_events
+                WHERE id IN (?, ?)
+                  AND deleted = 0
+                  AND source != 'vault' COLLATE NOCASE
+                  AND source NOT LIKE 'vault.%'{priv_guard}""",
             (src_id, dst_id),
         ).fetchone()[0]
         if exists < 2:
@@ -4144,6 +4245,7 @@ class HubStore:
                 str(link.get("evidence") or "explicit"),
                 "producer_explicit@v1",
                 now,
+                allow_local_only=True,
             )
 
     def _run_deterministic_linker(
@@ -4244,6 +4346,7 @@ class HubStore:
                             f"substring:{snippet[:48]}",
                             "deterministic_substring@v1",
                             now,
+                            allow_local_only=True,
                         )
 
         # Level 3: Time-interval intersection & bidirectional clipboard <-> window workflow links
@@ -8731,6 +8834,7 @@ class HubStore:
                     lk.evidence,
                     f"curator:{model.curator_agent}",
                     now,
+                    allow_local_only=allow_local_only,
                 )
                 if added:
                     results["links"].append(f"{lk.src_id}->{lk.dst_id}")
@@ -10492,6 +10596,7 @@ class HubStore:
         limit_per_kind: int | None,
         total_limit: int | None,
         raw_ids: list[str] | None,
+        episode_ids: list[str] | None = None,
         contextualize_turns: bool,
         batch_size: int,
         agent: bool,
@@ -10611,7 +10716,8 @@ class HubStore:
             mem_scope_m = self._semantic_memory_scope_sql(conn, "m", at_ms=now, agent=agent)
             use_delta_sql = (
                 kind_cap is not None
-                and raw_ids is None
+                and not (kind == "raw" and raw_ids is not None)
+                and not (kind == "episode" and episode_ids is not None)
                 and not (kind == "raw" and contextualize_turns)
             )
             fetch_lim = int(kind_cap) + 1 if (use_delta_sql and kind_cap is not None) else None
@@ -10624,7 +10730,26 @@ class HubStore:
             more_local = False
 
             if kind == "episode":
-                if use_delta_sql and fetch_lim is not None:
+                if episode_ids is not None:
+                    if not episode_ids:
+                        return [], [], {}, {}, {}, 0, False
+                    ph = ",".join("?" for _ in episode_ids)
+                    ep_rows = conn.execute(
+                        f"""SELECT e.id, e.primary_source, e.title, e.summary, e.overview, e.revision, e.updated_at
+                            FROM episodes e
+                            WHERE {ep_scope_e} AND e.id IN ({ph})
+                            ORDER BY e.t_end DESC, e.id DESC""",
+                        episode_ids,
+                    ).fetchall()
+                    existing_map = {
+                        str(r["item_id"]): str(r["text_hash"])
+                        for r in conn.execute(
+                            f"""SELECT item_id, text_hash FROM semantic_vectors
+                                WHERE item_kind='episode' AND model=? AND item_id IN ({ph})""",
+                            [model, *episode_ids],
+                        ).fetchall()
+                    }
+                elif use_delta_sql and fetch_lim is not None:
                     prim_srcs, low_srcs, has_null_src = self._ordered_semantic_sources(
                         conn, table="episodes", col="primary_source", agent=agent
                     )
@@ -10945,8 +11070,9 @@ class HubStore:
                     existing_map = {
                         str(r["item_id"]): str(r["text_hash"])
                         for r in conn.execute(
-                            "SELECT item_id, text_hash FROM semantic_vectors WHERE item_kind='raw' AND model=?",
-                            (model,),
+                            f"""SELECT item_id, text_hash FROM semantic_vectors
+                                WHERE item_kind='raw' AND model=? AND item_id IN ({ph})""",
+                            [model, *raw_ids],
                         ).fetchall()
                     }
                 elif use_delta_sql and fetch_lim is not None:
@@ -11540,6 +11666,9 @@ class HubStore:
         agent: bool = True,
         cleanup_stale_models: bool = True,
         kind_weights: dict[str, float] | None = None,
+        raw_ids: list[str] | None = None,
+        episode_ids: list[str] | None = None,
+        offline_only: bool = False,
     ) -> dict[str, Any]:
         """Safely index a bounded incremental batch of eligible shareable items into `semantic_vectors`.
 
@@ -11554,14 +11683,52 @@ class HubStore:
         - Performs bounded lock-safe cleanup of superseded embedding model rows (`model != active`).
         - Runs ONNX embedding outside SQLite write locks in small micro-batches and stops cleanly
           once `limit` or `time_budget_s` is reached, failing open if the local embedder is absent.
+        - When `offline_only=True`, verifies local ONNX model readiness without network I/O and
+          executes under `HF_HUB_OFFLINE=1` so background ticks never trigger model downloads.
         """
+        if offline_only:
+            from .semantic import DEFAULT_EMBED_MODEL
+
+            resolved_model = model_name or DEFAULT_EMBED_MODEL
+            if not is_local_semantic_model_ready(resolved_model):
+                return {
+                    "status": "unavailable",
+                    "reason": "local_model_not_ready",
+                    "model": resolved_model,
+                    "indexed": {k: 0 for k in kinds},
+                    "skipped": {k: 0 for k in kinds},
+                    "purged": 0,
+                    "stale_model_purged": 0,
+                    "total_indexed": 0,
+                    "has_more": False,
+                    "budget_exhausted": False,
+                    "elapsed_ms": 0,
+                }
+            with _offline_hf_env():
+                return self._index_semantic_core(
+                    kinds=kinds,
+                    model_name=model_name,
+                    embed_cache=embed_cache,
+                    limit_per_kind=None,
+                    total_limit=max(0, int(limit)),
+                    raw_ids=raw_ids,
+                    episode_ids=episode_ids,
+                    contextualize_turns=False,
+                    batch_size=batch_size,
+                    agent=agent,
+                    time_budget_s=max(0.0, float(time_budget_s)),
+                    fail_open_on_embed_error=True,
+                    cleanup_stale_models=cleanup_stale_models,
+                    kind_weights=kind_weights,
+                )
         return self._index_semantic_core(
             kinds=kinds,
             model_name=model_name,
             embed_cache=embed_cache,
             limit_per_kind=None,
             total_limit=max(0, int(limit)),
-            raw_ids=None,
+            raw_ids=raw_ids,
+            episode_ids=episode_ids,
             contextualize_turns=False,
             batch_size=batch_size,
             agent=agent,
@@ -20978,68 +21145,258 @@ class HubStore:
     # ------------------------------------------------------------------
     def list_projects(self, *, agent: bool = False) -> list[dict[str, Any]]:
         priv_clause = "AND privacy_tier != 'local_only'" if agent else ""
-        raw_scope = decision_scope = memory_scope = priv_clause
+        decision_scope = memory_scope = priv_clause
+        ep_scope = priv_clause
+        now = now_ms()
         if agent:
-            now = now_ms()
-            raw_scope += f" AND source!='vault' AND source NOT LIKE 'vault.%' AND (valid_until IS NULL OR valid_until>{now})"
             decision_scope += " AND " + evidence_sql("decision", at_ms=now)
+            ep_scope += " AND primary_source != 'vault' COLLATE NOCASE AND primary_source NOT LIKE 'vault.%'"
         with self._tx(False) as conn:
+            # 16 MiB lazy per-connection page cache prevents SQLite 2 MiB cache thrashing
+            # across multi-GB covering-index project scans and is freed when `_tx` closes.
+            conn.execute("PRAGMA cache_size=-16384")
             if agent:
                 memory_scope = " AND " + self._active_memory_sql(conn, at_ms=now)
             raw_stats: dict[str, tuple[int, int]] = {}
-            for r in conn.execute(
-                f"""SELECT project, COUNT(*), COALESCE(MAX(t_start), 0)
-                    FROM raw_events
-                    WHERE deleted = 0 AND project IS NOT NULL {raw_scope}
-                    GROUP BY project"""
-            ).fetchall():
-                raw_stats[str(r[0])] = (int(r[1] or 0), int(r[2] or 0))
-
-            # Exclude legacy `calendar.local` rows whose `project` was auto-populated from
-            # `context.calendar` / `context.list` (e.g. "US Holidays") so they never pollute Projects.
-            polluted_cal_counts: dict[str, int] = defaultdict(int)
-            clean_cal_last: dict[str, int] = {}
-            for r in conn.execute(
-                f"""SELECT project,
-                           json_extract(event_json, '$.context.calendar'),
-                           json_extract(event_json, '$.context.list'),
-                           COUNT(*),
-                           COALESCE(MAX(t_start), 0)
-                    FROM raw_events
-                    WHERE deleted = 0 AND source = 'calendar.local' AND project IS NOT NULL {raw_scope}
-                    GROUP BY project,
-                             json_extract(event_json, '$.context.calendar'),
-                             json_extract(event_json, '$.context.list')"""
-            ).fetchall():
-                pname = str(r[0])
-                if _is_calendar_name_project(pname, r[1], r[2]):
-                    polluted_cal_counts[pname] += int(r[3] or 0)
-                else:
-                    clean_cal_last[pname] = max(clean_cal_last.get(pname, 0), int(r[4] or 0))
-            for pname, p_cnt in polluted_cal_counts.items():
-                if pname not in raw_stats:
-                    continue
-                total_cnt, _ = raw_stats[pname]
-                remaining = total_cnt - p_cnt
-                if remaining <= 0:
-                    raw_stats.pop(pname, None)
-                else:
-                    clean_row = conn.execute(
-                        f"""SELECT COALESCE(MAX(t_start), 0)
-                            FROM raw_events
-                            WHERE deleted = 0 AND project = ? AND source != 'calendar.local' {raw_scope}""",
-                        (pname,),
+            cache_sig: tuple[int, int] | None = None
+            raw_stats_from_cache = False
+            if (
+                agent
+                and not self.in_memory
+                and self._batch.conn is None
+                and self._read_snapshot.conn is None
+            ):
+                trig_cnt = conn.execute(
+                    """SELECT COUNT(*) FROM sqlite_master
+                       WHERE type='trigger'
+                         AND name IN ('context_track_insert', 'context_track_update', 'context_track_delete')"""
+                ).fetchone()[0]
+                if int(trig_cnt or 0) == 3:
+                    seq_row = conn.execute(
+                        "SELECT COALESCE(MAX(seq), 0) FROM context_changes"
                     ).fetchone()
-                    non_cal_last = int(clean_row[0] or 0) if clean_row else 0
-                    clean_last = max(non_cal_last, clean_cal_last.get(pname, 0))
-                    raw_stats[pname] = (remaining, clean_last)
+                    rid_row = conn.execute(
+                        "SELECT COALESCE(MAX(rowid), 0) FROM raw_events"
+                    ).fetchone()
+                    cache_sig = (
+                        int(seq_row[0] or 0) if seq_row else 0,
+                        int(rid_row[0] or 0) if rid_row else 0,
+                    )
+                    cached_entry = getattr(self, "_agent_raw_project_stats_cache", None)
+                    if (
+                        isinstance(cached_entry, tuple)
+                        and len(cached_entry) == 3
+                        and cached_entry[0] == cache_sig
+                        and (cached_entry[1] is None or now < cached_entry[1])
+                    ):
+                        raw_stats = dict(cached_entry[2])
+                        raw_stats_from_cache = True
+
+            if not raw_stats_from_cache:
+                # Base covering-index scan on `idx_raw_project_active_priv_time(project, privacy_tier, t_start DESC)`.
+                # Avoids evaluating LIKE / valid_until / voice UDF over all 600k+ non-voice rows.
+                for r in conn.execute(
+                    f"""SELECT project, COUNT(*), COALESCE(MAX(t_start), 0)
+                        FROM raw_events
+                        WHERE deleted = 0 AND project IS NOT NULL {priv_clause}
+                        GROUP BY project"""
+                ).fetchall():
+                    raw_stats[str(r[0])] = (int(r[1] or 0), int(r[2] or 0))
+
+            if agent and not raw_stats_from_cache:
+                # Subtract the 4 strictly disjoint excluded subsets via targeted index scans:
+                #   (a) case-insensitive vault / vault.* sources
+                #   (b) expired non-vault rows (valid_until <= now via idx_raw_valid_until)
+                #   (c) non-expired suppressed voice rows (rm_voice_allowed < 1; UDF invoked ONLY on source='voice')
+                #   (d) non-expired polluted calendar.local rows
+                excl_counts: dict[str, int] = defaultdict(int)
+                excl_max_t: dict[str, int] = defaultdict(int)
+
+                active_sources = [
+                    str(r[0])
+                    for r in conn.execute(
+                        """WITH RECURSIVE srcs(source) AS (
+                               SELECT MIN(source) FROM raw_events WHERE deleted = 0
+                               UNION ALL
+                               SELECT (SELECT MIN(source) FROM raw_events WHERE deleted = 0 AND source > srcs.source)
+                               FROM srcs WHERE srcs.source IS NOT NULL
+                           ) SELECT source FROM srcs WHERE source IS NOT NULL"""
+                    ).fetchall()
+                ]
+                vault_sources = [
+                    src
+                    for src in active_sources
+                    if src.casefold() == "vault" or src.casefold().startswith("vault.")
+                ]
+                vault_set = set(vault_sources)
+                if vault_sources:
+                    ph = ",".join("?" for _ in vault_sources)
+                    for r in conn.execute(
+                        f"""SELECT project, COUNT(*), COALESCE(MAX(t_start), 0)
+                            FROM raw_events
+                            WHERE deleted = 0 AND source IN ({ph}) AND +project IS NOT NULL
+                              AND privacy_tier != 'local_only'
+                            GROUP BY project""",
+                        vault_sources,
+                    ).fetchall():
+                        pname = str(r[0])
+                        excl_counts[pname] += int(r[1] or 0)
+                        excl_max_t[pname] = max(excl_max_t[pname], int(r[2] or 0))
+
+                for r in conn.execute(
+                    """SELECT project, source, COUNT(*), COALESCE(MAX(t_start), 0)
+                       FROM raw_events
+                       WHERE deleted = 0 AND valid_until IS NOT NULL AND valid_until <= ?
+                         AND +project IS NOT NULL AND privacy_tier != 'local_only'
+                       GROUP BY project, source""",
+                    (now,),
+                ).fetchall():
+                    if str(r[1]) in vault_set:
+                        continue
+                    pname = str(r[0])
+                    excl_counts[pname] += int(r[2] or 0)
+                    excl_max_t[pname] = max(excl_max_t[pname], int(r[3] or 0))
+
+                has_blob = has_raw_blob_col(conn)
+                if "voice" in active_sources:
+                    voice_blocked_sql = (
+                        "rm_voice_allowed(event_json, body_text, privacy_tier, body_blob_sha256) < 1"
+                        if has_blob
+                        else "rm_voice_allowed(event_json, body_text, privacy_tier) < 1"
+                    )
+                    for r in conn.execute(
+                        f"""SELECT project, COUNT(*), COALESCE(MAX(t_start), 0)
+                            FROM raw_events
+                            WHERE deleted = 0 AND source = 'voice' AND +project IS NOT NULL
+                              AND privacy_tier != 'local_only'
+                              AND (valid_until IS NULL OR valid_until > ?)
+                              AND {voice_blocked_sql}
+                            GROUP BY project""",
+                        (now,),
+                    ).fetchall():
+                        pname = str(r[0])
+                        excl_counts[pname] += int(r[1] or 0)
+                        excl_max_t[pname] = max(excl_max_t[pname], int(r[2] or 0))
+
+                if "calendar.local" in active_sources:
+                    for r in conn.execute(
+                        """SELECT project,
+                                  json_extract(event_json, '$.context.calendar'),
+                                  json_extract(event_json, '$.context.list'),
+                                  COUNT(*),
+                                  COALESCE(MAX(t_start), 0)
+                           FROM raw_events
+                           WHERE deleted = 0 AND source = 'calendar.local' AND +project IS NOT NULL
+                             AND privacy_tier != 'local_only'
+                             AND (valid_until IS NULL OR valid_until > ?)
+                           GROUP BY project,
+                                    json_extract(event_json, '$.context.calendar'),
+                                    json_extract(event_json, '$.context.list')""",
+                        (now,),
+                    ).fetchall():
+                        pname = str(r[0])
+                        if _is_calendar_name_project(pname, r[1], r[2]):
+                            excl_counts[pname] += int(r[3] or 0)
+                            excl_max_t[pname] = max(excl_max_t[pname], int(r[4] or 0))
+
+                blob_col_sql = ", body_blob_sha256" if has_blob else ""
+                for pname, e_cnt in excl_counts.items():
+                    if pname not in raw_stats:
+                        continue
+                    total_cnt, total_max = raw_stats[pname]
+                    remaining = total_cnt - e_cnt
+                    if remaining <= 0:
+                        raw_stats.pop(pname, None)
+                    elif excl_max_t[pname] >= total_max:
+                        # Only recompute MAX(t_start) when the newest event in this project was excluded.
+                        # Unary `+privacy_tier` steers SQLite onto `idx_raw_project_time(project, t_start DESC)`
+                        # (preventing `idx_raw_privacy_time` full-DB scan), stopping at the first eligible row.
+                        new_max = 0
+                        cur = conn.execute(
+                            f"""SELECT source, valid_until, t_start, event_json, body_text, privacy_tier{blob_col_sql}
+                                FROM raw_events
+                                WHERE deleted = 0 AND project = ? AND +privacy_tier != 'local_only'
+                                ORDER BY t_start DESC""",
+                            (pname,),
+                        )
+                        for rr in cur:
+                            src = str(rr["source"] or "")
+                            if src in vault_set:
+                                continue
+                            vu = rr["valid_until"]
+                            if vu is not None and int(vu) <= now:
+                                continue
+                            if src == "voice" and not is_voice_recall_eligible(rr, blobs=self.blobs):
+                                continue
+                            if src == "calendar.local":
+                                try:
+                                    cal_ctx = (json.loads(rr["event_json"] or "{}").get("context") or {})
+                                except (TypeError, ValueError):
+                                    cal_ctx = {}
+                                if _is_calendar_name_project(pname, cal_ctx.get("calendar"), cal_ctx.get("list")):
+                                    continue
+                            new_max = int(rr["t_start"] or 0)
+                            break
+                        raw_stats[pname] = (remaining, new_max)
+                    else:
+                        raw_stats[pname] = (remaining, total_max)
+                if cache_sig is not None:
+                    next_exp_row = conn.execute(
+                        "SELECT MIN(valid_until) FROM raw_events WHERE deleted = 0 AND valid_until > ?",
+                        (now,),
+                    ).fetchone()
+                    next_expiry_ms = (
+                        int(next_exp_row[0])
+                        if next_exp_row is not None and next_exp_row[0] is not None
+                        else None
+                    )
+                    self._agent_raw_project_stats_cache = (cache_sig, next_expiry_ms, dict(raw_stats))
+            elif not agent:
+                # Exclude legacy `calendar.local` rows whose `project` was auto-populated from
+                # `context.calendar` / `context.list` (e.g. "US Holidays") so they never pollute Projects.
+                polluted_cal_counts: dict[str, int] = defaultdict(int)
+                clean_cal_last: dict[str, int] = {}
+                for r in conn.execute(
+                    """SELECT project,
+                              json_extract(event_json, '$.context.calendar'),
+                              json_extract(event_json, '$.context.list'),
+                              COUNT(*),
+                              COALESCE(MAX(t_start), 0)
+                       FROM raw_events
+                       WHERE deleted = 0 AND source = 'calendar.local' AND +project IS NOT NULL
+                       GROUP BY project,
+                                json_extract(event_json, '$.context.calendar'),
+                                json_extract(event_json, '$.context.list')"""
+                ).fetchall():
+                    pname = str(r[0])
+                    if _is_calendar_name_project(pname, r[1], r[2]):
+                        polluted_cal_counts[pname] += int(r[3] or 0)
+                    else:
+                        clean_cal_last[pname] = max(clean_cal_last.get(pname, 0), int(r[4] or 0))
+                for pname, p_cnt in polluted_cal_counts.items():
+                    if pname not in raw_stats:
+                        continue
+                    total_cnt, _ = raw_stats[pname]
+                    remaining = total_cnt - p_cnt
+                    if remaining <= 0:
+                        raw_stats.pop(pname, None)
+                    else:
+                        clean_row = conn.execute(
+                            """SELECT COALESCE(MAX(t_start), 0)
+                               FROM raw_events
+                               WHERE deleted = 0 AND project = ? AND source != 'calendar.local'""",
+                            (pname,),
+                        ).fetchone()
+                        non_cal_last = int(clean_row[0] or 0) if clean_row else 0
+                        clean_last = max(non_cal_last, clean_cal_last.get(pname, 0))
+                        raw_stats[pname] = (remaining, clean_last)
 
             ep_stats: dict[str, tuple[int, int]] = {}
             for r in conn.execute(
                 f"""SELECT project, COUNT(*),
                            SUM(CASE WHEN status='pending_curation' THEN 1 ELSE 0 END)
                     FROM episodes
-                    WHERE project IS NOT NULL {priv_clause}
+                    WHERE project IS NOT NULL {ep_scope}
                     GROUP BY project"""
             ).fetchall():
                 ep_stats[str(r[0])] = (int(r[1] or 0), int(r[2] or 0))

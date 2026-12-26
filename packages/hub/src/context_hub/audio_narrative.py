@@ -14,6 +14,7 @@ Enforces three non-negotiable quality contracts for Record for Agent 2.0 always-
 from __future__ import annotations
 
 import datetime
+import json
 import math
 import re
 import unicodedata
@@ -272,9 +273,31 @@ def build_fallback_timeline_days(
     Used automatically when no LLM-curated narrative exists for a given day yet, so mobile users
     immediately see scene-grouped moments with verifiable L0 quotes and exact playback anchors.
     """
+    from .speaker_review import supported_assessment
+
     by_day: dict[str, list[dict[str, Any]]] = {}
     for ev in sorted(voice_events, key=lambda e: int(e.get("t_start") or 0)):
-        if str(ev.get("privacy_tier") or "local_only") == "local_only":
+        if str(ev.get("privacy_tier") or "local_only") not in {"shareable", "redacted"}:
+            continue
+        ctx = ev.get("context") if isinstance(ev.get("context"), dict) else {}
+        raw_text = str(ev.get("body_text") or ev.get("text") or "")
+        spans = ev.get("spans")
+        if not isinstance(spans, list):
+            ev_content = ev.get("content") if isinstance(ev.get("content"), dict) else {}
+            spans = ev_content.get("spans")
+            if not isinstance(spans, list) and isinstance(ev.get("event_json"), str):
+                try:
+                    ev_payload = json.loads(ev["event_json"])
+                    if isinstance(ev_payload, dict):
+                        c = ev_payload.get("content")
+                        if isinstance(c, dict):
+                            spans = c.get("spans")
+                        if not ctx and isinstance(ev_payload.get("context"), dict):
+                            ctx = ev_payload["context"]
+                except (TypeError, ValueError):
+                    pass
+        payload = {"context": ctx, "content": {"spans": spans if isinstance(spans, list) else []}}
+        if not supported_assessment(payload, raw_text, purpose="moment"):
             continue
         screen = classify_ambient_media_signal(ev)
         if screen["is_low_signal"]:
@@ -282,7 +305,6 @@ def build_fallback_timeline_days(
         t_start = int(ev.get("t_start") or 0)
         if t_start <= 0:
             continue
-        ctx = ev.get("context") if isinstance(ev.get("context"), dict) else {}
         tz = recording_zone(ctx) or datetime.UTC
         day_str = datetime.datetime.fromtimestamp(t_start / 1000.0, tz=tz).strftime("%Y-%m-%d")
         by_day.setdefault(day_str, []).append(ev)

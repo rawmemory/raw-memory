@@ -540,14 +540,24 @@ def review_hint(row: Any, excerpt: str, *, blobs: Any = None) -> str:
 
 
 def render_sample(sample: dict[str, Any], snippet: str | None = None) -> str:
-    text = sample["snippet"] if snippet is None else snippet
+    from .curation_safety import untrusted_excerpt
+
+    raw_text = sample.get("snippet", "") if snippet is None else snippet
+    text = untrusted_excerpt(raw_text)
+    lines: list[str]
     if questions := sample.get("agent_questions"):
-        prompts = " | ".join(q for q in questions if q)
-        if prompts:
-            return f"[User answers] {text}\n  [Agent questions, context only] {prompts}"
-    lines = [text]
+        cleaned_questions = [
+            cleaned for q in questions if q and (cleaned := untrusted_excerpt(q))
+        ]
+        if cleaned_questions:
+            prompts = " | ".join(cleaned_questions)
+            lines = [f"[User answers] {text}", f"  [Agent questions, context only] {prompts}"]
+        else:
+            lines = [text]
+    else:
+        lines = [text]
     if hint := sample.get("review_hint"):
-        lines.append(f"  ({hint})")
+        lines.append(f"  ({untrusted_excerpt(hint)})")
     if mtg_line := format_meeting_context_line(sample.get("meeting_context") or {}):
         lines.append(f"  {mtg_line}")
     if surr_line := format_surrounding_context_line(sample.get("surrounding_context") or {}):
@@ -715,40 +725,83 @@ def apply_reviews(
             claims[j["evidence_id"]].append(j)
     from .evidence_visibility import blob_store_for_conn, has_raw_blob_col, resolve_row_body
 
+    now = now_ms()
     eff_blobs = blob_store_for_conn(conn)
-    blob_col = ",r.body_blob_sha256" if has_raw_blob_col(conn) else ""
+    has_blob = has_raw_blob_col(conn)
+    blob_col = ",r.body_blob_sha256" if has_blob else ""
     rows = conn.execute(
         f"""SELECT r.id,r.body_text{blob_col},r.event_json,r.privacy_tier,r.revision
-           FROM json_each(?) ids CROSS JOIN raw_events r WHERE r.id=ids.value AND r.source='voice'""",
-        (json.dumps(sorted(ids)),),
+           FROM json_each(?) ids CROSS JOIN raw_events r
+           WHERE r.id=ids.value AND r.source='voice'
+             AND r.deleted=0 AND (r.valid_until IS NULL OR r.valid_until > ?)""",
+        (json.dumps(sorted(ids)), now),
     ).fetchall()
     has_retry_attempts: bool | None = None
+    seen_voice_ids: set[str] = set()
     for row in rows:
         key = row["id"]
+        seen_voice_ids.add(key)
         if row["privacy_tier"] not in ("shareable", "redacted"):
             moments.discard(key)
             durable.discard(key)
             continue
-        payload = json.loads(row["event_json"])
+        expected_rev = revisions.get(key, row["revision"])
+        if row["revision"] != expected_rev:
+            moments.discard(key)
+            durable.discard(key)
+            continue
+        try:
+            payload = json.loads(row["event_json"] or "")
+        except (TypeError, ValueError):
+            moments.discard(key)
+            durable.discard(key)
+            continue
+        if not isinstance(payload, dict):
+            moments.discard(key)
+            durable.discard(key)
+            continue
         ctx = payload.get("context") or {}
+        if not isinstance(ctx, dict):
+            moments.discard(key)
+            durable.discard(key)
+            continue
         if not automatic(ctx):
             continue
-        full_body = resolve_row_body(row, eff_blobs) or ""
+        blob_sha = str(row["body_blob_sha256"] or "").strip() if has_blob else ""
+        if not blob_sha:
+            content_obj = payload.get("content")
+            if isinstance(content_obj, dict):
+                blob_sha = str(content_obj.get("body_blob_sha256") or "").strip()
+        full_body = resolve_row_body(row, eff_blobs, strict=True)
+        if full_body is None or (blob_sha and eff_blobs is None):
+            moments.discard(key)
+            durable.discard(key)
+            continue
         if not ctx.get("speaker_assessment") and len(claims[key]) == 1:
             ranges: list[list[int]] = []
             verdict = _judge(
                 claims[key][0], payload, samples[key], full_body, ranges=ranges
             )
             if verdict:
+                updated_ctx = dict(ctx)
+                updated_ctx["speaker_assessment"] = verdict
+                if ranges:
+                    updated_ctx["speaker_evidence"] = ranges
+                cur = conn.execute(
+                    """UPDATE raw_events SET event_json=json_set(event_json,'$.context',json(?)),
+                           revision=revision+1,updated_at=?
+                       WHERE id=? AND revision=? AND deleted=0
+                         AND (valid_until IS NULL OR valid_until > ?)""",
+                    (json.dumps(updated_ctx, ensure_ascii=False), now, key, expected_rev, now),
+                )
+                if cur.rowcount != 1:
+                    moments.discard(key)
+                    durable.discard(key)
+                    continue
                 ctx["speaker_assessment"] = verdict
                 if ranges:
                     ctx["speaker_evidence"] = ranges
-                conn.execute(
-                    """UPDATE raw_events SET event_json=json_set(event_json,'$.context',json(?)),
-                           revision=revision+1,updated_at=? WHERE id=?""",
-                    (json.dumps(ctx, ensure_ascii=False), now_ms(), key),
-                )
-                revisions[key] = row["revision"] + 1
+                revisions[key] = expected_rev + 1
         if key in presented and not ctx.get("speaker_assessment"):
             # Only an applied brief advances the queue. Never manufacture a
             # verdict for malformed, conflicting or missing model responses.
@@ -775,6 +828,9 @@ def apply_reviews(
             moments.discard(key)
         if not supported_assessment(payload, full_body, purpose="memory"):
             durable.discard(key)
+    for stale_voice_id in (set(samples) & ids) - seen_voice_ids:
+        moments.discard(stale_voice_id)
+        durable.discard(stale_voice_id)
     return durable, moments, revisions
 
 

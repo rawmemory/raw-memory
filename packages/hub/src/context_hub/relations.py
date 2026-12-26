@@ -1720,6 +1720,99 @@ def rebuild_all_relations(
 _monotonic = time.monotonic
 
 
+def _expired_prunable_raw_sql(alias: str, at_ms: int) -> str:
+    """Active rows whose TTL expired and are NOT preserved by `history_scope_sql(..., meeting=True)`.
+
+    Matches `idx_raw_valid_until (valid_until) WHERE deleted = 0 AND valid_until IS NOT NULL`
+    so expired-relation pruning never full-scans `raw_events`.
+    """
+    p = f"{alias}." if alias else ""
+    ttl = f"{p}valid_until"
+    kind, source = f"{p}kind", f"{p}source"
+    published = (
+        f"({source} LIKE 'dev.%' AND {kind} IN ('deployment','release_tag','release') "
+        f"AND {ttl}>={p}t_start AND {ttl}<={p}t_observed "
+        f"AND json_extract({p}event_json,'$.context.work_lifecycle') "
+        "IN ('released','deployed','deployed_preview'))"
+    )
+    scheduled = (
+        f"({source} LIKE 'calendar.%' AND {kind}='calendar_event' "
+        f"AND {ttl}>={p}t_end AND {p}t_end<={int(at_ms)})"
+    )
+    return (
+        f"{p}deleted = 0 AND {ttl} IS NOT NULL AND {ttl} <= {int(at_ms)} "
+        f"AND NOT {published} AND NOT {scheduled}"
+    )
+
+
+def _find_expired_relation_ids(
+    conn: sqlite3.Connection,
+    at_ms: int,
+    limit: int,
+) -> list[str]:
+    eff_limit = max(0, min(int(limit), 2000))
+    if eff_limit == 0 or not has_relations_tables(conn):
+        return []
+    exp_sql = _expired_prunable_raw_sql("r", at_ms)
+    return [
+        str(r[0])
+        for r in conn.execute(
+            f"""SELECT r.id
+                FROM raw_events r
+                WHERE {exp_sql}
+                  AND (EXISTS (SELECT 1 FROM relation_entities re WHERE re.event_id = r.id)
+                       OR EXISTS (SELECT 1 FROM relation_edges rg WHERE rg.evidence_raw_id = r.id)
+                       OR EXISTS (SELECT 1 FROM relation_edges rg WHERE rg.src_kind = 'raw' AND rg.src_id = r.id)
+                       OR EXISTS (SELECT 1 FROM relation_edges rg WHERE rg.dst_kind = 'raw' AND rg.dst_id = r.id))
+                LIMIT ?""",
+            (eff_limit,),
+        ).fetchall()
+    ]
+
+
+def prune_expired_relations(
+    conn: sqlite3.Connection,
+    *,
+    at_ms: int | None = None,
+    limit: int = 200,
+) -> dict[str, int]:
+    """Prune a bounded batch of derived relation rows whose backing raw events expired past `valid_until`."""
+    if not has_relations_tables(conn):
+        return {"raw_events_pruned": 0, "entities_deleted": 0, "edges_deleted": 0}
+    now = now_ms() if at_ms is None else int(at_ms)
+    expired_ids = _find_expired_relation_ids(conn, now, limit)
+    if not expired_ids:
+        return {"raw_events_pruned": 0, "entities_deleted": 0, "edges_deleted": 0}
+    entities_deleted = 0
+    edges_deleted = 0
+    for start in range(0, len(expired_ids), 400):
+        chunk = expired_ids[start : start + 400]
+        ph = ",".join("?" for _ in chunk)
+        entities_deleted += int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM relation_entities WHERE event_id IN ({ph})",
+                chunk,
+            ).fetchone()[0]
+            or 0
+        )
+        edges_deleted += int(
+            conn.execute(
+                f"""SELECT COUNT(*) FROM relation_edges
+                    WHERE evidence_raw_id IN ({ph})
+                       OR (src_kind = 'raw' AND src_id IN ({ph}))
+                       OR (dst_kind = 'raw' AND dst_id IN ({ph}))""",
+                [*chunk, *chunk, *chunk],
+            ).fetchone()[0]
+            or 0
+        )
+    purge_relations_for_raw(conn, expired_ids)
+    return {
+        "raw_events_pruned": len(expired_ids),
+        "entities_deleted": entities_deleted,
+        "edges_deleted": edges_deleted,
+    }
+
+
 def backfill_relations_incremental(
     store: HubStore,
     *,
@@ -1751,6 +1844,7 @@ def backfill_relations_incremental(
         budget_exhausted: bool = False,
         cursor_rowid: int | None = None,
         high_water_rowid: int = 0,
+        expired_pruned: int = 0,
     ) -> dict[str, Any]:
         out: dict[str, Any] = {
             "ok": ok,
@@ -1758,6 +1852,7 @@ def backfill_relations_incremental(
             "skipped_ineligible": skipped_ineligible,
             "entities_created": entities_created,
             "edges_created": edges_created,
+            "expired_pruned": expired_pruned,
             "completed": completed,
             "budget_exhausted": budget_exhausted,
             "cursor_rowid": cursor_rowid,
@@ -1782,6 +1877,7 @@ def backfill_relations_incremental(
     st_row: sqlite3.Row | None = None
     current_max_rowid = 0
     schema_ready = False
+    fast_completed_prune = False
     if not reset:
         try:
             with store._tx(False) as rconn:
@@ -1799,14 +1895,35 @@ def backfill_relations_incremental(
                         and int(st_row["completed"] or 0) == 1
                         and current_max_rowid <= int(st_row["high_water_rowid"] or 0)
                     ):
-                        return _result(
-                            ok=True,
-                            completed=True,
-                            cursor_rowid=st_row["cursor_rowid"],
-                            high_water_rowid=int(st_row["high_water_rowid"] or 0),
-                        )
+                        if not _find_expired_relation_ids(rconn, now, 1):
+                            return _result(
+                                ok=True,
+                                completed=True,
+                                cursor_rowid=st_row["cursor_rowid"],
+                                high_water_rowid=int(st_row["high_water_rowid"] or 0),
+                            )
+                        fast_completed_prune = True
         except sqlite3.OperationalError:
             return _result(ok=False, skipped="locked")
+
+    if fast_completed_prune and st_row is not None:
+        pruned_count = 0
+        try:
+            with store._tx(True) as wconn:
+                pruned_count = prune_expired_relations(
+                    wconn,
+                    at_ms=now_ms(),
+                    limit=min(eff_limit, 200),
+                )["raw_events_pruned"]
+        except sqlite3.OperationalError:
+            pruned_count = 0
+        return _result(
+            ok=True,
+            completed=True,
+            cursor_rowid=st_row["cursor_rowid"],
+            high_water_rowid=int(st_row["high_water_rowid"] or 0),
+            expired_pruned=pruned_count,
+        )
 
     if reset or not schema_ready:
         try:
@@ -1838,7 +1955,7 @@ def backfill_relations_incremental(
             has_blob = has_raw_blob_col(rconn)
             blob_col = ", r.body_blob_sha256" if has_blob else ""
             vis_sql = _visible_raw_sql("r", now, agent=True, has_blob_col=has_blob)
-            share_sql = " AND r.privacy_tier = 'shareable'" if shareable_only else ""
+            share_sql = " AND +r.privacy_tier = 'shareable'" if shareable_only else ""
             unindexed_sql = (
                 ""
                 if reset
@@ -2114,12 +2231,28 @@ def backfill_relations_incremental(
         if budget_exhausted:
             break
 
+    expired_pruned = 0
+    if not budget_exhausted and _monotonic() < deadline:
+        try:
+            with store._tx(False) as rconn:
+                needs_prune = bool(_find_expired_relation_ids(rconn, now, 1))
+            if needs_prune and _monotonic() < deadline:
+                with store._tx(True) as wconn:
+                    expired_pruned = prune_expired_relations(
+                        wconn,
+                        at_ms=now_ms(),
+                        limit=min(eff_limit, 200),
+                    )["raw_events_pruned"]
+        except sqlite3.OperationalError:
+            expired_pruned = 0
+
     return _result(
         ok=True,
         processed=processed,
         skipped_ineligible=skipped_ineligible,
         entities_created=entities_created,
         edges_created=edges_created,
+        expired_pruned=expired_pruned,
         completed=completed,
         budget_exhausted=budget_exhausted,
         cursor_rowid=cursor_rowid,
@@ -2179,7 +2312,9 @@ def _visible_raw_sql(
         f"({p}source != 'voice' OR {voice_call} >= 1)",
     ]
     if shareable_only:
-        clauses.append(f"{p}privacy_tier = 'shareable'")
+        # Unary `+` matches `raw_scope_sql` and prevents SQLite from flipping onto
+        # `idx_raw_privacy_time(privacy_tier, deleted, t_start DESC)` over project/time indexes.
+        clauses.append(f"+{p}privacy_tier = 'shareable'")
     if exclude_needs_review:
         clauses.append(
             f"(json_valid({p}event_json) AND json_type({p}event_json, '$.context') = 'object' "
