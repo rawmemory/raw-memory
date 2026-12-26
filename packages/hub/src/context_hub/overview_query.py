@@ -243,6 +243,16 @@ def parse_overview(query: str, titles: Iterable[str] = ()) -> Overview | None:
             return None
         if not rest:
             return Overview(name, _literal(name, normalized), ())
+        # A title-cased phrase inferred from running text can be just one
+        # item in a compound question. Keep the earlier topics searchable
+        # unless the user or a visible heading establishes project scope.
+        if (
+            " " in name
+            and name not in labels
+            and not re.search(r"项目|\bproject\b", rest, re.ASCII)
+            and _has_topic(text.partition(name)[0])
+        ):
+            return None
     if _has_topic(main) or (followup and _has_topic(followup)):
         # Do not promote all the project rows for an additional topic. Keep a
         # stand-alone status question when followed by several new questions.
