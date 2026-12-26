@@ -246,7 +246,12 @@ def list_bundled(manager: PluginManager) -> list[dict[str, Any]]:
     state = state or {}
     enabled = state.get("enabled", {})
     overrides = state.get("privacy_overrides", {})
-    if corrupt or not isinstance(enabled, dict) or not isinstance(overrides, dict):
+    if (
+        corrupt
+        or not isinstance(enabled, dict)
+        or not isinstance(overrides, dict)
+        or any(type(value) is not bool for value in enabled.values())
+    ):
         raise BundleError("invalid_plugin_state")
     modules, broken = load_builtin_modules_config(manager.root, read_only=True)
     items = []
@@ -266,7 +271,9 @@ def list_bundled(manager: PluginManager) -> list[dict[str, Any]]:
         conflict = bool(registered - {pid}) or (
             not installed and (occupied.exists() or occupied.is_symlink())
         )
-        paused = overrides.get(pid) not in (None, "shareable")
+        paused = overrides.get(pid) not in (None, "shareable") or (
+            not installed and enabled.get(pid) is False
+        )
         supported = sys.platform in m["platforms"]
         items.append(
             {

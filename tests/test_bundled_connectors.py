@@ -467,6 +467,11 @@ def test_narrowing_scope_invalidates_in_flight_actions(slug, manager, files):
         in_flight.ensure_active()
     replacement = _runtime(manager, pid)
     replacement.ensure_active()
+    original = replacement.config_path.read_bytes()
+    with pytest.raises(scope.ScopeError):
+        manager.save_config(pid, invalid)
+    assert replacement.config_path.read_bytes() == original
+    replacement.ensure_active()
     with pytest.raises(scope.ScopeError):
         scope.normalize_scope(slug, {**saved, **invalid}, manager.root)
     manager.set_enabled(pid, False)

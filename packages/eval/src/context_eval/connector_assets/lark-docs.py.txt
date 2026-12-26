@@ -901,6 +901,10 @@ def main() -> int:
     fetches_done = 0
 
     for rec in merged:
+        if not fetch_body_enabled:
+            # Search and wiki results can include an excerpt or the full body.
+            rec["body_markdown"] = ""
+            rec["snippet"] = ""
         source_id = f"lark_doc:{rec['canonical_key']}"
         prev = seen_docs.get(source_id) if isinstance(seen_docs.get(source_id), dict) else None
         channels_sorted = sorted(str(c) for c in rec.get("channels") or ())

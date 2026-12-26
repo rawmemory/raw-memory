@@ -402,6 +402,24 @@ def _load_project_map(data_dir: Path) -> Dict[str, str]:
     return {}
 
 
+def _selected_messages(
+    rows: Sequence[Dict[str, Any]], chat_id: str, *, threads: bool, reactions: bool
+) -> List[Dict[str, Any]]:
+    """Filter embedded replies and reactions independently of CLI request flags."""
+    result: List[Dict[str, Any]] = []
+    for item in rows:
+        if not isinstance(item, dict) or str(item.get("chat_id") or chat_id).strip() != chat_id:
+            continue
+        row = dict(item)
+        replies = row.pop("thread_replies", None)
+        if not reactions:
+            row.pop("reactions", None)
+        if threads and isinstance(replies, list):
+            row["thread_replies"] = _selected_messages(replies, chat_id, threads=False, reactions=reactions)
+        result.append(row)
+    return result
+
+
 def _flatten_chat_messages(raw_messages: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Flatten top-level messages + nested `thread_replies[]` while preserving parent/thread links."""
     flat: Dict[str, Dict[str, Any]] = {}
@@ -965,6 +983,8 @@ def main() -> int:
                 continue
             if cid in exclude_ids:
                 continue
+            if cfg.get("exclude_muted") is True and (chat.get("muted") is True or chat.get("is_muted") is True):
+                continue
             selected_chats.append(chat)
             if len(selected_chats) >= max_chats:
                 break
@@ -1015,7 +1035,7 @@ def main() -> int:
 
     default_start_ms = int((datetime.now(timezone.utc) - timedelta(days=days_back)).timestamp() * 1000)
     include_reactions = cfg.get("include_reactions") is True
-    include_threads = cfg.get("include_thread_replies") is not False
+    include_threads = cfg.get("include_thread_replies") is True
 
     all_events: List[Dict[str, Any]] = []
     notes: List[str] = list(chat_list_notes)
@@ -1087,7 +1107,7 @@ def main() -> int:
             if rc_m != 0 or page_msgs is None:
                 page_error = _classify_cli_error(rc_m, out_m, err_m)
                 break
-            msgs.extend(page_msgs)
+            msgs.extend(_selected_messages(page_msgs, cid, threads=include_threads, reactions=include_reactions))
             has_more, next_token = _extract_pagination(parsed_m)
             if not has_more:
                 pending_next_token = None
@@ -1139,7 +1159,7 @@ def main() -> int:
                     rc_t, out_t, _ = run_cmd_safe(t_cmd, timeout_s=10.0)
                     t_msgs = _extract_list(_parse_cli_json(out_t), ("messages", "items"))
                     if rc_t == 0 and t_msgs:
-                        m["thread_replies"] = t_msgs
+                        m["thread_replies"] = _selected_messages(t_msgs, cid, threads=False, reactions=include_reactions)
 
         chat_events = build_chat_events(
             rt,

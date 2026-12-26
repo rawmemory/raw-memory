@@ -223,6 +223,8 @@ def _directory(value: str, key: str, data_dir: Path) -> str:
 
 
 def normalize_scope(slug: str, raw: dict[str, Any], data_dir: Path) -> dict:
+    if slug not in FIELDS or not isinstance(raw, dict):
+        raise ScopeError("config")
     fields = FIELDS[slug]
     if set(raw) - {f["key"] for f in fields}:
         raise ScopeError("config")
@@ -300,12 +302,12 @@ def runtime_options(slug: str, approved: dict, defaults: dict) -> dict:
     return cfg
 
 
-def _controls(read_regular, path: Path, *, optional=False) -> dict:
+def _controls(read_regular, path: Path, *, missing=None) -> dict:
     if path.parent.is_symlink() or path.is_symlink():
         raise ScopeError("config")
     data = read_regular(path)
-    if data is None and optional:
-        return {}
+    if data is None and missing is not None:
+        return missing
     parsed = json.loads(data)
     if not isinstance(parsed, dict):
         raise ScopeError("config")
@@ -321,8 +323,10 @@ def _require_enabled(read_regular, data_dir: Path, plugin_id: str, source: str) 
     ):
         raise ScopeError("config")
     if source in {"calendar.local", "dev.github", "notes.obsidian"}:
-        modules = _controls(read_regular, data_dir / "builtin_modules_config.json", optional=True)
-        current = modules.get("modules", {}).get(source, {})
+        modules = _controls(
+            read_regular, data_dir / "builtin_modules_config.json", missing={"modules": {}}
+        )
+        current = modules["modules"].get(source, {})
         if current.get("enabled", True) is not True or current.get("privacy_tier") not in (
             None,
             "shareable",

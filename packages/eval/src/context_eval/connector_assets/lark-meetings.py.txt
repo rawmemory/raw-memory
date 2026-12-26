@@ -1313,6 +1313,33 @@ def _fetch_live_meetings(
     return [records_by_id[mid] for mid in ordered_ids], auth_required
 
 
+def _selected_details(record: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply owner choices even when search/detail embeds optional artifacts."""
+    allowed = {
+        "meeting_id", "id", "topic", "title", "meeting_topic", "meeting_no", "url",
+        "start_time", "end_time", "t_start", "t_end", "calendar_event_id", "event_id",
+        "calendar_id_event", "_minutes_state", "_minutes_error",
+    }
+    if cfg.get("include_participants") is True:
+        allowed.update(("organizer", "host_user", "participants", "participant_list"))
+    if cfg.get("include_notes") is True:
+        allowed.update((
+            "note_id", "note_display_type", "note_markdown", "note_doc_url",
+            "note_doc_token", "note_doc_title", "meeting_note_token", "meeting_note_url",
+            "shared_doc_tokens", "doc_links", "doc_tokens",
+        ))
+    if cfg.get("include_minutes") is True:
+        allowed.update(("minute_token", "minute_url", "summary", "todos", "chapters", "keywords"))
+    if cfg.get("include_transcript") is True and (
+        cfg.get("include_minutes") is True or cfg.get("include_notes") is True
+    ):
+        allowed.update(("transcript", "transcript_source", "verbatim_doc_token", "verbatim_doc_url"))
+    filtered = {key: value for key, value in record.items() if key in allowed}
+    if _is_item_revoked(record):
+        filtered["transcript_revoked"] = True
+    return filtered
+
+
 from bundled_scope import guarded_runtime
 from rm_plugin_sdk import ConnectorPolicyError, _read_regular
 
@@ -1391,10 +1418,10 @@ def main() -> int:
     records, auth_required = _fetch_live_meetings(
         days_back=days_back,
         max_meetings=max_meetings,
-        include_participants=bool(cfg.get("include_participants", True)),
-        include_notes=bool(cfg.get("include_notes", True)),
-        include_minutes=bool(cfg.get("include_minutes", True)),
-        include_transcript=bool(cfg.get("include_transcript", True)),
+        include_participants=cfg.get("include_participants") is True,
+        include_notes=cfg.get("include_notes") is True,
+        include_minutes=cfg.get("include_minutes") is True,
+        include_transcript=cfg.get("include_transcript") is True,
         notes=notes,
         pending_retries=pending_minutes_retry,
         delivered_transcripts=delivered_transcripts,
@@ -1412,7 +1439,8 @@ def main() -> int:
     emit_records: List[Dict[str, Any]] = []
     preserved_count = 0
     revoked_count = 0
-    for rec in records:
+    for record in records:
+        rec = _selected_details(record, cfg)
         mid = _safe_str(rec.get("meeting_id") or rec.get("id"), 128)
         mtok = _safe_str(rec.get("minute_token"), 128)
         m_state = str(rec.get("_minutes_state") or "")

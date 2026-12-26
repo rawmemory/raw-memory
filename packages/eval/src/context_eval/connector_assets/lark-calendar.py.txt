@@ -700,6 +700,12 @@ def main() -> int:
                 continue
 
             for item in cal_items:
+                actual = str(item.get("calendar_id") or item.get("_calendar_id") or "").strip()
+                if cid != "primary" and actual and actual != cid:
+                    agenda_complete = False
+                    if "calendar_incomplete(scope_mismatch)" not in notes:
+                        notes.append("calendar_incomplete(scope_mismatch)")
+                    continue
                 eid = str(item.get("event_id") or item.get("id") or item.get("uid") or "").strip()
                 rsvp = _normalize_rsvp(item.get("self_rsvp_status") or item.get("rsvp_status"))
                 if rsvp in {"declined", "removed"} and not include_declined and eid not in tracked_events:
