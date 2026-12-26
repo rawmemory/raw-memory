@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+from . import __version__
 from .agent_pause import paused, paused_result
 from .atomic_io import atomic_write_text
 from .browser_ingest import EXTENSION_ORIGINS, prepare_events
@@ -421,7 +422,7 @@ def create_app(
     owner_token = _load_or_create_token(data_dir, "owner")
     agent_token = _load_or_create_token(data_dir, "agent")
 
-    app = FastAPI(title="Context Hub v2", version="0.2.0")
+    app = FastAPI(title="Context Hub v2", version=__version__)
     app.state.store = store
     app.state.owner_token = owner_token
     app.state.agent_token = agent_token
@@ -491,7 +492,7 @@ def create_app(
     # ---------------- Health & Stats ----------------
     @app.get("/api/v2/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "version": "0.2.0", "data_dir": str(data_dir), "device_bound_supported": True}
+        return {"status": "ok", "version": __version__, "data_dir": str(data_dir), "device_bound_supported": True}
 
     @app.get("/api/v2/context/health")
     def context_health() -> dict[str, Any]:
