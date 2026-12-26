@@ -1060,7 +1060,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
       <div class="ob-tel-compact-row">
         <div class="ob-tel-copy">
           <strong>可选 · 用户体验改进计划</strong>
-          <span class="ob-tel-inline-sub">默认关闭；加入后自动上报匿名使用统计与脱敏 Bug/崩溃堆栈，帮我们第一时间定位修复问题，绝不含记忆、对话、路径或加密资料。</span>
+          <span class="ob-tel-inline-sub">默认关闭。加入后会发送匿名使用统计和脱敏错误报告，包括崩溃时的调用栈。你可以先查看示例，稍后也能在设置里更改。</span>
         </div>
         <button type="button" class="skc-text-link" data-ob-action="toggle-telemetry-preview">${ONBOARDING_STATE.telemetryShowPreview ? "收起示例" : "查看将发送的数据示例"}</button>
       </div>
@@ -1068,8 +1068,8 @@ function _obRenderStep4Html(sum, totalEvCnt) {
         ${ONBOARDING_STATE.telemetryEnvDisabled ? `
           <span class="chip">已通过环境变量强制关闭体验改进计划</span>
         ` : `
-          <button type="button" class="md-btn ${ONBOARDING_STATE.telemetryChoice === true ? "md-btn--filled" : "md-btn--outlined"} md-btn--compact" data-ob-action="set-telemetry-choice" data-choice="yes">${ONBOARDING_STATE.telemetryChoice === true ? "✓ " : ""}加入体验改进计划（推荐）</button>
-          <button type="button" class="md-btn ${ONBOARDING_STATE.telemetryChoice === false ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ob-action="set-telemetry-choice" data-choice="no">${ONBOARDING_STATE.telemetryChoice === false ? "✓ " : ""}暂不参与（保持纯离线）</button>
+          <button type="button" class="md-btn ${ONBOARDING_STATE.telemetryChoice === true ? "md-btn--filled" : "md-btn--outlined"} md-btn--compact" data-ob-action="set-telemetry-choice" data-choice="yes">${ONBOARDING_STATE.telemetryChoice === true ? "✓ " : ""}加入体验改进计划</button>
+          <button type="button" class="md-btn ${ONBOARDING_STATE.telemetryChoice === false ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ob-action="set-telemetry-choice" data-choice="no">${ONBOARDING_STATE.telemetryChoice === false ? "✓ " : ""}暂不参与</button>
         `}
       </div>
       ${ONBOARDING_STATE.telemetryShowPreview ? `
@@ -1091,7 +1091,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
   return {
     bodyHtml: `
       <h1 class="ob-h1">${isBlankEnvironment ? "从下一段对话开始" : "选择怎样准备记忆"}</h1>
-      <p class="ob-lead">${isBlankEnvironment ? "接入助手并开启数据源后，就可以在工作台查看收集到的原文。" : "可以从已有助手导入记忆，也可以先查看本机的记录，再决定是否提取。"}</p>
+      <p class="ob-lead">${isBlankEnvironment ? "开启数据源后，就能在工作台查看原文。接入助手是可选的。" : "可以从已有助手导入记忆，也可以先查看本机的记录，再决定是否提取。"}</p>
       ${mainFlowHtml}
       ${!ai.loaded && !ai.loading ? `<div class="ob-ready-foot" data-testid="onboarding-import-choice">
         <span class="ob-status-txt">已有助手记忆？点击后只读查找本机助手的记忆文件，导入前可逐项选择。</span>
@@ -1261,7 +1261,7 @@ function renderOnboardingOverlay() {
   } else if (step === 3) {
     bodyHtml = `
       <h1 class="ob-h1">选择要接入的助手</h1>
-      <p class="ob-lead">选择要使用记忆的客户端。接入后，助手可以按权限查询原文和记忆。其他工具也可以使用下方的调用规则。</p>
+      <p class="ob-lead">接入后，助手可以按需读取原文和 Markdown 记忆，也可能按自身设置将片段发送给模型服务。你可以随时断开连接。</p>
 
       <div class="ob-ag-grid" data-testid="onboarding-clients-grid">
         ${showClients.length ? showClients.map((c) => {
@@ -1270,7 +1270,7 @@ function renderOnboardingOverlay() {
             <div class="ob-ag-card ${c.connected ? "is-connected" : ""}" data-client-id="${esc(c.id)}">
               <div style="min-width:0;">
                 <div class="ob-ag-name">${esc(c.name || c.id)}</div>
-                <div class="ob-ag-sub">${c.connected ? "已接入 · 对话时可自动调用个人记忆" : (c.installed || c.detected ? "本机已检测到 · 点击一键接入" : "支持一键写入配置")}</div>
+                <div class="ob-ag-sub">${c.connected ? "已接入 · 可按需查询原文和记忆" : (c.installed || c.detected ? "本机已检测到 · 点击一键接入" : "支持一键写入配置")}</div>
               </div>
               ${c.connected
                 ? `<span class="chip ok">✓ 已接入</span>`

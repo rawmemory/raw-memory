@@ -920,9 +920,10 @@ const dom = new JSDOM(html, {
   await w.openOnboardingOverlay(4);
   const card = doc.querySelector('[data-testid="onboarding-telemetry-card"]');
   if (!card) throw new Error('missing onboarding telemetry card');
-  if (!card.textContent.includes('脱敏 Bug/崩溃堆栈') || !card.textContent.includes('匿名使用统计')) {
+  if (!['脱敏错误报告', '崩溃时的调用栈', '匿名使用统计', '默认关闭'].every(s => card.textContent.includes(s))) {
     throw new Error('onboarding card copy missing dual capabilities');
   }
+  if (card.textContent.includes('纯离线')) throw new Error('declining telemetry does not disable hosted agents');
   const yesBtn = card.querySelector('[data-choice="yes"]');
   if (yesBtn.classList.contains('md-btn--filled')) throw new Error('onboarding telemetry must NEVER be pre-checked');
   console.log('OK');

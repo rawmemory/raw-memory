@@ -53,14 +53,14 @@ The [Raw Memory](https://github.com/rawmemory) project develops the local memory
 2. **Trace a memory to its sources.** Memories and decisions link to `evidence_ids`. Inspect the surrounding conversation and see which decisions superseded earlier ones.
 3. **Choose your sources and assistants.** Open **Workbench → Connect Agents** and manually connect each local assistant you want to use. Connected assistants can retrieve newly collected records on request, including [imported AI conversations](channels/ai-chat/README.md). Try a [cited brief](docs/context-brief.md) for upcoming events, blockers and confirmed decisions.
 4. **Control access to private fields.** The local Vault encrypts each record with AES-256-GCM. Agents can read T1 fields. T2 fields require approval. T3 credentials support operations such as origin-bound Blind Fill without returning the plaintext to the agent.
-5. **Add a source.** Enable the connectors you need. [Community plugins](docs/PLUGIN_SDK.md) run in separate processes and submit events to the local Hub. The WeChat connector is separate, optional and off by default. Neither the app nor the setup script installs it. You can [import an authorized chat export](channels/chat/README.md) without a plugin.
+5. **Add a source.** The app includes 13 optional connectors for files, calendars, mail, project tools and more. Choose a source and its scope to start collecting. [Community plugins](docs/PLUGIN_SDK.md) run in separate processes. WeChat is an optional, separately distributed extension. It is off by default and is excluded from both installers. You can [import an authorized chat export](channels/chat/README.md) without a plugin.
 
 You can pause capture or exclude sites and conversations from future collection. Withdraw a saved record separately to stop it appearing in recall. Upgrading keeps previously restricted records protected. Installing Raw Memory and enabling a source do not connect an assistant or upload that history.
 
 ### When context can leave the device
 
 - **Agent inference.** An assistant you connect receives the context it requests. If it uses a hosted model, that provider can receive the snippets even when the CLI or MCP server runs locally.
-- **Optional curation.** AutoDream can send a brief to a lightweight cloud model through a user-configured runner. Scheduling defaults to enabled, and `auto` can select an existing cloud-backed CLI. Check the runner or choose manual maintenance in the [install guide](docs/AGENT_INSTALL.md).
+- **Optional curation.** AutoDream schedules daily curation by default. In `auto` mode it can use an assistant you connected or a loopback model you configured. A connected assistant may use a hosted model. Direct cloud endpoints require explicit selection and exclude device-bound evidence. See the [install guide](docs/AGENT_INSTALL.md) to switch to manual maintenance.
 - **Remote access.** [Remote MCP](packages/hub/src/context_hub/remote_mcp.py) requires separate authorization. Device-bound records, restricted history and Vault secrets are excluded. Clients with `knowledge:read` can request Markdown summaries. Folder sync follows your own storage settings.
 
 ### Historical answer accuracy

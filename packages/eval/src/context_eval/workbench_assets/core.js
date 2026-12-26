@@ -3933,14 +3933,14 @@ function renderSettingsModal() {
   const telUsageOn = tel.usage_stats !== false;
   const telErrOn = tel.auto_error_reports !== false;
   const telSubText = tel.env_disabled
-    ? "已通过环境变量强制保持纯离线"
+    ? "环境变量已关闭使用统计和错误报告"
     : (telOn
       ? (telUsageOn && telErrOn
-        ? "已开启：匿名使用统计 + 脱敏 Bug 堆栈自动上报"
+        ? "已开启匿名使用统计和脱敏错误报告"
         : (telUsageOn
-          ? "已开启：仅匿名使用统计"
-          : (telErrOn ? "已开启：仅脱敏 Bug 堆栈自动上报" : "已加入（两项子开关均已关闭）")))
-      : "未开启（默认关闭）· 匿名使用统计与脱敏报错自动上报");
+          ? "仅发送匿名使用统计"
+          : (telErrOn ? "仅发送脱敏错误报告" : "已加入（两项子开关均已关闭）")))
+      : "默认关闭使用统计和错误报告");
   body.innerHTML = `
     <div class="settings-sec">
       <div class="settings-sec-title">常规与外观</div>
@@ -4231,7 +4231,7 @@ function renderTelemetryModal() {
             <div class="tel-cap-desc">程序崩溃、接口异常或采集报错时自动带出脱敏调用栈，免去手动填表，帮我们更快定位修复。</div>
           </div>
         </div>
-        ${envDisabled ? `<div class="tel-env-banner"><span class="chip">已通过环境变量强制关闭外发，当前保持纯离线</span></div>` : ""}
+        ${envDisabled ? `<div class="tel-env-banner"><span class="chip">环境变量已关闭使用统计和错误报告</span></div>` : ""}
         <div class="tel-promise">
           <strong>隐私承诺：</strong>绝不采集任何记忆内容、对话、本地路径、URL 或加密资料；随时可一键关闭或重置随机 ID，服务端 90 天自动删除。
         </div>
