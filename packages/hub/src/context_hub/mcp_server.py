@@ -512,7 +512,27 @@ def _trim_rendered_markdown_to_budget(
             if not _matches(h, prefix):
                 continue
             while len(lines) > min_keep and estimate_text_tokens(_reassemble()) > target_tok:
-                lines.pop()
+                popped = lines.pop()
+                if (
+                    protect_evidence
+                    and prefix == "## Direct Evidence Matches"
+                    and estimate_text_tokens(_reassemble()) < target_tok
+                ):
+                    # Avoid coarse 150-250 token cliffs when popping a tail evidence line:
+                    # proportionally clip the popped line into the remaining token room when >= 36 tok exist.
+                    base_tok = estimate_text_tokens(_reassemble())
+                    rem_line_tok = target_tok - base_tok - 2
+                    if rem_line_tok >= 36:
+                        clipped = _clip_str_to_tokens(popped, rem_line_tok)
+                        if clipped:
+                            lines.append(clipped)
+                            while estimate_text_tokens(_reassemble()) > target_tok and rem_line_tok > 24:
+                                rem_line_tok -= max(2, estimate_text_tokens(_reassemble()) - target_tok)
+                                lines[-1] = _clip_str_to_tokens(popped, rem_line_tok)
+                            if estimate_text_tokens(_reassemble()) > target_tok:
+                                lines.pop()
+                            else:
+                                break
             if not lines:
                 cleaned_sections[idx] = (h, [])
 
@@ -736,6 +756,42 @@ def _deduplicate_pack_mirrors_against_rendered(payload: dict[str, Any], total_bu
                 break
             if isinstance(r, dict) and r.get("snippet") and str(r["snippet"]) in rendered:
                 r.pop("snippet", None)
+
+    # 4. Still over budget: strip duplicated titles/topics (verbatim in `rendered_markdown`) and
+    # non-essential mirror timestamps losslessly BEFORE trimming any prose from `rendered_markdown`.
+    if _over() and isinstance(payload.get("raw_evidence"), list):
+        for r in payload["raw_evidence"]:
+            if not _over():
+                break
+            if isinstance(r, dict) and r.get("title") and str(r["title"]) in rendered:
+                r.pop("title", None)
+    if _over() and isinstance(payload.get("episodes"), list):
+        for ep in payload["episodes"]:
+            if not _over():
+                break
+            if isinstance(ep, dict) and ep.get("title") and str(ep["title"]) in rendered:
+                ep.pop("title", None)
+    if _over() and isinstance(payload.get("memories"), list):
+        for m in payload["memories"]:
+            if not _over():
+                break
+            if isinstance(m, dict) and m.get("title") and str(m["title"]) in rendered:
+                m.pop("title", None)
+    if _over() and isinstance(payload.get("active_decisions"), list):
+        for d in payload["active_decisions"]:
+            if not _over():
+                break
+            if isinstance(d, dict) and d.get("topic") and str(d["topic"]) in rendered:
+                d.pop("topic", None)
+    if _over():
+        for key in ("raw_evidence", "episodes"):
+            lst = payload.get(key)
+            if isinstance(lst, list):
+                for item in lst:
+                    if not _over():
+                        break
+                    if isinstance(item, dict) and "t_start" in item:
+                        item.pop("t_start", None)
 
 
 def _enforce_unified_recall_budget(
@@ -1255,7 +1311,10 @@ def execute_recall(
         else bool(p_str and browser_cand)
     )
 
-    envelope_reserve = min(72, max(32, int(total_budget * 0.06)))
+    # Wave 3C lossless mirror dedup already eliminated 3x duplication; keep upfront envelope reserve
+    # tight so `get_context_pack()` receives realistic headroom while `_enforce_unified_recall_budget`
+    # still strictly enforces `<= total_budget` on the exact serialized wire JSON.
+    envelope_reserve = min(28, max(16, int(total_budget * 0.025)))
     usable_budget = max(64, total_budget - envelope_reserve)
 
     md_active = is_markdown_memory_active(store.data_dir)
@@ -1306,19 +1365,31 @@ def execute_recall(
     # On targeted queries, ONLY reserve upfront budget from `pack_budget` for high-salience
     # (`strong_match`) supplemental blocks so low-relevance hits NEVER starve core evidence.
     md_reserve = md_tokens if has_strong_md_cards else (md_tokens if (not q_str and md_pack) else 0)
-    rel_cand_toks = _json_tokens(rel_cand) if rel_strong else 0
-    br_cand_toks = _json_tokens(browser_cand) if br_strong else 0
+    rel_cap_hint = max(48, int(usable_budget * 0.16))
+    br_cap_hint = max(48, int(usable_budget * 0.15))
+    rel_wire_preview = (
+        _trim_relations_to_budget(rel_cand, rel_cap_hint)
+        if (rel_strong and total_budget >= 250)
+        else None
+    )
+    br_wire_preview = (
+        _trim_browser_context_to_budget(browser_cand, br_cap_hint)
+        if (br_strong and total_budget >= 250)
+        else None
+    )
+    rel_cand_toks = _json_tokens(rel_wire_preview) if rel_wire_preview else 0
+    br_cand_toks = _json_tokens(br_wire_preview) if br_wire_preview else 0
     avail_after_md = max(0, usable_budget - md_reserve)
     min_pack_ratio = 0.68 if (q_str and total_budget < 800) else 0.45
     min_pack_budget = min(avail_after_md, max(64, int(usable_budget * min_pack_ratio)))
     max_supp_reserve = max(0, avail_after_md - min_pack_budget)
     rel_reserve = (
-        min(rel_cand_toks, max(48, int(usable_budget * 0.16)))
+        min(rel_cand_toks, rel_cap_hint)
         if (rel_cand_toks > 0 and total_budget >= 250 and max_supp_reserve > 0)
         else 0
     )
     br_reserve = (
-        min(br_cand_toks, max(48, int(usable_budget * 0.15)))
+        min(br_cand_toks, br_cap_hint)
         if (br_cand_toks > 0 and total_budget >= 250 and max_supp_reserve > 0)
         else 0
     )
@@ -1457,6 +1528,54 @@ def execute_recall(
         protect_browser_floor=bool(br_strong and pack.get("browser_context")),
         protect_relations_floor=bool(rel_strong and pack.get("cross_channel_relations")),
     )
+
+
+def execute_find_related(
+    store: HubStore,
+    *,
+    item_id: str | None = None,
+    url: str | None = None,
+    text: str | None = None,
+    project: str | None = None,
+    person: str | None = None,
+    work_item: str | None = None,
+    anchor: str | None = None,
+    session: str | None = None,
+    include_timeline: bool = False,
+    limit: int = 10,
+    max_tokens: int | None = 1600,
+) -> dict[str, Any]:
+    """Shared privacy-filtered (`agent=True`) `find_related` helper with hard wire-token budget enforcement."""
+    from .agent_pause import paused as _agent_paused
+    from .agent_pause import paused_result as _agent_paused_result
+
+    if _agent_paused(store.data_dir):
+        return _agent_paused_result()
+    want_rel = bool(
+        include_timeline
+        or any(x is not None and str(x).strip() for x in (project, person, work_item, anchor, session))
+    )
+    eff_budget = max(64, min(int(max_tokens), 8000)) if max_tokens is not None else 1600
+    raw_res = store.related(
+        item_id=item_id,
+        url=url,
+        text=text,
+        project=project,
+        person=person,
+        work_item=work_item,
+        anchor=anchor,
+        session=session,
+        include_relations=want_rel,
+        limit=limit,
+        max_tokens=eff_budget,
+        agent=True,
+    )
+    if _agent_paused(store.data_dir):
+        return _agent_paused_result()
+    out = redact_agent_payload(raw_res)
+    if _json_tokens(out) > eff_budget:
+        out = HubStore.compact_related_payload_to_budget(out, eff_budget)
+    return _agent_paused_result() if _agent_paused(store.data_dir) else out
 
 
 def execute_expand(
@@ -2275,26 +2394,22 @@ def build_mcp_server(
             session: str | None = None,
             include_timeline: bool = False,
             limit: int = 10,
+            max_tokens: int = 1600,
         ) -> dict[str, Any]:
-            """Trace cross-channel provenance and unified timelines across chats, webpages, code, issues, meetings, and executions. Filter by `id`, `url`, `text`, `project`, `person` (email/handle/canonical ID), `work_item` (e.g. `COB-42` or PR key), `anchor` (`pr:...`, `issue:...`, `thread:...`, `meeting:...`, `session:...`), or `session` to fetch latest effective state, temporal supersessions, causal provenance, and active executions."""
-            want_rel = bool(
-                include_timeline
-                or any(x is not None and str(x).strip() for x in (project, person, work_item, anchor, session))
-            )
-            return redact_agent_payload(
-                store.related(
-                    item_id=id,
-                    url=url,
-                    text=text,
-                    project=project,
-                    person=person,
-                    work_item=work_item,
-                    anchor=anchor,
-                    session=session,
-                    include_relations=want_rel,
-                    limit=limit,
-                    agent=True,
-                )
+            """Trace cross-channel provenance and unified timelines across chats, webpages, code, issues, meetings, and executions. Filter by `id`, `url`, `text`, `project`, `person` (email/handle/canonical ID), `work_item` (e.g. `COB-42` or PR key), `anchor` (`pr:...`, `issue:...`, `thread:...`, `meeting:...`, `session:...`), or `session` to fetch latest effective state, temporal supersessions, causal provenance, and active executions within `max_tokens`."""
+            return execute_find_related(
+                store,
+                item_id=id,
+                url=url,
+                text=text,
+                project=project,
+                person=person,
+                work_item=work_item,
+                anchor=anchor,
+                session=session,
+                include_timeline=include_timeline,
+                limit=limit,
+                max_tokens=max_tokens,
             )
 
         @mcp.tool(annotations=write_safe)
@@ -2731,26 +2846,22 @@ def build_mcp_server(
         session: str | None = None,
         include_timeline: bool = False,
         limit: int = 15,
+        max_tokens: int = 1600,
     ) -> dict[str, Any]:
-        """Find cross-channel records, unified timelines, latest effective state, causal chains, and execution traces linked by item ID, URL, anchor, project, person, work_item, or session."""
-        want_rel = bool(
-            include_timeline
-            or any(x is not None and str(x).strip() for x in (project, person, work_item, anchor, session))
-        )
-        return redact_agent_payload(
-            store.related(
-                item_id=id,
-                url=url,
-                text=text,
-                project=project,
-                person=person,
-                work_item=work_item,
-                anchor=anchor,
-                session=session,
-                include_relations=want_rel,
-                limit=limit,
-                agent=True,
-            )
+        """Find cross-channel records, unified timelines, latest effective state, causal chains, and execution traces linked by item ID, URL, anchor, project, person, work_item, or session within `max_tokens`."""
+        return execute_find_related(
+            store,
+            item_id=id,
+            url=url,
+            text=text,
+            project=project,
+            person=person,
+            work_item=work_item,
+            anchor=anchor,
+            session=session,
+            include_timeline=include_timeline,
+            limit=limit,
+            max_tokens=max_tokens,
         )
 
     @mcp.tool(annotations=read_only)
