@@ -10,8 +10,8 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 from .models import PrivacyTier, RawEventIn, strictest_tier
 from .scene_location import agent_voice_record
 
-# These are observations of personal behaviour. A friendly privacy rule,
-# a revision, or a replay of L0 cannot turn them into shareable records.
+# An observation needs a grant recorded by the capturing device. A broad
+# source rule, a replay, or an old extension payload cannot grant access.
 PRIVATE_BROWSER_KINDS = frozenset({
     "page_activity", "reading_progress", "feed_view", "feed_reaction", "link_follow", "bookmark_change", "bookmark_reconcile",
     "object_view", "object_action", "media_progress", "content_note",
@@ -372,7 +372,7 @@ LEGACY_CAPTURE_DEFAULTS = {
 }
 DEVICE_BOUND_CHANNELS = frozenset({"im", "email", "location", "calendar", "wechat"})
 DEVICE_BOUND_SOURCES = frozenset(
-    {"files.local", "dev.git", "dev.linear", "dev.releases", "docs.lark", "meetings.lark"}
+    {"files.local", "dev.git", "dev.linear", "dev.releases", "docs.lark", "meetings.lark", "window"}
 )
 
 
@@ -1034,8 +1034,19 @@ def resolve_privacy_tier(
     secret_tags = detect_secrets(combined_text)
     all_tags = list(dict.fromkeys(existing_tags + secret_tags))
 
-    if event.get("source") == "browser" and event.get("kind") in PRIVATE_BROWSER_KINDS:
-        return "local_only", all_tags
+    observation = event.get("source") == "browser" and event.get("kind") in PRIVATE_BROWSER_KINDS
+    if observation:
+        connector = (event.get("provenance") or {}).get("connector") or ""
+        bookmark = event["kind"] in {"bookmark_change", "bookmark_reconcile"}
+        known_origin = (
+            connector.startswith("read-for-agent/") and connector.endswith("-bookmarks")
+            if bookmark else connector == "browser-mv3" and context.get("capture_method") == "mv3"
+        )
+        if (not known_origin or privacy.get("device_bound") is not True or privacy.get("locked") is not True
+                or privacy.get("tier") not in ("shareable", "redacted")):
+            return "local_only", all_tags
+        if {"user_local_only_domain", "sensitive_domain", "sensitive_app"}.intersection(existing_tags):
+            return "local_only", all_tags
 
     # Hard firewall: detected raw credentials are ALWAYS locked to local_only
     if any(tag.casefold() in HARD_SECRET_PII_TAGS for tag in all_tags):
@@ -1047,7 +1058,7 @@ def resolve_privacy_tier(
 
     # Sensitive domains / dashboard paths default to local_only unless explicitly overridden as redacted
     domain = extract_domain(event)
-    if _is_sensitive_url_or_domain(event, domain) and privacy.get("tier") != "redacted":
+    if _is_sensitive_url_or_domain(event, domain) and (observation or privacy.get("tier") != "redacted"):
         return "local_only", list(dict.fromkeys(all_tags + ["sensitive_domain"]))
 
     explicit = privacy.get("tier")
@@ -1058,14 +1069,14 @@ def resolve_privacy_tier(
     connector = str((event.get("provenance") or {}).get("connector") or "")
     project = str(event.get("project") or context.get("project") or "")
 
-    def _match_rules(rule_list: list[dict[str, Any]]) -> PrivacyTier | None:
+    def _match_rules(rule_list: list[dict[str, Any]], *, host: str | None = domain) -> PrivacyTier | None:
         for rule in rule_list:
             scope = rule.get("scope")
             val = str(rule.get("match_value") or "").lower()
             tier = rule.get("default_tier")
             if tier not in ("local_only", "redacted", "shareable"):
                 continue
-            if scope == "domain" and domain and (domain == val or domain.endswith("." + val)):
+            if scope == "domain" and host and (host == val or host.endswith("." + val)):
                 return tier
             if scope == "project" and project and project.lower() == val:
                 return tier
@@ -1080,6 +1091,29 @@ def resolve_privacy_tier(
     # boilerplate plugin `privacy.tier` so plugin-level UI switches act as single source of truth.
     high_priority_rules = [r for r in sorted_rules if int(r.get("priority", 100)) < 100]
     hp_tier = _match_rules(high_priority_rules)
+    hosts = [domain]
+    if observation:
+        # A link can lead from a restricted origin to an ordinary destination.
+        # Apply the stricter boundary without attaching any sibling page data.
+        for secondary in (content.get("source_url"), context.get("item_url")):
+            if not secondary:
+                continue
+            linked = {"content": {"url": secondary}}
+            linked_domain = extract_domain(linked)
+            if not linked_domain or _is_sensitive_url_or_domain(linked, linked_domain):
+                return "local_only", list(dict.fromkeys(all_tags + ["sensitive_domain"]))
+            hosts.append(linked_domain)
+    if source in {"browser", "window"}:
+        # An opt-in to capture is not permission to bypass a narrower
+        # exclusion. Check all scopes even for a locked device grant.
+        limits = [
+            tier for rule in sorted_rules if rule.get("default_tier") in ("local_only", "redacted")
+            for host in hosts if (tier := _match_rules([rule], host=host))
+        ]
+        if limits:
+            if explicit in ("local_only", "redacted", "shareable"):
+                limits.append(explicit)
+            hp_tier = strictest_tier(limits)
     if is_locked:
         # A source rule may restrict an item further but never broaden its individual grant.
         limit = explicit if explicit in ("local_only", "redacted", "shareable") else "local_only"

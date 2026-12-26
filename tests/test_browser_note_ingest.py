@@ -80,6 +80,28 @@ def test_notes_stay_locked_and_bind_to_their_own_snapshot(tmp_path, app):
         assert store.get_raw(notes[2]["id"])["context"]["item_url"] == _POST
 
 
+@pytest.mark.parametrize("app", [create_app, create_workbench_app])
+def test_companion_note_is_readable_by_device_agents_only(tmp_path, app):
+    from context_hub.delivery import external_delivery
+
+    with closing(HubStore(tmp_path)) as store, TestClient(app(tmp_path)) as client:
+        events = [_note("page"), _note("selection", 2), _note("post", 3), _note("selection", 4, in_post=True)]
+        for event in events:
+            event["privacy"].update(locked=True, device_bound=True)
+        response = client.post("/api/v2/events/batch", json={"events": events}, headers=_ORIGIN)
+        assert response.json()["created"] == 4
+        rows = store.list_raw(agent=True)
+        assert len(rows) == len(events)
+        assert {store.get_raw(row["id"], agent=True)["content"]["text"] for row in rows} == {"Interesting detail"}
+        with external_delivery():
+            assert not store.list_raw(agent=True)
+        first = rows[0]["id"]
+        store.update_raw_privacy(first, "local_only")
+        client.post("/api/v2/events/batch", json={"events": events}, headers=_ORIGIN).raise_for_status()
+        assert first not in {row["id"] for row in store.list_raw(agent=True)}
+        assert len(store.list_raw(agent=True)) == 3
+
+
 def test_note_domain_policy_and_batch_preflight(tmp_path):
     with closing(HubStore(tmp_path)) as store, TestClient(create_app(tmp_path)) as client:
         cfg = tmp_path / "browser_config.json"

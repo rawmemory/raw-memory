@@ -143,7 +143,7 @@ def smoke(dist, profile):
         assert "PRIVATE" not in str(marks)
         assert [r["context"]["note_target"] for r in marks] == ["page", "selection", "post"]
         assert all(r["context"]["action"] == "note" and r["privacy"]["locked"]
-                   and r["privacy"]["tier"] == "local_only" for r in marks)
+                   and r["privacy"]["tier"] == "shareable" and r["privacy"]["device_bound"] for r in marks)
         assert marks[0]["content"]["url"] == STORY and marks[1]["content"]["text"] == selection
         assert marks[2]["context"]["item_url"].endswith("/2")
         assert "Card number 2 " in marks[2]["content"]["text"]

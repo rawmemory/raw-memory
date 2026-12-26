@@ -224,7 +224,7 @@ def verify(dist, profile, full, preview=None):
         assert short["content"]["text"] == "" and short["context"]["article_estimate"]["han_chars"] == 600
         assert progress["dwell_ms"] > ctx["dwell_ms"]
         assert (32_000 if full else 5200) < progress["dwell_ms"] < (35_500 if full else 8600), progress
-        assert all(e["privacy"]["tier"] == "local_only" and e["privacy"]["locked"] is True
+        assert all(e["privacy"]["tier"] == "shareable" and e["privacy"]["locked"] and e["privacy"]["device_bound"]
                    for e in rows if e["kind"] != "page_read")
         assert not worker.evaluate("""async () =>
           (await chrome.storage.local.get('context_hub_event_spool_v1')).context_hub_event_spool_v1?.length""")
@@ -415,7 +415,8 @@ def offline(dist, profile):
         ) and not pending()["ids"])
         assert not pending()["ids"]
         assert len({e["provenance"]["source_id"] for e in rows}) == len(rows)
-        assert all(e["privacy"]["tier"] == "local_only" for e in rows)
+        assert all(e["privacy"]["tier"] == "shareable" and e["privacy"]["locked"]
+                   and e["privacy"]["device_bound"] for e in rows)
         assert sum(e["kind"] == "feed_reaction" for e in rows) == 1
         print("recovered", Counter(e["kind"] for e in rows), flush=True)
         # Opt out while a supported page is already open.

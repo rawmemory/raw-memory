@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from .atomic_io import backup_corrupt_file, read_json_dict_safe
 from .cloud_files import local_file_stat, safe_directory
-from .models import RawEventIn
+from .models import Privacy, RawEventIn
 from .privacy import sanitize_http_url, sanitize_raw_event_urls
 
 if TYPE_CHECKING:
@@ -141,6 +141,15 @@ def _is_capture(ev: RawEventIn) -> bool:
     return ev.source == "browser" and ev.provenance.connector == "browser-mv3"
 
 
+def _observation_access(ev: RawEventIn) -> Privacy:
+    # The new companion records the grant at capture, before any offline
+    # queueing. Preserve explicit restrictions and pre-upgrade observations.
+    access = ev.privacy
+    if access.tier == "shareable" and access.device_bound is True and access.locked is True:
+        return access
+    return access.model_copy(update={"tier": "local_only", "locked": True})
+
+
 def _activity(ev: RawEventIn) -> RawEventIn:
     ctx = ev.context
     action = ctx.get("action")
@@ -162,7 +171,7 @@ def _activity(ev: RawEventIn) -> RawEventIn:
     return ev.model_copy(update={
         "content": {"url": url, "url_norm": url, "title": "", "text": ""},
         "provenance": ev.provenance.model_copy(update={"locator": url}),
-        "privacy": ev.privacy.model_copy(update={"tier": "local_only", "locked": True}),
+        "privacy": _observation_access(ev),
     })
 
 
@@ -314,7 +323,7 @@ def _observation(ev: RawEventIn) -> RawEventIn:
     return ev.model_copy(update={
         "content": content,
         "provenance": ev.provenance.model_copy(update={"locator": url}),
-        "privacy": ev.privacy.model_copy(update={"tier": "local_only", "locked": True}),
+        "privacy": _observation_access(ev),
     })
 
 
@@ -397,7 +406,7 @@ def prepare_events(events: list[RawEventIn], store: HubStore, origin: str) -> li
             if policy.get("config_error"):
                 _reject("Browser policy is unavailable", 503)
             hosts = {_http_host(raw.content.get("url")), _http_host(ev.content.get("url_norm"))}
-            for value in (raw.content.get("source_url"), raw.context.get("markdown_source_url"),
+            for value in (raw.content.get("source_url"), raw.context.get("item_url"), raw.context.get("markdown_source_url"),
                           raw.context.get("source_url"), raw.provenance.locator):
                 if value:
                     hosts.add(_http_host(value))
@@ -489,6 +498,25 @@ def is_older_delivery(old: dict[str, Any], event: dict[str, Any]) -> bool:
         _reject("Immutable browser observation conflict", 409)
     # Pins, excerpts, navigations and interactions are immutable observations.
     return event["kind"] != "page_read" or current["capture_seq"] <= previous["capture_seq"]
+
+
+def restrict_bookmark_observation(conn: sqlite3.Connection, event: dict[str, Any], now: int) -> None:
+    """A URL-free change receipt cannot outlive a restriction on its source."""
+    ctx = event["context"]
+    bookmark = ctx.get("bookmark_ref")
+    profile = ctx.get("profile_ref")
+    if isinstance(bookmark, str) and bookmark and isinstance(profile, str) and profile:
+        parent = conn.execute(
+            """SELECT 1 FROM raw_events WHERE source='browser' AND kind='bookmark'
+            AND connector=? AND source_id=? AND device_id=? AND deleted=0
+            AND (valid_until IS NULL OR valid_until>?) AND privacy_tier='shareable'
+            AND json_extract(event_json, '$.context.profile_ref')=?
+            AND json_extract(event_json, '$.context.page_ref')=?""",
+            (event["provenance"]["connector"], bookmark, event.get("device_id"), now, profile, ctx.get("page_ref")),
+        ).fetchone()
+        if parent:
+            return
+    event["privacy"].update(tier="local_only", locked=True)
 
 
 def inherit_daily_search_policy(

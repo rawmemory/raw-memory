@@ -41,6 +41,27 @@ def _capture(visit: str = "one", seq: int = 1, *, kind: str = "page_read") -> di
     }
 
 
+def test_activity_device_grant_retains_exclusions_and_masks_query(tmp_path):
+    from context_hub.delivery import external_delivery
+
+    store = HubStore(tmp_path)
+    capture = _capture(kind="page_activity")
+    capture["privacy"].update(device_bound=True, locked=True)
+    store.ingest_event(capture)
+    [item] = store.list_raw(agent=True)
+    assert "part=3" not in json.dumps(item)
+    assert item["privacy"]["device_bound"] is True
+    with external_delivery():
+        assert not store.list_raw(agent=True)
+    store.upsert_privacy_rule(PrivacyRuleIn(
+        scope="source", match_value="browser", default_tier="local_only", priority=1,
+    ))
+    next_item = _capture("another", kind="page_activity")
+    next_item["privacy"] = capture["privacy"]
+    stored = store.ingest_event(next_item)["event"]
+    assert stored["privacy"]["tier"] == "local_only"
+
+
 def _make_shareable(store: HubStore) -> None:
     store.upsert_privacy_rule(PrivacyRuleIn(
         scope="source", match_value="browser", default_tier="shareable", priority=1,

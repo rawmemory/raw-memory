@@ -246,7 +246,9 @@ def verify(root: Path) -> None:
         )
         assert queued <= {item["provenance"]["source_id"] for item in events}
         assert "PRIVATE" not in str(events)
-        assert all(p == "local_only" for j, p in rows if json.loads(j)["kind"] == "page_activity")
+        actions = [e for e in events if e["kind"] == "page_activity"]
+        assert actions and all(e["privacy"]["tier"] == "shareable" and e["privacy"]["locked"]
+                               and e["privacy"]["device_bound"] is True for e in actions)
         assert len({x["context"]["visit_id"] for x in events}) == 2
         assert len({x["context"]["page_ref"] for x in events}) == 2
         assert len({x["context"]["tab_ref"] for x in events}) == 1

@@ -39,6 +39,7 @@ def check_workbench(root: Path) -> None:
     from fastapi.testclient import TestClient
 
     from context_eval.workbench import create_workbench_app
+    from context_hub.delivery import external_delivery
     from context_hub.store import HubStore
 
     with closing(HubStore(root / "data")) as store, TestClient(create_workbench_app(root / "data")) as client:
@@ -53,7 +54,10 @@ def check_workbench(root: Path) -> None:
         data = get()
         assert selected("liked") == [2] and selected("saved") == [3]
         assert selected("rolled_back") == [4] and selected("unconfirmed") == [5]
-        assert not store.list_raw(sources=["browser"], agent=True)
+        local = store.list_raw(sources=["browser"], agent=True)
+        assert {r["kind"] for r in local} >= {"feed_view", "feed_reaction"}
+        with external_delivery():
+            assert not store.list_raw(sources=["browser"], agent=True)
         assert len(data["items"]) == len(EXPECTED)
         for item in data["items"]:
             key = number(item["url"])
@@ -74,7 +78,8 @@ def check_evidence(rows, private_path):
     views, actions = {}, defaultdict(list)
     assert "PRIVATE" not in str(rows) and private_path not in str(rows)
     for row in rows:
-        assert row["privacy"]["tier"] == "local_only" and row["privacy"]["locked"] is True
+        assert row["privacy"]["tier"] == "shareable" and row["privacy"]["locked"] is True
+        assert row["privacy"]["device_bound"] is True
         ctx = row["context"]
         if row["kind"] == "feed_view":
             key = number(ctx["item_url"])

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import shutil
 import sqlite3
 import time
 from contextlib import closing
@@ -19,6 +20,8 @@ from context_collectors.runtime import DirectHubSink, HubCheckpointStore
 from context_eval import workbench_channels_vault
 from context_eval.workbench import create_workbench_app
 from context_hub.browser_evidence import browser_evidence
+from context_hub.delivery import external_delivery
+from context_hub.models import PrivacyRuleIn
 from context_hub.store import HubStore
 
 _ENGINES = {
@@ -400,6 +403,53 @@ def test_short_visit_filter_receipt_and_zero_override(tmp_path: Path, threshold:
     assert len(store.list_raw()) == 2 - expected
 
 
+def test_no_bookmark_change_grant_after_restriction(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    store = HubStore(tmp_path / "hub")
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+    for children in ([{"id": "1", "type": "url", "url": _PAGE, "name": "Secret"}], []):
+        src.bookmarks_path.write_text(json.dumps({
+            "roots": {"bar": {"type": "folder", "name": "Toolbar", "children": children}}
+        }))
+        assert _sync(store, collector).created == 1
+        if children:
+            store.update_raw_privacy(store.list_raw(agent=False)[0]["id"], "local_only")
+    assert len(store.list_raw(agent=False)) == 2
+    assert not store.list_raw(agent=True)
+
+
+@pytest.mark.parametrize("mode", ["withdraw", "restrict", "rebuild_policy", "keep"])
+def test_bookmark_delta_requires_live_original_after_ingest_and_rebuild(tmp_path, mode):
+    src = _source(tmp_path)
+    store = HubStore(tmp_path / "hub")
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+    for children in ([], [{"id": "1", "type": "url", "url": _PAGE, "name": "Sample"}]):
+        src.bookmarks_path.write_text(json.dumps({
+            "roots": {"bar": {"type": "folder", "name": "Toolbar", "children": children}}
+        }))
+        assert _sync(store, collector).created == len(children) * 2
+    rows = {r["kind"]: r for r in store.list_raw(agent=True)}
+    assert set(rows) == {"bookmark", "bookmark_change"}
+    parent = rows["bookmark"]["id"]
+    child = rows["bookmark_change"]["id"]
+    if mode == "withdraw":
+        store.delete_raw(parent)
+    elif mode == "restrict":
+        store.update_raw_privacy(parent, "local_only")
+    if mode in {"withdraw", "restrict"}:
+        assert not store.list_raw(agent=True)
+        assert store.get_raw(child, agent=False)["privacy"]["locked"]
+    copy = HubStore(tmp_path / "copy")
+    shutil.copytree(store.raw_log.root, copy.raw_log.root, dirs_exist_ok=True)
+    if mode == "rebuild_policy":
+        copy.upsert_privacy_rule(PrivacyRuleIn(
+            scope="domain", match_value="docs.example.org", default_tier="local_only", priority=10
+        ))
+    copy.rebuild_from_l0()
+    assert {r["id"] for r in copy.list_raw(agent=True)} == ({parent, child} if mode == "keep" else set())
+    assert copy.get_raw(child, agent=False)["privacy"]["locked"]
+
+
 def test_bookmark_differences_preserve_snapshots_and_local_observations(tmp_path: Path) -> None:
     src = _source(tmp_path)
     hub = tmp_path / "hub"
@@ -437,11 +487,14 @@ def test_bookmark_differences_preserve_snapshots_and_local_observations(tmp_path
     assert {c["context"]["bookmark_change"] for c in changes()} == {"added", "edited", "moved", "removed"}
     assert len(changes()) == 4
     for row in changes():
-        assert row["privacy"]["tier"] == "local_only" and row["privacy"]["locked"]
+        assert row["privacy"]["tier"] == "shareable" and row["privacy"]["locked"]
+        assert row["privacy"]["device_bound"] is True
         assert row["actor"] == "unknown" and row["context"]["time_source"] == "snapshot_diff"
         assert not row["content"].get("url") and not row["content"].get("text")
         assert browser_evidence(row)["bookmark_ref"] == browser_evidence(active[0])["bookmark_ref"]
-    assert not any(r["kind"] == "bookmark_change" for r in store.list_raw(agent=True))
+    assert sum(r["kind"] == "bookmark_change" for r in store.list_raw(agent=True)) == 4
+    with external_delivery():
+        assert not any(r["kind"] == "bookmark_change" for r in store.list_raw(agent=True))
     client = TestClient(create_workbench_app(hub))
     url = "/api/channels/source/browser/events?kind=bookmark_change"
     linked = client.get(url).json()["items"]
@@ -487,8 +540,10 @@ def test_bookmark_pause_or_policy_change_never_creates_a_fake_removal(tmp_path: 
     assert not any(r["kind"] == "bookmark_change" for r in store.list_raw(agent=False))
     state, = [r for r in store.list_raw(agent=False) if r["kind"] == "bookmark_reconcile"]
     assert state["actor"] == "unknown" and state["context"]["bookmark_state"] == "absent"
-    assert state["privacy"]["tier"] == "local_only"
-    assert not any(r["kind"] == "bookmark_reconcile" for r in store.list_raw(agent=True))
+    assert state["privacy"]["tier"] == "shareable" and state["privacy"]["device_bound"] is True
+    assert any(r["kind"] == "bookmark_reconcile" for r in store.list_raw(agent=True))
+    with external_delivery():
+        assert not any(r["kind"] == "bookmark_reconcile" for r in store.list_raw(agent=True))
     with TestClient(create_workbench_app(hub, enable_plugin_scheduler=False)) as client:
         objects = "/api/channels/browser/objects"
         assert not client.get(objects, params={"state": "bookmarked"}).json()["items"]

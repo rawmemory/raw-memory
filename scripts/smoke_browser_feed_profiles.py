@@ -44,11 +44,14 @@ import json,sys
 from pathlib import Path
 from fastapi.testclient import TestClient
 from context_eval.workbench import create_workbench_app
+from context_hub.delivery import external_delivery
 from context_hub.store import HubStore
 from contextlib import closing
 p = Path(sys.argv[1]) / 'data'
 with closing(HubStore(p, read_only=True)) as store:
-    assert not store.list_raw(agent=True)
+    assert {r["kind"] for r in store.list_raw(agent=True)} >= {"feed_view", "feed_reaction"}
+    with external_delivery():
+        assert not store.list_raw(agent=True)
 with TestClient(create_workbench_app(p)) as client:
     def get(path):
         res = client.get('/api/channels/browser/' + path)
@@ -108,7 +111,8 @@ def verify(dist, plans):
         wait_for_events(root, page, lambda rows: sum(r["kind"] == "feed_view" for r in rows) >= want_views)
         rows = events(root)
         assert "PRIVATE" not in str(rows)
-        assert all(e["privacy"]["tier"] == "local_only" and e["privacy"]["locked"] for e in rows)
+        assert all(e["privacy"]["tier"] == "shareable" and e["privacy"]["locked"]
+                   and e["privacy"]["device_bound"] is True for e in rows)
         assert all(e["content"]["url"] in active_pages for e in rows)
         assert {e["kind"] for e in rows} <= {"feed_view", "feed_reaction", "reading_progress"}
         views = {r["provenance"]["source_id"]: r for r in rows if r["kind"] == "feed_view"}

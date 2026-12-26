@@ -2585,6 +2585,10 @@ class HubStore:
                 event["privacy"]["locked"] = True
 
             prov = event["provenance"]
+            if ((write_l0 or not _defer_generated_links) and event["source"] == "browser" and tier != "local_only"
+                    and event["kind"] in {"bookmark_change", "bookmark_reconcile"}):
+                browser_ingest.restrict_bookmark_observation(conn, event, now)
+                tier = event["privacy"]["tier"]
             # A full rebuild defers this check until all daily records, withdrawals
             # and owner overrides have arrived, before rebuilding generated links.
             if (event["source"] == "browser" and event["kind"] == "search_query"
@@ -3086,6 +3090,8 @@ class HubStore:
                     )
                 if old_tier != tier:
                     self._propagate_evidence_privacy(conn, raw_id, now)
+                    if event["source"] == "browser" and event["kind"] == "bookmark" and tier != "shareable":
+                        self._restrict_bookmark_receipts(conn, now, [raw_id])
                 if write_l0 and (
                     old_tier != tier or privacy_is_locked(event.get("privacy")) != old_lock
                 ):
@@ -7158,6 +7164,8 @@ class HubStore:
                     conn, raw_id, self.entity_registry, blobs=self.blobs
                 )
         self._propagate_evidence_privacy(conn, raw_id, now)
+        if row["source"] == "browser" and row["kind"] == "bookmark" and new_tier != "shareable":
+            self._restrict_bookmark_receipts(conn, now, [raw_id])
         if record_override:
             withdrawal.plan_privacy_override(self, conn, raw_id, now)
         updated = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
@@ -7411,15 +7419,18 @@ class HubStore:
             }
 
         active_ids: list[str] = []
+        bookmarks: list[str] = []
         affected_episodes: set[str] = set()
         for start in range(0, len(unique_ids), 400):
             chunk = unique_ids[start : start + 400]
             ph = ",".join("?" for _ in chunk)
             for row in conn.execute(
-                f"SELECT id, episode_id FROM raw_events WHERE id IN ({ph}) AND deleted=0",
+                f"SELECT id, episode_id, source, kind FROM raw_events WHERE id IN ({ph}) AND deleted=0",
                 chunk,
             ).fetchall():
                 active_ids.append(str(row["id"]))
+                if row["source"] == "browser" and row["kind"] == "bookmark":
+                    bookmarks.append(str(row["id"]))
                 if row["episode_id"]:
                     affected_episodes.add(str(row["episode_id"]))
 
@@ -7499,6 +7510,8 @@ class HubStore:
                 [ts, *chunk],
             )
 
+        if bookmarks:
+            self._restrict_bookmark_receipts(conn, ts, bookmarks)
         withdrawal.withdraw_memories(conn, affected_mems_set, ts, deleted_source=True)
         self._invalidate_entity_df_cache()
         self._invalidate_semantic_cache()
@@ -21997,6 +22010,29 @@ class HubStore:
             "memories_updated": memories_updated,
         }
 
+    def _restrict_bookmark_receipts(
+        self, conn: sqlite3.Connection, now: int, parents: list[str] | None = None,
+    ) -> None:
+        """Recheck URL-free deltas on withdrawal or after all L0 revisions have arrived."""
+        # The current page can have changed since a recorded edit. The
+        # connector and stable bookmark identity survive those revisions.
+        rows = conn.execute(
+            """SELECT c.id FROM raw_events c LEFT JOIN raw_events p
+               ON p.source='browser' AND p.connector=c.connector
+               AND p.source_id=json_extract(c.event_json, '$.context.bookmark_ref')
+               WHERE c.source='browser' AND c.kind IN ('bookmark_change', 'bookmark_reconcile')
+               AND c.deleted=0 AND c.privacy_tier!='local_only'
+               AND (?1 IS NULL OR p.id IN (SELECT value FROM json_each(?1)))
+               AND (p.id IS NULL OR p.deleted=1 OR p.kind!='bookmark' OR p.privacy_tier!='shareable'
+                    OR p.valid_until<=?2 OR p.device_id IS NOT c.device_id
+                    OR json_extract(p.event_json, '$.context.profile_ref') IS NULL
+                    OR json_extract(p.event_json, '$.context.profile_ref')
+                       IS NOT json_extract(c.event_json, '$.context.profile_ref'))""",
+            (None if parents is None else json.dumps(parents), now),
+        ).fetchall()
+        for (child,) in rows:
+            self._update_raw_privacy_tx(conn, child, "local_only", now, lock=True, record_override=False)
+
     def _restore_daily_search_controls(self, conn: sqlite3.Connection) -> int:
         """Enforce daily restrictions on both restored and previously indexed history visits."""
         revoked: list[str] = []
@@ -22179,6 +22215,7 @@ class HubStore:
                     self._update_raw_privacy_tx(
                         conn, rid, "local_only", now_ms(), lock=True, record_override=False,
                     )
+            self._restrict_bookmark_receipts(conn, now_ms())
             restored -= self._restore_daily_search_controls(conn)
             conn.execute("DROP TABLE temp.rebuild_existing")
             indexed = self._rebuild_raw_indexes(conn, withheld)

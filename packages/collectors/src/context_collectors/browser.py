@@ -1227,7 +1227,7 @@ def _bookmark_delta(
                     src.profile_ref, key, mtime_ns, old, new,
                 ),
             },
-            privacy={"tier": "local_only", "locked": True},
+            privacy={"tier": "shareable", "device_bound": True, "locked": True},
         ))
     return emitted, after
 
