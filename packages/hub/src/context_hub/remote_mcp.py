@@ -1499,13 +1499,12 @@ def _execute_cloud_tool(
                     limit=limit,
                     agent=True,
                 )
+                if res.get("kind") == "raw" and (ctx_before > 0 or ctx_after > 0):
+                    res["exchange_window"] = store.get_evidence_context_window(
+                        item_id, before=ctx_before, after=ctx_after, agent=True
+                    )
             except HubStoreError as exc:
                 return {"ok": False, "error": str(exc)}, True, "not_found", 0
-
-            if res.get("kind") == "raw" and (ctx_before > 0 or ctx_after > 0):
-                res["exchange_window"] = store.get_evidence_context_window(
-                    item_id, before=ctx_before, after=ctx_after, agent=True
-                )
 
             redacted = _redact_expanded_payload(res)
             tags = set(redacted.get("outbound_redacted_tags") or [])
