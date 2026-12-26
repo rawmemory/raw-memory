@@ -35,6 +35,7 @@ from .runtime import (
     open_loopback_aware,
 )
 
+_MAX_GAP_MS = 45_000
 _BLOCKED_APP_TOKENS = (
     "1password",
     "bitwarden",
@@ -474,6 +475,8 @@ class WindowSample:
     accessibility_trusted: bool | None = None
     # Open sessions and pre-upgrade sample spools must keep their original scope.
     legacy_capture: bool = False
+    # A one-way bucket key for the local bridge cursor only. Never emitted in an event.
+    aw_bucket: str = ""
 
     @property
     def wall_dwell_ms(self) -> int:
@@ -659,6 +662,7 @@ def fetch_activitywatch_window_samples(
     *,
     base_url: str = "http://127.0.0.1:5600",
     since_ms: int = 0,
+    resume_from_ms: dict[str, int] | None = None,
     limit: int = 500,
     timeout: float = 2.0,
 ) -> list[WindowSample]:
@@ -678,10 +682,15 @@ def fetch_activitywatch_window_samples(
     ]
     samples: list[WindowSample] = []
     for bid in win_buckets:
+        key = hashlib.sha256(bid.encode()).hexdigest()[:24]
+        # A server may implement the start bound exclusively. Overlap a millisecond,
+        # then discard any earlier (potentially clipped) record in the response.
+        resume = (resume_from_ms or {}).get(key)
+        start_ms = since_ms if resume is None else max(0, resume - 1)
         url = f"{base}/api/0/buckets/{bid}/events?limit={limit}"
-        if since_ms > 0:
+        if start_ms > 0:
             iso = datetime.datetime.fromtimestamp(
-                since_ms / 1000.0, tz=datetime.UTC
+                start_ms / 1000.0, tz=datetime.UTC
             ).isoformat()
             url += f"&start={urllib.parse.quote(iso)}"  # type: ignore[attr-defined]
         with open_loopback_aware(url, timeout=timeout) as resp:
@@ -698,6 +707,8 @@ def fetch_activitywatch_window_samples(
                 t_start = _parse_iso_ms(ts_str)
             except ValueError:
                 continue
+            if resume is not None and t_start < resume:
+                continue
             dur_ms = int(float(ev.get("duration") or 0.0) * 1000)
             data = ev.get("data") or {}
             app_name = str(data.get("app") or "").strip()
@@ -712,6 +723,7 @@ def fetch_activitywatch_window_samples(
                     t_start=t_start,
                     t_end=t_start + max(0, dur_ms),
                     source_kind="activitywatch",
+                    aw_bucket=key,
                 )
             )
     samples.sort(key=lambda s: s.t_start)
@@ -753,7 +765,7 @@ def _can_link_window(app_name: str, app_bundle: str) -> bool:
 def coalesce_window_samples(
     samples: list[WindowSample],
     *,
-    max_gap_ms: int = 45_000,
+    max_gap_ms: int = _MAX_GAP_MS,
     min_dwell_ms: int = 10_000,
     flicker_max_ms: int = 2_000,
 ) -> list[WindowSample]:
@@ -1061,6 +1073,57 @@ class WindowFocusCollector:
             "from_document": from_doc,
         }
 
+    def _activitywatch_tail(self, cursor: dict[str, Any]) -> tuple[list[WindowSample], dict[str, Any]]:
+        """Re-read the mutable tail of each watcher. Commit its cursor only after delivery."""
+        buckets = dict(cursor.get("buckets") or {})
+        high_water = int(cursor.get("last_ts_ms") or 0)
+        # Legacy cursors held only an end time. Revisit the server's latest page once
+        # to recover an overlapping long-running event, without importing older history.
+        legacy_end = high_water if not buckets else 0
+        starts = {k: v["resume_ms"] for k, v in buckets.items()}
+        samples = fetch_activitywatch_window_samples(
+            base_url=self.activitywatch_url,
+            since_ms=max(0, min(starts.values(), default=0) - 1),
+            resume_from_ms=starts,
+        )
+        by_bucket: dict[str, list[WindowSample]] = {}
+        for s in samples:
+            if s.t_end >= legacy_end:
+                by_bucket.setdefault(s.aw_bucket, []).append(s)
+        if not by_bucket:
+            return [], {}
+
+        changed: list[WindowSample] = []
+        for key, rows in by_bucket.items():
+            rows.sort(key=lambda s: (s.t_start, s.t_end))
+            high_water = max(high_water, max(s.t_end for s in rows))
+            merged = coalesce_window_samples(
+                rows, min_dwell_ms=self.min_dwell_ms, flicker_max_ms=self.flicker_max_ms,
+            )
+            # Preserve the start of the last stable block for A → flicker → A.
+            # When nothing yet meets the threshold, adjoining short fragments of
+            # the current focus may still qualify together on the next poll.
+            resume = rows[-1].t_start
+            if merged and resume - merged[-1].t_end <= _MAX_GAP_MS:
+                resume = merged[-1].t_start
+            else:
+                for prev in reversed(rows[:-1]):
+                    if _sample_identity(prev) != _sample_identity(rows[-1]) or resume - prev.t_end > _MAX_GAP_MS:
+                        break
+                    resume = prev.t_start
+            sent = buckets.get(key, {}).get("sent", [])
+            tail = []
+            for s in merged:
+                signature = hashlib.sha256(
+                    repr((_sample_identity(s), s.t_start, s.t_end, s.active_dwell_ms)).encode()
+                ).hexdigest()[:24]
+                if signature not in sent:
+                    changed.append(s)
+                if s.t_start >= resume:
+                    tail.append(signature)
+            buckets[key] = {"resume_ms": resume, "sent": tail}
+        return changed, {"last_ts_ms": high_water, "buckets": buckets}
+
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport:
         report = SyncReport(collector=self.name, source=self.source)
         samples: list[WindowSample] = []
@@ -1072,23 +1135,24 @@ class WindowFocusCollector:
             pending[key] = cursor
 
         # 1. ActivityWatch bridge if running locally
+        aw_changes: list[WindowSample] = []
+        aw_has_samples = False
         if self._activitywatch_available():
             report.sources_scanned += 1
             cp = checkpoints.get(self.name, f"aw:{self.activitywatch_url}")
-            since_ms = int(((cp or {}).get("cursor") or {}).get("last_ts_ms") or 0)
+            previous = (cp or {}).get("cursor") or {}
             try:
-                aw_samples = fetch_activitywatch_window_samples(
-                    base_url=self.activitywatch_url,
-                    since_ms=since_ms,
-                )
-                samples.extend(aw_samples)
-                if aw_samples:
-                    max_ts = max(s.t_end for s in aw_samples)
-                    stage(
-                        f"aw:{self.activitywatch_url}",
-                        cursor={"last_ts_ms": max_ts},
+                aw_changes, updated = self._activitywatch_tail(previous)
+                if updated:
+                    # A stopped watcher can keep serving stale history. Let native
+                    # sampling resume once that tail is unchanged and no longer live.
+                    aw_has_samples = bool(
+                        aw_changes or updated != previous
+                        or updated["last_ts_ms"] >= now_ms() - self.max_open_session_ms
                     )
-                    report.watermark = str(max_ts)
+                    if updated != previous:
+                        stage(f"aw:{self.activitywatch_url}", cursor=updated)
+                    report.watermark = str(updated["last_ts_ms"])
             except (OSError, urllib.error.URLError, ValueError) as exc:
                 report.skipped_errors += 1
                 report.errors.append(f"activitywatch: {exc}")
@@ -1138,7 +1202,7 @@ class WindowFocusCollector:
                     )
                 except (ValueError, KeyError):
                     report.skipped_errors += 1
-        elif not samples and platform.system() == "Darwin":
+        elif not aw_has_samples and platform.system() == "Darwin":
             report.sources_scanned += 1
             cp = checkpoints.get(self.name, "macos_native:active")
             cursor = dict((cp or {}).get("cursor") or {})
@@ -1268,11 +1332,12 @@ class WindowFocusCollector:
             min_dwell_ms=self.min_dwell_ms,
             flicker_max_ms=self.flicker_max_ms,
         )
+        coalesced.extend(aw_changes)
         if coalesced:
             events = [sample_to_raw_event(s) for s in coalesced]
             res = sink.emit_batch(self.name, events)
             report.record_batch(res, len(events))
-            report.watermark = str(max(s.t_end for s in coalesced))
+            report.watermark = str(max(int(report.watermark or 0), max(s.t_end for s in coalesced)))
         elif report.sources_scanned == 0:
             report.status = "unconfigured"
             report.message = "Neither ActivityWatch nor native macOS window sampler is available"

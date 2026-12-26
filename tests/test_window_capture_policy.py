@@ -1,6 +1,10 @@
 """Synthetic focus samples, retry receipts and device-only evidence reads."""
 
+import datetime as dt
+import io
+import json
 from contextlib import closing
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from test_capture_audience import _cloud
@@ -94,6 +98,99 @@ def test_bridge_and_native_focus_apply_the_same_gate(tmp_path, monkeypatch):
         assert {r["context"]["app_name"] for r in rows} == {"Mail", "TeamChat"}
         assert all(r["privacy"]["locked"] and r["privacy"]["device_bound"] for r in rows)
         assert len(store.list_raw(agent=False)) == 2
+
+
+def _activitywatch(monkeypatch, buckets):
+    """Mutable AW fixtures. The server excludes rows whose start is at or before its cursor."""
+    def request(url, timeout):
+        parts = urlsplit(url if isinstance(url, str) else url.full_url)
+        if parts.path == "/api/0/buckets/":
+            body = {name: {"type": "currentwindow"} for name in buckets}
+        else:
+            name = parts.path.split("/")[-2]
+            params = parse_qs(parts.query)
+            start = dt.datetime.fromisoformat(params["start"][0]) if "start" in params else None
+            body = []
+            for at, duration, title in buckets[name]:
+                ts = dt.datetime.fromtimestamp(at / 1000, tz=dt.UTC)
+                if not start or ts > start:
+                    body.append({
+                        "timestamp": ts.isoformat(), "duration": duration,
+                        "data": {"app": "Mail", "title": title},
+                    })
+        return io.BytesIO(json.dumps(body).encode())
+
+    monkeypatch.setattr("context_collectors.window.open_loopback_aware", request)
+    monkeypatch.setattr(WindowFocusCollector, "_activitywatch_available", lambda _: True)
+    return lambda: WindowFocusCollector(native_sampler=lambda: None, screen_lock_checker=lambda: False)
+
+
+@pytest.mark.parametrize("old_checkpoint", [False, True])
+def test_aw_growing_dwell_crosses_threshold_and_updates_once_after_restart(tmp_path, monkeypatch, old_checkpoint):
+    at = now_ms() - 4_000_000
+    name = "synthetic-device"
+    title = "SyntheticMutableForeground"
+    buckets = {name: [(at, 4, title)]}
+    collector = _activitywatch(monkeypatch, buckets)
+    key = f"aw:{collector().activitywatch_url}"
+    with closing(HubStore(tmp_path)) as store:
+        cp, sink = HubCheckpointStore(store), DirectHubSink(store)
+        if old_checkpoint:
+            cp.put("window", key, cursor={"last_ts_ms": at + 4_000})
+        else:
+            assert collector().sync(sink, cp).events_emitted == 0
+        buckets[name] = [(at, 10, title)]
+        assert collector().sync(sink, cp).created == 1
+        first, = store.list_raw(agent=True)
+        for seconds in (1800, 3600):
+            buckets[name] = [(at, seconds, title)]
+            assert collector().sync(sink, cp).updated == 1
+            assert collector().sync(sink, cp).events_emitted == 0
+            row, = store.list_raw(agent=True)
+            assert row["id"] == first["id"] and row["t_end"] == at + seconds * 1000
+            assert row["context"]["active_dwell_ms"] == seconds * 1000
+        cursor = str(cp.get("window", key)["cursor"])
+        assert name not in cursor and title not in cursor
+
+
+def test_aw_short_fragments_and_independent_buckets_retry_after_partial_delivery(tmp_path, monkeypatch):
+    at = now_ms() - 300_000
+    buckets = {"one": [(at, 6, "A")], "two": [(at + 50_000, 20, "B")]}
+    collector = _activitywatch(monkeypatch, buckets)
+    key = f"aw:{collector().activitywatch_url}"
+    with closing(HubStore(tmp_path)) as store:
+        cp, sink = HubCheckpointStore(store), DirectHubSink(store)
+        assert collector().sync(sink, cp).created == 1
+        checkpoint = cp.get("window", key)["cursor"]
+        buckets["one"].append((at + 6_000, 6, "A"))
+        buckets["two"].append((at + 71_000, 12, "C"))
+        with monkeypatch.context() as m:
+            m.setattr(sink, "emit_batch", lambda *_: {"created": 1})
+            with pytest.raises(OSError, match="Incomplete"):
+                collector().sync(sink, cp)
+        assert cp.get("window", key)["cursor"] == checkpoint
+        assert collector().sync(sink, cp).created == 2
+        assert collector().sync(sink, cp).events_emitted == 0
+        assert sorted((r["t_start"], r["t_end"]) for r in store.list_raw(agent=True)) == [
+            (at, at + 12_000), (at + 50_000, at + 70_000), (at + 71_000, at + 83_000),
+        ]
+
+
+def test_aw_tail_crosses_neither_an_excluded_window_nor_the_legacy_history_bound(tmp_path, monkeypatch):
+    at = now_ms() - 3_700_000
+    buckets = {"watcher": [(at - 50_000, 20, "Old history"), (at, 3600, "A")]}
+    collector = _activitywatch(monkeypatch, buckets)
+    key = f"aw:{collector().activitywatch_url}"
+    with closing(HubStore(tmp_path)) as store:
+        cp, sink = HubCheckpointStore(store), DirectHubSink(store)
+        cp.put("window", key, cursor={"last_ts_ms": at + 1_800_000})
+        assert collector().sync(sink, cp).created == 1
+        buckets["watcher"].extend([(at + 3_600_000, 1, "Password"), (at + 3_601_000, 2, "A")])
+        assert collector().sync(sink, cp).events_emitted == 0
+        buckets["watcher"][-1] = (at + 3_601_000, 11, "A")
+        assert collector().sync(sink, cp).created == 1
+        assert sorted(r["t_start"] for r in store.list_raw(agent=True)) == [at, at + 3_601_000]
+        assert "Password" not in str(cp.get("window", key))
 
 
 @pytest.mark.parametrize(("app", "title"), [
