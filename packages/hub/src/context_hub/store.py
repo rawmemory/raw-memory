@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import math
 import random
 import re
 import sqlite3
@@ -7876,6 +7877,303 @@ class HubStore:
             return row is not None
         return False
 
+    _SEMANTIC_SOURCE_PRIORITY: tuple[str, ...] = (
+        "notes.obsidian",
+        "ai_chat",
+        "voice",
+        "dev.github",
+        "clipboard",
+        "browser",
+        "email",
+        "calendar.local",
+        "wechat",
+    )
+    _SEMANTIC_LOW_PRIORITY_SOURCES: frozenset[str] = frozenset({"window"})
+    _SEMANTIC_MIN_RICH_CHARS = 24
+    _SEMANTIC_LARGE_CORPUS_MIN_ROWS = 200
+    _SEMANTIC_LARGE_CORPUS_MIN_COVERAGE = 0.15
+    _SEMANTIC_SMALL_CORPUS_MIN_COVERAGE = 0.50
+    _SEMANTIC_MEMORY_MIN_COVERAGE = 0.50
+    _SEMANTIC_MAX_RRF_WEIGHT = 0.85
+
+    @classmethod
+    def _semantic_kind_policy(
+        cls, indexed: int, total: int, *, kind: str
+    ) -> tuple[bool, float, float]:
+        """Return `(enabled, coverage, sem_rrf_weight)` for a single semantic item kind.
+
+        Prevents sparse partial indexes (e.g. 2/371,000 raw rows or 462/6,053 WeChat-heavy
+        episodes) from injecting uncorroborated semantic hits above full-corpus FTS winners,
+        while keeping calibrated weight strictly <= 0.85 (< FTS 1.0) once coverage is ready.
+        """
+        if indexed <= 0 or total <= 0:
+            return False, 0.0, 0.0
+        denom = max(int(indexed), int(total))
+        coverage = float(indexed) / float(denom)
+        if kind == "memory":
+            enabled = coverage >= cls._SEMANTIC_MEMORY_MIN_COVERAGE
+        elif denom <= cls._SEMANTIC_LARGE_CORPUS_MIN_ROWS:
+            enabled = coverage >= cls._SEMANTIC_SMALL_CORPUS_MIN_COVERAGE
+        else:
+            min_abs = min(cls._SEMANTIC_LARGE_CORPUS_MIN_ROWS, (denom + 1) // 2)
+            enabled = indexed >= min_abs and coverage >= cls._SEMANTIC_LARGE_CORPUS_MIN_COVERAGE
+        if not enabled:
+            return False, coverage, 0.0
+        weight = min(cls._SEMANTIC_MAX_RRF_WEIGHT, round(0.55 + 0.30 * coverage, 4))
+        return True, coverage, weight
+
+    def _semantic_kind_coverage(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        model: str,
+        agent: bool,
+        at_ms: int,
+    ) -> dict[str, tuple[bool, float, float]]:
+        """Evaluate per-kind active-model semantic coverage with bounded index-only SQL."""
+        indexed_raw = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM semantic_vectors WHERE item_kind='raw' AND model=?",
+                (model,),
+            ).fetchone()[0]
+            or 0
+        )
+        indexed_mem = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM semantic_vectors WHERE item_kind='memory' AND model=?",
+                (model,),
+            ).fetchone()[0]
+            or 0
+        )
+        ep_chunk_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM semantic_vectors WHERE item_kind='episode_chunk' AND model=?",
+                (model,),
+            ).fetchone()[0]
+            or 0
+        )
+        if ep_chunk_cnt > 0:
+            indexed_ep = int(
+                conn.execute(
+                    "SELECT COUNT(DISTINCT substr(item_id, 1, instr(item_id, '::') - 1)) "
+                    "FROM semantic_vectors "
+                    "WHERE item_kind='episode_chunk' AND model=? AND instr(item_id, '::') > 1",
+                    (model,),
+                ).fetchone()[0]
+                or 0
+            )
+        else:
+            indexed_ep = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM semantic_vectors WHERE item_kind='episode' AND model=?",
+                    (model,),
+                ).fetchone()[0]
+                or 0
+            )
+
+        if indexed_raw > 0:
+            raw_cap = max(
+                self._SEMANTIC_LARGE_CORPUS_MIN_ROWS + 1,
+                int(math.ceil(indexed_raw / self._SEMANTIC_LARGE_CORPUS_MIN_COVERAGE)) + 1,
+            )
+            if agent:
+                total_raw = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM ("
+                        "SELECT 1 FROM raw_events "
+                        "WHERE privacy_tier='shareable' AND deleted=0 "
+                        "AND (valid_until IS NULL OR valid_until>?) "
+                        "AND source!='vault' COLLATE NOCASE AND source NOT LIKE 'vault.%' "
+                        "LIMIT ?)",
+                        (int(at_ms), raw_cap),
+                    ).fetchone()[0]
+                    or 0
+                )
+            else:
+                total_raw = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM (SELECT 1 FROM raw_events WHERE deleted=0 LIMIT ?)",
+                        (raw_cap,),
+                    ).fetchone()[0]
+                    or 0
+                )
+            raw_policy = self._semantic_kind_policy(indexed_raw, total_raw, kind="raw")
+        else:
+            raw_policy = (False, 0.0, 0.0)
+
+        if indexed_ep > 0:
+            ep_cap = max(
+                self._SEMANTIC_LARGE_CORPUS_MIN_ROWS + 1,
+                int(math.ceil(indexed_ep / self._SEMANTIC_LARGE_CORPUS_MIN_COVERAGE)) + 1,
+            )
+            if agent:
+                total_ep = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM ("
+                        "SELECT 1 FROM episodes "
+                        "WHERE privacy_tier='shareable' AND status!='skipped_low_signal' "
+                        "AND primary_source!='vault' AND primary_source!='withdrawn' "
+                        "LIMIT ?)",
+                        (ep_cap,),
+                    ).fetchone()[0]
+                    or 0
+                )
+            else:
+                total_ep = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM (SELECT 1 FROM episodes LIMIT ?)",
+                        (ep_cap,),
+                    ).fetchone()[0]
+                    or 0
+                )
+            ep_policy = self._semantic_kind_policy(indexed_ep, total_ep, kind="episode")
+        else:
+            ep_policy = (False, 0.0, 0.0)
+
+        if indexed_mem > 0:
+            mem_cap = max(
+                16,
+                int(math.ceil(indexed_mem / self._SEMANTIC_MEMORY_MIN_COVERAGE)) + 1,
+            )
+            if agent:
+                m_cols = self._memory_columns(conn)
+                m_clauses = ["privacy_tier='shareable'", "deleted=0", "needs_review=0"]
+                m_params: list[Any] = []
+                if "expires_at" in m_cols:
+                    m_clauses.append("(expires_at IS NULL OR expires_at>?)")
+                    m_params.append(int(at_ms))
+                if "decayed" in m_cols:
+                    m_clauses.append("COALESCE(decayed, 0)=0")
+                m_params.append(mem_cap)
+                total_mem = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM (SELECT 1 FROM memories WHERE {' AND '.join(m_clauses)} LIMIT ?)",
+                        m_params,
+                    ).fetchone()[0]
+                    or 0
+                )
+            else:
+                total_mem = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM (SELECT 1 FROM memories WHERE deleted=0 LIMIT ?)",
+                        (mem_cap,),
+                    ).fetchone()[0]
+                    or 0
+                )
+            mem_policy = self._semantic_kind_policy(indexed_mem, total_mem, kind="memory")
+        else:
+            mem_policy = (False, 0.0, 0.0)
+
+        return {"raw": raw_policy, "episode": ep_policy, "memory": mem_policy}
+
+    def _purge_stale_model_semantic_vectors(
+        self, *, active_model: str, limit: int
+    ) -> tuple[int, bool]:
+        """Bounded lock-safe cleanup of `semantic_vectors` rows from superseded embedding models."""
+        cap = max(1, int(limit))
+        with self._tx(False) as conn:
+            has_stale = (
+                conn.execute(
+                    "SELECT 1 FROM semantic_vectors WHERE model != ? LIMIT 1",
+                    (active_model,),
+                ).fetchone()
+                is not None
+            )
+        if not has_stale:
+            return 0, False
+        with self._tx(True) as conn:
+            cur = conn.execute(
+                """DELETE FROM semantic_vectors
+                   WHERE rowid IN (
+                       SELECT rowid FROM semantic_vectors
+                       WHERE model != ?
+                       LIMIT ?
+                   )""",
+                (active_model, cap),
+            )
+            removed = int(cur.rowcount or 0)
+            more_stale = (
+                conn.execute(
+                    "SELECT 1 FROM semantic_vectors WHERE model != ? LIMIT 1",
+                    (active_model,),
+                ).fetchone()
+                is not None
+            )
+            if removed:
+                self._invalidate_semantic_cache()
+        return removed, more_stale
+
+    def _ordered_semantic_sources(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        table: str,
+        col: str,
+        agent: bool,
+    ) -> tuple[list[str], list[str], bool]:
+        """Discover distinct sources ordered by knowledge-rich priority for balanced backfill."""
+        if (table, col) == ("raw_events", "source"):
+            raw_vals = [r[0] for r in conn.execute("SELECT DISTINCT source FROM raw_events").fetchall()]
+        elif (table, col) == ("episodes", "primary_source"):
+            raw_vals = [
+                r[0] for r in conn.execute("SELECT DISTINCT primary_source FROM episodes").fetchall()
+            ]
+        else:
+            raise ValueError(f"Unsupported semantic source table/column: {table}.{col}")
+
+        present: set[str] = set()
+        has_null = False
+        for val in raw_vals:
+            if val is None or not str(val).strip():
+                has_null = True
+                continue
+            s = str(val)
+            low = s.casefold()
+            if agent and (low == "vault" or low.startswith("vault.") or low == "withdrawn"):
+                continue
+            present.add(s)
+
+        priority_set = set(self._SEMANTIC_SOURCE_PRIORITY)
+        low_set = set(self._SEMANTIC_LOW_PRIORITY_SOURCES)
+        primary = [s for s in self._SEMANTIC_SOURCE_PRIORITY if s in present]
+        primary.extend(sorted(s for s in present if s not in priority_set and s not in low_set))
+        low_priority = sorted(s for s in present if s in low_set)
+        return primary, low_priority, has_null
+
+    @staticmethod
+    def _interleave_source_buckets(
+        buckets: list[list[sqlite3.Row]], cap: int
+    ) -> list[sqlite3.Row]:
+        """Round-robin interleave rows across per-source buckets up to `cap` items."""
+        if cap <= 0 or not buckets:
+            return []
+        non_empty = [b for b in buckets if b]
+        if not non_empty:
+            return []
+        out: list[sqlite3.Row] = []
+        seen_ids: set[str] = set()
+        cursors = [0] * len(non_empty)
+        while len(out) < cap:
+            progressed = False
+            for idx, bucket in enumerate(non_empty):
+                pos = cursors[idx]
+                while pos < len(bucket):
+                    row = bucket[pos]
+                    pos += 1
+                    rid = str(row["id"])
+                    if rid in seen_ids:
+                        continue
+                    seen_ids.add(rid)
+                    out.append(row)
+                    progressed = True
+                    break
+                cursors[idx] = pos
+                if len(out) >= cap:
+                    break
+            if not progressed:
+                break
+        return out
+
     def _index_semantic_core(
         self,
         *,
@@ -7890,6 +8188,7 @@ class HubStore:
         agent: bool,
         time_budget_s: float | None,
         fail_open_on_embed_error: bool,
+        cleanup_stale_models: bool = False,
     ) -> dict[str, Any]:
         from .semantic import (
             DEFAULT_EMBED_MODEL,
@@ -7910,6 +8209,7 @@ class HubStore:
                 "indexed": {},
                 "skipped": skipped_counts,
                 "purged": 0,
+                "stale_model_purged": 0,
                 "total_indexed": 0,
                 "has_more": False,
                 "budget_exhausted": False,
@@ -7924,6 +8224,7 @@ class HubStore:
                     "indexed": indexed_counts,
                     "skipped": skipped_counts,
                     "purged": 0,
+                    "stale_model_purged": 0,
                     "total_indexed": 0,
                     "has_more": False,
                     "budget_exhausted": False,
@@ -7943,9 +8244,18 @@ class HubStore:
             if agent
             else 0
         )
+        stale_model_purged = 0
+        has_more_stale = False
+        if cleanup_stale_models and (deadline is None or time.monotonic() < deadline):
+            stale_cap = max(256, min(2000, int(total_limit or 128) * 4))
+            stale_model_purged, has_more_stale = self._purge_stale_model_semantic_vectors(
+                active_model=model,
+                limit=stale_cap,
+            )
+            purged += stale_model_purged
 
         total_indexed = 0
-        has_more = False
+        has_more = has_more_stale
         budget_exhausted = False
         embed_error: str | None = None
         chunk_sz = max(1, min(int(batch_size or 32), 128))
@@ -7982,18 +8292,59 @@ class HubStore:
 
             if kind == "episode":
                 if use_delta_sql and fetch_lim is not None:
-                    ep_rows = conn.execute(
-                        f"""SELECT e.id, e.title, e.summary, e.overview, e.revision, e.updated_at,
-                                   sv.text_hash AS existing_hash
-                            FROM episodes e
-                            LEFT JOIN semantic_vectors sv
-                              ON sv.item_kind='episode' AND sv.item_id=e.id AND sv.model=?
-                            WHERE {ep_scope_e}
-                              AND (sv.item_id IS NULL OR e.updated_at > sv.updated_at)
-                            ORDER BY CASE WHEN sv.item_id IS NULL THEN 0 ELSE 1 END, e.t_end DESC, e.id DESC
-                            LIMIT ?""",
-                        (model, fetch_lim),
-                    ).fetchall()
+                    prim_srcs, low_srcs, has_null_src = self._ordered_semantic_sources(
+                        conn, table="episodes", col="primary_source", agent=agent
+                    )
+
+                    def _fetch_ep_bucket(src: str | None, lim: int) -> list[sqlite3.Row]:
+                        if src is None:
+                            src_pred = "(e.primary_source IS NULL OR TRIM(e.primary_source)='')"
+                            base_params: list[Any] = [model]
+                        else:
+                            src_pred = "e.primary_source=?"
+                            base_params = [model, src]
+                        unindexed = conn.execute(
+                            f"""SELECT e.id, e.title, e.summary, e.overview, e.revision, e.updated_at,
+                                       sv.text_hash AS existing_hash
+                                FROM episodes e
+                                LEFT JOIN semantic_vectors sv
+                                  ON sv.item_kind='episode' AND sv.item_id=e.id AND sv.model=?
+                                WHERE {ep_scope_e} AND {src_pred} AND sv.item_id IS NULL
+                                ORDER BY e.t_end DESC, e.id DESC
+                                LIMIT ?""",
+                            [*base_params, lim],
+                        ).fetchall()
+                        if len(unindexed) >= lim:
+                            return unindexed
+                        rem = lim - len(unindexed)
+                        updated = conn.execute(
+                            f"""SELECT e.id, e.title, e.summary, e.overview, e.revision, e.updated_at,
+                                       sv.text_hash AS existing_hash
+                                FROM episodes e
+                                JOIN semantic_vectors sv
+                                  ON sv.item_kind='episode' AND sv.item_id=e.id AND sv.model=?
+                                WHERE {ep_scope_e} AND {src_pred} AND e.updated_at > sv.updated_at
+                                ORDER BY e.t_end DESC, e.id DESC
+                                LIMIT ?""",
+                            [*base_params, rem],
+                        ).fetchall()
+                        return [*unindexed, *updated]
+
+                    tier1_keys: list[str | None] = list(prim_srcs)
+                    if has_null_src:
+                        tier1_keys.append(None)
+                    ep_rows = self._interleave_source_buckets(
+                        [_fetch_ep_bucket(src, fetch_lim) for src in tier1_keys],
+                        fetch_lim,
+                    )
+                    if len(ep_rows) < fetch_lim and low_srcs:
+                        rem_lim = fetch_lim - len(ep_rows)
+                        ep_rows.extend(
+                            self._interleave_source_buckets(
+                                [_fetch_ep_bucket(src, rem_lim) for src in low_srcs],
+                                rem_lim,
+                            )
+                        )
                     if kind_cap is not None and len(ep_rows) > kind_cap:
                         more_local = True
                         ep_rows = ep_rows[:kind_cap]
@@ -8049,26 +8400,53 @@ class HubStore:
 
             elif kind == "episode_chunk":
                 if use_delta_sql and fetch_lim is not None:
-                    ep_rows = conn.execute(
-                        f"""SELECT e.id, e.title, e.summary, e.overview, e.revision, e.updated_at
-                            FROM episodes e
-                            WHERE {ep_scope_e} AND (
-                                NOT EXISTS (
-                                    SELECT 1 FROM semantic_vectors sv
-                                    WHERE sv.item_kind='episode_chunk' AND sv.model=?
-                                      AND sv.item_id>=e.id || '::' AND sv.item_id<e.id || ':;'
+                    prim_srcs, low_srcs, has_null_src = self._ordered_semantic_sources(
+                        conn, table="episodes", col="primary_source", agent=agent
+                    )
+
+                    def _fetch_epc_bucket(src: str | None, lim: int) -> list[sqlite3.Row]:
+                        if src is None:
+                            src_pred = "(e.primary_source IS NULL OR TRIM(e.primary_source)='')"
+                            params: list[Any] = [model, model, lim]
+                        else:
+                            src_pred = "e.primary_source=?"
+                            params = [src, model, model, lim]
+                        return conn.execute(
+                            f"""SELECT e.id, e.title, e.summary, e.overview, e.revision, e.updated_at
+                                FROM episodes e
+                                WHERE {ep_scope_e} AND {src_pred} AND (
+                                    NOT EXISTS (
+                                        SELECT 1 FROM semantic_vectors sv
+                                        WHERE sv.item_kind='episode_chunk' AND sv.model=?
+                                          AND sv.item_id>=e.id || '::' AND sv.item_id<e.id || ':;'
+                                    )
+                                    OR EXISTS (
+                                        SELECT 1 FROM semantic_vectors sv
+                                        WHERE sv.item_kind='episode_chunk' AND sv.model=?
+                                          AND sv.item_id>=e.id || '::' AND sv.item_id<e.id || ':;'
+                                          AND e.updated_at > sv.updated_at
+                                    )
                                 )
-                                OR EXISTS (
-                                    SELECT 1 FROM semantic_vectors sv
-                                    WHERE sv.item_kind='episode_chunk' AND sv.model=?
-                                      AND sv.item_id>=e.id || '::' AND sv.item_id<e.id || ':;'
-                                      AND e.updated_at > sv.updated_at
-                                )
+                                ORDER BY e.t_end DESC, e.id DESC
+                                LIMIT ?""",
+                            params,
+                        ).fetchall()
+
+                    tier1_keys: list[str | None] = list(prim_srcs)
+                    if has_null_src:
+                        tier1_keys.append(None)
+                    ep_rows = self._interleave_source_buckets(
+                        [_fetch_epc_bucket(src, fetch_lim) for src in tier1_keys],
+                        fetch_lim,
+                    )
+                    if len(ep_rows) < fetch_lim and low_srcs:
+                        rem_lim = fetch_lim - len(ep_rows)
+                        ep_rows.extend(
+                            self._interleave_source_buckets(
+                                [_fetch_epc_bucket(src, rem_lim) for src in low_srcs],
+                                rem_lim,
                             )
-                            ORDER BY e.t_end DESC, e.id DESC
-                            LIMIT ?""",
-                        (model, model, fetch_lim),
-                    ).fetchall()
+                        )
                     if kind_cap is not None and len(ep_rows) > kind_cap:
                         more_local = True
                         ep_rows = ep_rows[:kind_cap]
@@ -8206,18 +8584,87 @@ class HubStore:
                         ).fetchall()
                     }
                 elif use_delta_sql and fetch_lim is not None:
-                    rows = conn.execute(
-                        f"""SELECT r.id, r.episode_id, r.t_start, r.actor, r.title, r.body_text,
-                                   r.revision, r.updated_at, sv.text_hash AS existing_hash
-                            FROM raw_events r
-                            LEFT JOIN semantic_vectors sv
-                              ON sv.item_kind='raw' AND sv.item_id=r.id AND sv.model=?
-                            WHERE {raw_scope_r}
-                              AND (sv.item_id IS NULL OR r.updated_at > sv.updated_at)
-                            ORDER BY CASE WHEN sv.item_id IS NULL THEN 0 ELSE 1 END, r.t_start DESC, r.id DESC
-                            LIMIT ?""",
-                        (model, fetch_lim),
-                    ).fetchall()
+                    prim_srcs, low_srcs, has_null_src = self._ordered_semantic_sources(
+                        conn, table="raw_events", col="source", agent=agent
+                    )
+                    len_expr = "(LENGTH(TRIM(COALESCE(r.title,''))) + LENGTH(TRIM(COALESCE(r.body_text,''))))"
+
+                    def _fetch_raw_bucket(
+                        src: str | None, *, rich_only: bool, lim: int
+                    ) -> list[sqlite3.Row]:
+                        len_pred = (
+                            f"{len_expr} >= {self._SEMANTIC_MIN_RICH_CHARS}"
+                            if rich_only
+                            else f"{len_expr} < {self._SEMANTIC_MIN_RICH_CHARS}"
+                        )
+                        if src is None:
+                            src_pred = "(r.source IS NULL OR TRIM(r.source)='')"
+                            base_params: list[Any] = [model]
+                        else:
+                            src_pred = "r.source=?"
+                            base_params = [model, src]
+                        unindexed = conn.execute(
+                            f"""SELECT r.id, r.episode_id, r.t_start, r.actor, r.title, r.body_text,
+                                       r.revision, r.updated_at, sv.text_hash AS existing_hash
+                                FROM raw_events r
+                                LEFT JOIN semantic_vectors sv
+                                  ON sv.item_kind='raw' AND sv.item_id=r.id AND sv.model=?
+                                WHERE {raw_scope_r} AND {src_pred} AND {len_pred}
+                                  AND sv.item_id IS NULL
+                                ORDER BY r.t_start DESC, r.id DESC
+                                LIMIT ?""",
+                            [*base_params, lim],
+                        ).fetchall()
+                        if len(unindexed) >= lim:
+                            return unindexed
+                        rem = lim - len(unindexed)
+                        updated = conn.execute(
+                            f"""SELECT r.id, r.episode_id, r.t_start, r.actor, r.title, r.body_text,
+                                       r.revision, r.updated_at, sv.text_hash AS existing_hash
+                                FROM raw_events r
+                                JOIN semantic_vectors sv
+                                  ON sv.item_kind='raw' AND sv.item_id=r.id AND sv.model=?
+                                WHERE {raw_scope_r} AND {src_pred} AND {len_pred}
+                                  AND r.updated_at > sv.updated_at
+                                ORDER BY r.t_start DESC, r.id DESC
+                                LIMIT ?""",
+                            [*base_params, rem],
+                        ).fetchall()
+                        return [*unindexed, *updated]
+
+                    tier1_keys: list[str | None] = list(prim_srcs)
+                    if has_null_src:
+                        tier1_keys.append(None)
+                    rows = self._interleave_source_buckets(
+                        [
+                            _fetch_raw_bucket(src, rich_only=True, lim=fetch_lim)
+                            for src in tier1_keys
+                        ],
+                        fetch_lim,
+                    )
+                    if len(rows) < fetch_lim and low_srcs:
+                        rem_lim = fetch_lim - len(rows)
+                        rows.extend(
+                            self._interleave_source_buckets(
+                                [
+                                    _fetch_raw_bucket(src, rich_only=True, lim=rem_lim)
+                                    for src in low_srcs
+                                ],
+                                rem_lim,
+                            )
+                        )
+                    if len(rows) < fetch_lim:
+                        rem_lim = fetch_lim - len(rows)
+                        stub_keys: list[str | None] = [*tier1_keys, *low_srcs]
+                        rows.extend(
+                            self._interleave_source_buckets(
+                                [
+                                    _fetch_raw_bucket(src, rich_only=False, lim=rem_lim)
+                                    for src in stub_keys
+                                ],
+                                rem_lim,
+                            )
+                        )
                     if kind_cap is not None and len(rows) > kind_cap:
                         more_local = True
                         rows = rows[:kind_cap]
@@ -8502,6 +8949,7 @@ class HubStore:
             "indexed": indexed_counts,
             "skipped": skipped_counts,
             "purged": purged,
+            "stale_model_purged": stale_model_purged,
             "total_indexed": total_indexed,
             "has_more": has_more,
             "budget_exhausted": budget_exhausted,
@@ -8538,6 +8986,7 @@ class HubStore:
             agent=agent,
             time_budget_s=time_budget_s,
             fail_open_on_embed_error=False,
+            cleanup_stale_models=False,
         )
 
     def index_semantic_incremental(
@@ -8550,14 +8999,16 @@ class HubStore:
         embed_cache: Any | None = None,
         batch_size: int = 32,
         agent: bool = True,
+        cleanup_stale_models: bool = True,
     ) -> dict[str, Any]:
         """Safely index a bounded incremental batch of eligible shareable items into `semantic_vectors`.
 
         Designed for background/post-Dream operation:
         - Strictly enforces `privacy_tier == 'shareable'`, non-deleted, non-expired `valid_until`,
           and `rm_voice_allowed` eligibility when `agent=True`.
-        - Prioritizes unindexed rows in SQL so repeated bounded calls advance steadily through
-          large backlogs while idempotent follow-up runs perform 0 embeddings and 0 write locks.
+        - Stratifies `episode` and `raw` selection round-robin across knowledge-rich sources
+          (skipping `<24`-char stubs while richer content exists) so partial indexes stay balanced.
+        - Performs bounded lock-safe cleanup of superseded embedding model rows (`model != active`).
         - Runs ONNX embedding outside SQLite write locks in small micro-batches and stops cleanly
           once `limit` or `time_budget_s` is reached, failing open if the local embedder is absent.
         """
@@ -8573,6 +9024,7 @@ class HubStore:
             agent=agent,
             time_budget_s=max(0.0, float(time_budget_s)),
             fail_open_on_embed_error=True,
+            cleanup_stale_models=cleanup_stale_models,
         )
 
     def _invalidate_semantic_cache(self) -> None:
@@ -8641,7 +9093,7 @@ class HubStore:
         item_kind: str,
         model: str,
         top_k: int,
-        min_score: float = 0.25,
+        min_score: float = 0.45,
     ) -> list[tuple[str, float]]:
         from .semantic import cosine_top_k
 
@@ -8657,7 +9109,7 @@ class HubStore:
         query_vec: Any,
         model: str,
         top_k: int,
-        min_score: float = 0.25,
+        min_score: float = 0.45,
     ) -> tuple[list[tuple[str, float]], dict[str, float], dict[str, str]]:
         """Multi-vector MaxSim episode ranking over `episode_chunk` (falls back to `episode`).
 
@@ -12991,7 +13443,15 @@ class HubStore:
                             max_chars=chars,
                         )
                     else:
-                        cur_snippet = cur_snippet[:chars]
+                        if query and query.strip():
+                            cur_snippet, sub_off = extract_query_centered_snippet(
+                                cur_snippet,
+                                query,
+                                max_chars=chars,
+                            )
+                            cur_offset = orig_offset + sub_off
+                        else:
+                            cur_snippet = cur_snippet[:chars]
                     cur_line, extra_txt = _render_line(cur_title, cur_snippet, cur_offset)
                     cur_tok = _approx_tokens(extra_txt)
                     if cur_tok <= target_tok:
@@ -13009,8 +13469,21 @@ class HubStore:
         prepared_raw: list[dict[str, Any]] = []
         for rank, r in enumerate(raw_snippets[:6]):
             title = r["title"]
-            snippet = (r.get("snippet") or r.get("body_text") or "")[:320]
-            offset = int(r.get("offset") or 0)
+            raw_snip = r.get("snippet")
+            if raw_snip is not None and raw_snip != "":
+                snippet = str(raw_snip)[:320]
+                offset = int(r.get("offset") or 0)
+            else:
+                fallback_body = str(r.get("body_text") or "")
+                if has_q and len(fallback_body) > 320:
+                    snippet, offset = extract_query_centered_snippet(
+                        fallback_body,
+                        query or "",
+                        max_chars=320,
+                    )
+                else:
+                    snippet = fallback_body[:320]
+                    offset = int(r.get("offset") or 0)
             full_txt = full_text_by_id_meta.get(r["id"])
             is_unclipped_medium = False
             if (
@@ -13667,19 +14140,25 @@ class HubStore:
             ep_sem_score_map: dict[str, float] = {}
             best_chunk_map: dict[str, str] = {}
             has_sem = False
+            raw_sem_ready = False
+            raw_sem_w = 0.0
             if use_semantic is not False and query.strip():
                 from .semantic import (
                     DEFAULT_EMBED_MODEL,
+                    DEFAULT_SEMANTIC_MIN_SCORE,
                     embed_texts_direct,
                     rrf_fuse_lists,
                     semantic_available,
                 )
 
                 active_model = embed_model or DEFAULT_EMBED_MODEL
-                vec_cnt = conn.execute(
-                    "SELECT COUNT(*) FROM semantic_vectors WHERE model=?", (active_model,)
-                ).fetchone()[0]
-                if vec_cnt > 0 and semantic_available():
+                sem_policy = self._semantic_kind_coverage(
+                    conn, model=active_model, agent=agent, at_ms=now_ts
+                )
+                ep_sem_ready, _, ep_sem_w = sem_policy["episode"]
+                mem_sem_ready, _, mem_sem_w = sem_policy["memory"]
+                raw_sem_ready, _, raw_sem_w = sem_policy["raw"]
+                if (ep_sem_ready or mem_sem_ready or raw_sem_ready) and semantic_available():
                     q_vec: Any = None
                     try:
                         if embed_cache is not None:
@@ -13692,71 +14171,88 @@ class HubStore:
                         has_sem = False
 
                     if has_sem and q_vec is not None:
-                        sem_ep_pairs, ep_sem_score_map, best_chunk_map = self._semantic_episode_maxsim(
-                            conn, query_vec=q_vec, model=active_model, top_k=limit * 2
-                        )
-                        if sem_ep_pairs:
-                            sem_ep_ids = [eid for eid, _ in sem_ep_pairs]
-                            ep_map = {e["id"]: e for e in episodes_out}
-                            missing_eps = [eid for eid in sem_ep_ids if eid not in ep_map]
-                            if missing_eps:
-                                ph = ",".join("?" for _ in missing_eps)
-                                for r in conn.execute(
-                                    f"SELECT * FROM episodes WHERE id IN ({ph})"
-                                    + (" AND " + episode_scope_sql() + " AND " +
-                                       browser_discovery.episode_filter(include_titles=True) if agent else ""), missing_eps
-                                ).fetchall():
-                                    if agent and r["privacy_tier"] == "local_only":
-                                        continue
-                                    if project and r["project"] != project:
-                                        continue
-                                    if sources and r["primary_source"] not in sources:
-                                        continue
-                                    if since_ms is not None and r["t_end"] < since_ms:
-                                        continue
-                                    if until_ms is not None and r["t_start"] > until_ms:
-                                        continue
-                                    ep_map[r["id"]] = self._episode_dict(conn, r, agent=agent, discover_titles=True)
-                            fused_ep_ids = rrf_fuse_lists(
-                                [([e["id"] for e in episodes_out], 0.85), ([eid for eid in sem_ep_ids if eid in ep_map], 1.55)],
-                                k=18.0,
+                        if ep_sem_ready:
+                            sem_ep_pairs, ep_sem_score_map, best_chunk_map = self._semantic_episode_maxsim(
+                                conn,
+                                query_vec=q_vec,
+                                model=active_model,
+                                top_k=limit * 2,
+                                min_score=DEFAULT_SEMANTIC_MIN_SCORE,
                             )
-                            episodes_out = [ep_map[eid] for eid in fused_ep_ids if eid in ep_map][:limit]
+                            if sem_ep_pairs:
+                                sem_ep_ids = [eid for eid, _ in sem_ep_pairs]
+                                ep_map = {e["id"]: e for e in episodes_out}
+                                missing_eps = [eid for eid in sem_ep_ids if eid not in ep_map]
+                                if missing_eps:
+                                    ph = ",".join("?" for _ in missing_eps)
+                                    for r in conn.execute(
+                                        f"SELECT * FROM episodes WHERE id IN ({ph})"
+                                        + (" AND " + episode_scope_sql() + " AND " +
+                                           browser_discovery.episode_filter(include_titles=True) if agent else ""), missing_eps
+                                    ).fetchall():
+                                        if agent and r["privacy_tier"] == "local_only":
+                                            continue
+                                        if project and r["project"] != project:
+                                            continue
+                                        if sources and r["primary_source"] not in sources:
+                                            continue
+                                        if since_ms is not None and r["t_end"] < since_ms:
+                                            continue
+                                        if until_ms is not None and r["t_start"] > until_ms:
+                                            continue
+                                        ep_map[r["id"]] = self._episode_dict(conn, r, agent=agent, discover_titles=True)
+                                fused_ep_ids = rrf_fuse_lists(
+                                    [([e["id"] for e in episodes_out], 1.0), ([eid for eid in sem_ep_ids if eid in ep_map], ep_sem_w)],
+                                    k=20.0,
+                                )
+                                episodes_out = [ep_map[eid] for eid in fused_ep_ids if eid in ep_map][:limit]
 
-                        sem_mem_pairs = self._semantic_candidates(
-                            conn, query_vec=q_vec, item_kind="memory", model=active_model, top_k=limit * 2
-                        )
-                        if sem_mem_pairs:
-                            sem_mem_ids = [mid for mid, _ in sem_mem_pairs]
-                            mem_map = {m["id"]: m for m in memories_out}
-                            missing_mems = [mid for mid in sem_mem_ids if mid not in mem_map]
-                            if missing_mems:
-                                ph = ",".join("?" for _ in missing_mems)
-                                for r in conn.execute(
-                                    f"SELECT * FROM memories WHERE id IN ({ph}) AND deleted=0"
-                                    + (" AND " + evidence_sql("memory") if agent else ""),
-                                    missing_mems,
-                                ).fetchall():
-                                    if agent and (r["privacy_tier"] == "local_only" or r["needs_review"]):
-                                        continue
-                                    if agent and "expires_at" in m_cols_search and r["expires_at"] is not None and r["expires_at"] <= now_ts:
-                                        continue
-                                    if agent and "decayed" in m_cols_search and r["decayed"]:
-                                        continue
-                                    if project and r["project"] != project:
-                                        continue
-                                    mem_map[r["id"]] = self._memory_dict(conn, r)
-                            fused_mem_ids = rrf_fuse_lists(
-                                [([m["id"] for m in memories_out], 1.0), ([mid for mid in sem_mem_ids if mid in mem_map], 1.2)],
-                                k=20.0,
+                        if mem_sem_ready:
+                            sem_mem_pairs = self._semantic_candidates(
+                                conn,
+                                query_vec=q_vec,
+                                item_kind="memory",
+                                model=active_model,
+                                top_k=limit * 2,
+                                min_score=DEFAULT_SEMANTIC_MIN_SCORE,
                             )
-                            memories_out = [mem_map[mid] for mid in fused_mem_ids if mid in mem_map][:limit]
+                            if sem_mem_pairs:
+                                sem_mem_ids = [mid for mid, _ in sem_mem_pairs]
+                                mem_map = {m["id"]: m for m in memories_out}
+                                missing_mems = [mid for mid in sem_mem_ids if mid not in mem_map]
+                                if missing_mems:
+                                    ph = ",".join("?" for _ in missing_mems)
+                                    for r in conn.execute(
+                                        f"SELECT * FROM memories WHERE id IN ({ph}) AND deleted=0"
+                                        + (" AND " + evidence_sql("memory") if agent else ""),
+                                        missing_mems,
+                                    ).fetchall():
+                                        if agent and (r["privacy_tier"] == "local_only" or r["needs_review"]):
+                                            continue
+                                        if agent and "expires_at" in m_cols_search and r["expires_at"] is not None and r["expires_at"] <= now_ts:
+                                            continue
+                                        if agent and "decayed" in m_cols_search and r["decayed"]:
+                                            continue
+                                        if project and r["project"] != project:
+                                            continue
+                                        mem_map[r["id"]] = self._memory_dict(conn, r)
+                                fused_mem_ids = rrf_fuse_lists(
+                                    [([m["id"] for m in memories_out], 1.0), ([mid for mid in sem_mem_ids if mid in mem_map], mem_sem_w)],
+                                    k=20.0,
+                                )
+                                memories_out = [mem_map[mid] for mid in fused_mem_ids if mid in mem_map][:limit]
 
-                        sem_raw_pairs = self._semantic_candidates(
-                            conn, query_vec=q_vec, item_kind="raw", model=active_model, top_k=limit * 2
-                        )
-                        sem_raw_ids = [rid for rid, _ in sem_raw_pairs]
-                        sem_raw_scores = {rid: float(sc) for rid, sc in sem_raw_pairs}
+                        if raw_sem_ready:
+                            sem_raw_pairs = self._semantic_candidates(
+                                conn,
+                                query_vec=q_vec,
+                                item_kind="raw",
+                                model=active_model,
+                                top_k=limit * 2,
+                                min_score=DEFAULT_SEMANTIC_MIN_SCORE,
+                            )
+                            sem_raw_ids = [rid for rid, _ in sem_raw_pairs]
+                            sem_raw_scores = {rid: float(sc) for rid, sc in sem_raw_pairs}
 
             # 3c. Soft Temporal Window RRF signal for queries with relative/calendar time cues
             if temp_window is not None:
@@ -13827,7 +14323,7 @@ class HubStore:
                 active_at_ms=now_ts if agent else None,
                 filter_voice=agent,
             )
-        if has_sem and sem_raw_ids:
+        if has_sem and raw_sem_ready and sem_raw_ids:
             from .semantic import rrf_fuse_lists
 
             raw_map = {r["id"]: r for r in raw_hits}
@@ -13852,7 +14348,7 @@ class HubStore:
                             continue
                         raw_map[r["id"]] = self._hydrate_raw(conn, r, agent=agent)
             fused_raw_ids = rrf_fuse_lists(
-                [([r["id"] for r in raw_hits], 1.0), ([rid for rid in sem_raw_ids if rid in raw_map], 1.2)],
+                [([r["id"] for r in raw_hits], 1.0), ([rid for rid in sem_raw_ids if rid in raw_map], raw_sem_w)],
                 k=20.0,
             )
             raw_hits = [raw_map[rid] for rid in fused_raw_ids if rid in raw_map][:limit]
@@ -13913,8 +14409,8 @@ class HubStore:
         if episodes_out and raw_hits:
             rrf_k = 20.0
             ep_scores: dict[str, float] = {}
-            ep_weight = 1.35 if (has_sem and not sem_raw_ids) else 1.0
-            raw_ep_weight = 0.50 if (has_sem and not sem_raw_ids) else 0.75
+            ep_weight = 1.35 if (bool(sem_ep_ids) and not sem_raw_ids) else 1.0
+            raw_ep_weight = 0.50 if (bool(sem_ep_ids) and not sem_raw_ids) else 0.75
             for rank, ep in enumerate(episodes_out):
                 eid = ep["id"]
                 ep_scores[eid] = ep_scores.get(eid, 0.0) + ep_weight / (rrf_k + rank + 1)
