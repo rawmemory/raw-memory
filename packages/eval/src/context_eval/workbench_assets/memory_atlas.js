@@ -1662,6 +1662,7 @@ async function loadMemoryLibrary(opts) {
         const mdIdx = await mdRes.json();
         if (seq !== _maAtlasReqSeq) return;
         if (mdIdx && mdIdx.enabled === true) {
+          STATE.maMigrationAvailable = false;
           STATE.maMdProbeDisabled = false;
           STATE.maMdOnly = true;
           STATE.maMdIndex = mdIdx;
@@ -1739,6 +1740,7 @@ async function loadMemoryLibrary(opts) {
           return;
         }
         // Valid non-enabled response: disable future probes for legacy sessions
+        STATE.maMigrationAvailable = mdIdx?.enabled === false && mdIdx.migration_available === true;
         STATE.maMdProbeDisabled = true;
       }
     } catch (_) {
@@ -3699,7 +3701,10 @@ function renderMemory() {
                 : ""}
             </div>
           ` : ""}
-          ${!isGraph ? `
+          ${STATE.maMigrationAvailable ? `
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="md-preview-migration"
+              aria-haspopup="dialog" title="先预览旧记忆和来源，确认后再迁移">预览 Markdown 迁移</button>
+          ` : !isGraph ? `
             <button
               type="button"
               class="md-btn ${effectiveLens === "markdown" ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact"
@@ -4444,6 +4449,173 @@ async function _maOpenProfileReview(btn, nextKey) {
   }
 }
 
+function _maOpenMigration(trigger) {
+  if (document.getElementById("maMigration") || STATE.maMdOnly) return;
+  if (STATE.maShowCompose || STATE.maEditingId || STATE.maFbNoteDraft?.trim() || _maMdDirty()) {
+    showToast("请先保存或取消当前编辑，再预览迁移。");
+    return;
+  }
+  const dialog = document.createElement("dialog");
+  dialog.id = "maMigration";
+  dialog.className = "ma-review-dialog ma-migration";
+  dialog.setAttribute("aria-labelledby", "maMigrationTitle");
+  dialog.setAttribute("aria-describedby", "maMigrationStatus");
+  dialog.innerHTML = `<form>
+    <header><h2 id="maMigrationTitle">迁移到 Markdown</h2></header>
+    <div class="ma-review-content">
+      <p id="maMigrationStatus" role="status" aria-live="polite" tabindex="-1"></p>
+      <div data-plan></div>
+    </div>
+    <div class="ma-review-consent" hidden>
+      <label class="ma-review-agree"><input type="checkbox"><span></span></label>
+    </div>
+    <footer>
+      <button type="button" class="md-btn md-btn--text" data-cancel autofocus>暂不迁移</button>
+      <button type="submit" class="md-btn md-btn--filled" hidden>确认迁移</button>
+    </footer>
+  </form>`;
+  const one = sel => dialog.querySelector(sel);
+  const status = one("[role=status]");
+  const plan = one("[data-plan]");
+  const consent = one(".ma-review-consent");
+  const check = one("input");
+  const cancel = one("[data-cancel]");
+  const submit = one("[type=submit]");
+  const post = async (action, payload) => {
+    const response = await fetch(`/api/v2/md-memory/migration/${action}`, {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload || {}),
+    });
+    const data = await response.json();
+    if (!response.ok || data?.ok !== true) throw new Error(data?.detail?.code || "unknown");
+    return data;
+  };
+  let phase = "preview";
+  let preview = null;
+  const revoke = data => {
+    if (data?.preview_id) post("cancel", {preview_id:data.preview_id}).catch(() => {});
+  };
+  const close = () => {
+    if (phase === "saving") return;
+    revoke(preview);
+    preview = null;
+    dialog.close();
+    dialog.remove();
+    if (trigger?.isConnected) trigger.focus({preventScroll:true});
+    else document.querySelector("#tab-memory [data-ma-action=md-open-create]")?.focus({preventScroll:true});
+  };
+  const fail = (code, confirming) => {
+    if (!dialog.isConnected) return;
+    const messages = {
+      busy:"正在整理或保存其他修改。请稍后重新预览。",
+      preview_changed:"预览后旧记忆或来源已变化。请重新预览，核对最新数量。",
+      preview_expired:"预览已失效。请重新预览，再确认迁移。",
+      database_unavailable:"无法读取旧记忆。请确认本机资料目录可用后重试。",
+      folder_conflict:"memory 文件夹已有其他资料或链接。为避免覆盖，请先备份并核对目录，再重新预览。",
+      ambiguous_records:"旧记录中有重复标识或项目归属冲突。请先核对并修正旧记忆。",
+      storage_unavailable:"无法写入文件。请检查磁盘空间与目录权限后重新预览。",
+      verification_failed:"内容或来源未通过校验。请核对旧记忆的原文和项目归属后再试。",
+      empty_library:"旧库里没有需要迁移的记忆。请刷新页面。",
+      already_enabled:"已检测到 Markdown 记忆文件。请重新加载，查看当前资料。",
+    };
+    const unknown = !Object.hasOwn(messages, code);
+    phase = code === "already_enabled" || (confirming && unknown) ? "reload" : "retry";
+    status.textContent = unknown
+      ? (confirming ? "连接中断，暂时无法确认结果。请重新加载记忆，核对当前状态。" : "无法预览。请检查连接后重试。")
+      : messages[code];
+    plan.replaceChildren();
+    consent.hidden = true;
+    cancel.disabled = false;
+    cancel.textContent = "关闭";
+    submit.hidden = submit.disabled = false;
+    submit.textContent = phase === "reload" ? "重新加载" : "重新预览";
+    status.focus();
+  };
+  async function inspect() {
+    phase = "preview";
+    status.textContent = "正在核对旧记忆及其来源，尚未写入文件。";
+    submit.hidden = true;
+    cancel.textContent = "暂不迁移";
+    check.checked = false;
+    try {
+      const data = await post("preview");
+      if (!dialog.isConnected) return revoke(data);
+      const n = data.counts;
+      if (!/^[a-zA-Z0-9_-]{32}$/.test(data.preview_id) || !n || !Object.values(n).every(v => Number.isSafeInteger(v) && v >= 0)
+          || n.cards + n.left_in_place !== n.source_rows) throw new Error("unknown");
+      const rows = [
+        ["记忆", n.global_memories + n.project_memories],
+        ["决策", n.global_decisions + n.project_decisions],
+        ["个人与项目档案", n.user_profile + n.projects],
+        ["待核对", n.pending_review_memories + n.pending_review_decisions],
+        ["历史归档", n.archived_decisions],
+      ];
+      if (rows.reduce((sum, row) => sum + row[1], 0) !== n.cards) throw new Error("unknown");
+      preview = data;
+      phase = "ready";
+      status.textContent = n.cards
+        ? `旧库共 ${fmtNum(n.source_rows)} 条记录，可迁移为 ${fmtNum(n.cards)} 张 Markdown 卡片。`
+        : "旧库没有符合条件的记录。继续将创建空的 Markdown 记忆库。";
+      plan.innerHTML = `<dl class="ma-migration-counts">${rows.map(([label, count]) =>
+        `<div><dt>${label}</dt><dd>${fmtNum(count)}</dd></div>`).join("")}</dl>
+        ${n.left_in_place ? `<div class="ma-review-advice">${fmtNum(n.left_in_place)} 条记录只留在旧库，包括受限、失效或缺少可用来源的记录。迁移后，记忆页不再显示这些记录。</div>` : ""}
+        <p class="ma-review-help">原 SQLite 数据库会保留。新文件保存在本机 memory 文件夹，可用 Finder 或 Obsidian 打开。这里不提供切回旧版的操作。</p>`;
+      one(".ma-review-agree span").textContent = n.cards
+        ? "我确认迁移，以后新增、编辑和整理的记忆只写入 Markdown。"
+        : "我确认从空库开始，旧记录保留在原数据库。";
+      consent.hidden = false;
+      submit.textContent = n.cards ? "确认迁移" : "创建空库";
+      submit.hidden = false;
+      submit.disabled = true;
+      check.focus({preventScroll:true});
+    } catch (err) { fail(err.message, false); }
+  }
+  check.addEventListener("change", () => { submit.disabled = !check.checked; });
+  dialog.addEventListener("cancel", ev => { ev.preventDefault(); close(); });
+  cancel.addEventListener("click", close);
+  one("form").addEventListener("submit", async ev => {
+    ev.preventDefault();
+    if (phase === "retry") return inspect();
+    if (phase === "reload") {
+      close();
+      return loadMemoryLibrary({reprobeMd:true});
+    }
+    if (phase === "done") return close();
+    if (phase !== "ready" || !preview || !check.checked) return;
+    phase = "saving";
+    const accepted = preview;
+    preview = null;
+    cancel.disabled = submit.disabled = true;
+    consent.hidden = true;
+    status.textContent = "正在生成文件并校验原文。请保持工作台打开。";
+    status.focus();
+    submit.textContent = "正在迁移…";
+    try {
+      const data = await post("confirm", {preview_id:accepted.preview_id, confirm:true, allow_empty:!accepted.counts.cards});
+      if (data.enabled !== true || data.counts?.cards !== accepted.counts.cards) throw new Error("unknown");
+    } catch (err) {
+      fail(err.message, true);
+      return;
+    }
+    Object.assign(STATE, {
+      maMdOnly:true, maMigrationAvailable:false, maMdProbeDisabled:false, maMdIndex:null,
+      maMdSelectedPath:"MEMORY.md", maMdCardDetail:null, maMdFilterStatus:"all", maQuery:"",
+      maLens:"markdown", memAtlas:null, memLibrary:null, maProvenanceCache:{},
+    });
+    phase = "done";
+    one("h2").textContent = "已切换到 Markdown";
+    status.textContent = `已校验并写入 ${fmtNum(accepted.counts.cards)} 张卡片。旧数据库已保留。`;
+    plan.replaceChildren();
+    cancel.hidden = true;
+    submit.disabled = false;
+    submit.textContent = "查看记忆";
+    submit.focus();
+    await loadMemoryLibrary({reprobeMd:true});
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+  inspect();
+}
+
 function _maBindEvents(host) {
   if (!host || host.dataset.maBound === "1") return;
   host.dataset.maBound = "1";
@@ -4477,6 +4649,10 @@ function _maBindEvents(host) {
     const act = btn.dataset.maAction || "";
     const extra = btn.closest(".mdm-extra");
     if (extra) extra.open = false;
+    if (act === "md-preview-migration") {
+      _maOpenMigration(btn);
+      return;
+    }
     if (act === "md-toggle-files") {
       STATE.maMdBrowsing = !STATE.maMdBrowsing;
       renderMemory();
@@ -6051,7 +6227,8 @@ function _maRenderMarkdownView(opts) {
       <div class="mv2-stage">
         <section class="mv2-sheet ma-sheet mv2-sheet-empty">
           <strong>尚未初始化纯 Markdown 记忆目录</strong>
-          <p>要把旧记忆迁移到本机 Markdown 文件夹，请先备份，再运行 <code>raw-memory migrate-markdown-first</code>。可以用 Finder 或 Obsidian 打开文件。</p>
+          <p>请先核对可迁移的记录。确认后，记忆将保存在本机 Markdown 文件夹。</p>
+          ${STATE.maMigrationAvailable ? `<button type="button" class="md-btn md-btn--tonal" data-ma-action="md-preview-migration" aria-haspopup="dialog">预览迁移</button>` : ""}
         </section>
       </div>
     `;

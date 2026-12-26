@@ -159,9 +159,14 @@ def _generated_index_stale(ms: MarkdownMemoryStore, text: str) -> bool:
         info = entries.get(rel)
         if not isinstance(info, dict) or info.get("privacy_tier", "shareable") not in ("shareable", "redacted"):
             return True
-        expires = info.get("sqlite_expires_at_ms")
-        if expires is not None and (type(expires) is not int or expires <= now_ms()):
+        if "next_expiry_ms" not in info:
+            # Older generated indexes did not track in-day deadlines for native cards.
+            # Re-render in memory until the owner's next normal reindex updates the receipt.
             return True
+        for field in ("next_expiry_ms", "sqlite_expires_at_ms"):
+            expires = info.get(field)
+            if expires is not None and (type(expires) is not int or expires <= now_ms()):
+                return True
     return False
 
 

@@ -656,6 +656,10 @@ def _manifest_entry_for_card(card: MarkdownCard) -> dict[str, Any]:
 class MarkdownMemoryStore:
     """Zero-SQLite File-First Markdown Memory Store implementing `plan-d-shallow`."""
 
+    # Only the unpublished, initially empty migration stage uses this insert-only index.
+    # Live libraries always read the current files, including external owner edits.
+    _migration_batch: tuple[dict[str, Any], set[str]] | None = None
+
     def __init__(self, root_dir: Path | str) -> None:
         raw = Path(root_dir).expanduser()
         if raw.is_symlink():
@@ -1228,11 +1232,16 @@ class MarkdownMemoryStore:
             norm_scope = "project" if norm_proj else "global"
 
         with self._writer_lock():
-            manifest = self.load_manifest()
+            batch = self._migration_batch
+            manifest = batch[0] if batch is not None else self.load_manifest()
             by_id: MarkdownCard | None = None
             by_path: MarkdownCard | None = None
 
-            if card_id:
+            if batch is not None:
+                if not card_id or card_id in batch[1] or supersedes or reindex:
+                    raise MarkdownConflictError("Expected a unique new card in the migration stage")
+                batch[1].add(card_id)
+            elif card_id:
                 for c in self._scan_all_cards(include_archived=True, manifest=manifest):
                     if c.id == card_id:
                         by_id = c
@@ -1259,6 +1268,8 @@ class MarkdownMemoryStore:
                     f"conflicting with requested card_id={card_id}"
                 )
             existing = by_id or by_path
+            if batch is not None and existing is not None:
+                raise MarkdownConflictError("A staged card would replace another file")
 
             if expected_sha256 is not None:
                 if existing is None:
@@ -1411,7 +1422,8 @@ class MarkdownMemoryStore:
             if card.author.strip().casefold() in {"owner", "manual", "external"}:
                 new_ent["manual_edited"] = True
             manifest["entries"][target_rel] = new_ent
-            self._save_manifest(manifest)
+            if batch is None:
+                self._save_manifest(manifest)
             if reindex:
                 self._reindex_toc_locked(manifest)
             return card
@@ -1432,6 +1444,8 @@ class MarkdownMemoryStore:
         evidence_ids: list[str] | None = None,
         privacy_tier: str = "shareable",
         as_of: str | None = None,
+        expires_at_ms: int | None = None,
+        preload_in_toc: bool | None = None,
         author: str = "owner",
         expected_sha256: str | None = None,
         reindex: bool = True,
@@ -1461,6 +1475,8 @@ class MarkdownMemoryStore:
             project=pslug,
             status="active",
             as_of=as_of,
+            expires_at_ms=expires_at_ms,
+            preload_in_toc=preload_in_toc,
             summary=clean_summary,
             author=author,
             evidence_ids=evidence_ids,
@@ -1724,12 +1740,18 @@ class MarkdownMemoryStore:
             raise ValueError(f"Symlinked MEMORY.md is forbidden: {self.toc_path}")
         entries = manifest.setdefault("entries", {})
         present_rels: set[str] = set()
+        indexed_at = now_ms()
         for rel, path in self._iter_card_files(include_archived=True):
             present_rels.add(rel)
             raw_text = path.read_text(encoding="utf-8", errors="replace")
             parsed = _parse_markdown_document(raw_text, rel_path=rel, manifest_entry=entries.get(rel))
             prev = entries.get(rel) if isinstance(entries.get(rel), dict) else {}
+            # A cached summary can become stale before the calendar day changes.
+            deadlines = [parsed.expires_at_ms] if parsed.expires_at_ms else []
+            if parsed.kind == "user_profile":
+                deadlines.extend(int(end) for end in re.findall(r" <!-- until-ms=(\d{1,19}) -->$", parsed.body, re.M))
             new_entry: dict[str, Any] = {
+                "next_expiry_ms": min((end for end in deadlines if end > indexed_at), default=None),
                 "id": parsed.id,
                 "kind": parsed.kind,
                 "status": parsed.status,
@@ -1941,10 +1963,12 @@ class MarkdownMemoryStore:
         }
 
 
-def _sanitize_migrated_text(text: str) -> str:
+def _sanitize_migrated_text(text: str, *, preserve_spacing: bool = False) -> str:
     """Redact accidental secret patterns and raw ev_... IDs from legacy SQLite rows."""
     cleaned, _ = redact_sensitive_text(text or "")
     cleaned = _RAW_EV_ID_RE.sub("", cleaned)
+    if preserve_spacing:
+        return cleaned.strip()
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
@@ -1999,8 +2023,20 @@ def _render_user_profile_body(
         if not ftxt:
             continue
         fproj = _migrate_project_slug(str(item.get("project") or "")) if item.get("project") else None
-        if retain_expiry and type(item.get("expires_at")) is int:
-            ftxt = " ".join(ftxt.splitlines()) + f" <!-- until-ms={item['expires_at']} -->"
+        if retain_expiry and item.get("expires_at") is not None:
+            expiry = item["expires_at"]
+            try:
+                if isinstance(expiry, str) and _ISO_DATE_RE.fullmatch(expiry):
+                    next_day = datetime.date.fromisoformat(expiry) + datetime.timedelta(days=1)
+                    deadline = int(datetime.datetime.combine(next_day, datetime.time()).timestamp() * 1000)
+                else:
+                    deadline = int(expiry)
+            except (ValueError, TypeError, OSError, OverflowError):
+                # An unreadable legacy deadline must never become a permanent focus.
+                continue
+            if deadline <= at_ms:
+                continue
+            ftxt = " ".join(ftxt.splitlines()) + f" <!-- until-ms={deadline} -->"
         active_focus.append(f"({fproj}) {ftxt}" if fproj else ftxt)
 
     body_lines: list[str] = []
@@ -2178,13 +2214,18 @@ def migrate_sqlite_to_markdown_memory(
     output_dir: Path | str | None = None,
     dry_run: bool = False,
     force: bool = False,
+    preserve_card_ids: bool = False,
 ) -> dict[str, Any]:
     """Losslessly migrate active shareable SQLite L3 memories/decisions/profiles into `plan-d-shallow` `memory/`.
 
     Strictly read-only against `hub.sqlite3` inside a single read snapshot. Excludes all `local_only`,
     Vault, deleted, expired, retracted, and evidence-withdrawn items. Deduplicates identical active
     decision statements (preferring project-scoped copies) and isolates superseded history under `archive/`.
+    Workbench cutovers set preserve_card_ids to keep even identical records individually editable
+    with their evidence, owner, scope and expiry. Their plan digest is for server-side comparison only.
     """
+    if preserve_card_ids and force:
+        raise ValueError("An in-place cutover cannot replace existing files")
     target_dir = (
         Path(output_dir).expanduser()
         if output_dir is not None
@@ -2207,6 +2248,23 @@ def migrate_sqlite_to_markdown_memory(
     deduped_decisions = 0
     deduped_memories = 0
     deduped_ids: list[str] = []
+    project_names: dict[str, str] = {}
+
+    def project_slug(name: str) -> str | None:
+        slug = _migrate_project_slug(name)
+        if preserve_card_ids:
+            normalized = name.strip().casefold()
+            if (not slug and normalized not in {"global", ""}) or (
+                slug and project_names.setdefault(slug, normalized) != normalized
+            ):
+                raise MarkdownConflictError("Ambiguous project scope in the original library")
+        return slug
+
+    def card_date(milliseconds: int) -> str:
+        # Markdown date comparisons use the current local calendar.
+        if preserve_card_ids and milliseconds:
+            return datetime.datetime.fromtimestamp(milliseconds / 1000).date().isoformat()
+        return _ms_to_date(milliseconds)
 
     snapshot_ctx = (
         store.read_snapshot() if hasattr(store, "read_snapshot") else store._tx(False)
@@ -2214,6 +2272,15 @@ def migrate_sqlite_to_markdown_memory(
     with snapshot_ctx as conn:
         mem_cols = _table_columns(conn, "memories")
         prof_cols = _table_columns(conn, "project_profiles")
+        dec_cols = _table_columns(conn, "decisions")
+        mem_rev = "revision" if "revision" in mem_cols else "1 AS revision"
+        dec_rev = "revision" if "revision" in dec_cols else "1 AS revision"
+        dec_author = "curated_by" if "curated_by" in dec_cols else "'owner' AS curated_by"
+        if preserve_card_ids:
+            source_rows = sum(
+                conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in ("memories", "decisions", "project_profiles", "user_profiles")
+            )
 
         excluded_local_only += int(
             conn.execute(
@@ -2228,6 +2295,8 @@ def migrate_sqlite_to_markdown_memory(
 
         # 1. User profile (same snapshot, agent-visible only)
         user_prof = _load_user_profile_from_conn(conn)
+        if user_prof and not _render_user_profile_body(user_prof, at_ms=at_ms, retain_expiry=True)[0]:
+            user_prof = None
 
         # 2. Project profiles (agent-visible only + private parent_project scrubbed)
         raw_profiles = visible_profiles(
@@ -2245,7 +2314,7 @@ def migrate_sqlite_to_markdown_memory(
         )
         profiles_by_slug: dict[str, dict[str, Any]] = {}
         for pr in raw_profiles:
-            slug = _migrate_project_slug(str(pr["project"]))
+            slug = project_slug(str(pr["project"]))
             if not slug:
                 continue
             evs = [str(e) for e in json.loads(pr["evidence_ids_json"] or "[]") if str(e).strip()]
@@ -2270,6 +2339,7 @@ def migrate_sqlite_to_markdown_memory(
                 "tech_notes": json.loads(pr["tech_notes_json"] or "[]"),
                 "evidence_ids": evs,
                 "updated_at": pr["updated_at"],
+                "owner": "updated_by" not in prof_cols or str(pr["updated_by"] or "").casefold() in {"owner", "manual"},
             }
 
         # 3. Active & pending-review shareable memories (schema-safe for pre-migration read-only DBs)
@@ -2281,7 +2351,7 @@ def migrate_sqlite_to_markdown_memory(
         mem_params: tuple[Any, ...] = (at_ms,) if "expires_at" in mem_cols else ()
 
         mem_rows = conn.execute(
-            f"""SELECT id, title, body, kind, project, origin, tags_json, privacy_tier,
+            f"""SELECT id, title, body, kind, project, origin, tags_json, privacy_tier, {mem_rev},
                        needs_review, {sel_manual}, {sel_scope}, {sel_exp}, created_at, updated_at
                 FROM memories
                 WHERE deleted = 0 AND privacy_tier IN ('shareable', 'redacted')
@@ -2304,7 +2374,8 @@ def migrate_sqlite_to_markdown_memory(
                         WHERE me.memory_id IN ({ph})
                           AND r.deleted = 0 AND r.privacy_tier IN ('shareable', 'redacted')
                           AND r.source != 'vault' COLLATE NOCASE AND r.source NOT LIKE 'vault.%'
-                          AND (r.valid_until IS NULL OR r.valid_until > ?)""",
+                          AND (r.valid_until IS NULL OR r.valid_until > ?)
+                        ORDER BY me.memory_id, me.raw_id""",
                     [*ch, at_ms],
                 ).fetchall():
                     mem_evs_map[str(mid)].append(str(rid))
@@ -2319,10 +2390,11 @@ def migrate_sqlite_to_markdown_memory(
         # 4. Shareable decisions (active + superseded for archive; retracted excluded per visibility policy)
         dec_rows = conn.execute(
             f"""SELECT id, project, topic, statement, status, authority, valid_at, invalid_at,
-                       superseded_by, privacy_tier, updated_at
+                       superseded_by, privacy_tier, updated_at, {dec_author}, {dec_rev}
                 FROM decisions
                 WHERE privacy_tier IN ('shareable', 'redacted')
                   AND valid_at <= {int(at_ms)}
+                  AND (status != 'active' OR invalid_at IS NULL OR invalid_at > {int(at_ms)})
                   AND {evidence_sql('decision', at_ms=at_ms)}
                 ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END,
                          CASE WHEN lower(coalesce(project, 'global')) != 'global' THEN 0 ELSE 1 END,
@@ -2341,7 +2413,8 @@ def migrate_sqlite_to_markdown_memory(
                         WHERE de.decision_id IN ({ph})
                           AND r.deleted = 0 AND r.privacy_tier IN ('shareable', 'redacted')
                           AND r.source != 'vault' COLLATE NOCASE AND r.source NOT LIKE 'vault.%'
-                          AND (r.valid_until IS NULL OR r.valid_until > ?)""",
+                          AND (r.valid_until IS NULL OR r.valid_until > ?)
+                        ORDER BY de.decision_id, de.raw_id""",
                     [*ch, at_ms],
                 ).fetchall():
                     dec_evs_map[str(did)].append(str(rid))
@@ -2351,6 +2424,24 @@ def migrate_sqlite_to_markdown_memory(
             for r in dec_rows
         ]
         lookup_only_dec_ids = lookup_only_ids(conn, voice_lookup_dec_items)
+
+        # Keep the strictest linked tier and deadline even in zero-database startup context.
+        linked: dict[str, tuple[str, int | None]] = {}
+        if preserve_card_ids:
+            profiles = [*profiles_by_slug.values(), *([user_prof] if user_prof else [])]
+            references = {ref for group in (mem_evs_map, dec_evs_map) for refs in group.values() for ref in refs}
+            references.update(ref for p in profiles for ref in p["evidence_ids"])
+            linked = {
+                row[0]: (row[1], row[2]) for row in conn.execute(
+                    "SELECT r.id, r.privacy_tier, r.valid_until FROM json_each(?) x CROSS JOIN raw_events r WHERE r.id=x.value",
+                    (json.dumps(sorted(references)),),
+                )
+            }
+            held_profiles = lookup_only_ids(conn, [
+                {"id": str(i), "evidence_ids": profile["evidence_ids"]} for i, profile in enumerate(profiles)
+            ])
+            for i, profile in enumerate(profiles):
+                profile["preload_in_toc"] = str(i) not in held_profiles
 
         # Deduplicate active decisions ONLY on identical normalized statement (never by topic alone!).
         active_project_decs: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -2364,11 +2455,11 @@ def migrate_sqlite_to_markdown_memory(
             evs = list(dict.fromkeys(dec_evs_map.get(did, [])))
             if not evs:
                 continue
-            stmt = _sanitize_migrated_text(str(dr["statement"] or ""))
+            stmt = _sanitize_migrated_text(str(dr["statement"] or ""), preserve_spacing=preserve_card_ids)
             if not stmt:
                 continue
             topic = _sanitize_migrated_text(str(dr["topic"] or "")) or "decision"
-            proj_slug = _migrate_project_slug(str(dr["project"] or ""))
+            proj_slug = project_slug(str(dr["project"] or ""))
             tier = str(dr["privacy_tier"] or "shareable").strip().lower()
             if tier not in {"shareable", "redacted"}:
                 tier = "shareable"
@@ -2379,7 +2470,12 @@ def migrate_sqlite_to_markdown_memory(
                 "topic": topic,
                 "statement": stmt,
                 "status": str(dr["status"] or "active"),
-                "as_of": _ms_to_date(dr["valid_at"] or dr["updated_at"]),
+                "as_of": card_date(dr["valid_at"] or dr["updated_at"]),
+                "valid_at_ms": dr["valid_at"],
+                "expires_at_ms": dr["invalid_at"] if dr["status"] == "active" else None,
+                "author": "owner" if str(dr["curated_by"] or "").casefold() in {"owner", "manual"} else "migrated",
+                "revision": dr["revision"],
+                "updated_at": dr["updated_at"],
                 "superseded_by": str(dr["superseded_by"]).strip() if dr["superseded_by"] else None,
                 "privacy_tier": tier,
                 "preload_in_toc": did not in lookup_only_dec_ids,
@@ -2391,7 +2487,10 @@ def migrate_sqlite_to_markdown_memory(
             if rec["authority"] != "user_confirmed":
                 pending_decs.append(rec)
                 continue
-            stmt_norm = _dedupe_norm(stmt)
+            if preserve_card_ids:
+                active_global_decs.append(rec)
+                continue
+            stmt_norm = " ".join(stmt.casefold().split())
             if stmt_norm and stmt_norm in seen_active_dec_stmts:
                 deduped_decisions += 1
                 deduped_ids.append(did)
@@ -2411,7 +2510,7 @@ def migrate_sqlite_to_markdown_memory(
     active_global_mems: list[dict[str, Any]] = []
     pending_mems: list[dict[str, Any]] = []
     project_mems: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    seen_mem_keys: set[tuple[str, str]] = set()
+    seen_mem_keys: set[tuple[str, str, str]] = set()
 
     for mr in mem_rows:
         mid = str(mr["id"])
@@ -2419,13 +2518,15 @@ def migrate_sqlite_to_markdown_memory(
         if not evs:
             continue
         title = _sanitize_migrated_text(str(mr["title"] or ""))
-        body = _sanitize_migrated_text(str(mr["body"] or ""))
+        body = _sanitize_migrated_text(str(mr["body"] or ""), preserve_spacing=preserve_card_ids)
         if not title or not body:
             continue
-        proj_slug = _migrate_project_slug(str(mr["project"] or ""))
+        proj_slug = project_slug(str(mr["project"] or ""))
+        if preserve_card_ids and mr["scope"] == "project" and not proj_slug:
+            raise MarkdownConflictError("Missing project scope in the original library")
         scope = "project" if proj_slug else "global"
-        norm_key = (proj_slug or "global", _dedupe_norm(title))
-        if int(mr["needs_review"] or 0) == 0:
+        norm_key = (proj_slug or "global", title, body)
+        if not preserve_card_ids and int(mr["needs_review"] or 0) == 0:
             if norm_key in seen_mem_keys:
                 deduped_memories += 1
                 deduped_ids.append(mid)
@@ -2438,7 +2539,7 @@ def migrate_sqlite_to_markdown_memory(
             for t in (raw_tags if isinstance(raw_tags, list) else [])
             if t is not None and _sanitize_migrated_text(str(t))
         ]
-        exp_iso = _ms_to_date(mr["expires_at"]) if mr["expires_at"] else None
+        exp_iso = card_date(mr["expires_at"]) if mr["expires_at"] else None
         tier = str(mr["privacy_tier"] or "shareable").strip().lower()
         if tier not in {"shareable", "redacted"}:
             tier = "shareable"
@@ -2446,11 +2547,14 @@ def migrate_sqlite_to_markdown_memory(
             "id": mid,
             "title": title,
             "body": body,
-            "kind": str(mr["kind"] or "fact").strip().lower(),
+            "kind": "workflow" if mr["kind"] == "procedure" else str(mr["kind"] or "fact").strip().lower(),
             "scope": scope,
             "project": proj_slug,
-            "as_of": _ms_to_date(mr["updated_at"] or mr["created_at"]),
+            "as_of": card_date(mr["updated_at"] or mr["created_at"]),
             "expires_at": exp_iso,
+            "expires_at_ms": mr["expires_at"],
+            "revision": mr["revision"],
+            "updated_at": mr["updated_at"],
             "tags": tags,
             "author": "owner" if (mr["origin"] == "manual" or mr["manual_edited"]) else "migrated",
             "needs_review": bool(mr["needs_review"]),
@@ -2460,7 +2564,7 @@ def migrate_sqlite_to_markdown_memory(
         }
         if rec["needs_review"]:
             pending_mems.append(rec)
-        elif proj_slug:
+        elif proj_slug and not preserve_card_ids:
             project_mems[proj_slug].append(rec)
         else:
             active_global_mems.append(rec)
@@ -2484,8 +2588,39 @@ def migrate_sqlite_to_markdown_memory(
         "deduped_memories": deduped_memories,
     }
 
+    plan: dict[str, Any] = {}
+    if preserve_card_ids:
+        all_records = [*active_global_mems, *pending_mems, *active_global_decs, *pending_decs, *archived_decs]
+        for record in [*all_records, *profiles]:
+            deadlines = [record["expires_at_ms"]] if record.get("expires_at_ms") else []
+            for ref in record["evidence_ids"]:
+                source_tier, source_end = linked[ref]
+                if source_tier == "redacted":
+                    record["privacy_tier"] = "redacted"
+                if source_end is not None:
+                    deadlines.append(source_end)
+            if deadlines:
+                record["expires_at_ms"] = min(deadlines)
+                record["expires_at"] = card_date(record["expires_at_ms"])
+        record_revisions = {record["id"]: record["revision"] for record in all_records}
+        if len(record_revisions) != len(all_records):
+            raise MarkdownConflictError("Duplicate card identifiers in the original library")
+        counts["project_memories"] = sum(bool(m["project"]) for m in active_global_mems)
+        counts["global_memories"] -= counts["project_memories"]
+        counts["project_decisions"] = sum(bool(d["project"]) for d in active_global_decs)
+        counts["global_decisions"] -= counts["project_decisions"]
+        counts["source_rows"] = source_rows
+        counts["cards"] = len(all_records) + counts["user_profile"] + counts["projects"]
+        counts["left_in_place"] = source_rows - counts["cards"]
+        plan["plan_sha256"] = _sha256_text(json.dumps(
+            [counts, all_records, profiles_by_slug, user_prof,
+             _render_user_profile_body(user_prof, at_ms=at_ms, retain_expiry=True) if user_prof else None],
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        ))
+
     if dry_run:
         return {
+            **plan,
             "ok": True,
             "dry_run": True,
             "output_dir": str(target_dir),
@@ -2496,7 +2631,10 @@ def migrate_sqlite_to_markdown_memory(
     target_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(prefix=".memory-migrate-", dir=str(target_dir.parent)) as tmp_raw:
         stage_dir = Path(tmp_raw) / "memory"
+        if stage_dir.exists() or stage_dir.is_symlink():
+            raise FileExistsError("Expected an empty migration stage")
         ms = MarkdownMemoryStore(stage_dir)
+        ms._migration_batch = (ms.load_manifest(), set())
 
         # 1. User profile
         migrated_mirror_rels: dict[str, dict[str, Any]] = {}
@@ -2507,13 +2645,16 @@ def migrate_sqlite_to_markdown_memory(
                 up_card = ms.upsert_card(
                     card_id="user_profile",
                     rel_path="user/profile.md",
-                    title="User Profile",
+                    title="个人画像" if preserve_card_ids else "User Profile",
                     body=up_body,
                     kind="user_profile",
                     scope="global",
                     summary=up_summary,
                     author=str(user_prof.get("updated_by") or "owner"),
                     evidence_ids=prof_evs,
+                    privacy_tier=user_prof.get("privacy_tier", "shareable"),
+                    expires_at_ms=user_prof.get("expires_at_ms"),
+                    preload_in_toc=user_prof.get("preload_in_toc", True),
                     reindex=False,
                 )
                 up_rev = int(
@@ -2534,10 +2675,12 @@ def migrate_sqlite_to_markdown_memory(
                 title=rec["title"],
                 body=rec["body"],
                 kind=rec["kind"] if rec["kind"] in VALID_KINDS else "fact",
-                scope="global",
+                scope=rec["scope"],
+                project=rec["project"],
                 status="active",
                 as_of=rec["as_of"],
                 expires_at=rec["expires_at"],
+                expires_at_ms=rec["expires_at_ms"],
                 tags=rec["tags"],
                 author=rec["author"],
                 evidence_ids=rec["evidence_ids"],
@@ -2564,6 +2707,7 @@ def migrate_sqlite_to_markdown_memory(
                 status="needs_review",
                 as_of=rec["as_of"],
                 expires_at=rec["expires_at"],
+                expires_at_ms=rec["expires_at_ms"],
                 tags=rec["tags"],
                 author=rec["author"],
                 evidence_ids=rec["evidence_ids"],
@@ -2626,8 +2770,10 @@ def migrate_sqlite_to_markdown_memory(
                 rules=rule_lines,
                 tech_notes=[_sanitize_migrated_text(str(n)) for n in (prof.get("tech_notes") or [])],
                 evidence_ids=ev_union,
-                privacy_tier=proj_tier,
-                author="migrated",
+                privacy_tier=prof.get("privacy_tier", proj_tier),
+                expires_at_ms=prof.get("expires_at_ms"),
+                preload_in_toc=prof.get("preload_in_toc", True),
+                author="owner" if preserve_card_ids and prof.get("owner") else "migrated",
                 reindex=False,
             )
             pp_rev = int(
@@ -2655,8 +2801,10 @@ def migrate_sqlite_to_markdown_memory(
                 status="active" if rec["authority"] == "user_confirmed" else "needs_review",
                 tags=[rec["authority"]],
                 as_of=rec["as_of"],
+                valid_at_ms=rec["valid_at_ms"],
+                expires_at_ms=rec["expires_at_ms"],
                 summary=_one_line(rec["statement"], 100),
-                author="migrated",
+                author=rec["author"],
                 evidence_ids=rec["evidence_ids"],
                 privacy_tier=rec["privacy_tier"],
                 preload_in_toc=rec["preload_in_toc"],
@@ -2680,9 +2828,10 @@ def migrate_sqlite_to_markdown_memory(
                 project=rec["project"],
                 status=st_val,
                 as_of=rec["as_of"],
+                valid_at_ms=rec["valid_at_ms"],
                 superseded_by=rec["superseded_by"],
                 summary=_one_line(rec["statement"], 100),
-                author="migrated",
+                author=rec["author"],
                 evidence_ids=rec["evidence_ids"],
                 privacy_tier=rec["privacy_tier"],
                 preload_in_toc=False,
@@ -2690,14 +2839,25 @@ def migrate_sqlite_to_markdown_memory(
             )
 
         with ms._writer_lock():
-            st_manifest = ms.load_manifest()
+            st_manifest = ms._migration_batch[0]
+            ms._migration_batch = None
             st_manifest["migrated_at_ms"] = at_ms
             if deduped_ids:
                 st_manifest["migrated_deduped_ids"] = list(dict.fromkeys(deduped_ids))[-5000:]
-            for rel, meta_updates in migrated_mirror_rels.items():
-                ent = st_manifest.get("entries", {}).get(rel)
-                if isinstance(ent, dict):
-                    ent.update(meta_updates)
+            if preserve_card_ids:
+                entries = st_manifest["entries"]
+                if len(entries) != counts["cards"] or not record_revisions.keys() <= {
+                    ent["id"] for ent in entries.values()
+                }:
+                    raise MarkdownConflictError("The staged card identities do not match the original library")
+                for ent in entries.values():
+                    ent["file_native"] = True
+                    ent["revision"] = record_revisions.get(ent["id"]) or 1
+            else:
+                for rel, meta_updates in migrated_mirror_rels.items():
+                    ent = st_manifest.get("entries", {}).get(rel)
+                    if isinstance(ent, dict):
+                        ent.update(meta_updates)
             ms._save_manifest(st_manifest)
             ms._reindex_toc_locked(st_manifest)
         l0_path = None if getattr(store, "in_memory", False) else Path(store.db_path)
@@ -2708,6 +2868,13 @@ def migrate_sqlite_to_markdown_memory(
         # Coordinate lock and rollback-safe swap when replacing an existing directory.
         def _swap_into_place() -> None:
             nonlocal backup_dir
+            if target_dir.is_symlink() or (target_dir.exists() and not target_dir.is_dir()):
+                raise FileExistsError("Target memory path changed during migration")
+            if not force:
+                # A same-volume rename cannot overwrite a non-empty directory, even if
+                # a writer creates a file immediately after the initial preflight.
+                stage_dir.rename(target_dir)
+                return
             non_lock_items = (
                 [p for p in target_dir.iterdir() if p.name != LOCK_FILENAME]
                 if target_dir.exists()
@@ -2738,7 +2905,7 @@ def migrate_sqlite_to_markdown_memory(
                         shutil.move(str(backup_dir), str(target_dir))
                 raise
 
-        if target_dir.is_dir():
+        if force and target_dir.is_dir():
             t_lock = target_dir / LOCK_FILENAME
             if t_lock.is_symlink():
                 raise ValueError(f"Symlinked lock file inside target memory directory: {t_lock}")
@@ -2748,6 +2915,7 @@ def migrate_sqlite_to_markdown_memory(
             _swap_into_place()
 
     return {
+        **plan,
         "ok": True,
         "dry_run": False,
         "output_dir": str(target_dir),

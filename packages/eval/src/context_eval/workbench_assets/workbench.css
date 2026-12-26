@@ -4105,6 +4105,21 @@
     overflow: hidden;
   }
   .ma-review-dialog.ma-review-open { width: min(820px, calc(100vw - 32px)); }
+  .ma-review-dialog.ma-migration { width: min(510px, calc(100vw - 32px)); }
+  .ma-migration [role=status]:focus { outline: none; }
+  .ma-migration .ma-review-help { margin-top: 12px; }
+  .ma-migration-counts {
+    display: grid;
+    gap: 5px;
+    margin: 14px 0;
+    padding: 12px 16px;
+    border-radius: 12px;
+    background: var(--md-sys-color-surface-container);
+    font-size: 13px;
+  }
+  .ma-migration-counts div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .ma-migration-counts dt { color: var(--fg-2); }
+  .ma-migration-counts dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; }
   @media (min-width: 790px) {
     .ma-review-compare { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 24px; align-items: start; }
     .ma-review-evidence { position: sticky; top: 0; max-height: 46vh; overflow: auto; }

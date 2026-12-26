@@ -36,6 +36,8 @@ from context_hub.md_memory_bridge import is_markdown_memory_active, memory_root_
 from context_hub.privacy import redact_sensitive_text
 from context_hub.store import HubStore
 
+from .workbench_md_migration import register_memory_migration
+
 
 class MdCardCreateIn(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
@@ -293,6 +295,7 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
     """Create the Pure-Markdown Memory (`plan-d-shallow`) APIRouter."""
     router = APIRouter(tags=["md-memory"])
     root_path = Path(root).expanduser()
+    register_memory_migration(router, store=store, root=root_path)
 
     def _store(*, probe: bool = False) -> MarkdownMemoryStore:
         try:
@@ -339,17 +342,18 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
 
     @router.get("/api/v2/md-memory/index")
     def md_memory_index(include_archived: bool = Query(default=True)) -> dict[str, Any]:
-        ms = _store(probe=True)
         enabled = is_markdown_memory_active(root_path)
         if not enabled:
             return {
                 "enabled": False,
-                "root": str(ms.root),
+                "migration_available": not store.in_memory and not store.read_only,
+                "root": str(memory_root_dir(root_path)),
                 "memory_md": "",
                 "memory_md_lines": 0,
                 "groups": {"user": [], "projects": [], "decisions": [], "archive": []},
                 "counts": {"active": 0, "archived": 0, "pending_review": 0, "projects": 0},
             }
+        ms = _store()
         toc_text = (
             ms.toc_path.read_text(encoding="utf-8", errors="replace")
             if ms.toc_path.is_file() and not ms.toc_path.is_symlink()
