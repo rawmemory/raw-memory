@@ -12,7 +12,7 @@ final class FocusSpool {
     }
 
     enum Failure: Error, Equatable {
-        case invalidPath, invalidData, storage(Int32)
+        case invalidPath, invalidData, invalidPayload, damagedLegacy, storage(Int32)
     }
 
     private let root: URL
@@ -21,11 +21,13 @@ final class FocusSpool {
     private var db: OpaquePointer?
     private var fileIdentity: stat?
     private var migrated = false
-    private var unwritten: [[String: Any]] = []
+    private let onDamagedLegacy: () -> Void
+    private var unwritten: [Data] = []
     private var pendingAck: Int64?
 
-    init(dataDir: URL) {
+    init(dataDir: URL, onDamagedLegacy: @escaping () -> Void = {}) {
         root = dataDir
+        self.onDamagedLegacy = onDamagedLegacy
         directory = dataDir.appendingPathComponent("focus-pending", isDirectory: true)
         database = directory.appendingPathComponent("queue.sqlite3")
     }
@@ -36,27 +38,52 @@ final class FocusSpool {
 
     /// Retain a failed write for retry. The sensor pauses new collection until flush succeeds.
     func append(_ payload: [String: Any]) throws {
-        unwritten.append(payload)
+        guard JSONSerialization.isValidJSONObject(payload), Self.hasEnvelope(payload),
+              NativeFocusSensor.canReplay(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload)
+        else { throw Failure.invalidPayload }
+        unwritten.append(data)
         try flush()
+    }
+
+    // Reject structurally invalid records before they can poison a Hub batch.
+    // A well-formed old record may still be vetoed separately by the privacy gate.
+    private static func hasEnvelope(_ p: [String: Any]) -> Bool {
+        guard p["source"] as? String == "window", p["kind"] as? String == "window_focus",
+              let start = p["t_start"] as? NSNumber, CFGetTypeID(start) == CFNumberGetTypeID(),
+              !CFNumberIsFloatType(start), let timestamp = start as? Int64,
+              let provenance = p["provenance"] as? [String: Any],
+              let connector = provenance["connector"] as? String, (1...256).contains(connector.count),
+              let source = provenance["source_id"] as? String, (1...512).contains(source.count),
+              let context = p["context"] as? [String: Any], context["window_title"] is String,
+              context["app_name"] is String, context["app_bundle"] is String,
+              (p["privacy"] as? [String: Any])?["tier"] is String else { return false }
+        if let end = p["t_end"] {
+            guard let n = end as? NSNumber, CFGetTypeID(n) == CFNumberGetTypeID(), !CFNumberIsFloatType(n),
+                  let t = n as? Int64, t >= timestamp else { return false }
+        }
+        return true
     }
 
     func flush() throws {
         guard !unwritten.isEmpty || pendingAck != nil else { return }
         try prepare()
-        try transaction {
-            if let seq = pendingAck {
+        // A full disk can reject a new interval even after freeing acknowledged
+        // pages. Commit the receipt first so an insert failure cannot undo it.
+        if let seq = pendingAck {
+            try transaction {
                 let statement = try prepareStatement("DELETE FROM pending WHERE seq <= ?")
                 defer { sqlite3_finalize(statement) }
                 try check(sqlite3_bind_int64(statement, 1, seq))
                 try check(sqlite3_step(statement), expected: SQLITE_DONE)
             }
-            for payload in unwritten {
-                guard JSONSerialization.isValidJSONObject(payload) else { throw Failure.invalidData }
-                try insert(JSONSerialization.data(withJSONObject: payload))
-            }
+            pendingAck = nil
+        }
+        guard !unwritten.isEmpty else { return }
+        try transaction {
+            for data in unwritten { try insert(data) }
         }
         unwritten.removeAll()
-        pendingAck = nil
     }
 
     func head() throws -> [Record] {
@@ -123,7 +150,12 @@ final class FocusSpool {
     private func prepare() throws {
         try prepareDatabase()
         if !migrated {
-            try importLegacy()
+            do { try importLegacy() }
+            catch Failure.damagedLegacy {
+                // Only a malformed archive is isolated. Keep it byte-for-byte at
+                // its original location and try again on the next app launch.
+                onDamagedLegacy()
+            }
             migrated = true
         }
     }
@@ -175,6 +207,7 @@ final class FocusSpool {
                     PRAGMA temp_store=MEMORY;
                     PRAGMA journal_mode=DELETE;
                     PRAGMA synchronous=FULL;
+                    PRAGMA fullfsync=ON;
                     PRAGMA secure_delete=ON;
                     PRAGMA cache_size=-512;
                     PRAGMA auto_vacuum=FULL;
@@ -248,7 +281,7 @@ final class FocusSpool {
             for byte in chunk {
                 if state == .inside {
                     row.append(byte)
-                    guard row.count <= 4 * 1024 * 1024 else { throw Failure.invalidData }
+                    guard row.count <= 4 * 1024 * 1024 else { throw Failure.damagedLegacy }
                     if quoted {
                         if escape { escape = false }
                         else if byte == 92 { escape = true }
@@ -259,8 +292,8 @@ final class FocusSpool {
                         depth -= 1
                         if depth == 0 {
                             try autoreleasepool {
-                                guard let p = try JSONSerialization.jsonObject(with: row) as? [String: Any]
-                                else { throw Failure.invalidData }
+                                guard let p = try? JSONSerialization.jsonObject(with: row) as? [String: Any],
+                                      Self.hasEnvelope(p) else { throw Failure.damagedLegacy }
                                 if NativeFocusSensor.canReplay(p) { try insert(row) }
                             }
                             state = .separator
@@ -278,15 +311,22 @@ final class FocusSpool {
                     state = .inside
                     depth = 1
                     row.append(byte)
-                default: throw Failure.invalidData
+                default: throw Failure.damagedLegacy
                 }
             }
         }
-        guard state == .done else { throw Failure.invalidData }
+        guard state == .done else { throw Failure.damagedLegacy }
         return Data(digest.finalize())
     }
 
     #if DEBUG
+    func fullSyncEnabledForTest() throws -> Bool {
+        try prepareDatabase()
+        let query = try prepareStatement("PRAGMA fullfsync")
+        defer { sqlite3_finalize(query) }
+        return sqlite3_step(query) == SQLITE_ROW && sqlite3_column_int(query, 0) == 1
+    }
+
     /// Exercise SQLite's own SQLITE_FULL rollback without filling the host volume.
     func limitPagesForTest(_ pages: Int) throws {
         try prepareDatabase()

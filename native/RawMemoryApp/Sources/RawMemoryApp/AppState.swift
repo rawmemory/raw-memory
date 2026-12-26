@@ -119,12 +119,20 @@ final class AppState: ObservableObject {
             onEventsIngested: { [weak self] created in
                 self?.sessionCapturedCount += created
             },
-            onSpoolBlocked: { [weak self] blocked in
+            onSpoolStatus: { [weak self] status in
                 let warning = "窗口采集已暂停，记录暂时无法保存。请检查磁盘空间和目录权限，保持应用打开以便自动重试。"
-                if blocked {
-                    self?.statusNote = warning
-                } else if self?.statusNote == warning {
-                    self?.statusNote = "窗口记录已恢复保存"
+                guard let self else { return }
+                switch status {
+                case .blocked:
+                    self.statusNote = warning
+                case .restored:
+                    if self.statusNote == warning {
+                        self.statusNote = self.isPrivacyPaused ? "窗口记录已保存，采集仍处于隐私暂停状态" : "窗口记录已恢复保存"
+                    }
+                case .damagedLegacy:
+                    self.statusNote = "旧版窗口记录无法导入，原文件已保留。请从备份恢复后重新打开应用。新记录可继续保存。"
+                case .invalidPayload:
+                    self.statusNote = "一条窗口记录格式无效，未保存。其他记录不受影响。"
                 }
             }
         )

@@ -197,6 +197,7 @@ final class NativeCaptureTests: XCTestCase {
             "source": "window", "kind": "window_focus", "privacy": NativeFocusSensor.capturePrivacy,
             "context": ["app_name": "Mail", "app_bundle": "com.apple.mail",
                         "window_title": "Meeting {\(index)} \"]\" \\ 讨论"],
+            "provenance": ["connector": "focus-for-agent/macos-app", "source_id": "fixture-\(index)"],
             "t_start": index,
         ]
     }
@@ -236,21 +237,70 @@ final class NativeCaptureTests: XCTestCase {
         XCTAssertEqual(try spool.head().first?.payload["t_start"] as? Int, next)
     }
 
-    func testFocusSpoolMalformedTailRollsBackAndPreservesOriginalOnRetry() throws {
-        let dir = try fixtureDirectory()
-        let legacy = dir.appendingPathComponent("logs/focus_pending_queue.json")
+    func testFocusSpoolDamagedLegacyIsPreservedWithoutBlockingNewWritesOrRestarts() throws {
         let blob = try JSONSerialization.data(withJSONObject: [focusPayload(1)])
-        let broken = blob.dropLast() + Data(",{".utf8)
-        try broken.write(to: legacy)
+        for broken in [Data(), blob.dropLast() + Data(",{".utf8), Data("[{}]".utf8), Data("[{\"x\":}]".utf8)] {
+            let dir = try fixtureDirectory()
+            let legacy = dir.appendingPathComponent("logs/focus_pending_queue.json")
+            try broken.write(to: legacy)
+            var notices = 0
+            var spool = FocusSpool(dataDir: dir) { notices += 1 }
+            try spool.append(focusPayload(2))
+            XCTAssertEqual(try spool.head().compactMap { $0.payload["t_start"] as? Int }, [2])
+            XCTAssertEqual(notices, 1)
+            spool = FocusSpool(dataDir: dir) { notices += 1 }
+            let rows = try spool.head()
+            XCTAssertEqual(rows.compactMap { $0.payload["t_start"] as? Int }, [2])
+            try spool.acknowledge(through: XCTUnwrap(rows.last?.seq))
+            XCTAssertTrue(try spool.head().isEmpty)
+            XCTAssertEqual(notices, 2)
+            XCTAssertEqual(try Data(contentsOf: legacy), broken)
+            // Simulate restoring a complete backup. No partial prefix was imported.
+            try blob.write(to: legacy, options: .atomic)
+            XCTAssertEqual(try FocusSpool(dataDir: dir).head().compactMap { $0.payload["t_start"] as? Int }, [1])
+        }
+    }
+
+    func testFocusSpoolRejectsInvalidPayloadBeforeQueuingAndAllowsNextWrite() throws {
+        let dir = try fixtureDirectory()
         let spool = FocusSpool(dataDir: dir)
-        XCTAssertThrowsError(try spool.append(focusPayload(2)))
-        XCTAssertEqual(try Data(contentsOf: legacy), broken)
-        try blob.write(to: legacy)
-        try spool.flush()
-        XCTAssertEqual(try spool.head().compactMap { $0.payload["t_start"] as? Int }, [1, 2])
+        try spool.append(focusPayload(1))
+        var bad = focusPayload(3)
+        bad["attention"] = Double.nan
+        for invalid in [bad, ["source": "window"], ["bad": Date()]] {
+            XCTAssertThrowsError(try spool.append(invalid)) {
+                XCTAssertEqual($0 as? FocusSpool.Failure, .invalidPayload)
+            }
+        }
+        try spool.append(focusPayload(2))
+        let rows = try spool.head()
+        XCTAssertEqual(rows.compactMap { $0.payload["t_start"] as? Int }, [1, 2])
+        try spool.acknowledge(through: XCTUnwrap(rows.last?.seq))
+        XCTAssertTrue(try FocusSpool(dataDir: dir).head().isEmpty)
     }
 
     #if DEBUG
+    func testFocusSpoolReclaimsAcknowledgedRowsWhenNextWriteStillHitsSQLiteFull() throws {
+        let dir = try fixtureDirectory()
+        let spool = FocusSpool(dataDir: dir)
+        XCTAssertTrue(try spool.fullSyncEnabledForTest())
+        for index in 0..<40 { try spool.append(focusPayload(index)) }
+        let last = try XCTUnwrap(spool.head().last)
+        try spool.limitPagesForTest(1)
+        var large = focusPayload(40)
+        large["content"] = ["text": String(repeating: "x", count: 1024 * 1024)]
+        XCTAssertThrowsError(try spool.append(large)) {
+            XCTAssertEqual($0 as? FocusSpool.Failure, .storage(SQLITE_FULL))
+        }
+        XCTAssertThrowsError(try spool.acknowledge(through: last.seq)) {
+            XCTAssertEqual($0 as? FocusSpool.Failure, .storage(SQLITE_FULL))
+        }
+        XCTAssertTrue(try FocusSpool(dataDir: dir).head().isEmpty)
+        try spool.limitPagesForTest(8192)
+        try spool.flush()
+        XCTAssertEqual(try spool.head().compactMap { $0.payload["t_start"] as? Int }, [40])
+    }
+
     func testFocusSpoolFullDuringMigrationKeepsArchiveAndDoesNotDuplicateRows() throws {
         let dir = try fixtureDirectory()
         let archive = dir.appendingPathComponent("logs/focus_pending_queue.json")

@@ -27,7 +27,8 @@ final class NativeFocusSensor {
     private let engine: EngineManager
     private let isPaused: () -> Bool
     private let onEventsIngested: (Int) -> Void
-    private let onSpoolBlocked: (Bool) -> Void
+    enum SpoolStatus { case blocked, restored, damagedLegacy, invalidPayload }
+    private let onSpoolStatus: (SpoolStatus) -> Void
     private let axQueue = DispatchQueue(label: "app.rawmemory.desktop.focus-ax", qos: .utility)
 
     private var observer: NSObjectProtocol?
@@ -155,13 +156,15 @@ final class NativeFocusSensor {
         engine: EngineManager,
         isPaused: @escaping () -> Bool,
         onEventsIngested: @escaping (Int) -> Void,
-        onSpoolBlocked: @escaping (Bool) -> Void = { _ in }
+        onSpoolStatus: @escaping (SpoolStatus) -> Void = { _ in }
     ) {
         self.engine = engine
         self.isPaused = isPaused
         self.onEventsIngested = onEventsIngested
-        self.onSpoolBlocked = onSpoolBlocked
-        self.spool = FocusSpool(dataDir: engine.dataDir)
+        self.onSpoolStatus = onSpoolStatus
+        self.spool = FocusSpool(dataDir: engine.dataDir) {
+            DispatchQueue.main.async { onSpoolStatus(.damagedLegacy) }
+        }
     }
 
     private var isTrackingInactive: Bool {
@@ -1017,6 +1020,8 @@ final class NativeFocusSensor {
             do {
                 try spool.append(evt)
                 DispatchQueue.main.async { [weak self] in self?.drainPendingQueueAsync() }
+            } catch FocusSpool.Failure.invalidPayload {
+                DispatchQueue.main.async { [weak self] in self?.onSpoolStatus(.invalidPayload) }
             } catch {
                 DispatchQueue.main.async { [weak self] in self?.setSpoolBlocked(true) }
             }
@@ -1025,7 +1030,7 @@ final class NativeFocusSensor {
 
     private func setSpoolBlocked(_ blocked: Bool) {
         if blocked { resetActiveSessionState() }
-        if blocked || spoolBlocked != blocked { onSpoolBlocked(blocked) }
+        if blocked || spoolBlocked != blocked { onSpoolStatus(blocked ? .blocked : .restored) }
         spoolBlocked = blocked
     }
 
