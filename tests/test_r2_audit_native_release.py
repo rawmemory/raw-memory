@@ -449,8 +449,11 @@ def test_p2_1_standalone_port_probe_no_reuseaddr_ipv6_and_toctou_guard() -> None
     conflict_fn = _extract_swift_func_body(state_swift, "private func enterStandaloneConflictState()")
     assert "standalonePortBusy = true" in conflict_fn
     assert 'engineHostMode = "conflict"' in conflict_fn
-    assert "vaultApprovals.stop()" in conflict_fn
-    assert "focusSensor?.stop()" in conflict_fn
+    assert "disconnectStandaloneWorkbench()" in conflict_fn
+    disconnect_fn = _extract_swift_func_body(state_swift, "private func disconnectStandaloneWorkbench()")
+    assert "vaultApprovals.stop()" in disconnect_fn
+    assert "focusSensor?.stop()" in disconnect_fn
+    assert "engineOnline = false" in disconnect_fn
 
     ensure_vault_fn = _extract_swift_func_body(
         state_swift, "func ensureVaultApprovalWatcherRunning(forceWake: Bool = false)"

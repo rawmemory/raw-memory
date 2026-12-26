@@ -117,7 +117,8 @@ def test_standalone_codex_skill_rewrites_bundled_runtime_commands(tmp_path, monk
     assert shlex.split(line) == [str(cli), "recall", "<query>", "--budget", "600"]
 
 
-def test_manual_workbench_has_no_automatic_schedulers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_manual_workbench_has_no_automatic_schedulers(tmp_path, monkeypatch, enabled):
     import uvicorn
 
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -130,6 +131,7 @@ def test_manual_workbench_has_no_automatic_schedulers(tmp_path, monkeypatch):
             (
                 root,
                 kw["enable_plugin_scheduler"],
+                kw["allow_collector_probes"],
                 os.getenv("RAW_MEMORY_DISABLE_WARMUP"),
                 os.getenv("RAWMEMORY_UPDATE_CHECK_DISABLED"),
             )
@@ -137,8 +139,55 @@ def test_manual_workbench_has_no_automatic_schedulers(tmp_path, monkeypatch):
 
     monkeypatch.setattr(workbench_mod, "create_workbench_app", create)
     monkeypatch.setattr(uvicorn, "run", lambda *_a, **_kw: None)
-    assert setup.main(["workbench", "--data-dir", str(tmp_path)]) == 0
-    assert calls == [(tmp_path, False, "1", "1")]
+    args = ["workbench", "--data-dir", str(tmp_path)]
+    assert setup.main(args + (["--enable-collector-probes"] if enabled else [])) == 0
+    assert calls == [(tmp_path, False, enabled, "1", "1")]
+
+
+def test_manual_workbench_stays_on_loopback():
+    with pytest.raises(SystemExit) as err:
+        setup.main(["workbench", "--host", "0.0.0.0"])
+    assert err.value.code == 2
+
+
+def test_first_launch_status_never_opens_sources_before_consent(tmp_path, monkeypatch):
+    """A beta.9 clean boot attempted System Events from the window doctor."""
+    from fastapi.testclient import TestClient
+
+    from context_eval import workbench_channels_vault as channels
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("RAW_MEMORY_DISABLE_WARMUP", "1")
+    monkeypatch.setenv("RAWMEMORY_UPDATE_CHECK_DISABLED", "1")
+    attempted = []
+
+    def forbidden(*args, **kwargs):
+        attempted.append("probe")
+        raise AssertionError("A passive view must not open a private source")
+
+    for cls in (
+        channels.WindowFocusCollector,
+        channels.BrowserHistoryCollector,
+        channels.AIChatCollector,
+        channels.AudioCollector,
+        channels.ChatInboxCollector,
+        channels.ClipContextCollector,
+    ):
+        monkeypatch.setattr(cls, "doctor", forbidden)
+    monkeypatch.setattr(channels, "discover_audio_paths", forbidden)
+    app = workbench_mod.create_workbench_app(
+        tmp_path / "data", enable_plugin_scheduler=False, allow_collector_probes=False
+    )
+    with TestClient(app, base_url="http://127.0.0.1:19876") as client:
+        for path in ("status", "status?refresh=true", "warehouse-summary",
+                     "voice/icloud-policy", "voice/icloud-backfill"):
+            result = client.get(f"/api/channels/{path}")
+            assert result.status_code == 200
+            if path.startswith("status"):
+                doctors = result.json()["doctors"]
+                assert set(doctors) == {"window", "browser", "audio", "chat", "clipcontext", "ai_chat"}
+                assert all(d["collection_disabled"] and not d["available"] for d in doctors.values())
+    assert not attempted
 
 
 def test_collector_opt_in_does_not_opt_in_to_mobile_sync_or_curation(tmp_path, monkeypatch):
@@ -184,3 +233,28 @@ def test_preview_gates_window_menu_and_automatic_capture():
     assert "terminateProcessesGracefully(" in engine
     assert "var allowCollection = false" in welcome
     assert "sampleVerified != true" in welcome
+
+
+def test_standalone_requires_consent_before_startup_probes():
+    sources = NATIVE / "Sources/RawMemoryApp"
+    engine = (sources / "EngineManager.swift").read_text()
+    state = (sources / "AppState.swift").read_text()
+    vault = (sources / "VaultApprovalManager.swift").read_text()
+    web = (sources / "WorkbenchWebView.swift").read_text()
+    assert 'collectionEnabled ? ["--enable-collector-probes"] : []' in engine
+    assert "if !isStandaloneCollectionPaused { _ = await refreshPermissionsAsync() }" in state
+    assert "if !EngineManager.isStandalone { loadKeychainStatusIfNeeded() }" in vault
+    assert "!StandaloneInstallationCheck.requested" in vault
+    assert "owned === verifiedWorkbenchProcess" in engine
+    assert "engineOnline && state.engine.canContactWorkbench" in web
+    assert "guard state.engine.canContactWorkbench, let u = candidate" in web
+
+
+@pytest.mark.parametrize("flag", ["--standlone", "--out-dir="])
+def test_typo_cannot_silently_build_the_wrong_app(flag):
+    result = subprocess.run(
+        ["bash", NATIVE / "scripts/build_app.sh", flag],
+        capture_output=True, timeout=5, check=False,
+    )
+    assert result.returncode == 2
+    assert b"Building Swift release binary" not in result.stdout

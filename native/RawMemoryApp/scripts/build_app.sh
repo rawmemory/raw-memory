@@ -31,7 +31,9 @@ for arg in "$@"; do
   case "$arg" in
     --dmg) MAKE_DMG=1 ;;
     --standalone) STANDALONE=1 ;;
+    --out-dir=) echo "A non-empty output directory is required." >&2; exit 2 ;;
     --out-dir=*) OUT_DIR="${arg#*=}" ;;
+    *) echo "Unknown build option: $arg" >&2; exit 2 ;;
   esac
 done
 
@@ -143,6 +145,7 @@ EOF
 
 if [[ "$STANDALONE" -eq 1 ]]; then
   /usr/bin/plutil -insert RawMemoryEmbeddedEngine -bool YES "${CONTENTS}/Info.plist"
+  /usr/bin/plutil -insert RawMemoryInstallationCheck -integer 1 "${CONTENTS}/Info.plist"
   /usr/bin/strip -S "${MACOS_DIR}/${EXECUTABLE_NAME}"
   (
     cd "${REPO_ROOT}"

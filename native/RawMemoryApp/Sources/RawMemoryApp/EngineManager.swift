@@ -185,6 +185,10 @@ final class EngineManager {
     let dataDir: URL
     let port: Int
     private var workbenchProcess: Process?
+    // A running child alone is not proof that the loopback server belongs to it.
+    // Revoke access on every restart, including when the OS recycles a PID.
+    private weak var verifiedWorkbenchProcess: Process?
+    @MainActor var onStandaloneWorkbenchExit: (() -> Void)?
     private var collectorProcess: Process?
     private var collectorIntervalSec: Int = 60
     private var collectorsStartTask: Task<Void, Never>?
@@ -206,7 +210,10 @@ final class EngineManager {
     }
 
     private func setHostMode(_ mode: String) {
-        processStateLock.withLock { _hostMode = mode }
+        processStateLock.withLock {
+            _hostMode = mode
+            if mode == "conflict" { verifiedWorkbenchProcess = nil }
+        }
     }
 
     var baseURL: URL {
@@ -231,7 +238,11 @@ final class EngineManager {
     /// In standalone mode, NEVER send HTTP traffic to `127.0.0.1:<port>` unless our own spawned
     /// workbench child process is running (prevents hijacking or mutating an external core service).
     var canContactWorkbench: Bool {
-        !Self.isStandalone || ownedWorkbenchPid() != nil
+        guard Self.isStandalone else { return true }
+        return processStateLock.withLock {
+            guard let owned = workbenchProcess, owned === verifiedWorkbenchProcess else { return false }
+            return owned.isRunning && !isShuttingDown
+        }
     }
 
     var isCollectorsRunning: Bool {
@@ -285,6 +296,13 @@ final class EngineManager {
     }
 
     func fetchHealth() async -> EngineHealth {
+        let startingChild = processStateLock.withLock { workbenchProcess }
+        if Self.isStandalone && startingChild?.isRunning != true {
+            // Never ask an unrelated listener for health, even during a relaunch.
+            let mode = StandaloneSetup.canStartWorkbench(port: port) ? "offline" : "conflict"
+            if mode == "conflict" { setHostMode(mode) }
+            return EngineHealth(ok: false, hostMode: mode, pid: nil, service: "")
+        }
         let url = baseURL.appendingPathComponent("api/v2/health")
         do {
             let (data, resp) = try await session.data(from: url)
@@ -305,13 +323,26 @@ final class EngineManager {
             if Self.isStandalone {
                 // Standalone builds must ONLY treat their own spawned workbench process as healthy;
                 // never silently attach to a concurrently started external core service on the same port.
-                guard let expectedPid = ownedWorkbenchPid(),
+                guard let startingChild, startingChild.isRunning,
+                      processStateLock.withLock({ workbenchProcess === startingChild })
+                else { return EngineHealth(ok: false, hostMode: "offline", pid: nil, service: "") }
+                guard service == "raw-memory-workbench", mode == "app-owned",
+                      let root = obj["data_dir"] as? String,
+                      URL(fileURLWithPath: root).resolvingSymlinksInPath().path == dataDir.resolvingSymlinksInPath().path,
+                      let expectedPid = ownedWorkbenchPid(),
                       let reportedPid = pid,
                       reportedPid == expectedPid
                 else {
                     self.setHostMode("conflict")
                     return EngineHealth(ok: false, hostMode: "conflict", pid: pid, service: service)
                 }
+                let current = processStateLock.withLock {
+                    guard let owned = workbenchProcess, owned === startingChild,
+                          owned.isRunning, !isShuttingDown else { return false }
+                    verifiedWorkbenchProcess = owned
+                    return true
+                }
+                guard current else { return EngineHealth(ok: false, hostMode: "offline", pid: nil, service: "") }
             }
             self.setHostMode(mode)
             return EngineHealth(ok: true, hostMode: mode, pid: pid, service: service)
@@ -436,6 +467,7 @@ final class EngineManager {
     /// Serialized single-flight so concurrent refresh/bootstrap callers can never spawn duplicates.
     func ensureCollectorsRunning() async {
         guard collectionEnabled else { return }
+        guard canContactWorkbench else { return }
         guard let task = acquireOrCreateCollectorsStartTask() else {
             return
         }
@@ -471,7 +503,8 @@ final class EngineManager {
                         try? await Task.sleep(nanoseconds: 150_000_000)
                     }
                 }
-                if !Task.isCancelled, !self.isAppShuttingDown(), !self.isCollectorsRunning {
+                if !Task.isCancelled, !self.isAppShuttingDown(), !self.isCollectorsRunning,
+                   self.canContactWorkbench {
                     _ = self.spawnOwnedCollectors(bin: bin)
                 }
             }
@@ -602,6 +635,19 @@ final class EngineManager {
     private func buildChildEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if StandaloneInstallationCheck.requested {
+            // No inherited keys, client paths, proxies or custom Hub endpoints.
+            return [
+                "HOME": home, "CFFIXED_USER_HOME": home, "TMPDIR": home,
+                "LANG": "en_US.UTF-8", "PATH": "/nonexistent",
+                "CONTEXT_HUB_DATA_DIR": dataDir.path,
+                "RAW_MEMORY_NATIVE_HOST": "1",
+                "RAW_MEMORY_DISABLE_WARMUP": "1",
+                "RAWMEMORY_UPDATE_CHECK_DISABLED": "1",
+                "RAWMEMORY_TELEMETRY_DISABLED": "1",
+                "RAW_MEMORY_WORKBENCH_URL": baseURL.absoluteString,
+            ]
+        }
         let runtimeBinDir = Self.isStandalone
             ? Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/runtime/bin").path
             : dataDir.appendingPathComponent("runtime/bin").path
@@ -737,6 +783,21 @@ final class EngineManager {
             return .respawn(delaySec: delaySec, attempt: attemptIdx + 1)
         }
 
+        if Self.isStandalone {
+            // Drop the mounted WebView and native sensors without waiting for
+            // the next menu pulse. A fresh child has to prove ownership again.
+            Task { @MainActor [weak self] in
+                guard let self, !self.isAppShuttingDown(), !self.canContactWorkbench else { return }
+                self.onStandaloneWorkbenchExit?()
+            }
+            let collector: Process? = processStateLock.withLock {
+                guard workbenchProcess == nil, let proc = collectorProcess, proc.isRunning else { return nil }
+                intentionalStopPids.insert(proc.processIdentifier)
+                collectorProcess = nil
+                return proc
+            }
+            if let collector { terminateProcessGracefully(collector) }
+        }
         switch action {
         case .ignore:
             return
@@ -871,7 +932,7 @@ final class EngineManager {
                 "--data-dir", dataDir.path,
                 "--host", "127.0.0.1",
                 "--port", String(port),
-            ]
+            ] + (collectionEnabled ? ["--enable-collector-probes"] : [])
         } else {
             proc.arguments = [
                 "workbench",
@@ -1228,6 +1289,10 @@ final class EngineManager {
                   let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { return nil }
 
+            if Self.isStandalone {
+                guard canContactWorkbench, let expectedPid = ownedWorkbenchPid(),
+                      (obj["pid"] as? Int) == expectedPid else { return nil }
+            }
             var out = MenuBarPulse()
             out.loaded = true
             out.engineHostMode = obj["engine_host_mode"] as? String ?? ""

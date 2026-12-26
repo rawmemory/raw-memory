@@ -608,6 +608,8 @@ final class VaultApprovalCoordinator: ObservableObject {
         VaultKeychainHelper.accountKey(for: engine.dataDir)
     }
 
+    private var loadedKeychainStatus = false
+
     init(engine: EngineManager) {
         self.engine = engine
         let cfg = URLSessionConfiguration.ephemeral
@@ -615,6 +617,12 @@ final class VaultApprovalCoordinator: ObservableObject {
         cfg.timeoutIntervalForRequest = 36.0
         cfg.timeoutIntervalForResource = 40.0
         self.longPollSession = URLSession(configuration: cfg)
+        if !EngineManager.isStandalone { loadKeychainStatusIfNeeded() }
+    }
+
+    private func loadKeychainStatusIfNeeded() {
+        guard !loadedKeychainStatus, !StandaloneInstallationCheck.requested else { return }
+        loadedKeychainStatus = true
         let acct = VaultKeychainHelper.accountKey(for: engine.dataDir)
         self.hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: acct)
         self.blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: acct)
@@ -642,6 +650,7 @@ final class VaultApprovalCoordinator: ObservableObject {
             updateWatcherState(status: "stopped", watching: false, reason: "start_skipped_unowned_standalone")
             return
         }
+        loadKeychainStatusIfNeeded()
         guard !isSleeping else {
             updateWatcherState(status: "sleeping", watching: false, reason: "start_skipped_sleeping")
             return

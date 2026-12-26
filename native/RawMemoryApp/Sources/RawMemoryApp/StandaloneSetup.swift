@@ -197,7 +197,8 @@ enum StandaloneSetup {
 
 extension AppState {
     func verifyStandaloneSample() async -> Bool {
-        guard showWelcome, let python = engine.runtimeBin("python3.12") else { return false }
+        guard showWelcome, !StandaloneSetup.mustMove,
+              let python = engine.runtimeBin("python3.12") else { return false }
         return await StandaloneSetup.run(
             python: python, action: "sample",
             home: FileManager.default.temporaryDirectory, dataDir: FileManager.default.temporaryDirectory
@@ -206,7 +207,9 @@ extension AppState {
 
     func connectStandaloneCodex() async -> StandaloneConnectionResult {
         guard !StandaloneSetup.mustMove else { return .moveApp }
-        guard showWelcome, let python = engine.runtimeBin("python3.12") else { return .failed }
+        refreshStandalonePort()
+        guard showWelcome, !standalonePortBusy,
+              let python = engine.runtimeBin("python3.12") else { return .failed }
         switch await StandaloneSetup.run(
             python: python, action: "connect-codex",
             home: FileManager.default.homeDirectoryForCurrentUser, dataDir: engine.dataDir

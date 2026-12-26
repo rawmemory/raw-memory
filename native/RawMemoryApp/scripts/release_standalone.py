@@ -205,10 +205,12 @@ def check_bundle(app, tag):
         "Wrong bundle, preview or stale version",
     )
     build = str(info.get("CFBundleVersion", ""))
+    beta = re.fullmatch(r"v0\.5\.0-beta\.([1-9]\d*)", tag)
     check(
         info.get("CFBundleShortVersionString") == tag[1:].split("-")[0]
         and build.isdecimal()
-        and int(build) > 5008,
+        and int(build) > 5008
+        and (not beta or build == str(5000 + int(beta[1]))),
         "Update the native app version and build",
     )
     site = app / "Contents/Resources/runtime/lib/python3.12/site-packages"

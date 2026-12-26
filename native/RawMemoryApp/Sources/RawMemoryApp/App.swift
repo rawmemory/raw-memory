@@ -105,6 +105,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
+enum RawMemoryEntryPoint {
+    @MainActor static func main() {
+        // The verifier must never instantiate the normal app delegate, menu,
+        // crash reporter or WebView, even on malformed installation checks.
+        if StandaloneInstallationCheck.requested {
+            StandaloneInstallationCheck.run()
+        }
+        RawMemoryDesktopApp.main()
+    }
+}
+
 struct RawMemoryDesktopApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 

@@ -35,7 +35,10 @@ final class AppState: ObservableObject {
 
     let engine: EngineManager
     let vaultApprovals: VaultApprovalCoordinator
-    private(set) var calendarSensor: NativeCalendarSensor!
+    private(set) lazy var calendarSensor: NativeCalendarSensor! = NativeCalendarSensor(
+        engine: engine,
+        isPaused: { [weak self] in self?.isPrivacyPaused ?? false }
+    )
     private var focusSensor: NativeFocusSensor?
     private var refreshTimer: Timer?
     private var powerModeObserver: NSObjectProtocol?
@@ -66,14 +69,14 @@ final class AppState: ObservableObject {
         engine.dataDir.appendingPathComponent("privacy_pause.json")
     }
 
-    init() {
-        let eng = EngineManager()
+    init(engine eng: EngineManager = EngineManager()) {
         self.engine = eng
         self.vaultApprovals = VaultApprovalCoordinator(engine: eng)
-        self.calendarSensor = NativeCalendarSensor(
-            engine: eng,
-            isPaused: { [weak self] in self?.isPrivacyPaused ?? false }
-        )
+        if EngineManager.isStandalone {
+            eng.onStandaloneWorkbenchExit = { [weak self] in
+                self?.disconnectStandaloneWorkbench()
+            }
+        }
         if !showWelcome { loadPersistedPrivacyPause() }
     }
 
@@ -101,6 +104,7 @@ final class AppState: ObservableObject {
     }
 
     private func startVaultApprovalsIfAllowed() {
+        guard !StandaloneInstallationCheck.requested else { return }
         guard !isShuttingDown, !isAnySleepActive, !isStandaloneEngineBlocked else { return }
         vaultApprovals.start()
     }
@@ -119,14 +123,19 @@ final class AppState: ObservableObject {
         focus.start()
     }
 
-    private func enterStandaloneConflictState() {
-        standalonePortBusy = true
+    private func disconnectStandaloneWorkbench() {
         engineOnline = false
-        engineHostMode = "conflict"
+        engineHostMode = "offline"
         collectorProcessRunning = engine.isCollectorsRunning
         vaultApprovals.stop()
         focusSensor?.stop()
         focusSensor = nil
+    }
+
+    private func enterStandaloneConflictState() {
+        disconnectStandaloneWorkbench()
+        standalonePortBusy = true
+        engineHostMode = "conflict"
         statusNote = "本机 \(engine.port) 端口已被其他服务占用，独立版不会接管已有服务，请关闭占用端口的服务后重试"
     }
 
@@ -190,9 +199,14 @@ final class AppState: ObservableObject {
         return "已入库 \(counts.total.formatted()) 条 · \(modeTag)"
     }
 
-    func startStandaloneWorkbench(allowCollection: Bool) {
-        guard showWelcome, !StandaloneSetup.mustMove else { return }
+    func refreshStandalonePort() {
+        guard showWelcome, !isShuttingDown, !StandaloneSetup.mustMove else { return }
         standalonePortBusy = !StandaloneSetup.canStartWorkbench(port: engine.port)
+    }
+
+    func startStandaloneWorkbench(allowCollection: Bool) {
+        guard showWelcome, !isShuttingDown, !StandaloneSetup.mustMove else { return }
+        refreshStandalonePort()
         guard !standalonePortBusy else { return }
         collectionEnabled = allowCollection
         engine.collectionEnabled = allowCollection
@@ -244,6 +258,7 @@ final class AppState: ObservableObject {
             }
         }
 
+        guard !StandaloneInstallationCheck.requested else { return }
         scheduleRefreshTimer()
         if powerModeObserver == nil {
             powerModeObserver = NotificationCenter.default.addObserver(
@@ -562,6 +577,7 @@ final class AppState: ObservableObject {
             if !self.engineOnline {
                 self.engineOnline = true
                 self.standalonePortBusy = false
+                self.ensureFocusSensorStartedIfAllowed()
                 self.statusNote = self.isAppOwnedEngine
                     ? "Raw Memory 应用托管引擎在线 · 127.0.0.1:\(engine.port)"
                     : "本地引擎在线 · 127.0.0.1:\(engine.port)"
@@ -694,6 +710,7 @@ final class AppState: ObservableObject {
 
     func restartEngineNow() {
         guard !isRestartingEngine, !isShuttingDown else { return }
+        if EngineManager.isStandalone { disconnectStandaloneWorkbench() }
         isRestartingEngine = true
         statusNote = "正在重启本地引擎与采集器…"
         restartEngineTask = Task { @MainActor [weak self] in
@@ -1208,7 +1225,9 @@ final class AppState: ObservableObject {
 
     func nativeStatusPayloadFresh() async -> [String: Any] {
         refreshLoginState()
-        _ = await refreshPermissionsAsync()
+        // A passive WebView getStatus on launch must not probe TCC or Safari
+        // databases when collection is off. Explicit permission actions refresh.
+        if !isStandaloneCollectionPaused { _ = await refreshPermissionsAsync() }
         return nativeStatusPayload()
     }
 }

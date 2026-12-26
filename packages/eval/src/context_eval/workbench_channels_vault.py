@@ -2943,6 +2943,7 @@ def build_channels_and_vault_router(
     store: HubStore,
     *,
     plugin_mgr: PluginManager | None = None,
+    allow_collector_probes: bool = True,
     vault_clipboard_backend: Any = None,
     vault_http_transport: Any = None,
     vault_allow_insecure_http_for_test: bool = False,
@@ -3504,7 +3505,7 @@ def build_channels_and_vault_router(
     def _voice_backfill_snapshot(*, refresh_counts: bool = False) -> dict[str, Any]:
         with voice_backfill_state["lock"]:
             is_running = bool(voice_backfill_state["running"])
-        if refresh_counts and not is_running:
+        if allow_collector_probes and refresh_counts and not is_running:
             with contextlib.suppress(Exception):
                 rec_rem, hist_rem = _scan_voice_icloud_pending_counts()
                 with voice_backfill_state["lock"]:
@@ -4239,6 +4240,19 @@ def build_channels_and_vault_router(
             ),
             "ai_chat": lambda: AIChatCollector().doctor(),
         }
+
+        # /channels/status and the warehouse summary are read on first launch.
+        # A "doctor" can sample the foreground window via System Events, open
+        # browser history or inspect recordings. Refresh is not consent.
+        if not allow_collector_probes:
+            return {
+                key: {
+                    "available": False,
+                    "collection_disabled": True,
+                    "note": "本次未开启采集，已跳过来源检查",
+                }
+                for key in tasks
+            }
 
         def _build_snapshot_locked() -> dict[str, Any]:
             return {
@@ -5144,7 +5158,7 @@ def build_channels_and_vault_router(
                 "plugin_rss_mb": 0.0,
                 "processes": [],
             }
-            if platform.system().lower() not in {"darwin", "linux"}:
+            if not allow_collector_probes or platform.system().lower() not in {"darwin", "linux"}:
                 return 0, {}, empty_res
 
             now_t = time.monotonic()
@@ -7055,12 +7069,11 @@ def build_channels_and_vault_router(
             "report": rep.to_dict(),
         }
 
-    @router.get("/api/channels/voice/icloud-policy")
-    def voice_get_icloud_policy() -> dict[str, Any]:
-        """Return persisted iCloud audio sync/evict policy and strictly read-only recording inventory."""
-        policy = load_audio_icloud_config(data_dir=root)
-        audio_doc = AudioCollector(data_dir=root).doctor(
-            terminal_source_keys=_audio_terminal_source_keys()
+    def _voice_policy_snapshot(policy: dict[str, Any]) -> dict[str, Any]:
+        audio_doc = (
+            AudioCollector(data_dir=root).doctor(terminal_source_keys=_audio_terminal_source_keys())
+            if allow_collector_probes
+            else {"collection_disabled": True}
         )
         bf_snap = _voice_backfill_snapshot(refresh_counts=True)
         voice_icloud = _summarize_voice_icloud(audio_doc, policy=policy, backfill=bf_snap)
@@ -7070,6 +7083,11 @@ def build_channels_and_vault_router(
             "voice_icloud": voice_icloud,
             "backfill": bf_snap,
         }
+
+    @router.get("/api/channels/voice/icloud-policy")
+    def voice_get_icloud_policy() -> dict[str, Any]:
+        """Return the policy and, when enabled, a read-only recording inventory."""
+        return _voice_policy_snapshot(load_audio_icloud_config(data_dir=root))
 
     @router.post("/api/channels/voice/icloud-policy")
     def voice_update_icloud_policy(body: VoiceICloudPolicyIn) -> dict[str, Any]:
@@ -7081,17 +7099,7 @@ def build_channels_and_vault_router(
         saved = save_audio_icloud_config(cfg_path, merged)
         _invalidate_doctors("audio")
         _invalidate_warehouse_cache(hard=True)
-        audio_doc = AudioCollector(data_dir=root).doctor(
-            terminal_source_keys=_audio_terminal_source_keys()
-        )
-        bf_snap = _voice_backfill_snapshot(refresh_counts=True)
-        voice_icloud = _summarize_voice_icloud(audio_doc, policy=saved, backfill=bf_snap)
-        return {
-            "ok": True,
-            "policy": saved,
-            "voice_icloud": voice_icloud,
-            "backfill": bf_snap,
-        }
+        return _voice_policy_snapshot(saved)
 
     @router.get("/api/channels/voice/icloud-backfill")
     def voice_get_icloud_backfill() -> dict[str, Any]:
