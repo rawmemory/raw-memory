@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 extension Notification.Name {
@@ -9,8 +10,11 @@ extension Notification.Name {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let appState = AppState()
+    private var signalSources: [DispatchSourceSignal] = []
+    private var didBeginShutdown: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installTerminationSignalHandlers()
         CrashAndFeedbackManager.shared.install(dataDir: appState.engine.dataDir, port: appState.engine.port)
         let shouldAutoOpen = appState.shouldAutoOpenWorkbenchOnLaunch()
         NSApp.setActivationPolicy(shouldAutoOpen ? .regular : .accessory)
@@ -31,7 +35,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        performShutdownOnce()
+    }
+
+    /// Ignore default POSIX `SIGTERM`/`SIGINT` delivery and handle them via retained GCD
+    /// signal sources on `.main` so `killall RawMemoryApp` runs `appState.shutdown()` cleanly
+    /// instead of dying immediately and reparenting `workbench` / `raw-collectors` to PID 1.
+    private func installTerminationSignalHandlers() {
+        guard signalSources.isEmpty else { return }
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+        for sig in [SIGTERM, SIGINT] {
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else {
+                        Darwin.exit(0)
+                    }
+                    self.handleTerminationSignal()
+                }
+            }
+            source.resume()
+            signalSources.append(source)
+        }
+    }
+
+    private func performShutdownOnce() {
+        guard !didBeginShutdown else { return }
+        didBeginShutdown = true
+        for source in signalSources {
+            source.cancel()
+        }
+        signalSources.removeAll()
         appState.shutdown()
+    }
+
+    private func handleTerminationSignal() {
+        performShutdownOnce()
+        NSApp.terminate(nil)
+        // `NSApp.terminate(nil)` does not return on normal termination; if a modal session
+        // or accessory run-loop state defers it, exit cleanly now that owned children are stopped.
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3) {
+            Darwin.exit(0)
+        }
     }
 
     /// LSUIElement accessory apps can miss the standard macOS Edit menu when opening a WKWebView window,
