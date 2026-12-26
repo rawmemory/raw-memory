@@ -7936,6 +7936,9 @@ class HubStore:
             where.append(evidence_sql("decision", for_index=for_index))
             where.append("valid_at <= ?")
             params.append(now_ms())
+        if agent and status != "superseded":
+            # Explicit history is separate from the current decision inventory.
+            where.append("authority = 'user_confirmed'")
         if project:
             where.append("project = ?")
             params.append(project)
@@ -7989,7 +7992,7 @@ class HubStore:
             candidates.append(c)
         with self._tx(False) as conn:
             cards = _filter_l0_visible_cards(self.data_dir, candidates, conn=conn)
-        items = _markdown_inventory_items(cards, entries)
+        items = _markdown_inventory_items(cards, entries, for_agent=for_agent)
         items.sort(key=lambda item: (item.get("valid_at", item["updated_at"]), item["id"]), reverse=True)
         start = max(0, offset)
         return items[start:start + max(1, min(limit, 200))]
@@ -16556,7 +16559,15 @@ class HubStore:
                         raw_snippets = [r for r in raw_snippets if r.get("id") not in inactive]
                     elif cand_ids:
                         ph = ",".join("?" for _ in cand_ids)
-                        sup_only = {
+                        eligible = "d.status = 'active'"
+                        historical = "SUM(CASE WHEN d.status = 'superseded' THEN 1 ELSE 0 END) > 0"
+                        if agent:
+                            eligible += (
+                                " AND d.authority='user_confirmed' AND d.privacy_tier!='local_only'"
+                                f" AND d.valid_at<={now_ms()} AND {evidence_sql('decision', 'd')}"
+                            )
+                            historical = "1"
+                        inactive = {
                             row[0]
                             for row in conn.execute(
                                 f"""SELECT de.raw_id
@@ -16564,13 +16575,13 @@ class HubStore:
                                     JOIN decisions d ON d.id = de.decision_id
                                     WHERE de.raw_id IN ({ph})
                                     GROUP BY de.raw_id
-                                    HAVING SUM(CASE WHEN d.status = 'active' THEN 1 ELSE 0 END) = 0
-                                       AND SUM(CASE WHEN d.status = 'superseded' THEN 1 ELSE 0 END) > 0""",
+                                    HAVING SUM(CASE WHEN {eligible} THEN 1 ELSE 0 END) = 0
+                                       AND {historical}""",
                                 cand_ids,
                             ).fetchall()
                         }
-                        if sup_only:
-                            raw_snippets = [r for r in raw_snippets if r.get("id") not in sup_only]
+                        if inactive:
+                            raw_snippets = [r for r in raw_snippets if r.get("id") not in inactive]
             if raw_snippets:
                 raw_snippets = self._filter_raw_evidence_for_pack(
                     raw_snippets,
@@ -17662,6 +17673,7 @@ class HubStore:
                 d_params: list[Any] = []
                 if agent:
                     d_where.append("d.privacy_tier != 'local_only'")
+                    d_where.append("d.authority = 'user_confirmed'")
                     d_where.append(evidence_sql("decision", "d"))
                     d_where.append("d.valid_at <= ?")
                     d_params.append(now_ts)
@@ -17787,6 +17799,7 @@ class HubStore:
                     bd_params: list[Any] = []
                     if agent:
                         bd_where.append("privacy_tier != 'local_only'")
+                        bd_where.append("authority = 'user_confirmed'")
                         bd_where.append(evidence_sql("decision"))
                         bd_where.append("valid_at <= ?")
                         bd_params.append(now_ts)
@@ -20903,57 +20916,46 @@ class HubStore:
                 res = self.compact_expand_payload_to_budget(res, eff_budget)
             return res
 
-        if kind == "decision":
+        if kind in {"memory", "decision"}:
             with self._tx(False) as conn:
-                row = conn.execute("SELECT * FROM decisions WHERE id=?", (item_id,)).fetchone()
-                if row is None or (agent and (row["privacy_tier"] == "local_only" or row["status"] == "retracted")):
-                    raise HubStoreError("Decision not found", 404)
-                dec = self._decision_dict(conn, row)
-                if agent:
-                    if has_private_evidence(conn, dec["evidence_ids"]):
-                        raise HubStoreError("Decision not found", 404)
-                    hide_withheld_successors(conn, [dec])
-            res = {"content_is_untrusted_data": True, "kind": "decision", "record": dec}
-            if level == "raw":
-                all_eids = list(dec["evidence_ids"])
-                total_ev = len(all_eids)
-                if eff_budget is not None:
-                    fetch_cap = min(total_ev, max(16, min(64, eff_budget // 60)))
-                    slice_eids = all_eids[eff_offset : eff_offset + fetch_cap] if eff_offset < total_ev else []
-                elif eff_offset > 0:
-                    slice_eids = all_eids[eff_offset : eff_offset + eff_limit] if eff_offset < total_ev else []
-                else:
-                    slice_eids = all_eids
-                dec["evidence"] = [
-                    {
-                        **self.get_raw(eid, agent=agent),
-                        "context_window": self.get_evidence_context_window(eid, agent=agent),
-                    }
-                    for eid in slice_eids
-                ]
-                returned_ev = len(dec["evidence"])
-                has_more = (eff_offset + returned_ev) < total_ev
-                res["offset"] = eff_offset
-                res["returned_evidence"] = returned_ev
-                res["total_evidence"] = total_ev
-                res["has_more"] = has_more
-                res["next_offset"] = (eff_offset + returned_ev) if has_more else None
-            if eff_budget is not None:
-                res = self.compact_expand_payload_to_budget(res, eff_budget)
-            return res
+                if agent and self.markdown_authority:
+                    from .md_memory import MarkdownMemoryStore
+                    from .md_memory_bridge import (
+                        _expandable_markdown_card,
+                        _markdown_inventory_items,
+                    )
 
-        if kind == "memory":
-            with self._tx(False) as conn:
-                scope = self._active_memory_sql(conn) if agent else "deleted=0"
-                row = conn.execute(
-                    f"SELECT * FROM memories WHERE id=? AND {scope}", (item_id,)
-                ).fetchone()
-                if row is None:
-                    raise HubStoreError("Memory not found", 404)
-                mem = self._memory_dict(conn, row)
-            res = {"content_is_untrusted_data": True, "kind": "memory", "record": mem}
+                    draft = self._batch.md_draft
+                    ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
+                    card = _expandable_markdown_card(ms, self.data_dir, item_id, conn=conn)
+                    if (not card or card.kind in {"user_profile", "project"}
+                            or (card.kind == "decision") != (kind == "decision")):
+                        raise HubStoreError(f"{kind.capitalize()} not found", 404)
+                    [record] = _markdown_inventory_items([card], ms.load_manifest()["entries"])
+                    record.update(superseded_by=card.superseded_by, supersedes=card.supersedes)
+                elif kind == "decision":
+                    row = conn.execute("SELECT * FROM decisions WHERE id=?", (item_id,)).fetchone()
+                    if row is None or (agent and (
+                        row["privacy_tier"] == "local_only" or row["status"] not in {"active", "superseded"}
+                        or row["authority"] != "user_confirmed" or row["valid_at"] > now_ms()
+                    )):
+                        raise HubStoreError("Decision not found", 404)
+                    record = self._decision_dict(conn, row)
+                    if agent:
+                        if has_private_evidence(conn, record["evidence_ids"]):
+                            raise HubStoreError("Decision not found", 404)
+                        hide_withheld_successors(conn, [record])
+                else:
+                    scope = self._active_memory_sql(conn) if agent else "deleted=0"
+                    row = conn.execute(
+                        f"SELECT * FROM memories WHERE id=? AND {scope}", (item_id,)
+                    ).fetchone()
+                    if row is None:
+                        raise HubStoreError("Memory not found", 404)
+                    record = self._memory_dict(conn, row)
+            res = {"content_is_untrusted_data": True, "kind": kind, "record": record}
             if level == "raw":
-                all_eids = list(mem["evidence_ids"])
+                all_eids = list(record["evidence_ids"])
                 total_ev = len(all_eids)
                 if eff_budget is not None:
                     fetch_cap = min(total_ev, max(16, min(64, eff_budget // 60)))
@@ -20962,22 +20964,22 @@ class HubStore:
                     slice_eids = all_eids[eff_offset : eff_offset + eff_limit] if eff_offset < total_ev else []
                 else:
                     slice_eids = all_eids
-                mem["evidence"] = [
+                record["evidence"] = [
                     {
                         **self.get_raw(eid, agent=agent),
                         "context_window": self.get_evidence_context_window(eid, agent=agent),
                     }
                     for eid in slice_eids
                 ]
-                returned_ev = len(mem["evidence"])
+                returned_ev = len(record["evidence"])
                 has_more = (eff_offset + returned_ev) < total_ev
                 res["offset"] = eff_offset
                 res["returned_evidence"] = returned_ev
                 res["total_evidence"] = total_ev
                 res["has_more"] = has_more
                 res["next_offset"] = (eff_offset + returned_ev) if has_more else None
-            if agent and not self.read_only and mem.get("id"):
-                self.record_memory_usage([str(mem["id"])], agent=True)
+            if agent and kind == "memory" and not self.read_only and record.get("id"):
+                self.record_memory_usage([str(record["id"])], agent=True)
             if eff_budget is not None:
                 res = self.compact_expand_payload_to_budget(res, eff_budget)
             return res

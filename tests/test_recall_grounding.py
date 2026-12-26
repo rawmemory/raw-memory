@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from context_hub import cli
 from context_hub.api import create_app
-from context_hub.mcp_server import build_mcp_server, execute_recall
+from context_hub.mcp_server import build_mcp_server, execute_expand, execute_recall
 from context_hub.md_memory import MarkdownMemoryStore
 from context_hub.md_memory_bridge import (
     expand_markdown_card,
@@ -262,6 +262,72 @@ def test_pack_withholds_archived_decision_evidence_unless_still_cited(hub):
         title="Safety", body="Request a tugboat.", kind="decision", project="lumen", evidence_ids=[ref],
     )
     assert ref in raw_ids()
+
+
+@pytest.mark.parametrize("authority", ["assistant_suggested", "observed", "future"])
+def test_sql_agent_reads_hide_unconfirmed_or_future_decisions_before_and_after_sync(hub, authority):
+    ref = _event(hub, "proposal", "The team discussed the Azimuth beacon.")
+    pending = hub.commit_curation_batch({
+        "curator_agent": "owner", "decisions": [{
+            "topic": "Product", "statement": "The voice application is named BLOCKED_PROPOSAL.",
+            "project": "lumen", "authority": "user_confirmed" if authority == "future" else authority,
+            "valid_at": now_ms() + (180_000 if authority == "future" else -1000), "evidence_ids": [ref],
+        }],
+    }, sync_md=False)["committed"]["decisions"][0]
+    assert hub.expand(pending, agent=False)["record"]["id"] == pending
+    assert hub.list_decisions(agent=False)[0]["id"] == pending
+    current = _decision(hub, "approved", "The voice application is named Pebble.")
+    for migrate in (False, True):
+        if migrate:
+            _markdown(hub)
+        assert [d["id"] for d in hub.list_decisions(agent=True)] == [current]
+        assert [d["id"] for d in hub.get_project_state("lumen")["active_decisions"]] == [current]
+        assert hub.expand(current, kind="decision")["record"]["statement"].endswith("Pebble.")
+        for query in ("voice application named", "录音应用改名"):
+            items = hub.search_context(query, project="lumen", agent=True)
+            assert [d["id"] for d in items["decisions"]] == [current]
+            assert "BLOCKED_PROPOSAL" not in json.dumps(hub.get_context_pack(query=query, project="lumen"))
+        raw = hub.get_context_pack(query="Azimuth beacon")["raw_evidence"]
+        assert ref not in {item["id"] for item in raw}
+        with pytest.raises(HubStoreError):
+            execute_expand(hub, item_id=pending, kind="decision")
+
+
+@pytest.mark.parametrize("kind", ["memory", "decision"])
+def test_removed_file_never_reopens_retired_database_row_by_id(hub, kind):
+    if kind == "decision":
+        key = _decision(hub, "original", "No diesel vehicles in the passenger lane.")
+    else:
+        ref = _event(hub, "original", "The terminal is closed.")
+        key = hub.save_manual_memory(
+            dict(title="Transit", body="Redirect buses to the east gate.", kind="workflow", evidence_ids=[ref]),
+            sync_md=False,
+        )["id"]
+    ms = _markdown(hub)
+    path = ms.root / ms.get_card(key).rel_path
+    assert hub.expand(key, kind=kind)["record"]["id"] == key
+    path.unlink()
+    for explicit in (kind, "auto"):
+        with pytest.raises(HubStoreError):
+            hub.expand(key, kind=explicit, agent=True)
+        with pytest.raises(HubStoreError):
+            execute_expand(hub, item_id=key, kind=explicit)
+
+
+@pytest.mark.parametrize("file_backed", [False, True])
+def test_supersession_link_tracks_live_evidence_visibility(hub, file_backed):
+    if file_backed:
+        _markdown(hub)
+    old = _decision(hub, "initial", "Use cast iron.")
+    current = _decision(hub, "replacement", "Use stainless steel.", previous=old)
+    assert execute_expand(hub, item_id=old)["record"]["superseded_by"] == current
+    with hub._tx(True) as conn:
+        conn.execute("UPDATE raw_events SET valid_until=? WHERE id='ev_replacement'", (now_ms() - 1,))
+    for payload in (execute_expand(hub, item_id=old), hub.expand(old, kind="decision")):
+        assert payload["record"]["superseded_by"] is None
+        assert current not in json.dumps(payload)
+    with pytest.raises(HubStoreError):
+        hub.expand(current, kind="decision", agent=True)
 
 
 _WHEN = "2028-04-17 09:45 UTC"

@@ -405,6 +405,10 @@ def test_file_search_ignores_retired_tables_and_dormant_memory_vectors(hub, monk
         assert [d["id"] for d in decision["decisions"]] == saved["decisions"]
         found = store.search_context("sunrise flights", agent=True)
         assert [m["id"] for m in found["memories"]] == saved["memories"]
+        memory = store.expand(saved["memories"][0], kind="memory", agent=True, level="raw")
+        assert memory["record"]["evidence"][0]["id"] == ref
+        expanded = store.expand(saved["decisions"][0], kind="decision", agent=True)
+        assert expanded["record"]["statement"] == "Use the east gate"
         direct = store.get_context_pack(query="sunrise flights", agent=True)
         assert [m["id"] for m in direct["memories"]] == saved["memories"]
         raw = store.get_context_pack(query="morning flight", project="raven", agent=True)

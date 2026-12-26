@@ -407,8 +407,9 @@ def hide_withheld_successors(conn: sqlite3.Connection, items: list[dict[str, Any
         for row in conn.execute(
             f"""SELECT d.id FROM json_each(?) p CROSS JOIN decisions d
                   WHERE d.id=p.value AND d.privacy_tier IN ('shareable','redacted')
+                  AND d.authority='user_confirmed' AND d.valid_at<=?
                   AND {evidence_sql('decision', 'd')}""",
-            (json.dumps(sorted(pointers)),),
+            (json.dumps(sorted(pointers)), now_ms()),
         )
     }
     hidden = pointers - visible

@@ -25,6 +25,7 @@ import re
 import sqlite3
 from collections import defaultdict
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -687,7 +688,7 @@ def load_active_markdown_cards(
 
 
 def _markdown_inventory_items(
-    cards: list[MarkdownCard], entries: dict[str, Any],
+    cards: list[MarkdownCard], entries: dict[str, Any], *, for_agent: bool = True,
 ) -> list[dict[str, Any]]:
     """Project visible cards into the Hub inventory shape, preserving the caller's order."""
     from .md_curation import protected
@@ -707,6 +708,10 @@ def _markdown_inventory_items(
             "expires_at": c.expires_at_ms or _parse_iso_to_ms(c.expires_at),
             "trust_level": "user_direct" if manual else "curated_verified",
         }
+        if for_agent:
+            for key in ("supersedes", "superseded_by"):
+                if item[key] not in valid_ids:
+                    item[key] = None
         if c.kind == "decision":
             authority = next((t for t in c.tags if t in {
                 "assistant_suggested", "user_confirmed", "observed",
@@ -1222,6 +1227,55 @@ def remember_to_markdown(
     )
 
 
+def _expandable_markdown_card(
+    ms: MarkdownMemoryStore,
+    data_dir: Path | str,
+    item_id: str,
+    *,
+    conn: sqlite3.Connection | None,
+) -> MarkdownCard | None:
+    """Check the requested card and each exposed history pointer against the same L0 snapshot."""
+    from .store import HubStoreError
+
+    try:
+        card = ms.get_card(item_id)
+    except ValueError:
+        return None
+    if card is None:
+        return None
+
+    # Historical supersessions are available by ID. A withdrawal or archival
+    # must also stop a direct ID lookup, even if the source is still visible.
+    def available(target: MarkdownCard) -> bool:
+        return (
+            target.status in {"active", "superseded"}
+            and not (target.status == "active" and target.rel_path.startswith(f"{ARCHIVE_DIR}/"))
+            and target.available()
+        )
+
+    if not available(card):
+        raise HubStoreError(
+            "Markdown card is inactive, pending review, restricted or outside its validity dates",
+            403,
+        )
+
+    links = {}
+    for key in (card.supersedes, card.superseded_by):
+        if key:
+            with contextlib.suppress(ValueError, OSError):
+                linked = ms.get_card(key)
+                if linked and linked.project == card.project and linked.kind == card.kind and available(linked):
+                    links[key] = linked
+    allowed = _filter_l0_visible_cards(data_dir, [card, *links.values()], conn=conn)
+    if card not in allowed:
+        raise HubStoreError("Record is privacy-protected or expired and cannot be expanded in agent mode", 403)
+    return replace(
+        card,
+        supersedes=card.supersedes if links.get(card.supersedes) in allowed else None,
+        superseded_by=card.superseded_by if links.get(card.superseded_by) in allowed else None,
+    )
+
+
 def expand_markdown_card(
     store: Any | None,
     item_id: str,
@@ -1232,37 +1286,17 @@ def expand_markdown_card(
     context_after: int = 1,
 ) -> dict[str, Any] | None:
     """Drill down from a Markdown card ID or rel_path into full Markdown + verified L0 evidence."""
-    from .store import HubStoreError
-
     root = data_dir if data_dir is not None else (store.data_dir if store is not None else None)
     if root is None or not is_markdown_memory_active(root):
         return None
     ms = MarkdownMemoryStore(memory_root_dir(root))
-    try:
-        card = ms.get_card(item_id)
-    except ValueError:
-        return None
+    if store is not None:
+        with store._tx(False) as conn:
+            card = _expandable_markdown_card(ms, root, item_id, conn=conn)
+    else:
+        card = _expandable_markdown_card(ms, root, item_id, conn=None)
     if card is None:
         return None
-
-    # Historical supersessions are available by ID. A withdrawal or archival
-    # must also stop a direct ID lookup, even if the source is still visible.
-    if (card.status not in {"active", "superseded"}
-            or (card.status == "active" and card.rel_path.startswith(f"{ARCHIVE_DIR}/"))
-            or not card.available()):
-        raise HubStoreError(
-            "Markdown card is inactive, pending review, restricted or outside its validity dates",
-            403,
-        )
-
-    # Verify all cited L0 evidence IDs are currently shareable, non-vault, non-deleted, and non-expired.
-    if store is not None and card.evidence_ids:
-        with store._tx(False) as conn:
-            if has_private_evidence(conn, card.evidence_ids):
-                raise HubStoreError(
-                    "Record is privacy-protected or expired and cannot be expanded in agent mode",
-                    403,
-                )
 
     resolved_evidence: list[dict[str, Any]] = []
     if store is not None:
