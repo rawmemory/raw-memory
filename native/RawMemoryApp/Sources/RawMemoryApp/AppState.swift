@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import ServiceManagement
 import SwiftUI
@@ -786,28 +787,64 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Launch a detached `.command` script in macOS Terminal so the installer can safely
-    /// quit, replace, and relaunch `/Applications/Raw Memory.app` without killing itself mid-run.
-    @discardableResult
-    func launchInstallerUpdateInTerminal() -> Bool {
-        // The legacy installer replaces a different app and registers background services.
-        guard !EngineManager.isStandalone else { return false }
-        let defaultCmd = "curl -fsSL https://rawmemory.app/install | bash"
-        let rawCmd = pulse.update.installCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        let safePattern = #"^curl\s+-[A-Za-z]+\s+https://rawmemory\.app/[A-Za-z0-9._/-]+\s*\|\s*bash$"#
-        let safeCmd: String
-        if let regex = try? NSRegularExpression(pattern: safePattern),
-           regex.firstMatch(in: rawCmd, range: NSRange(rawCmd.startIndex..., in: rawCmd)) != nil
-        {
-            safeCmd = rawCmd
-        } else {
-            safeCmd = defaultCmd
-        }
+    nonisolated static let defaultInstallURL = "https://rawmemory.app/install"
+    nonisolated static let defaultInstallCommand = "curl -fsSL https://rawmemory.app/install | bash"
+    nonisolated static let canonicalInstallCommandPattern =
+        #"^curl -fsSL (https://rawmemory\.app/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*(?:\.sh)?) \| bash\z"#
 
-        let rawVer = pulse.update.latestVersion
-        let sanitizedVer = String(rawVer.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_") })
-        let targetVer = sanitizedVer.isEmpty ? "最新版本" : sanitizedVer
-        let script = """
+    private nonisolated static let canonicalInstallCommandRegex: NSRegularExpression? =
+        try? NSRegularExpression(pattern: canonicalInstallCommandPattern)
+
+    /// Validate an update `installCommand` strictly against the canonical Wave 3V allowlist
+    /// (`^curl -fsSL https://rawmemory\.app/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*(?:\.sh)? \| bash\z`),
+    /// returning the validated HTTPS URL or falling back to `defaultInstallURL`.
+    nonisolated static func validatedInstallScriptURL(from rawCommand: String) -> String {
+        if rawCommand.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+            return defaultInstallURL
+        }
+        let trimmed = rawCommand.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        guard let regex = canonicalInstallCommandRegex else {
+            return defaultInstallURL
+        }
+        let fullRange = NSRange(trimmed.startIndex..., in: trimmed)
+        guard let match = regex.firstMatch(in: trimmed, range: fullRange),
+              match.numberOfRanges >= 2,
+              let urlRange = Range(match.range(at: 1), in: trimmed)
+        else {
+            return defaultInstallURL
+        }
+        let url = String(trimmed[urlRange])
+        guard url.hasPrefix("https://rawmemory.app/"),
+              !url.contains(".."),
+              !url.contains("@"),
+              !url.contains("\\")
+        else {
+            return defaultInstallURL
+        }
+        return url
+    }
+
+    /// Build the TLS-hardened installer command (`--proto '=https' --proto-redir '=https' --tlsv1.2`)
+    /// from a validated canonical `curl -fsSL https://rawmemory.app/... | bash` command.
+    nonisolated static func hardenedInstallCommand(from rawCommand: String) -> String {
+        let safeURL = validatedInstallScriptURL(from: rawCommand)
+        return "curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \(safeURL) | bash"
+    }
+
+    nonisolated static func sanitizedUpdateVersionLabel(_ rawVer: String) -> String {
+        let sanitized = String(
+            rawVer.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_") }
+        )
+        return sanitized.isEmpty ? "最新版本" : sanitized
+    }
+
+    nonisolated static func renderInstallerUpdateScript(
+        installCommand: String,
+        latestVersion: String
+    ) -> String {
+        let safeCmd = hardenedInstallCommand(from: installCommand)
+        let targetVer = sanitizedUpdateVersionLabel(latestVersion)
+        return """
         #!/bin/bash
         set -euo pipefail
         clear
@@ -821,15 +858,110 @@ final class AppState: ObservableObject {
         echo "更新流程已结束，按任意键关闭终端窗口…"
         read -n 1 -s || true
         rm -f "$0"
+        rmdir "$(dirname "$0")" 2>/dev/null || true
         """
-        let scriptURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("rawmemory-update-\(Int(Date().timeIntervalSince1970)).command")
+    }
+
+    /// Atomically create a `0o700` private temporary directory and open a `UUID().command` file
+    /// inside it via `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` with mode `0o700`.
+    nonisolated static func writeInstallerUpdateScript(
+        installCommand: String,
+        latestVersion: String,
+        baseDirectory: URL = FileManager.default.temporaryDirectory
+    ) throws -> URL {
+        let script = renderInstallerUpdateScript(
+            installCommand: installCommand,
+            latestVersion: latestVersion
+        )
+        guard let payload = script.data(using: .utf8) else {
+            throw POSIXError(.EINVAL)
+        }
+
+        let privateDir = baseDirectory.appendingPathComponent(
+            "rawmemory-update-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        guard Darwin.mkdir(privateDir.path, mode_t(0o700)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var dirStat = stat()
+        guard Darwin.lstat(privateDir.path, &dirStat) == 0,
+              (dirStat.st_mode & S_IFMT) == S_IFDIR,
+              dirStat.st_uid == Darwin.getuid()
+        else {
+            _ = Darwin.rmdir(privateDir.path)
+            throw POSIXError(.EACCES)
+        }
+        _ = Darwin.chmod(privateDir.path, mode_t(0o700))
+
+        let scriptURL = privateDir.appendingPathComponent(
+            "rawmemory-update-\(UUID().uuidString).command"
+        )
+        let fd = Darwin.open(
+            scriptURL.path,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+            mode_t(0o700)
+        )
+        guard fd >= 0 else {
+            let err = errno
+            _ = Darwin.rmdir(privateDir.path)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+
+        var fileStat = stat()
+        guard Darwin.fstat(fd, &fileStat) == 0,
+              (fileStat.st_mode & S_IFMT) == S_IFREG,
+              fileStat.st_uid == Darwin.getuid()
+        else {
+            Darwin.close(fd)
+            _ = Darwin.unlink(scriptURL.path)
+            _ = Darwin.rmdir(privateDir.path)
+            throw POSIXError(.EACCES)
+        }
+        _ = Darwin.fchmod(fd, mode_t(0o700))
+
+        let writeOK: Bool = payload.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return payload.isEmpty }
+            var offset = 0
+            let total = rawBuf.count
+            while offset < total {
+                let n = Darwin.write(fd, base.advanced(by: offset), total - offset)
+                if n > 0 {
+                    offset += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        let closeOK = Darwin.close(fd) == 0
+        guard writeOK && closeOK else {
+            _ = Darwin.unlink(scriptURL.path)
+            _ = Darwin.rmdir(privateDir.path)
+            throw POSIXError(.EIO)
+        }
+        return scriptURL
+    }
+
+    /// Launch a detached `.command` script in macOS Terminal so the installer can safely
+    /// quit, replace, and relaunch `/Applications/Raw Memory.app` without killing itself mid-run.
+    @discardableResult
+    func launchInstallerUpdateInTerminal() -> Bool {
+        // The legacy installer replaces a different app and registers background services.
+        guard !EngineManager.isStandalone else { return false }
         do {
-            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+            let scriptURL = try Self.writeInstallerUpdateScript(
+                installCommand: pulse.update.installCommand,
+                latestVersion: pulse.update.latestVersion
+            )
             let opened = NSWorkspace.shared.open(scriptURL)
             if opened {
                 showTransientUpdateNotice("已在终端启动更新程序…")
+            } else {
+                _ = Darwin.unlink(scriptURL.path)
+                _ = Darwin.rmdir(scriptURL.deletingLastPathComponent().path)
             }
             return opened
         } catch {

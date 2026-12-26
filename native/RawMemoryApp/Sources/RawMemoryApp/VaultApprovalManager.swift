@@ -483,6 +483,219 @@ enum VaultKeychainHelper {
         return false
     }
 
+    /// Injectable Security framework operations so Keychain `.userPresence` ACL upgrade & rollback
+    /// paths can be unit-tested deterministically without mutating the user's real Keychain.
+    struct KeychainACLUpgradeOps {
+        var copyMatching: ([String: Any]) -> (OSStatus, AnyObject?)
+        var add: ([String: Any]) -> OSStatus
+        var delete: ([String: Any]) -> OSStatus
+        var createAccessControl: (SecAccessControlCreateFlags) -> (SecAccessControl?, OSStatus)
+
+        static let live = KeychainACLUpgradeOps(
+            copyMatching: { query in
+                var result: AnyObject?
+                let status = SecItemCopyMatching(query as CFDictionary, &result)
+                return (status, result)
+            },
+            add: { attrs in
+                SecItemAdd(attrs as CFDictionary, nil)
+            },
+            delete: { query in
+                SecItemDelete(query as CFDictionary)
+            },
+            createAccessControl: { flags in
+                var accessErr: Unmanaged<CFError>?
+                defer { _ = accessErr?.takeRetainedValue() }
+                if let acl = SecAccessControlCreateWithFlags(
+                    kCFAllocatorDefault,
+                    kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                    flags,
+                    &accessErr
+                ) {
+                    return (acl, errSecSuccess)
+                }
+                return (nil, errSecParam)
+            }
+        )
+    }
+
+    /// Detect whether an existing Keychain item lacks `SecAccessControl` (i.e. was saved under
+    /// `.loginKeychainFallback`) and can therefore be upgraded to `.userPresence`.
+    /// Fails safe (`false`) on unexpected errors so already-hardened items are never replaced.
+    static func existingItemNeedsACLUpgrade(
+        service itemService: String,
+        account: String,
+        ops: KeychainACLUpgradeOps = .live
+    ) -> Bool {
+        let attrCtx = LAContext()
+        attrCtx.interactionNotAllowed = true
+        let attrQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: itemService,
+            kSecAttrAccount as String: account,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecReturnAttributes as String: true,
+            kSecUseAuthenticationContext as String: attrCtx,
+        ]
+        let (attrStatus, attrObj) = ops.copyMatching(attrQuery)
+        if attrStatus == errSecInteractionNotAllowed {
+            if itemService == service {
+                recordProtectionMode(.accessControl, fallbackStatus: nil)
+            }
+            return false
+        }
+        guard attrStatus == errSecSuccess else {
+            return false
+        }
+        if let attrs = attrObj as? [String: Any], attrs[kSecAttrAccessControl as String] != nil {
+            if itemService == service {
+                recordProtectionMode(.accessControl, fallbackStatus: nil)
+            }
+            return false
+        }
+
+        // Confirm the item's secret payload is silently readable without user presence
+        // (rules out locked Keychain false positives).
+        let dataCtx = LAContext()
+        dataCtx.interactionNotAllowed = true
+        let dataQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: itemService,
+            kSecAttrAccount as String: account,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecReturnData as String: true,
+            kSecUseAuthenticationContext as String: dataCtx,
+        ]
+        let (dataStatus, _) = ops.copyMatching(dataQuery)
+        if dataStatus == errSecInteractionNotAllowed {
+            if itemService == service {
+                recordProtectionMode(.accessControl, fallbackStatus: nil)
+            }
+            return false
+        }
+        return dataStatus == errSecSuccess
+    }
+
+    /// Upgrade an existing `.loginKeychainFallback` item to stronger `SecAccessControl` (`.userPresence`)
+    /// when running on a build that supports Data Protection Keychain ACLs.
+    ///
+    /// Safety invariant:
+    /// 1. Pre-flight probes ACL support with a benign temporary account BEFORE deleting the existing item;
+    ///    if the build cannot add `.userPresence` items (e.g. unsigned/ad-hoc `-34018`), the existing
+    ///    item is never touched or deleted.
+    /// 2. If the hardened re-add fails unexpectedly after delete, immediately rolls back by re-adding
+    ///    the fallback item with `data` so the stored secret is never lost.
+    @discardableResult
+    static func upgradeExistingItemACLIfNeeded(
+        service itemService: String,
+        account: String,
+        data: Data,
+        accessFlags: SecAccessControlCreateFlags,
+        ops: KeychainACLUpgradeOps = .live
+    ) -> Bool {
+        guard !accessFlags.isEmpty else { return true }
+        guard existingItemNeedsACLUpgrade(service: itemService, account: account, ops: ops) else {
+            return true
+        }
+
+        let (maybeACL, createStatus) = ops.createAccessControl(accessFlags)
+        guard let accessControl = maybeACL else {
+            if itemService == service {
+                recordProtectionMode(.loginKeychainFallback, fallbackStatus: createStatus)
+            }
+            return true
+        }
+
+        // Step 1: Pre-flight probe on a temporary staging account so unsigned builds never delete
+        // the working fallback item.
+        let probeAccount = "\(account).acl_probe.\(UUID().uuidString)"
+        let probeAttrs: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: itemService,
+            kSecAttrAccount as String: probeAccount,
+            kSecAttrAccessControl as String: accessControl,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            kSecValueData as String: Data([0x00]),
+        ]
+        let probeStatus = ops.add(probeAttrs)
+        if probeStatus == errSecSuccess {
+            let probeDeleteQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: itemService,
+                kSecAttrAccount as String: probeAccount,
+            ]
+            _ = ops.delete(probeDeleteQuery)
+        } else {
+            if itemService == service {
+                recordProtectionMode(.loginKeychainFallback, fallbackStatus: probeStatus)
+            }
+            logger.notice(
+                "Keychain ACL upgrade skipped; fallback item preserved (service=\(itemService, privacy: .public), acl_upgrade_skipped=true, acl_status=\(probeStatus, privacy: .public))"
+            )
+            return true
+        }
+
+        // Step 2: Replace fallback item with hardened `.userPresence` ACL item, with rollback on failure.
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: itemService,
+            kSecAttrAccount as String: account,
+        ]
+        let deleteStatus = ops.delete(deleteQuery)
+        guard deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound else {
+            if itemService == service {
+                recordProtectionMode(.loginKeychainFallback, fallbackStatus: deleteStatus)
+            }
+            logger.error(
+                "Keychain ACL upgrade delete failed; existing item preserved (service=\(itemService, privacy: .public), status=\(deleteStatus, privacy: .public))"
+            )
+            return true
+        }
+
+        let hardenedAttrs: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: itemService,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessControl as String: accessControl,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            kSecValueData as String: data,
+        ]
+        let hardenedStatus = ops.add(hardenedAttrs)
+        if hardenedStatus == errSecSuccess {
+            if itemService == service {
+                recordProtectionMode(.accessControl, fallbackStatus: nil)
+            }
+            logger.notice(
+                "Keychain item upgraded to SecAccessControl (service=\(itemService, privacy: .public), acl_upgraded=true)"
+            )
+            return true
+        }
+
+        // Rollback: restore the fallback item immediately so the secret is never lost.
+        let fallbackAttrs: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: itemService,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            kSecValueData as String: data,
+        ]
+        let rollbackStatus = ops.add(fallbackAttrs)
+        if rollbackStatus == errSecSuccess {
+            if itemService == service {
+                recordProtectionMode(.loginKeychainFallback, fallbackStatus: hardenedStatus)
+            }
+            logger.error(
+                "Keychain ACL upgrade add failed; rolled back to fallback item (service=\(itemService, privacy: .public), acl_status=\(hardenedStatus, privacy: .public))"
+            )
+            return true
+        }
+        logger.error(
+            "Keychain ACL upgrade rollback failed (service=\(itemService, privacy: .public), acl_status=\(hardenedStatus, privacy: .public), rollback_status=\(rollbackStatus, privacy: .public))"
+        )
+        return false
+    }
+
     private static func upsertKeychainItem(
         service itemService: String,
         account: String,
@@ -495,6 +708,14 @@ enum VaultKeychainHelper {
             data: data
         )
         if updateStatus == errSecSuccess {
+            if !accessFlags.isEmpty {
+                return upgradeExistingItemACLIfNeeded(
+                    service: itemService,
+                    account: account,
+                    data: data,
+                    accessFlags: accessFlags
+                )
+            }
             return true
         }
         if updateStatus == errSecItemNotFound {
