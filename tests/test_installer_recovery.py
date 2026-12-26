@@ -228,7 +228,7 @@ def test_invalid_optional_components_do_not_damage_previous_installation(tmp_pat
     if fail == "optional":
         (root / "data/skills/record-for-agent/sentinel").unlink()
         (root / "data/skills/record-for-agent").rmdir()
-    skill = root / "artifacts/record-for-agent-skill-v0.2.1-beta.1.zip"
+    skill = root / "artifacts/record-for-agent-skill-v0.2.1-beta.2.zip"
     with zipfile.ZipFile(skill, "w") as z:
         directory = "missing" if fail == "companion" else "record-for-agent"
         z.writestr(f"{directory}/SKILL.md", "Synthetic skill")
@@ -279,9 +279,23 @@ def test_parallel_install_fails_before_moving_current_runtime(tmp_path):
     _assert_unchanged(root)
 
 
+def test_install_only_uses_the_record_skill_with_withdrawal_support(tmp_path):
+    root = _fixture(tmp_path, old=False)
+    for release in ("1", "2"):
+        skill = root / f"artifacts/record-for-agent-skill-v0.2.1-beta.{release}.zip"
+        with zipfile.ZipFile(skill, "w") as archive:
+            archive.writestr("record-for-agent/SKILL.md", f"revision {release}")
+        _checksum(skill)
+    result = _run(root)
+    assert not result.returncode, result.stderr
+    installed = root / "data/skills/record-for-agent"
+    assert (installed / "SKILL.md").read_text() == "revision 2"
+    assert (installed / ".rawmemory-package.sha256").is_file()
+
+
 def test_upgrade_keeps_edits_to_local_audio_skill(tmp_path):
     root = _fixture(tmp_path)
-    skill = root / "artifacts/record-for-agent-skill-v0.2.1-beta.1.zip"
+    skill = root / "artifacts/record-for-agent-skill-v0.2.1-beta.2.zip"
     with zipfile.ZipFile(skill, "w") as archive:
         archive.writestr("record-for-agent/SKILL.md", "Updated skill")
     _checksum(skill)

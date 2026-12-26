@@ -42,7 +42,7 @@ DMG_FILE="RawMemory-v0.5.0-beta.10-darwin-arm64.dmg"
 CLIP_FILE="Clip-for-Agent-v0.1.5-darwin-arm64.zip"
 CLIP_EXPECTED_VERSION="0.1.5"
 CLIP_EXPECTED_BUILD="7"
-SKILL_FILE="record-for-agent-skill-v0.2.1-beta.1.zip"
+SKILL_FILE="record-for-agent-skill-v0.2.1-beta.2.zip"
 DIAG_FILE="diagnostics.sh"
 
 derive_release_filenames() {
