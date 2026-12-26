@@ -1323,8 +1323,12 @@ def expand_markdown_card(
 
     resolved_evidence: list[dict[str, Any]] = []
     if store is not None:
+        from .store import HubStoreError
+
+        # A source can expire or be withdrawn after the card was checked.
+        # A failed recheck invalidates the derivative and any fragments already read.
         for eid in card.evidence_ids[:8]:
-            with contextlib.suppress(Exception):
+            try:
                 ev_res = store.expand(
                     eid,
                     kind="raw",
@@ -1338,13 +1342,16 @@ def expand_markdown_card(
                     not ordinary_source(rec.get("source"))
                     or str(rec.get("privacy_tier") or "").strip().lower() == "local_only"
                 ):
-                    continue
+                    raise HubStoreError("Evidence unavailable", 403)
                 if context_before > 0 or context_after > 0:
-                    with contextlib.suppress(Exception):
-                        ev_res["exchange_window"] = store.get_evidence_context_window(
-                            eid, before=context_before, after=context_after, agent=True
-                        )
+                    ev_res["exchange_window"] = store.get_evidence_context_window(
+                        eid, before=context_before, after=context_after, agent=True
+                    )
                 resolved_evidence.append(ev_res)
+            except HubStoreError:
+                raise
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                raise HubStoreError("Evidence unavailable", 404) from exc
 
     return redact_agent_payload(
         {

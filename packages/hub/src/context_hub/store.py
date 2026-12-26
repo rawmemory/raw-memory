@@ -4636,14 +4636,26 @@ class HubStore:
             return archive_references.agent_record(payload)
         return agent_voice_record(payload) if agent else payload
 
+    def _raw_expansion_scope(self, conn: sqlite3.Connection, *, agent: bool) -> str:
+        """A direct reference must still be readable, including the cited turn itself.
+
+        Use L0's own expiry, independent of any derived memory's lifetime.
+        Owner inspection and the history-aware related() query have separate rules.
+        """
+        if not agent:
+            return "r.deleted=0"
+        return (
+            f"r.deleted=0 AND {raw_scope_sql('r', at_ms=now_ms())} "
+            f"AND {self._voice_child_filter_sql(conn, 'r')}"
+        )
+
     def get_raw(self, raw_id: str, *, agent: bool = False) -> dict[str, Any]:
         with self._tx(False) as conn:
+            scope = self._raw_expansion_scope(conn, agent=agent)
             row = conn.execute(
-                "SELECT * FROM raw_events WHERE id=? AND deleted=0", (raw_id,)
+                f"SELECT r.* FROM raw_events r WHERE r.id=? AND {scope}", (raw_id,)
             ).fetchone()
-            if row is None or (agent and (
-                row["privacy_tier"] == "local_only" or not ordinary_source(row["source"])
-            )):
+            if row is None or (agent and not ordinary_source(row["source"])):
                 raise HubStoreError("Raw event not found", 404)
             payload = self._hydrate_raw(conn, row, agent=agent)
             desktop_context.project_windows(conn, [payload])
@@ -4681,11 +4693,13 @@ class HubStore:
     ) -> dict[str, Any]:
         """Read a body page. Agent offsets refer to the redacted text, owner offsets to the original."""
         with self._tx(False) as conn:
+            scope = self._raw_expansion_scope(conn, agent=agent)
             row = conn.execute(
-                "SELECT id, source, title, body_text, body_blob_sha256, body_char_len, privacy_tier, locator FROM raw_events WHERE id=? AND deleted=0",
+                f"""SELECT source, title, body_text, body_blob_sha256, locator
+                    FROM raw_events r WHERE r.id=? AND {scope}""",
                 (raw_id,),
             ).fetchone()
-            if row is None or (agent and (row["privacy_tier"] == "local_only" or not ordinary_source(row["source"]))):
+            if row is None or (agent and not ordinary_source(row["source"])):
                 raise HubStoreError("Raw event not found", 404)
             blob_sha = row["body_blob_sha256"]
             inline_text = row["body_text"] or ""
@@ -6028,11 +6042,7 @@ class HubStore:
         where = ["r.deleted = 0"]
         params: list[Any] = []
         clean = agent and not inspect_raw and (not sources or "browser" in sources)
-        voice_clause = (
-            "(r.source != 'voice' OR rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier) >= 1)"
-            if (agent and filter_voice)
-            else ""
-        )
+        voice_clause = self._voice_child_filter_sql(conn, "r") if agent and filter_voice else ""
         if agent:
             where.append(raw_scope_sql("r", at_ms=active_at_ms))
             if voice_clause:
@@ -7061,7 +7071,9 @@ class HubStore:
                 limit=limit,
                 offset=offset,
                 agent=agent,
-                # Explicit browser history and episode inspection remain raw;
+                active_at_ms=now_ms() if agent else None,
+                filter_voice=agent,
+                # Explicit history keeps noisy visits, never expired or unverified content.
                 # search_context uses the cleaned path even when source-scoped.
                 inspect_raw=bool(episode_id) or set(sources or ()) == {"browser"},
             )
@@ -12595,10 +12607,11 @@ class HubStore:
         eff_after = max(0, min(int(after or 0), self._MAX_EVIDENCE_CONTEXT_TURNS))
         eff_max_chars = max(40, min(int(max_chars or 360), self._MAX_EVIDENCE_CONTEXT_CHARS))
         with self._tx(False) as conn:
+            scope = self._raw_expansion_scope(conn, agent=agent)
             row = conn.execute(
-                "SELECT * FROM raw_events WHERE id=? AND deleted=0", (raw_id,)
+                f"SELECT r.* FROM raw_events r WHERE r.id=? AND {scope}", (raw_id,)
             ).fetchone()
-            if row is None or (agent and (row["privacy_tier"] == "local_only" or not ordinary_source(row["source"]))):
+            if row is None or (agent and not ordinary_source(row["source"])):
                 raise HubStoreError("Raw event not found", 404)
 
             def _compact(r: sqlite3.Row, role: str) -> dict[str, Any]:
@@ -12633,18 +12646,15 @@ class HubStore:
                     "turns": [_compact(row, "cited")],
                 }
 
-            priv_clause = (
-                f"AND {raw_scope_sql('r')} AND {self._voice_child_filter_sql(conn, 'r')}"
-                if agent
-                else ""
-            )
             siblings = conn.execute(
                 f"""SELECT r.* FROM raw_events r
                     JOIN episode_events ee ON ee.raw_id = r.id
-                    WHERE ee.episode_id=? AND r.deleted=0 {priv_clause}
+                    WHERE ee.episode_id=? AND {scope}
                     ORDER BY r.t_start ASC, r.id ASC""",
                 (ep_id,),
             ).fetchall()
+            if agent:
+                siblings = [s for s in siblings if ordinary_source(s["source"])]
 
             # Prefer same session_id when multiple concurrent ai_chat sessions share an episode
             target_sess = (json.loads(row["event_json"] or "{}").get("context") or {}).get(
