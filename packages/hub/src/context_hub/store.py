@@ -13472,6 +13472,21 @@ class HubStore:
             protected_ids=mmr_promoted,
         )
 
+    @staticmethod
+    def _adjacent_chat_followup_sql(*, at_ms: int) -> str:
+        """Index-backed per-target SQL for immediate `+1` `ai_chat` follow-ups via `idx_raw_episode_time`."""
+        return (
+            "SELECT id, episode_id, actor, t_start, title, body_text, body_blob_sha256 "
+            "FROM raw_events "
+            "WHERE episode_id = ? "
+            "AND t_start >= ? AND t_start <= ? "
+            "AND +deleted = 0 "
+            "AND +source = 'ai_chat' "
+            f"AND {raw_scope_sql(at_ms=at_ms)} "
+            "ORDER BY t_start ASC "
+            "LIMIT 24"
+        )
+
     # ------------------------------------------------------------------
     # L4 High-Level Agent Consumption Queries & Context Pack
     # ------------------------------------------------------------------
@@ -14087,58 +14102,53 @@ class HubStore:
             ]
             if chat_targets:
                 q_units_pack = extract_salient_query_units(query or "", project=normalized_project)
-                ep_ids_f = list({str(r["episode_id"]) for r in chat_targets})
                 top_raw_ids_f = {str(r["id"]) for r in raw_snippets[:6] if r.get("id")}
                 now_f = _current_now_ms()
-                ph_f = ",".join("?" for _ in ep_ids_f)
-                with self._tx(False) as conn:
-                    ep_turn_rows = conn.execute(
-                        f"""SELECT id, episode_id, actor, t_start, title, body_text, body_blob_sha256
-                            FROM raw_events
-                            WHERE episode_id IN ({ph_f})
-                              AND deleted = 0
-                              AND source = 'ai_chat'
-                              AND {raw_scope_sql(at_ms=now_f)}
-                            ORDER BY episode_id, t_start ASC, id ASC""",
-                        ep_ids_f,
-                    ).fetchall()
-                turns_by_ep: dict[str, list[sqlite3.Row]] = defaultdict(list)
-                for tr in ep_turn_rows:
-                    turns_by_ep[str(tr["episode_id"])].append(tr)
+                followup_sql = self._adjacent_chat_followup_sql(at_ms=now_f)
                 self_actors = {"self", "owner", "user", "me"}
-                for r in chat_targets:
-                    rid_t = str(r["id"])
-                    ep_list = turns_by_ep.get(str(r["episode_id"])) or []
-                    pos = next((i for i, tr in enumerate(ep_list) if str(tr["id"]) == rid_t), -1)
-                    if pos < 0 or pos + 1 >= len(ep_list):
-                        continue
-                    nxt = ep_list[pos + 1]
-                    nxt_id = str(nxt["id"])
-                    if nxt_id in top_raw_ids_f or nxt["body_blob_sha256"]:
-                        continue
-                    gap_ms = int(nxt["t_start"] or 0) - int(r.get("t_start") or 0)
-                    if gap_ms < 0 or gap_ms > 900_000:
-                        continue
-                    cur_is_self = str(r.get("actor") or "").casefold() in self_actors
-                    nxt_is_self = str(nxt["actor"] or "").casefold() in self_actors
-                    if cur_is_self == nxt_is_self:
-                        continue
-                    nxt_body = str(nxt["body_text"] or "").strip()
-                    if nxt_is_self:
-                        nxt_reply = project_reply(nxt_body, dict(nxt))
-                        if nxt_reply is not None:
-                            nxt_body = nxt_reply.authored.strip()
-                        if is_pseudo_self_turn(nxt_body)[0]:
+                with self._tx(False) as conn:
+                    for r in chat_targets:
+                        rid_t = str(r["id"])
+                        t0 = int(r.get("t_start") or 0)
+                        if t0 <= 0:
                             continue
-                    if not (16 <= len(nxt_body) <= 240):
-                        continue
-                    if q_units_pack:
-                        n_sc, _, _, _ = score_query_salience(q_units_pack, body=nxt_body)
-                        if n_sc < 1.0:
+                        ep_list = sorted(
+                            conn.execute(
+                                followup_sql,
+                                (str(r["episode_id"]), t0, t0 + 900_000),
+                            ).fetchall(),
+                            key=lambda tr: (int(tr["t_start"] or 0), str(tr["id"])),
+                        )
+                        pos = next((i for i, tr in enumerate(ep_list) if str(tr["id"]) == rid_t), -1)
+                        if pos < 0 or pos + 1 >= len(ep_list):
                             continue
-                    compact_next = " ".join(nxt_body.split())[:160]
-                    if compact_next:
-                        followup_by_raw_id[rid_t] = f" → {compact_next}"
+                        nxt = ep_list[pos + 1]
+                        nxt_id = str(nxt["id"])
+                        if nxt_id in top_raw_ids_f or nxt["body_blob_sha256"]:
+                            continue
+                        gap_ms = int(nxt["t_start"] or 0) - t0
+                        if gap_ms < 0 or gap_ms > 900_000:
+                            continue
+                        cur_is_self = str(r.get("actor") or "").casefold() in self_actors
+                        nxt_is_self = str(nxt["actor"] or "").casefold() in self_actors
+                        if cur_is_self == nxt_is_self:
+                            continue
+                        nxt_body = str(nxt["body_text"] or "").strip()
+                        if nxt_is_self:
+                            nxt_reply = project_reply(nxt_body, dict(nxt))
+                            if nxt_reply is not None:
+                                nxt_body = nxt_reply.authored.strip()
+                            if is_pseudo_self_turn(nxt_body)[0]:
+                                continue
+                        if not (16 <= len(nxt_body) <= 240):
+                            continue
+                        if q_units_pack:
+                            n_sc, _, _, _ = score_query_salience(q_units_pack, body=nxt_body)
+                            if n_sc < 1.0:
+                                continue
+                        compact_next = " ".join(nxt_body.split())[:160]
+                        if compact_next:
+                            followup_by_raw_id[rid_t] = f" → {compact_next}"
 
         prepared_raw: list[dict[str, Any]] = []
         for rank, r in enumerate(raw_snippets[:6]):

@@ -676,6 +676,40 @@ def test_w3f_adjacent_short_episode_followup_continuity_and_privacy_guard(tmp_pa
         assert "LOCAL_ONLY_FOLLOWUP_SECRET_99" not in json.dumps(pack_priv, ensure_ascii=False)
 
 
+def test_w3f_adjacent_chat_followup_sql_uses_idx_raw_episode_time_without_source_scan(
+    tmp_path: Path,
+) -> None:
+    """EXPLAIN QUERY PLAN regression guard: follow-up lookup MUST use `idx_raw_episode_time`
+    with zero `idx_raw_source_time` full-channel scan and zero `TEMP B-TREE`."""
+    with closing(HubStore(tmp_path / "hub_w3f_eqp")) as store:
+        now = now_ms()
+        for i in range(40):
+            store.ingest_event(
+                _make_ev(
+                    f"ev_eqp_{i:02d}",
+                    source="ai_chat",
+                    kind="chat_turn",
+                    actor="codex" if i % 2 == 0 else "self",
+                    title=f"Turn {i}",
+                    text=f"Sample turn content {i}",
+                    t_start=now - 500_000 + i * 1_000,
+                    episode_id=f"ep_eqp_{i // 4}",
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+        sql = HubStore._adjacent_chat_followup_sql(at_ms=now)
+        with store._tx(False) as conn:
+            plan_rows = conn.execute(
+                f"EXPLAIN QUERY PLAN {sql}",
+                ("ep_eqp_0", now - 500_000, now - 500_000 + 900_000),
+            ).fetchall()
+        plan_text = " | ".join(str(r[-1]) for r in plan_rows)
+        assert "idx_raw_episode_time" in plan_text, f"Expected idx_raw_episode_time, got: {plan_text}"
+        assert "idx_raw_source_time" not in plan_text, f"Must not scan idx_raw_source_time: {plan_text}"
+        assert "TEMP B-TREE" not in plan_text.upper(), f"Unexpected TEMP B-TREE in plan: {plan_text}"
+
+
 # ---------------------------------------------------------------------------
 # Fix 4: Stricter `md_strong` Upfront Budget Reservation (`mcp_server.py`)
 # ---------------------------------------------------------------------------
