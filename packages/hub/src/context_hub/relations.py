@@ -1512,41 +1512,22 @@ def _derive_voice_context_edges(
     *,
     raw_id: str,
     eff_project_str: str | None,
-) -> tuple[
-    list[tuple[str, str, str, str, float, str, str]],
-    list[tuple[str, str, str, str, str, str, str, str | None, int, float, str]],
-]:
+) -> list[tuple[str, str, str, str, str, str, str, str | None, int, float, str]]:
     """Deterministically link an eligible voice segment to overlapping meetings & tight co-occurring activity.
 
+    Emits strictly `raw -> raw` edges (`during_meeting`, `co_occurred_with`) tracked via
+    `relation_raw_refs` — never copies foreign `calendar_event_id`/`meeting_id` onto the voice
+    event's own entities/edges so downgrade, deletion, and expiry cascade cleanly with zero leaks.
     100% derivable from visible L0 `raw_events` (zero `local_only`, deleted, Vault, expired,
     observation-only, or mechanical tool_trace targets; never emits `execution` or `temporal` edges).
     """
     t_start = int(event.get("t_start") or 0)
     if t_start <= 0:
-        return [], []
+        return []
     t_end = max(t_start, int(event.get("t_end") or t_start))
     now = now_ms()
-    extra_entities: list[tuple[str, str, str, str, float, str, str]] = []
     extra_edges: list[tuple[str, str, str, str, str, str, str, str | None, int, float, str]] = []
-    seen_ent: set[tuple[str, str, str]] = set()
     seen_edg: set[tuple[str, str, str, str, str, str]] = set()
-
-    def _emit_ent(etype: str, ekey: str, role: str, conf: float = 1.0, meta: dict[str, Any] | None = None) -> None:
-        k = (etype, ekey, role)
-        if not ekey or k in seen_ent:
-            return
-        seen_ent.add(k)
-        extra_entities.append(
-            (
-                raw_id,
-                etype,
-                ekey,
-                role,
-                float(conf),
-                "resolved",
-                json.dumps(meta or {}, ensure_ascii=False, separators=(",", ":")),
-            )
-        )
 
     def _emit_edg(
         dim: str,
@@ -1630,12 +1611,6 @@ def _derive_voice_context_edges(
             float(ov.get("confidence") or 0.92),
             {"channel": "voice", "target_source": cal_src},
         )
-        for id_field, prefix in (("calendar_event_id", "calendar_event:"), ("meeting_id", "meeting:")):
-            raw_mid = str(cal_ctx.get(id_field) or "").strip()
-            if raw_mid:
-                mk = raw_mid if raw_mid.startswith(prefix) else f"{prefix}{raw_mid[:120]}"
-                _emit_ent("meeting", mk, "linked", 0.92, {"channel": "voice"})
-                _emit_edg("project", "raw", raw_id, "during_meeting", "meeting", mk, 0.92, {"channel": "voice"})
         matched_meetings += 1
         if matched_meetings >= 3:
             break
@@ -1700,7 +1675,7 @@ def _derive_voice_context_edges(
         if picked >= 3:
             break
 
-    return extra_entities, extra_edges
+    return extra_edges
 
 
 def sync_relations_for_raw(
@@ -1777,18 +1752,12 @@ def sync_relations_for_raw(
         ctx_v = event.get("context") if isinstance(event.get("context"), dict) else {}
         eff_p = project if (project is not None and str(project).strip()) else (event.get("project") or ctx_v.get("project"))
         eff_p_str = str(eff_p).strip().lower() if eff_p else None
-        v_ents, v_edges = _derive_voice_context_edges(
+        v_edges = _derive_voice_context_edges(
             conn,
             event,
             raw_id=raw_id,
             eff_project_str=eff_p_str,
         )
-        if v_ents:
-            seen_ek = {(r[1], r[2], r[3]) for r in entity_rows}
-            for ve in v_ents:
-                if (ve[1], ve[2], ve[3]) not in seen_ek:
-                    seen_ek.add((ve[1], ve[2], ve[3]))
-                    entity_rows.append(ve)
         if v_edges:
             seen_gk = {(r[1], r[2], r[3], r[4], r[5], r[6]) for r in edge_rows}
             for vg in v_edges:

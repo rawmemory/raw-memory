@@ -756,7 +756,16 @@ def test_p1_1b_voice_db_cross_channel_links_find_related_and_privacy_cascades(tm
             ).fetchall()
             v_noproj_set = {(r[0], r[1], r[2], r[3]) for r in v_noproj_edges}
             assert ("project", "during_meeting", "raw", "ev_cal_sync") in v_noproj_set
-            assert ("project", "during_meeting", "meeting", "calendar_event:cal-sync-4c") in v_noproj_set
+            # Foreign `calendar_event_id` MUST NOT be copied onto the voice event's own entities/edges
+            # so calendar downgrade/delete/expiry cascades cleanly with zero leaked meeting keys!
+            assert ("project", "during_meeting", "meeting", "calendar_event:cal-sync-4c") not in v_noproj_set
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_entities "
+                    "WHERE event_id='ev_voice_noproj_ok' AND entity_key='calendar_event:cal-sync-4c'"
+                ).fetchone()[0]
+                == 0
+            )
             assert ("project", "co_occurred_with", "raw", "ev_br_doc") in v_noproj_set
             assert ("project", "co_occurred_with", "raw", "ev_chat_prose") in v_noproj_set
             assert ("work_item", "updates_work_item", "work_item", "work_item:REC-319") in v_noproj_set
@@ -848,22 +857,199 @@ def test_p1_1b_voice_db_cross_channel_links_find_related_and_privacy_cascades(tm
                 == 1
             )
 
+        # Calendar-event privacy cascade (`#817` P1): downgrade -> restore -> delete MUST leave
+        # ZERO surviving relation_edges, relation_entities, or anchor hits for `ev_cal_sync` or `cal-sync-4c`!
+        hub.update_raw_privacy("ev_cal_sync", "local_only")
+        with hub.read_snapshot() as conn:
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_edges "
+                    "WHERE dst_id IN ('ev_cal_sync', 'calendar_event:cal-sync-4c') "
+                    "   OR evidence_raw_id = 'ev_cal_sync'"
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_entities "
+                    "WHERE event_id = 'ev_cal_sync' OR entity_key = 'calendar_event:cal-sync-4c'"
+                ).fetchone()[0]
+                == 0
+            )
+        assert hub.query_relations(anchor="calendar_event:cal-sync-4c", agent=True)["timeline"] == []
+        assert "ev_cal_sync" not in json.dumps(
+            mcp_server.execute_find_related(hub, item_id="ev_voice_noproj_ok", limit=10), ensure_ascii=False
+        )
+
+        # Restore calendar event -> `during_meeting` raw->raw edge restored cleanly via `relation_raw_refs`!
+        hub.update_raw_privacy("ev_cal_sync", "shareable")
+        with hub.read_snapshot() as conn:
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_edges "
+                    "WHERE evidence_raw_id='ev_voice_noproj_ok' AND relation='during_meeting' "
+                    "  AND dst_kind='raw' AND dst_id='ev_cal_sync'"
+                ).fetchone()[0]
+                == 1
+            )
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_entities "
+                    "WHERE event_id='ev_voice_noproj_ok' AND entity_key='calendar_event:cal-sync-4c'"
+                ).fetchone()[0]
+                == 0
+            )
+
+        # Delete calendar event -> permanently 0 surviving edges/entities/anchor hits!
+        hub.delete_raw("ev_cal_sync")
+        with hub.read_snapshot() as conn:
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_edges "
+                    "WHERE dst_id IN ('ev_cal_sync', 'calendar_event:cal-sync-4c') "
+                    "   OR evidence_raw_id = 'ev_cal_sync'"
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_entities "
+                    "WHERE event_id = 'ev_cal_sync' OR entity_key = 'calendar_event:cal-sync-4c'"
+                ).fetchone()[0]
+                == 0
+            )
+        assert hub.query_relations(anchor="calendar_event:cal-sync-4c", agent=True)["timeline"] == []
+
+        # TTL expiry cascade on overlapping structured meeting (`meetings.demo`):
+        # `prune_expired_relations` purges both the meeting's own rows AND the voice's `during_meeting` edge!
+        _ingest(
+            hub,
+            "ev_mtg_ttl",
+            source="meetings.demo",
+            kind="meeting_record",
+            t_start=t0 - 30_000,
+            t_end=t0 + 1_200_000,
+            project="cobalt-engine",
+            title="Expiring Meeting Record",
+            text="Temporary meeting transcript.",
+            context={"meeting_id": "mtg-ttl-4c"},
+            valid_until=now_ms() + 60_000,
+        )
+        _ingest(
+            hub,
+            "ev_voice_ttl_check",
+            source="voice",
+            kind="transcript_segment",
+            t_start=t0 + 15_000,
+            t_end=t0 + 25_000,
+            actor="unknown",
+            project=None,
+            title="Voice during expiring meeting",
+            text="I personally took notes during this meeting.",
+            context={
+                "recording_group_id": "grp-ttl-4c",
+                "speaker_assessment": "personal_note",
+                "assessment_source": "manual",
+            },
+            tier="shareable",
+        )
+        with hub.read_snapshot() as conn:
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_edges "
+                    "WHERE evidence_raw_id='ev_voice_ttl_check' AND dst_kind='raw' AND dst_id='ev_mtg_ttl'"
+                ).fetchone()[0]
+                == 1
+            )
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_entities "
+                    "WHERE event_id='ev_voice_ttl_check' AND entity_key='meeting:mtg-ttl-4c'"
+                ).fetchone()[0]
+                == 0
+            )
+        with hub._tx(True) as conn:
+            conn.execute("UPDATE raw_events SET valid_until = ? WHERE id = 'ev_mtg_ttl'", (now_ms() - 1_000,))
+            pruned = relations.prune_expired_relations(conn, at_ms=now_ms(), limit=50)
+            assert pruned["raw_events_pruned"] >= 1
+        with hub.read_snapshot() as conn:
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_edges "
+                    "WHERE dst_id IN ('ev_mtg_ttl', 'meeting:mtg-ttl-4c') OR evidence_raw_id = 'ev_mtg_ttl'"
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_entities "
+                    "WHERE event_id = 'ev_mtg_ttl' OR entity_key = 'meeting:mtg-ttl-4c'"
+                ).fetchone()[0]
+                == 0
+            )
+        assert hub.query_relations(anchor="meeting:mtg-ttl-4c", agent=True)["timeline"] == []
+
 
 # ===========================================================================
-# 3. Live Read-Only DB Smoke Guard (strict mode=ro, zero PII, WAL unchanged)
+# 3. Read-Only WAL Zero-Write & Live RO DB Smoke Guards (zero PII)
 # ===========================================================================
 
 
-def test_live_ro_db_superhub_person_self_bounded_and_wal_unchanged() -> None:
+def test_isolated_wal_ro_db_query_relations_leaves_wal_and_data_version_unchanged(tmp_path: Path) -> None:
+    """Deterministic CI-safe proof that `read_only=True` `query_relations` performs zero WAL writes."""
+    hub_dir = tmp_path / "hub_ro_wal"
+    with closing(HubStore(hub_dir)) as hub:
+        now = now_ms()
+        for i in range(12):
+            _ingest(
+                hub,
+                f"ev_ro_{i:02d}",
+                source="browser" if i % 2 == 0 else "ai_chat",
+                kind="page_visit" if i % 2 == 0 else "chat_turn",
+                t_start=now - (20 - i) * 1_000,
+                actor="self",
+                project="cobalt-engine",
+                title=f"RO Event {i}",
+                text=f"Synthetic RO payload {i}",
+            )
+
+    db_path = hub_dir / "hub.sqlite3"
+    wal_path = hub_dir / "hub.sqlite3-wal"
+    observer = sqlite3.connect(str(db_path), timeout=2.0, isolation_level=None)
+    try:
+        assert str(observer.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+        dv_before = observer.execute("PRAGMA data_version").fetchone()[0]
+        wal_before = (wal_path.stat().st_size, wal_path.stat().st_mtime_ns) if wal_path.exists() else None
+
+        with closing(HubStore(hub_dir, read_only=True)) as ro:
+            assert ro.read_only is True
+            assert ro.is_schema_current() is True
+            with ro._tx(False) as conn:
+                assert int(conn.execute("PRAGMA query_only").fetchone()[0]) == 1
+            res = ro.query_relations(person="self", limit=10, agent=True)
+            assert res["status"] == "ok"
+            assert len(res["timeline"]) == 10
+
+        dv_after = observer.execute("PRAGMA data_version").fetchone()[0]
+        wal_after = (wal_path.stat().st_size, wal_path.stat().st_mtime_ns) if wal_path.exists() else None
+        assert dv_after == dv_before
+        assert wal_after == wal_before
+    finally:
+        observer.close()
+
+
+def test_live_ro_db_superhub_person_self_bounded_query_only() -> None:
+    """Live 9.2 GB RO DB smoke guard (uses PRAGMA query_only=1; avoids racing live daemons on external WAL)."""
     live_dir = Path.home() / ".local/share/context-hub-v2"
     live_db = live_dir / "hub.sqlite3"
     if not live_db.is_file():
         pytest.skip("Live local hub.sqlite3 not present in this environment")
-    wal_path = live_dir / "hub.sqlite3-wal"
-    wal_before = (wal_path.stat().st_size, wal_path.stat().st_mtime_ns) if wal_path.exists() else None
 
     with closing(HubStore(live_dir, read_only=True)) as ro:
+        assert ro.read_only is True
         assert ro.is_schema_current() is True
+        with ro._tx(False) as conn:
+            assert int(conn.execute("PRAGMA query_only").fetchone()[0]) == 1
         # Warm once, then measure
         _ = ro.query_relations(person="self", limit=50, agent=True)
         t0 = time.perf_counter()
@@ -873,6 +1059,3 @@ def test_live_ro_db_superhub_person_self_bounded_and_wal_unchanged() -> None:
         assert len(res["timeline"]) == 50
         assert len({it["source"] for it in res["timeline"]}) >= 2
         assert elapsed_ms < 250.0, f"Warm person='self' query unexpectedly slow: {elapsed_ms:.1f} ms"
-
-    wal_after = (wal_path.stat().st_size, wal_path.stat().st_mtime_ns) if wal_path.exists() else None
-    assert wal_after == wal_before
