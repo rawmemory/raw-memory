@@ -16450,3 +16450,11 @@
   }
   .ch-syncs { color: var(--fg); font-size: 13px; overflow-wrap: anywhere; }
   .ch-verify .ch-note { color: var(--muted); }
+  .ch-repair { margin: 16px 0; padding: 0 15px; border: 1px solid var(--line); border-radius: 14px; }
+  .ch-repair-row { display: flex; align-items: center; gap: 12px; padding: 12px 0; font-size: 13px; }
+  .ch-repair-row + .ch-repair-row { border-top: 1px solid var(--line); }
+  .ch-repair-row > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .ch-repair-row > div div { font-size: 12px; color: var(--muted); padding-top: 3px; }
+  @media (max-width: 580px) {
+    .ch-repair-row { align-items: flex-start; flex-direction: column; gap: 7px; }
+  }

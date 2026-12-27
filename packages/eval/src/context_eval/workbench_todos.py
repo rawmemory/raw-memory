@@ -272,7 +272,7 @@ def build_todo_router(
             if todos.hub.in_memory:
                 return {"unavailable": True}
             try:
-                installed = plugins.list_plugins_health_summary() if plugins else []
+                installed = plugins.list_capture_sources() if plugins else []
                 data = workbench_capture_health.snapshot(
                     todos.hub.db_path, now_ms(), plugins=installed, stopped=stopped,
                 )

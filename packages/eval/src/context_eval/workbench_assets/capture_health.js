@@ -1,5 +1,5 @@
 // On-demand only. The owner can compare one source without opening the task board.
-function captureHealthContent(data, checks, labels, providers) {
+function captureHealthContent(data, checks, labels, providers, actions=false) {
   const fmt = n => Number(n).toLocaleString("zh-CN");
   const time = ms => new Date(ms).toLocaleString("zh-CN", {
     month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", second:"2-digit", hour12:false
@@ -17,7 +17,15 @@ function captureHealthContent(data, checks, labels, providers) {
   const name = row => [labels.get(row.source) || (row.source==="other"?"未识别来源":row.source), providers[row.provider] || (row.provider ? webLabel(row.provider) : kinds[row.kind])]
     .filter(Boolean).map(esc).join(" · ");
   const sum = key => fmt(data.channels.reduce((n,r)=>n+r[key],0));
-  const alerts = data.channels.filter(r=>!["quiet","observed"].includes(r.status));
+  const actionable = row => {
+    if (["quiet","observed"].includes(row.status)) return false;
+    if (!data.recovery) return true;
+    if (row.title) return data.recovery.window==="enabled";
+    if (row.kind!=="notification_message") return true;
+    const state = data.recovery.notifications?.find(s=>s.source===row.source)?.state;
+    return !["paused","disabled","no_scope"].includes(state);
+  };
+  const alerts = data.channels.filter(actionable);
   function warning(row) {
     const t = row.title;
     if (t) {
@@ -28,6 +36,9 @@ function captureHealthContent(data, checks, labels, providers) {
         ? `其中 ${fmt(t.denied_in_run)} 条明确报告辅助功能未授权。请检查采集应用的辅助功能权限，切换窗口后再刷新。`
         : "部分应用会隐藏标题。请切换到有标题的窗口，检查辅助功能权限后再刷新。";
       return `<p><strong>窗口标题缺失</strong>${evidence}${next}</p>`;
+    }
+    if (row.kind==="notification_message" && data.recovery?.notifications?.some(s=>s.source===row.source)) {
+      return `<p><strong>${name(row)}</strong>近 48 小时仍有可见消息，未观察到新通知。两路分别统计。</p>`;
     }
     const peer = row.kind==="page_read" ? "网页访问" : row.kind==="visible_message" ? "通知" : "可见消息";
     const next = row.kind==="page_read" ? "检查扩展和站点权限。" : "检查对应采集开关及系统权限。";
@@ -41,7 +52,7 @@ function captureHealthContent(data, checks, labels, providers) {
     }).join("");
     const title = row.title;
     const fields = title ? `<span>可读标题 ${fmt(title.present)} / ${fmt(row.count_30d)}${title.invalid_json?` · 格式异常 ${fmt(title.invalid_json)}`:""}</span>` : "";
-    const flag = row.status==="observed" ? "" : row.status==="quiet" ? "近 48 小时无事件" : "需检查";
+    const flag = row.status==="observed" ? "" : row.status==="quiet" ? "近 48 小时无事件" : actionable(row) ? "需检查" : "";
     return `<details class="ch-stream">
       <summary><span><b>${name(row)}</b>${flag?`<small class="${row.status==="quiet"?"":"ch-caution"}">${flag}</small>`:""}</span>
         <span class="ch-bars" aria-hidden="true">${bars}</span>
@@ -55,8 +66,13 @@ function captureHealthContent(data, checks, labels, providers) {
   }
   const web = data.web || [];
   const webLabel = id => typeof _providerDisplayName === "function" ? _providerDisplayName(id) : id;
-  const webSummary = web.map(w=>`<p><strong>${esc(webLabel(w.provider))}</strong> · ${fmt(w.visits)} 条访问 · ${fmt(w.turns)} 条结构化对话消息</p>`).join("");
-  const webGaps = web.filter(w=>w.visits && !w.turns).length;
+  const bySite = new Map(data.channels.filter(r=>r.kind==="chat_turn" && r.provider).map(r=>[r.provider,r]));
+  const webSummary = web.map(w=>{
+    const chat = bySite.get(w.provider);
+    const last = chat?.last_live_ms ? " · 最近观察到 "+time(chat.last_live_ms) : "";
+    return `<p><strong>${esc(webLabel(w.provider))}</strong> · ${fmt(w.visits)} 条访问 · ${fmt(w.turns)} 条结构化消息，其中 ${fmt(chat?.live_turns||0)} 条有实时采集标记${last}</p>`;
+  }).join("");
+  const webGaps = web.filter(w=>w.visits && !bySite.get(w.provider)?.live_turns).length;
   const syncs = data.syncs || [];
   function syncDetail(row) {
     const label = esc(labels.get(row.source) || row.source);
@@ -83,8 +99,9 @@ function captureHealthContent(data, checks, labels, providers) {
       <div>近 30 天事件<b>${sum("count_30d")}</b></div>
     </div>
     <p class="ch-note">近 48 小时写入 ${fmt(data.writes_48h)} 条，其中 ${fmt(data.older_than_30d)} 条发生在 30 天前，${fmt(data.future)} 条尚未发生。写入可能包含补采。</p>
+    ${captureRecoveryRows(data, labels, time, fmt, actions)}
     ${alerts.length ? `<section class="ch-warnings" aria-label="需要检查">${alerts.map(warning).join("")}</section>` : ""}
-    ${web.length?`<details class="ch-verify"><summary>网页版 AI 对话${webGaps?" · "+webGaps+" 个站点有访问记录，未见结构化消息":""}</summary><div class="ch-syncs">${webSummary}</div><p class="ch-note">按近 30 天支持的域名与对话来源分别计数。访问可能只是打开首页。若确实聊过，请检查浏览器扩展、站点授权和对话采集设置。</p></details>`:""}
+    ${web.length?`<details class="ch-verify"><summary>网页版 AI 对话${webGaps?" · "+webGaps+" 个站点有访问记录，未见实时采集标记":""}</summary><div class="ch-syncs">${webSummary}</div><p class="ch-note">按近 30 天支持的域名与对话来源分别计数。访问可能只是打开首页。历史导入不代表扩展正在采集，合并记录可能不再保留实时标记。</p></details>`:""}
     ${syncs.length?`<details class="ch-verify" ${failures.length?"open":""}><summary>插件同步记录${failures.length?" · "+failures.length+" 项未完成":""}</summary>
        <div class="ch-syncs">${syncs.map(syncDetail).join("")}</div>
        <p class="ch-note">回执只覆盖已配置的同步范围。后台常驻采集可能没有同步回执。首次异常时间按本机开始记录后观察到的结果计算。</p></details>`:""}
@@ -94,6 +111,76 @@ function captureHealthContent(data, checks, labels, providers) {
     ${missing.length?`<p class="ch-note">近 30 天未观察到事件 · ${missing.join("、")}。请查看是否已启用或有符合条件的活动。</p>`:""}
     <p class="ch-note">每格为连续 24 小时，右端最近。展开可看写入时间。仅统计未删除的索引记录，含权限受限和已过期的记录。不同类型不能互作分母。没有新事件可能是没有活动，判断漏采需要核对原始来源。</p>`;
 }
+
+// Sensor reports describe the host. Only the index can show delivery evidence.
+function captureRecoveryRows(data, labels, time, fmt, actions) {
+  const report = data.recovery;
+  if (!report) return "";
+  const rows = [];
+  const add = (name, state, detail, action, label) => {
+    const button = actions && action ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-recovery="${action}">${label}</button>` : "";
+    rows.push(`<div class="ch-repair-row"><div><b>${esc(name)}</b> · ${esc(state)}
+      <div>${esc(detail)}</div></div>${button}</div>`);
+  };
+  const off = {
+    paused:"隐私暂停中", disabled:"采集已关闭", unavailable:"设置不可读"
+  };
+  const focus = data.channels.find(r=>r.source==="window" && r.kind==="window_focus");
+  const t = focus?.title;
+  const last = t?.last_good_ms ? "最近有标题 "+time(t.last_good_ms)+"。" : "近 30 天未观察到有效标题。";
+  if (report.window!=="enabled") {
+    add("窗口标题", off[report.window] || "状态未知",last);
+  } else if (t?.empty_run && t.latest_permission===false && t.last_trust_ms>=(t.last_good_ms||0)) {
+    const denial = t.denied_since_ms && t.denied_since_ms!==t.last_trust_ms
+      ? "本轮首次明确报告未授权 "+time(t.denied_since_ms)+"，最近一次 "+time(t.last_trust_ms)+"。"
+      : time(t.last_trust_ms)+" 报告辅助功能未授权。";
+    add("窗口标题","最近一次权限检查未通过",
+      `${denial}${last}授权后切换两个有标题的窗口，再刷新。`,
+      "accessibility","检查辅助功能");
+  } else {
+    const failed = t?.last_failure;
+    const reason = {window_unavailable:"未找到当前窗口", title_unavailable:"标题读取失败",
+      pending:"窗口信息仍在读取",empty:"应用没有提供标题",access_revoked:"辅助功能权限已撤销"};
+    const state = t?.empty_run ? reason[failed] || "最近记录缺少标题" : t?.last_good_ms ? "已有标题记录" : "等待样本";
+    add("窗口标题",state,last+(t?.empty_run?"部分应用会隐藏标题，请切换窗口后复查。":""));
+  }
+
+  const states = {...off, starting:"启动中", no_scope:"未选择接收范围", stale:"助手状态过期",
+    detached:"监听未连接", unverified:"订阅状态待验证", accessibility_denied:"助手未获得辅助功能权限",
+    registration_failed:"系统订阅失败", center_unavailable:"通知中心不可用", attached:"系统订阅已连接"};
+  for (const sensor of report.notifications || []) {
+    const event = data.channels.find(r=>r.source===sensor.source && r.kind==="notification_message");
+    const label = labels.get(sensor.source)||sensor.source;
+    const when = sensor.since_ms ? "从 "+time(sensor.since_ms)+" 起报告异常。" :
+      sensor.heartbeat_ms ? "助手上次报告 "+time(sensor.heartbeat_ms)+"。" : "";
+    const stamp = event ? "最近入库通知的事件时间 "+time(event.last_event_ms)+"。" : "近 30 天无通知事件。";
+    const hints = {
+      accessibility_denied:"请按系统列出的应用或独立助手核对权限。",
+      no_scope:"检查插件的会话选择，维持原有隐私范围。",
+      attached:"请等下一条符合范围的通知到达，再核对入库时间。",
+      registration_failed:"助手会自动重试，请稍后刷新。",
+      center_unavailable:"等待系统通知中心恢复后复查。",
+      unverified:"当前助手没有提供可核验的成功订阅数。",
+      stale:"请检查对应采集助手是否运行。"
+    };
+    const needs = sensor.state==="accessibility_denied";
+    add(label+" · 通知",states[sensor.state]||"待核对",when+stamp+(hints[sensor.state]||""),
+        needs?"accessibility":null,"检查辅助功能");
+  }
+
+  const web = data.web || [];
+  const live = data.channels.reduce((n,r)=>n+(r.live_turns||0),0);
+  const summary = `近 30 天有 ${fmt(web.reduce((n,w)=>n+w.visits,0))} 条站点访问，${fmt(live)} 条消息带有扩展实时采集标记。`;
+  if (report.web==="approved") {
+    add("网页 AI","工作台已授权",summary+"请在扩展中核对站点和接收地址，用新对话验证。","pair","查看配对");
+  } else if (report.web==="unpaired") {
+    add("网页 AI","尚未批准扩展",summary+"请在扩展中复制 ID，配对后选择允许采集的站点。","pair","配对扩展");
+  } else {
+    add("网页 AI",off[report.web]||"待核对",summary+"请检查隐私暂停、AI 对话开关和本机配置。");
+  }
+  return `<section class="ch-repair" aria-label="采集状态与恢复">${rows.join("")}</section>`;
+}
+
 
 function showCaptureHealth(tools) {
   if (document.querySelector("dialog.ch-health")) return;
@@ -130,7 +217,7 @@ function showCaptureHealth(tools) {
         cache:"no-store", signal:job.signal, maxRetries:0, headers:{"X-Raw-Memory-Workbench":"todos"}
       });
       const labels = new Map((STATE.warehouse?.sources||[]).map(s=>[s.source,_whSourceLabel(s)]));
-      body.innerHTML = captureHealthContent(data, tools.checks(data.capture_windows), labels, tools.providers);
+      body.innerHTML = captureHealthContent(data, tools.checks(data.capture_windows), labels, tools.providers, true);
       body.scrollTop = 0;
     } catch (err) {
       if (!job.signal.aborted) body.innerHTML = '<p role="alert">暂时无法核对，请稍后刷新。当前采集状况未知。</p>';
@@ -139,6 +226,24 @@ function showCaptureHealth(tools) {
     }
   }
   body.addEventListener("click", async event=>{
+    const repair = event.target.closest("[data-recovery]")?.dataset.recovery;
+    if (repair==="pair" || repair==="accessibility") {
+      dismiss();
+      if (repair==="pair") {
+        switchTab("channels","ai_chat");
+        if (STATE.tab==="channels" && STATE.selectedChannel==="ai_chat") openAiPairingPanel();
+      } else if (hasNativeActionBridge()) {
+        try {
+          const opened = await openNativeSystemSettings("accessibility");
+          if (!opened?.ok) throw new Error();
+        } catch (_) {
+          openPermissionPrimer("accessibility");
+        }
+      } else {
+        showToast("在系统设置 → 隐私与安全性 → 辅助功能中，检查实际运行的应用或助手。");
+      }
+      return;
+    }
     const button = event.target.closest('[data-td="compare"]');
     if (!button || refresh.disabled) return;
     const request = {collector:button.dataset.collector};

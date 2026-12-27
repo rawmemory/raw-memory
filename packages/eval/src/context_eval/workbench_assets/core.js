@@ -2626,6 +2626,7 @@ function restoreRouteFromHash() {
     const valid = new Set(["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
     if (!valid.has(tab)) return;
     STATE.tab = tab;
+    STATE.aiPairPending = raw === "channels/ai_chat?pair=1";
     if (tab === "channels" && parts[1]) {
       STATE.selectedChannel = decodeURIComponent(parts.slice(1).join("/"));
     }
@@ -2650,6 +2651,11 @@ window.addEventListener("hashchange", () => {
     const valid = new Set(["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
     if (!valid.has(tab)) return;
     const chSrc = tab === "channels" && parts[1] ? decodeURIComponent(parts.slice(1).join("/")) : undefined;
+    if (raw === "channels/ai_chat?pair=1") {
+      switchTab(tab, chSrc);
+      if (STATE.tab===tab && STATE.selectedChannel===chSrc) openAiPairingPanel();
+      return;
+    }
     if (STATE.tab === tab && (!chSrc || STATE.selectedChannel === chSrc)) return;
     switchTab(tab, chSrc);
   } catch (_) {}

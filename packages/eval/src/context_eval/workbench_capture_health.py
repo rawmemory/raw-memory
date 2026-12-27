@@ -14,6 +14,7 @@ from context_collectors.capture_conversations import PROVIDERS
 from context_collectors.registry import list_channel_specs
 
 from .plugin_manager import capture_counters
+from .workbench_capture_recovery import capture_conditions
 
 DAY = 86_400_000
 # Fixed product concepts only. A connector may put arbitrary private strings in its kind.
@@ -117,18 +118,44 @@ def _titles(db: sqlite3.Connection, start: int, end: int) -> dict[str, Any]:
             CASE WHEN json_type(doc,'$.context.window_title')='text'
                 THEN length(trim(json_extract(doc,'$.context.window_title'),char(9,10,13,32)))>0
                 ELSE 0 END,
-            json_type(doc,'$.context.accessibility_trusted'), doc IS NULL
+            json_type(doc,'$.context.accessibility_trusted'), doc IS NULL,
+            json_extract(doc,'$.context.window_title_status')
         FROM sample ORDER BY t_start""",
         (start, end, end),
     )
     good = missing = denied = malformed = 0
     last_good = first_blank = None
     trusted = None
-    for timestamp, present, permission, invalid in rows:
+    latest_permission = last_trust_ms = denied_since = last_failure = None
+    for timestamp, present, permission, invalid, detail in rows:
         if invalid:
             malformed += 1
             continue
+        last_failure = (
+            detail
+            if detail
+            in (
+                "permission_denied",
+                "access_revoked",
+                "window_unavailable",
+                "title_unavailable",
+                "empty",
+                "pending",
+            )
+            else None
+        )
+        if not present and last_failure in ("permission_denied", "access_revoked"):
+            permission = "false"
+        if permission in ("true", "false"):
+            latest_permission = permission == "true"
+            last_trust_ms = timestamp
+            denied_since = None if latest_permission else (denied_since or timestamp)
         if present:
+            # An older denial must not override later titles from a collector
+            # that omits explicit permission telemetry.
+            if permission != "true":
+                latest_permission = last_trust_ms = denied_since = None
+            last_failure = None
             good += 1
             last_good = timestamp
             first_blank = trusted = None
@@ -141,6 +168,10 @@ def _titles(db: sqlite3.Connection, start: int, end: int) -> dict[str, Any]:
                 denied += int(not trusted)
     return {
         "present": good,
+        "latest_permission": latest_permission,
+        "last_trust_ms": last_trust_ms,
+        "denied_since_ms": denied_since,
+        "last_failure": last_failure,
         "last_good_ms": last_good,
         "empty_run": missing,
         "first_empty_ms": first_blank,
@@ -155,19 +186,33 @@ def _channels(
 ) -> list[dict[str, Any]]:
     # Collect rowids from the partial time index and visit in physical order. Avoid
     # random reads of large payloads when multiple historical imports are interleaved.
+    # Keep imported archives separate from evidence of a working browser connection.
+    web_connectors = tuple("chat-history/" + name for name in WEB_HOSTS)
+    marks = ",".join("?" for _ in web_connectors)
     buckets = db.execute(
-        """WITH sample AS MATERIALIZED (
+        f"""WITH sample AS MATERIALIZED (
                SELECT rowid AS pos FROM raw_events WHERE deleted=0 AND t_start>=? AND t_start<?
                ORDER BY rowid
+           ), events AS (
+               SELECT source,kind,connector,t_start,created_at,
+                   CASE WHEN source='ai_chat' AND kind='chat_turn' AND connector IN ({marks})
+                       THEN CASE WHEN json_valid(event_json)
+                           THEN CASE WHEN json_extract(event_json,'$.context.capture_method')='web_dom'
+                                    AND json_type(event_json,'$.context.history')='false'
+                                THEN coalesce(json_extract(event_json,'$.context.observed_at_ms'),0)
+                           END
+                       END
+                   END AS live_at
+               FROM sample CROSS JOIN raw_events AS raw ON raw.rowid=sample.pos WHERE created_at<?
            )
            SELECT source, kind, CASE WHEN source='ai_chat' THEN connector ELSE '' END,
-               CAST((t_start-?)/86400000 AS INTEGER), count(*), max(t_start), max(created_at)
-           FROM sample CROSS JOIN raw_events AS raw ON raw.rowid=sample.pos WHERE created_at<?
-           GROUP BY 1,2,3,4""",
-        (start, end, start, end),
+               CAST((t_start-?)/86400000 AS INTEGER), count(*), max(t_start), max(created_at),
+               count(live_at), max(live_at) FILTER (WHERE typeof(live_at)='integer' AND live_at>=? AND live_at<?)
+           FROM events GROUP BY 1,2,3,4""",
+        (start, end, *web_connectors, end, start, start, end),
     )
     grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for source, kind, connector, index, count, latest, written in buckets:
+    for source, kind, connector, index, count, latest, written, live, seen in buckets:
         source = source if source in sources else "other"
         kind = kind if kind in _KINDS else "other"
         provider = ""
@@ -186,6 +231,10 @@ def _channels(
                 "last_write_ms": 0,
             }
         row = grouped[key]
+        if provider in WEB_HOSTS and kind == "chat_turn":
+            row["live_turns"] = row.get("live_turns", 0) + live
+            if seen:
+                row["last_live_ms"] = max(row.get("last_live_ms", 0), seen)
         row["days"][index] += count
         row["last_event_ms"] = max(row["last_event_ms"], latest)
         row["last_write_ms"] = max(row["last_write_ms"], written)
@@ -243,6 +292,7 @@ def snapshot(
         return {
             "as_of_ms": end,
             "channels": channels,
+            "recovery": capture_conditions(path.parent, plugins or [], end),
             "syncs": syncs,
             "web": _web_activity(db, start, end, channels),
             "writes_48h": written,

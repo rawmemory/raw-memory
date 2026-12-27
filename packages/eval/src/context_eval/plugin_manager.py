@@ -3052,6 +3052,14 @@ class PluginManager:
     ) -> list[dict[str, Any]]:
         return list(self.list_plugins_detailed(counts_map=counts_map)["plugins"])
 
+    def list_capture_sources(self) -> list[dict[str, Any]]:
+        """Private input to the owner snapshot. Do not return raw heartbeats via an API."""
+        sources = self.list_plugins_health_summary()
+        for plugin in sources:
+            if (plugin.get("daemon_status") or {}).get("configured"):
+                plugin["sensor_status"] = self._read_daemon_health_doc(plugin["id"])
+        return sources
+
     def list_plugins_health_summary(self) -> list[dict[str, Any]]:
         """Lightweight plugin metadata for Context Health (zero SQLite scans, subprocess forks, or log reads)."""
         if not self.plugins_dir.is_dir():

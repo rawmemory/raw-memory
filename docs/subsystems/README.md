@@ -245,7 +245,25 @@ active peer in the same source before suggesting a check. Browser visits
 and structured conversation turns are different units. None of these
 signals can establish the number of missing records. A comparison with
 a local source still requires an explicit owner action.
-See `tests/test_capture_health.py` and `tests/test_plugin_sync_health.py`.
+
+The recovery panel reads settings without rewriting or backing up a broken
+file. A privacy pause or disabled source suppresses repair prompts. Keep the
+time of the first blank sample distinct from the first explicit denial.
+On a permission change the native focus sensor starts a new interval.
+Discard stale callbacks, retry an unavailable activation once after 250 ms
+and strip old titles and document metadata on revocation. A newer readable
+title clears an old denial even when no permission flag was emitted.
+
+For notification sensors use only a fresh heartbeat from the current
+installation and process. Require permission, explicit attachment and a
+positive subscription count. Only indexed events demonstrate delivery.
+Keep raw diagnostics inside the owner process. For web conversations split
+live DOM observations from history and archive records. The pairing route
+only opens the panel. Only the owner's manual action can approve an ID.
+Extension preflight carries no body and does not grant read access.
+
+See `tests/test_capture_health.py`, `tests/test_capture_recovery.py`,
+`tests/test_window_permission_recovery.py` and `tests/test_plugin_sync_health.py`.
 
 `POST /api/todos/sources/audit` accepts only an empty object. It runs at
 most one 30-day comparison per Workbench at a time. The owner UI and

@@ -191,6 +191,25 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
   assert.equal(calls,1);
   assert.match(q(".ch-warnings").textContent,/连续 20 条/);
   assert.equal(q(".ch-stream img"),null);
+  const focus={source:"window",kind:"window_focus",status:"title_gap",days:[10],
+    title:{empty_run:10,latest_permission:false,last_good_ms:1,last_trust_ms:5,first_empty_ms:2}};
+  const notif={source:"im.fixture",kind:"notification_message",status:"check_gap",days:[0]};
+  const report={channels:[focus,notif],web:[{provider:"example",visits:4,turns:3}],
+    recovery:{window:"disabled",web:"paused",notifications:[{source:"im.fixture",state:"no_scope"}]}};
+  const panel=()=>{
+    const el=w.document.createElement("div");
+    el.innerHTML=w.captureHealthContent(report,"",new Map(),{},true);
+    return el;
+  };
+  assert.equal(panel().querySelector(".ch-warnings, [data-recovery], .ch-caution"),null);
+  assert.match(panel().textContent,/未见实时采集标记/);
+  report.recovery.window="enabled";
+  report.recovery.web="unpaired";
+  assert.ok(panel().querySelector('[data-recovery="accessibility"]'));
+  assert.ok(panel().querySelector('[data-recovery="pair"]'));
+  focus.title.empty_run=0;
+  focus.status="observed";
+  assert.equal(panel().querySelector('[data-recovery="accessibility"]'),null);
   assert.equal(w.document.querySelectorAll(".ch-bars i").length,30);
   q("[data-ch=refresh]").click(); await tick();
   assert.equal(calls,2);
@@ -247,3 +266,25 @@ def test_cancelled_snapshot_does_not_return_partial_totals(tmp_path):
     stop.set()
     with pytest.raises(sqlite3.OperationalError):
         snapshot(db, END, stopped=stop)
+
+
+def test_denial_and_blank_intervals_are_independent(tmp_path):
+    rows = [event(END - 12, title="first", trusted=True)]
+    for offset, detail in enumerate(["pending", "title_unavailable", "access_revoked", "unknown"]):
+        rows.append(
+            (
+                *event(END - 10 + offset)[:-1],
+                json.dumps({"context": {"window_title_status": detail}}),
+            )
+        )
+    db = tmp_path / "denial"
+    archive(db, rows)
+    report = snapshot(db, END)["channels"][0]["title"]
+    assert report["first_empty_ms"] == END - 10
+    assert report["denied_since_ms"] == END - 8
+    assert report["latest_permission"] is False and report["last_failure"] is None
+    rows.append((*event(END - 1)[:-1], json.dumps({"context": {"window_title": "new"}})))
+    archive(tmp_path / "recovered", rows)
+    report = snapshot(tmp_path / "recovered", END)["channels"][0]["title"]
+    assert report["empty_run"] == 0
+    assert report["latest_permission"] is None and report["denied_since_ms"] is None
