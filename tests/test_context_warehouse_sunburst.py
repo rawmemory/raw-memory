@@ -1342,7 +1342,7 @@ function hexToMaxChannelSpread(hex) {
 
     # Control hierarchy: scale toggle relocated under Sunburst legend; global bar strictly global actions
     assert out["actsScaleButtons"] == 0
-    assert out["actsButtonsText"] == ["导入聊天记录", "连接数据源", "全部同步"]
+    assert out["actsButtonsText"] == ["采集健康", "导入聊天记录", "连接数据源", "全部同步"]
     assert out["vizScaleButtons"] == 2
     assert out["vizMetricCells"] == 4
 

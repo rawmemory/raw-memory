@@ -1069,7 +1069,7 @@
   const chatProviders={codex:"Codex",antigravity:"Antigravity",antigravity_cli:"Antigravity CLI",claude:"Claude Code",cursor:"Cursor",
     opencode:"OpenCode",gemini_cli:"Gemini CLI",workbuddy:"WorkBuddy",qclaw:"QClaw",deepseek:"DeepSeek Harness"};
   let selectedChat="codex";
-  function sourceChecks(windows={}) {
+  function sourceChecks(windows={},selectId="td-compare-provider") {
     const action=(id,label)=>button("compare",label+" · "+windows[id]+" 天","outlined",
       `data-collector="${id}" data-days="${windows[id]}"`);
     const actions=Object.entries(captureNames)
@@ -1077,8 +1077,8 @@
       .map(([id,name])=>action(id,name)).join("");
     const chat=Number.isInteger(windows.ai_chat)?`
       <div class="td-compare-chat">
-        <label for="td-compare-provider">本机对话</label>
-        <select id="td-compare-provider">${Object.entries(chatProviders).map(([k,v])=>
+        <label for="${selectId}">本机对话</label>
+        <select id="${selectId}">${Object.entries(chatProviders).map(([k,v])=>
           `<option value="${k}"${k===selectedChat?" selected":""}>${v}</option>`).join("")}</select>
         ${action("ai_chat","核对")}
       </div>`:"";
@@ -1139,6 +1139,20 @@
         detail+=row(label,b.eligible?fmt(b.matched)+" / "+fmt(b.eligible):"无样本");
       }
       hint=`${fmt(s.distinct_visits)} 次访问中，${fmt(s.any_matched_visits)} 次有记录，${fmt(s.fully_matched_visits)} 次证据齐全。一次访问可能同时产生页面和搜索证据。`;
+      if (a.gap_hints && (c.unmatched || c.time_only)) {
+        const reasons = {
+          page_visit:{possible_short_revisit:"短停留，可能因复访才达到门槛",changed_route:"页面路径变化",unverified:"页面证据不足"},
+          search_query:{legacy_day_with_page:"有当次页面和同日同词记录",changed_search_source:"搜索词来源变化",
+            changed_term_or_route:"搜索词或路径变化",unverified:"搜索证据不足"}
+        };
+        for (const [kind,labels] of Object.entries(reasons)) {
+          for (const [key,label] of Object.entries(labels)) {
+            const n = a.gap_hints[kind]?.[key];
+            if (Number.isSafeInteger(n) && n>0) detail+=row(label,fmt(n)+" 条");
+          }
+        }
+        hint+=" 以上线索只细分未匹配和仅时间相近的记录。同日同词按 UTC 日计算，无法证明当次搜索已采集。核对不会自动补录。";
+      }
       const origins=a.by_search_source;
       if (origins && a.by_kind.search_query.eligible) {
         for (const [key,label] of [["url","网址中的搜索词"],["content_annotations","访问标注词"],["keyword_search_terms","网址关联词"]]) {
@@ -1525,6 +1539,12 @@
     else if (key==="status") { filter=value; if (value) mode="all"; }
     else return;
     paintList({reset:true});
+  });
+  window.openCaptureHealth=()=>showCaptureHealth({
+    checks: windows=>sourceChecks(windows,"ch-provider"),
+    result: captureResult,
+    providers: chatProviders,
+    compare: (body,signal)=>api("/sources/compare",body,signal)
   });
   window.openWorkInventory=()=>{
     if (!$(".td-bar")) layout();

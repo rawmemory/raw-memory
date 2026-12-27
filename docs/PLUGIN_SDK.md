@@ -290,3 +290,18 @@ raw-memory-eval plugin verify ./rawmemory-connector-demo
 # 3. 打包成 .rmplugin + 计算 SHA-256 + 生成 registry-entry.json
 raw-memory-eval plugin pack ./rawmemory-connector-demo --out-dir ./dist
 ```
+
+
+## 工作台采集健康
+
+同步动作可在标准 JSON 摘要顶层返回可选的 `capture_health` 对象。宿主只接收下列非负整数，缺失项保持未知。不要把个人标识、查询条件或错误原文放进这个对象。
+
+| 字段 | 含义 |
+| --- | --- |
+| `eligible` | 确认枚举完整后，当前范围内符合条件的条目数。没有确切总数时省略 |
+| `fetched` | 本轮扫描已取得的条目数。分批时按同一范围累计 |
+| `limited` | 已取得的条目中只有部分内容的数量 |
+| `last_complete_ms` | 当前范围最近一次完整读取且本地接收确认的时间，Unix 毫秒 |
+| `first_incomplete_ms` | 上次完整同步后首次发现未完成的时间，Unix 毫秒。恢复后清除 |
+
+账号或选择范围变化时请隔离累计值。宿主另行记录本轮连续失败的首次观测时间。权限检查和配置动作不能覆盖同步回执。工作台只展示已观测到的时间和数量，不能由此推定漏采条数或完整率。

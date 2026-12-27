@@ -2052,6 +2052,19 @@ final class EngineManager {
         }
     }
 
+    func fetchCaptureAlerts() async -> CaptureAlertSummary? {
+        guard canContactWorkbench, collectionEnabled else { return nil }
+        var request = URLRequest(url: baseURL.appendingPathComponent("api/todos/sources/alerts"))
+        request.setValue("todos", forHTTPHeaderField: "X-Raw-Memory-Workbench")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 2
+        guard let (data, response) = try? await session.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 1024,
+              let summary = try? JSONDecoder().decode(CaptureAlertSummary.self, from: data),
+              summary.isFresh(at: Date()) else { return nil }
+        return summary
+    }
+
     func fetchMenuBarPulse(recentLimit: Int = 3, mode: String = "full") async -> MenuBarPulse? {
         guard canContactWorkbench else { return nil }
         var comps = URLComponents(url: baseURL.appendingPathComponent("api/menubar/pulse"), resolvingAgainstBaseURL: false)

@@ -449,7 +449,7 @@ def create_workbench_app(
     app.include_router(ch_vault_router)
     app.include_router(build_feed_diffs_router(store))
     app.state.todo_handoffs = todo_service(store)
-    app.include_router(build_todo_router(app.state.todo_handoffs, source_checks=True))
+    app.include_router(build_todo_router(app.state.todo_handoffs, source_checks=True, plugins=plugin_mgr))
     app.include_router(build_diagnostics_router(root))
     app.include_router(build_dream_router(store))
     app.include_router(knowledge_router)
@@ -665,6 +665,8 @@ _WORKBENCH_JS_MODULES: tuple[str, ...] = (
     "skills_center.js",
     "agents_plugins.js",
     "onboarding.js",
+    "capture_health.js",
+    "capture_alerts.js",
     "channels.js",
     "vault.js",
     "debug.js",

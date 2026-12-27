@@ -141,6 +141,7 @@ struct MenuBarView: View {
         if state.pulse.resources.level == "high" { return palette.danger }
         if (state.pulse.loaded && !state.pulse.agents.binaryReady)
             || state.pulse.resources.level == "elevated"
+            || (state.captureCheck?.attention ?? 0) > 0
             || stoppedDaemonsCount > 0
             || (state.isAppOwnedEngine && state.collectionEnabled && !state.collectorProcessRunning)
             || (state.pulse.vault.initialized && !state.isVaultApprovalWatcherActive)
@@ -174,6 +175,12 @@ struct MenuBarView: View {
         if state.isStandaloneCollectionPaused {
             return "运行健康 · 仅按需使用"
         }
+        if let check = state.captureCheck {
+            if check.paused { return "自动检查暂停中" }
+            if check.attention > 0 { return "采集有 \(check.attention) 项需要检查" }
+        } else {
+            return "本地引擎在线 · 采集状态待核对"
+        }
         if state.pulse.loaded {
             return state.pulse.todayTotal > 0
                 ? "运行健康 · 今日 +\(state.pulse.todayTotal.formatted()) 条"
@@ -188,7 +195,10 @@ struct MenuBarView: View {
         if state.isStandaloneCollectionPaused { return ("仅按需使用", palette.inkSecondary) }
         if stoppedDaemonsCount > 0 { return ("\(stoppedDaemonsCount) 守护已停", palette.amber) }
         if state.isAppOwnedEngine && !state.collectorProcessRunning { return ("采集器恢复中", palette.amber) }
-        return ("全部正常", palette.emerald)
+        guard let check = state.captureCheck else { return ("待核对", palette.inkMuted) }
+        if check.paused { return ("已暂停", palette.amber) }
+        if check.attention > 0 { return ("\(check.attention) 项待检查", palette.amber) }
+        return ("未见异常信号", palette.emerald)
     }
 
     private func openWorkbench(route: String? = nil) {
@@ -615,6 +625,25 @@ struct MenuBarView: View {
                 Rectangle()
                     .fill(palette.hairline)
                     .frame(height: 0.5)
+
+                if let check = state.captureCheck, !check.paused, check.attention > 0 || check.setup > 0 {
+                    Button {
+                        openWorkbench(route: "capture-health")
+                    } label: {
+                        HStack {
+                            Image(systemName: check.attention > 0 ? "exclamationmark.circle" : "link")
+                            Text(check.label)
+                            Spacer()
+                            Text("查看详情 ›")
+                        }
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(check.attention > 0 ? palette.amber : palette.accent)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 let channels = state.pulse.channels.isEmpty ? Self.fallbackChannels : state.pulse.channels
                 ForEach(Array(channels.enumerated()), id: \.element.id) { idx, ch in

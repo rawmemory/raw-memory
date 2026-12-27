@@ -36,7 +36,7 @@ from .browser import (
     _snapshot_sqlite_run,
     default_browser_config_path,
 )
-from .capture_browser_gaps import GAP_HINTS, BrowserEvidence
+from .capture_browser_gaps import GAP_HINTS, BrowserEvidence, legacy_search_id
 from .registry import builtin_modules_config_path, is_builtin_module_enabled
 from .runtime import default_device_id
 
@@ -290,13 +290,17 @@ def _matches_receipt(
     return all(old is None or old == new for old, new in zip(old_signature, signature, strict=True))
 
 
-def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict, dict, set, BrowserEvidence]:
+_VisitIndex = tuple[dict, dict, set, BrowserEvidence]
+
+
+def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> _VisitIndex:
     """Only accept the current device and the matching native history connector.
 
     A visit number can repeat across profiles, and telemetry can share its timestamp.
     Legacy records without a profile may still carry a profile-scoped source ID.
     """
-    ids, anchors, times, evidence = {}, {}, set(), BrowserEvidence(db)
+    ids, anchors, times = {}, {}, set()
+    evidence = BrowserEvidence(db)
     # A grouped event can start just before the comparison window.
     for row in db.execute(
         """SELECT connector,source_id,kind,t_start,deleted,json_extract(event_json,'$.context')
@@ -371,7 +375,7 @@ class _BrowserCounts:
 
     def add_page(
         self, src: BrowserProfileSource, events: list, namespace: str,
-        index: tuple[dict, dict, set, BrowserEvidence], start: int, end: int, minimum_ms: int,
+        index: _VisitIndex, start: int, end: int, minimum_ms: int,
     ) -> None:
         ids, anchors, times, evidence = index
         stats, counts, by_kind, origins = self.stats, self.counts, self.by_kind, self.origins
@@ -387,6 +391,7 @@ class _BrowserCounts:
             if event.kind == "search_query" or namespace:
                 _scope_events([event], namespace)
             sid = event.provenance.source_id
+            daily = legacy_search_id(event)
             signature = _visit_signature(event.context, event.kind)
             for visit in _visits(event.context, event.t_start, event.kind):
                 stamp = visit["t_start"]
@@ -406,11 +411,11 @@ class _BrowserCounts:
                     entry = ids.get((connector, own_id, event.kind, stamp))
                     if _matches_receipt(entry, src.profile_ref, visit["visit_id"], signature):
                         deleted = entry[1]
-                    elif event.kind == "search_query":
-                        old = ids.get((connector, sid.partition(":v")[0], event.kind, stamp))
+                    elif daily:
+                        old = ids.get((connector, daily, event.kind, stamp))
                         if _matches_receipt(old, src.profile_ref, visit["visit_id"], signature, daily=True):
                             deleted = old[1]
-                    if deleted is None and evidence.withdrawn(connector, own_id, event.kind):
+                    if deleted is None and evidence.withdrawn(connector, own_id, daily):
                         deleted = 1
                 weak = any((connector, p, event.kind, stamp) in times for p in (None, src.profile_ref))
                 result = _record(counts, deleted, weak)
@@ -446,7 +451,7 @@ class _BrowserCounts:
 
 def _compare_profile(
     root: Path, src: BrowserProfileSource, collector: BrowserHistoryCollector, policy: dict,
-    namespace: str, index: tuple[dict, dict, set, BrowserEvidence], start: int, end: int, pending: _BrowserCounts,
+    namespace: str, index: _VisitIndex, start: int, end: int, pending: _BrowserCounts,
 ) -> str | None:
     before = _db_freshness_signature(src.db_path)
     if before is None:

@@ -139,7 +139,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 #aiSites label { min-height: 32px; }
 #aiQueueLine { border-top: 1px solid var(--rule); padding-top: 9px; justify-content: space-between; }
 #aiQueueStatus { margin: 0; }
-#aiQueueStatus[data-issue] { color: var(--warn); }
+#aiSection .actions { margin: 4px 0 9px; }
+#aiQueueStatus[data-issue], #aiReceiverStatus[data-issue], #aiReceiverHint[data-issue] { color: var(--warn); }
 .page:has(#historyBtn:not([hidden])) .actions button { padding-inline: 7px; }
 #historySection { font-variant-numeric: tabular-nums; }
 #historyPhase { color: var(--ink); font-weight: 550; }

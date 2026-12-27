@@ -16635,3 +16635,108 @@
   #tab-todos .td-brief-item { padding-inline: 0; }
   #tab-todos .td-brief-intro > span { padding-right: 77px; }
 }
+
+  /* Local capture health. The list shares a scale per row, never across channels. */
+  .ch-health {
+    --ch-signal: var(--md-sys-color-ok, var(--accent));
+    --ch-check: var(--md-sys-color-warn, var(--fg));
+    color: var(--fg);
+    background: var(--md-sys-color-surface-card);
+    width: min(940px, 96vw);
+    max-width: 96vw;
+    max-height: 91dvh;
+    border: 1px solid var(--line);
+    border-radius: 22px;
+    box-shadow: var(--md-sys-elevation-3);
+    padding: 0;
+    margin: auto;
+    font: 14px/1.55 var(--md-sys-typescale-font-sans);
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+  }
+  .ch-health[open] { display: flex; flex-direction: column; }
+  .ch-health::backdrop { background: var(--md-sys-color-scrim); }
+  .ch-health > header { display: flex; align-items: center; gap: 8px; padding: 20px 26px 8px; }
+  .ch-health h2 { flex: 1; font-size: 21px; margin: 0; letter-spacing: -.02em; }
+  .ch-body { min-height: 0; padding: 0 26px 20px; overflow: auto; overscroll-behavior: contain; }
+  .ch-body p { margin: 8px 0; }
+  .ch-info, .ch-note, .ch-detail, .ch-columns, .ch-last, .ch-stream small { color: var(--muted); font-size: 12px; }
+  .ch-stats { display: grid; grid-template-columns: repeat(3,1fr); margin: 20px 0 4px; font-size: 13px; color: var(--muted); }
+  .ch-stats div + div { border-left: 1px solid var(--line); padding-left: 10%; }
+  .ch-stats b { color: var(--fg); display: block; font-weight: 590; letter-spacing: -.025em; font-size: 25px; }
+  .ch-warnings {
+    margin: 18px 0;
+    border-radius: 14px;
+    padding: 6px 16px;
+    color: var(--fg);
+    font-size: 13px;
+    background: color-mix(in srgb,var(--ch-check) 8%,transparent);
+  }
+  .ch-warnings strong { margin-right: 12px; font-weight: 620; }
+  .ch-warnings strong, .ch-stream .ch-caution { color: var(--ch-check); }
+  .ch-columns, .ch-stream summary {
+    display: grid;
+    gap: 12px;
+    grid-template-columns: minmax(170px,1.65fr) minmax(110px,1fr) repeat(3,minmax(62px,.55fr)) minmax(118px,.9fr);
+    align-items: center;
+    text-align: right;
+  }
+  .ch-columns { margin: 20px 0 10px; }
+  .ch-stream { border-top: 1px solid var(--line); }
+  .ch-stream summary { padding: 12px 0; font-size: 13px; }
+  .ch-stream summary, .ch-verify summary { cursor: pointer; border-radius: 4px; }
+  .ch-stream summary::-webkit-details-marker { display: none; }
+  .ch-stream summary:hover { background: var(--md-sys-color-surface-rail-hover); }
+  .ch-body summary:focus-visible { outline: 2px solid var(--accent); }
+  .ch-stream summary > span:first-child, .ch-columns span:first-child { text-align: left; min-width: 0; overflow-wrap: anywhere; }
+  .ch-stream b { font-weight: 540; }
+  .ch-stream b::before { content: "›"; color: var(--muted); display: inline-block; margin-right: 8px; }
+  .ch-stream[open] b::before { transform: rotate(90deg); }
+  .ch-stream small { display: block; padding-left: 13px; }
+  .ch-bars { display: flex; gap: 1px; align-items: flex-end; height: 24px; }
+  .ch-bars i { flex: 1; background: var(--ch-signal); border-radius: 1px; }
+  .ch-detail { display: flex; flex-wrap: wrap; gap: 4px 20px; padding: 0 0 12px 13px; }
+  .ch-verify { color: var(--ch-signal); margin-top: 15px; }
+  .ch-verify .td-section, .ch-result { color: var(--fg); }
+  .ch-verify .td-section { margin: 12px 0; padding: 0; border: none; }
+  .ch-verify .td-section h3 { margin: 0; }
+  .ch-result:not(:empty) { background: var(--md-sys-color-surface-container); border-radius: 10px; padding: 12px; }
+  @media (max-width: 800px) {
+    .ch-columns, .ch-stream summary { grid-template-columns: minmax(0,1fr) repeat(3,minmax(54px,.45fr)); gap: 5px; }
+    .ch-stream .ch-bars, .ch-columns span:nth-child(2), .ch-last, .ch-columns span:last-child { display: none; }
+    .ch-health > header { padding: 16px 14px 8px; }
+    .ch-body { padding: 0 14px 15px; }
+    .ch-stats b { font-size: clamp(16px, 4.7vw, 23px); }
+    .ch-stats, .ch-stream summary { font-size: 12px; }
+    .ch-warnings { padding: 4px 10px; }
+    .ch-stats div + div { padding-left: 6%; }
+  }
+  .ch-syncs { color: var(--fg); font-size: 13px; overflow-wrap: anywhere; }
+  .ch-verify .ch-note { color: var(--muted); }
+  .ch-repair { margin: 16px 0; padding: 0 15px; border: 1px solid var(--line); border-radius: 14px; }
+  .ch-repair-row { display: flex; align-items: center; gap: 12px; padding: 12px 0; font-size: 13px; }
+  .ch-repair-row + .ch-repair-row { border-top: 1px solid var(--line); }
+  .ch-repair-row > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .ch-repair-row > div div { font-size: 12px; color: var(--muted); padding-top: 3px; }
+  @media (max-width: 580px) {
+    .ch-repair-row { align-items: flex-start; flex-direction: column; gap: 7px; }
+  }
+  .ch-watch { flex: none; }
+  .ch-watch button:not([hidden]) {
+    display: block; text-align: left; font: inherit; font-size: 12px; font-weight: 560;
+    width: calc(100% - 24px); margin: 0 12px 6px; padding: 8px 12px; cursor: pointer;
+    color: var(--accent); border: 0; border-radius: 10px; line-height: 1.5;
+    background: color-mix(in srgb,currentColor 8%,transparent);
+  }
+  .ch-watch button[data-tone="warn"] { color: var(--md-sys-color-warn, var(--fg)); }
+  .ch-watch button[data-tone="unknown"] { color: var(--muted); }
+  .ch-watch button:hover { background: color-mix(in srgb,currentColor 14%,transparent); }
+  .ch-history ol { padding: 0; margin: 10px 0; list-style: none; }
+  .ch-gap { padding: 8px 0 10px 16px; border-left: 2px solid var(--line); position: relative;
+    font-size: 13px; line-height: 1.7; color: var(--fg); overflow-wrap: anywhere; }
+  .ch-gap::before { position: absolute; content: ""; left: -5px; top: 15px; width: 8px; height: 8px;
+    background: var(--ch-check); border-radius: 50%; }
+  .ch-gap b { margin-right: 12px; }
+  .ch-range { font-size: 13px; }
+  .ch-next { color: var(--muted); font-size: 12px; }
+  .ch-next.seen { color: var(--ch-signal); }

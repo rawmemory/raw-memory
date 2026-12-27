@@ -3,6 +3,32 @@ import { broadcastSignalState, desktopMessage } from '../src/background';
 
 afterEach(() => { vi.unstubAllGlobals(); });
 
+it('limits AI setup checks to the desktop popup and the saved destination', async () => {
+  const base = 'http://127.0.0.1:8976';
+  const config = { hubUrl: base, enabled: true, aiSites: [] };
+  const id = 'test-companion';
+  const getURL = (name: string) => 'chrome-extension://' + id + '/' + name;
+  const popup = { id, url: getURL('popup.html') };
+  vi.stubGlobal('chrome', {
+    runtime: { id, getURL },
+    storage: { local: { get: async () => ({ context_hub_settings_v1: config }) } },
+  });
+  const request = vi.fn(async () => Response.json({ ready: true }));
+  vi.stubGlobal('fetch', request);
+  const msg = { type: 'CHECK_AI_CONNECTION', hubUrl: 'http://127.0.0.1:8741' };
+  const reply = vi.fn();
+  await desktopMessage(msg, { ...popup, tab: { id: 1 } as chrome.tabs.Tab }, reply);
+  expect(reply).toHaveBeenLastCalledWith({ ok: false, error: 'forbidden' });
+  expect(request).not.toHaveBeenCalled();
+  await desktopMessage(msg, popup, reply);
+  expect(reply).toHaveBeenLastCalledWith({ base, state: 'ready' });
+  expect(request).toHaveBeenCalledExactlyOnceWith(base + '/api/v2/ai-chat/capture', expect.anything());
+  config.enabled = false;
+  await desktopMessage(msg, popup, reply);
+  expect(reply).toHaveBeenLastCalledWith({ base, state: 'off' });
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
 it('does not replay an older active tab when an earlier lookup returns last', async () => {
   const tab = (id: number, active = true) => ({ id, windowId: 27, active });
   const query = vi.fn().mockResolvedValueOnce([tab(1)]).mockResolvedValueOnce([tab(2)]).mockResolvedValueOnce([tab(3)]);

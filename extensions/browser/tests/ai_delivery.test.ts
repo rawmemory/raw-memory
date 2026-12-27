@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { acceptAi, acceptsAiBatch, aiQueueStatus, flushAi, pruneAi } from '../src/ai_delivery';
+import { acceptAi, acceptsAiBatch, aiQueueStatus, flushAi, probeAiReceiver, pruneAi } from '../src/ai_delivery';
 import { siteEnabled, StableTurns, type AiBatch } from '../src/ai_observer';
 import { type AiPage } from '../src/ai_sites';
 import { admissible } from '../src/observations';
@@ -27,6 +27,35 @@ function mockQueue() {
 afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('AI transcript delivery', () => {
+  it.each([
+    [403, { detail: 'AI extension approval required' }, 'approval'],
+    [403, { detail: 'AI chat capture disabled' }, 'disabled'],
+    [423, { detail: 'Capture paused' }, 'paused'],
+    [503, { detail: 'AI capture settings unavailable' }, 'unavailable'],
+    [404, { ready: true }, 'unsupported'],
+    [200, { ready: 'true' }, 'unsupported'],
+    [200, { ready: true }, 'ready'],
+  ] as const)('checks the write-only route with no page content or credentials %#', async (status, reply, expected) => {
+    const request = vi.fn(async (_url: string, _init: RequestInit) => Response.json(reply, { status }));
+    vi.stubGlobal('fetch', request);
+    expect(await probeAiReceiver(cfg.hubUrl)).toBe(expected);
+    expect(request).toHaveBeenCalledExactlyOnceWith(cfg.hubUrl + '/api/v2/ai-chat/capture', {
+      method: 'POST', headers: { 'X-RM-AI': 'check' }, redirect: 'error', credentials: 'omit', signal: expect.anything(),
+    });
+    if (expected === 'ready') return;
+    mockQueue();
+    await acceptAi(batch, sender, async () => cfg);
+    expect(request.mock.calls.every(([, init]) => !init.body)).toBe(true);
+    expect((await aiQueueStatus()).issue).toBe(expected);
+  });
+  it('does not probe off-loopback or mistake unreachable and malformed replies for approval', async () => {
+    const request = vi.fn().mockRejectedValueOnce(Error('offline')).mockResolvedValueOnce(new Response('invalid'));
+    vi.stubGlobal('fetch', request);
+    expect(await probeAiReceiver('https://service.example')).toBe('unsupported');
+    expect(request).not.toHaveBeenCalled();
+    expect(await probeAiReceiver(cfg.hubUrl)).toBe('offline');
+    expect(await probeAiReceiver(cfg.hubUrl)).toBe('unsupported');
+  });
   it('separates conversations from generic page observations even with capture off', () => {
     expect(admissible(url, DEFAULT_SETTINGS)).toBe(false);
     expect(admissible('https://chatgpt.com/share/seed', cfg)).toBe(false);
@@ -78,11 +107,12 @@ describe('AI transcript delivery', () => {
       expect((await acceptAi({...batch,observed_at:at},sender,settings)).queued).toBe(true);
     }
     expect(fetch.mock.calls.every(([,opts])=>!opts.body)).toBe(true);
-    expect(await aiQueueStatus()).toEqual({pending:2,issue:'approval'});
+    expect(await aiQueueStatus()).toEqual({pending:2,issue:'approval',oldestPendingAt:123});
     fetch.mockImplementation(async (_,opts)=>Response.json(opts.body ? {accepted:2,filtered:0}:{ready:true}));
     await Promise.all([flushAi(settings), flushAi(settings)]);
     expect(fetch.mock.calls.filter(([,opts])=>opts.body)).toHaveLength(1);
     expect(await aiQueueStatus()).toMatchObject({pending:0,issue:''});
+    expect(await aiQueueStatus()).not.toHaveProperty('oldestPendingAt');
   });
   it('checks permission again after probing and clears disabled sites', async () => {
     const db=mockQueue();

@@ -1338,6 +1338,13 @@ function renderChannels() {
     return;
   }
 
+  if (!inDebugRaw && STATE.aiPairPending && STATE.tab==="channels" && STATE.selectedChannel==="ai_chat") {
+    STATE.aiPairPending = false;
+    if (!STATE.aiShowSources) {
+      openAiPairingPanel();
+      return;
+    }
+  }
   const all = data.channels || [];
   const isReserved = c => c.category === "reserved" || c.category === "planned";
   const alCfg = data.chat_allowlist || {};
@@ -4948,7 +4955,7 @@ function _aiWebPanel() {
             <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="ai-approve" ${busy}>${id ? "更新授权" : "允许此扩展写入"}</button>
             ${id ? `<button type="button" class="ch-ghost-btn" data-ch-action="ai-revoke" ${busy}>撤销授权</button>` : ""}
           </div>
-          <p class="ch-import-hint">撤销后立即停止接收扩展写入。</p>
+          <p class="ch-import-hint">请在扩展中选择要采集的站点，确认接收地址与当前工作台一致，再打开一条新对话复查。撤销后立即停止接收扩展写入。</p>
         </section>
         <section class="md-surface-card ch-import-form">
           <strong>选择一个对话文件</strong>
@@ -5000,6 +5007,16 @@ function _scrollAiImportIntoView() {
   if (target && typeof target.scrollIntoView === "function") {
     target.scrollIntoView({ behavior: "smooth", block: "start", inline: "nearest" });
   }
+}
+
+// Navigation can only open the owner panel. The ID comes from the owner's input,
+// never from a URL parameter. Updating the permission still requires a click.
+function openAiPairingPanel() {
+  if (STATE.aiShowSources) {
+    _scrollAiImportIntoView();
+    return;
+  }
+  _aiSourceAction("ai-sources");
 }
 
 async function _aiSourceAction(action) {
@@ -6753,6 +6770,8 @@ function _bindWarehouseEvents(host) {
       } else if (act === "open-local-agents") {
         if (typeof CONNECT_HUB_STATE !== "undefined") CONNECT_HUB_STATE.tab = "local";
         switchTab("agents");
+      } else if (act === "capture-health") {
+        window.openCaptureHealth();
       } else if (act === "open-plugins") {
         _openRegularSourceDirectory();
       } else if (act === "sync-all") {
@@ -7225,6 +7244,7 @@ function renderWarehouse() {
           <div class="wh-sub">${subParts.join(" · ")}</div>
         </div>
         <div class="wh-acts">
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-wh-action="capture-health" aria-haspopup="dialog">采集健康</button>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-action="open-chat-import">导入聊天记录</button>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-action="open-plugins">连接数据源</button>
           <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-action="sync-all">全部同步</button>

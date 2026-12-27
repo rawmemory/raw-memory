@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections import defaultdict
 from typing import Any
@@ -12,6 +13,14 @@ GAP_HINTS = {
     "page_visit": ("possible_short_revisit", "changed_route", "unverified"),
     "search_query": ("legacy_day_with_page", "changed_search_source", "changed_term_or_route", "unverified"),
 }
+
+
+def legacy_search_id(event: Any) -> str | None:
+    """Mirror the per-visit key accepted by Hub inherit_daily_search_policy."""
+    if event.kind != "search_query" or event.context.get("capture_method") != "history":
+        return None
+    match = re.fullmatch(r"([0-9a-f]{24}):v(-?[0-9]+)", event.provenance.source_id)
+    return match[1] if match and str(event.context.get("visit_id")) == match[2] else None
 
 
 class BrowserEvidence:
@@ -32,20 +41,28 @@ class BrowserEvidence:
         if profile and type(visit) is int and not deleted:
             self.native[connector, profile, kind, visit, stamp].add(signature)
 
-    def withdrawn(self, connector: str, sid: str, kind: str) -> bool:
-        """After a cold replay only the opaque native key remains. Match Hub deletion policy."""
-        identities = [sid]
-        if kind == "search_query" and ":v" in sid:
-            legacy = sid.partition(":v")[0]
-            prior = self.daily.get((connector, legacy))
+    def withdrawn(self, connector: str, sid: str, daily: str | None) -> bool:
+        """Only fill missing receipts. Never guess an event ID from a timestamp."""
+        if daily:
+            prior = self.daily.get((connector, daily))
             if prior and prior[3]:
                 return True
-            identities.append(legacy)
-        if self._tombstones:
-            for source_id in identities:
-                key = native_key({"source": "browser", "provenance": {"connector": connector, "source_id": source_id}})
-                if self._db.execute("SELECT 1 FROM replay_tombstones WHERE key=?", (key,)).fetchone():
-                    return True
+        if not self._tombstones:
+            return False
+        for identity in (sid, daily):
+            if not identity:
+                continue
+            key = native_key({
+                "source": "browser", "provenance": {"connector": connector, "source_id": identity},
+            })
+            # A surviving row with this ID may carry different visit evidence.
+            # A cold-rebuild tombstone is only decisive when no such row remains.
+            if self._db.execute(
+                """SELECT 1 FROM replay_tombstones WHERE key=? AND NOT EXISTS (
+                       SELECT 1 FROM raw_events WHERE source='browser' AND connector=? AND source_id=?
+                   )""", (key, connector, identity),
+            ).fetchone():
+                return True
         return False
 
     def hint(self, event: Any, profile: str, visit: dict, signature: tuple | None, minimum_ms: int) -> str:
@@ -67,13 +84,13 @@ class BrowserEvidence:
 
         if not signature[1]:
             return "unverified"
-        if any(old[:2] == signature[:2] and old[2] != signature[2] for old in historical):
+        if any(old[:2] == signature[:2] and old[2] and old[2] != signature[2] for old in historical):
             return "changed_search_source"
         if any(old[0] and old[1] and old[:2] != signature[:2] for old in historical):
             return "changed_term_or_route"
         # A historical day key proves a same-term observation that day.
         # Only a separate *page* proves the particular visit occurred.
-        prior = self.daily.get((connector, event.provenance.source_id.partition(":v")[0]))
+        prior = self.daily.get((connector, legacy_search_id(event)))
         pages = self.native.get((connector.removesuffix("-search"), profile, "page_visit", native, stamp), ())
         if (prior and not prior[3] and prior[0] in (None, profile) and prior[4][1] == signature[1]
                 and prior[2] // 86_400_000 == stamp // 86_400_000

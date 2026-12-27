@@ -38,6 +38,40 @@ final class AppState: ObservableObject {
     @Published var permissions: PermissionStatus = PermissionStatus()
     @Published var counts: ChannelCountsSummary = ChannelCountsSummary()
     @Published var pulse: MenuBarPulse = MenuBarPulse()
+    @Published private var lastCaptureCheck: CaptureAlertSummary?
+    private var captureCheckedAt: Date?
+    private var captureGeneration = 0
+
+    var captureCheck: CaptureAlertSummary? {
+        guard engineOnline, collectionEnabled, !isPrivacyPaused, !isStandaloneEngineBlocked,
+              !isAnySleepActive, !isShuttingDown,
+              let result = lastCaptureCheck, result.isFresh(at: Date())
+        else { return nil }
+        return result
+    }
+
+    private func resetCaptureCheck() {
+        captureGeneration &+= 1
+        lastCaptureCheck = nil
+        captureCheckedAt = nil
+    }
+
+    // Piggyback on the serialized refresh cycle. Never wake a sleeping Mac or
+    // turn a missing check on an older local engine into an engine restart.
+    private func refreshCaptureCheck() async {
+        guard engineOnline, collectionEnabled, !isPrivacyPaused, !isStandaloneEngineBlocked,
+              !isAnySleepActive, !isShuttingDown, !Task.isCancelled else { return }
+        let interval: TimeInterval = isPopoverVisible ? 30 : 55
+        if let previous = captureCheckedAt, (0..<interval).contains(Date().timeIntervalSince(previous)) {
+            return
+        }
+        let generation = captureGeneration
+        captureCheckedAt = Date()
+        let summary = await engine.fetchCaptureAlerts()
+        guard generation == captureGeneration, !Task.isCancelled, !isShuttingDown,
+              !isPrivacyPaused, !isAnySleepActive, !isStandaloneEngineBlocked else { return }
+        lastCaptureCheck = summary
+    }
     @Published var collectorProcessRunning: Bool = false
     @Published var launchAtLogin: Bool = false
     @Published var pausedUntil: Date? = nil
@@ -166,6 +200,7 @@ final class AppState: ObservableObject {
     }
 
     private func disconnectStandaloneWorkbench() {
+        resetCaptureCheck()
         engineOnline = false
         engineHostMode = "offline"
         collectorProcessRunning = engine.isCollectorsRunning
@@ -364,6 +399,7 @@ final class AppState: ObservableObject {
         let nowAsleep = isAnySleepActive
 
         if nowAsleep {
+            resetCaptureCheck()
             pendingWakeTask?.cancel()
             pendingWakeTask = nil
             periodicCalendarSyncTask?.cancel()
@@ -447,6 +483,7 @@ final class AppState: ObservableObject {
 
     func shutdown() {
         isShuttingDown = true
+        resetCaptureCheck()
         refreshTimer?.invalidate()
         refreshTimer = nil
         bootstrapTask?.cancel()
@@ -511,6 +548,7 @@ final class AppState: ObservableObject {
             if seq > self.appliedPermissionSeq {
                 self.appliedPermissionSeq = seq
                 self.permissions = status
+                self.focusSensor?.recheckAccessibility()
             }
             self.isPermissionCheckInFlight = false
         }
@@ -526,6 +564,7 @@ final class AppState: ObservableObject {
         if seq > self.appliedPermissionSeq {
             self.appliedPermissionSeq = seq
             self.permissions = status
+            self.focusSensor?.recheckAccessibility()
         }
         return self.permissions
     }
@@ -632,7 +671,9 @@ final class AppState: ObservableObject {
             self.startVaultApprovalsIfAllowed()
             self.applyPulsePayload(p, mode: mode, epoch: epoch)
             self.maybeRunPeriodicCalendarSync()
+            await self.refreshCaptureCheck()
         } else {
+            self.resetCaptureCheck()
             let health = await engine.fetchHealth()
             guard !Task.isCancelled, !self.isShuttingDown else { return }
             if EngineManager.isStandalone && health.hostMode == "conflict" {
@@ -1044,6 +1085,7 @@ final class AppState: ObservableObject {
     }
 
     func setPrivacyPause(minutes: Int?) {
+        resetCaptureCheck()
         if let m = minutes, m > 0 {
             let until = Date().addingTimeInterval(TimeInterval(m * 60))
             pausedUntil = until

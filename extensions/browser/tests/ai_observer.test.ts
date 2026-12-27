@@ -48,6 +48,32 @@ afterEach(async () => {
 });
 
 describe('continuous AI observation', () => {
+  it('starts on an already open session only after site opt-in and stops on revocation', async () => {
+    const off = () => Promise.resolve({ ...config, settings: { ...settings, aiSites: [] } });
+    configure = off;
+    const read = vi.spyOn(document, 'querySelectorAll');
+    const status = monitorAiPage();
+    await advance(35000);
+    expect(read).not.toHaveBeenCalled();
+    expect(status().state).toBe('disabled');
+    expect(sent).toHaveLength(0);
+    configure = async () => config;
+    changed();
+    await advance(3200);
+    expect(status().state).toBe('saved');
+    expect(sent[0].turns.map(turn => turn.text)).toEqual(['Prompt ask']);
+    configure = off;
+    changed();
+    await advance(0);
+    read.mockClear();
+    leaf().insertAdjacentHTML('beforeend', answer);
+    await advance(35000);
+    expect(read).not.toHaveBeenCalled();
+    expect(status().state).toBe('disabled');
+    expect(sent).toHaveLength(1);
+    read.mockRestore();
+  });
+
   it('recovers a worker that failed on initial configuration without any page activity', async () => {
     let attempts = 0;
     configure = async () => {

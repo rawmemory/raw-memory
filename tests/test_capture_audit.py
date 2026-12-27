@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import time
 from contextlib import closing
@@ -16,6 +17,7 @@ from context_collectors.ai_chat.parsers import parse_codex_file
 from context_collectors.capture_audit import compare_capture
 from context_collectors.registry import set_builtin_module_config
 from context_collectors.runtime import DirectHubSink, HubCheckpointStore
+from context_hub.raw_log import native_key
 from context_hub.store import HubStore
 
 
@@ -136,6 +138,115 @@ def test_browser_groups_tombstones_unmatched_and_no_fetch(store, history, monkey
     assert row["by_kind"]["page_visit"] == result["counts"] and row["by_kind"]["search_query"]["eligible"] == 0
     assert row["indexed_events"]["active"] == 1 and row["nonwithdrawn_compared"] == 3
     assert store.list_collector_checkpoints() == before
+
+
+@pytest.mark.parametrize("kind", ["page_visit", "search_query", "daily"])
+def test_browser_cold_restore_counts_only_proven_withdrawals(store, history, tmp_path, kind):
+    day = int(time.time() * 1000) // capture_audit.DAY - 1
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.execute("UPDATE visits SET visit_time=?+id*10000000",
+                   ((day * capture_audit.DAY + 11_644_473_600_000) * 1000,))
+        db.executescript("""
+        CREATE TABLE keyword_search_terms(url_id INTEGER, term TEXT);
+        INSERT INTO keyword_search_terms VALUES(1,'fixture-term');
+        """)
+    reader = browser.BrowserHistoryCollector(data_dir=store.data_dir)
+    events, _, _ = reader._read_chromium(history, 0, policy=reader._load_policy(), group_visits=False)
+    target = "search_query" if kind == "daily" else kind
+    victim = next(e for e in events if e.kind == target and e.context["visit_id"] == 1)
+    if kind == "daily":
+        victim.provenance.source_id = victim.provenance.source_id.partition(":v")[0]
+    store.delete_raw(store.ingest_event(victim)["event"]["id"])
+    restored = tmp_path / "restored"
+    shutil.copytree(store.raw_log.root, restored / "raw")
+    with closing(HubStore(restored)) as hub:
+        assert hub.rebuild_from_l0()["indexed_raw_events"] == 0
+        hub.set_collector_checkpoint("browser", history.source_key)
+        before = hub.list_collector_checkpoints()
+        result = compare_capture(restored, "browser")
+        withdrawn = 2 if kind == "daily" else 1
+        assert result["counts"] == dict(
+            eligible=5, matched=0, deleted=withdrawn, time_only=0, unmatched=5 - withdrawn,
+        )
+        assert result["by_kind"][target]["deleted"] == withdrawn
+        assert sum(sum(row.values()) for row in result["gap_hints"].values()) == 5 - withdrawn
+        assert not hub.list_raw() and before == hub.list_collector_checkpoints()
+        assert "fixture-term" not in json.dumps(result)
+
+
+def test_browser_tombstone_scope_and_receipt_precedence(store, history):
+    reader = browser.BrowserHistoryCollector(data_dir=store.data_dir)
+    events, _, _ = reader._read_chromium(history, 0, policy=reader._load_policy(), group_visits=False)
+    keys = [native_key(event.model_dump()) for event in events]
+    # One exact receipt, one reused ID at another time, one unrelated connector.
+    store.ingest_event(events[0])
+    events[1].t_start -= 1
+    store.ingest_event(events[1])
+    events[2].provenance.connector = "other-history"
+    keys[2] = native_key(events[2].model_dump())
+    with store._tx(True) as db:
+        db.executemany("INSERT INTO replay_tombstones VALUES (?)", [(key,) for key in keys])
+    store.set_collector_checkpoint("browser", history.source_key)
+    assert compare_capture(store.data_dir, "browser")["counts"] == dict(
+        eligible=3, matched=1, deleted=0, time_only=0, unmatched=2,
+    )
+    # New generations must not inherit the previous native key.
+    store.set_collector_checkpoint("browser", history.source_key, cursor={"generation": "next"})
+    with store._tx(True) as db:
+        events[2].provenance.connector = events[0].provenance.connector
+        db.execute("INSERT INTO replay_tombstones VALUES (?)", (native_key(events[2].model_dump()),))
+    assert compare_capture(store.data_dir, "browser")["counts"]["deleted"] == 0
+
+
+def test_browser_exact_withdrawal_beats_time_only_evidence(store, history):
+    reader = browser.BrowserHistoryCollector(data_dir=store.data_dir)
+    events, _, _ = reader._read_chromium(history, 0, policy=reader._load_policy(), group_visits=False)
+    first = events[0]
+    key = native_key(first.model_dump())
+    first.provenance.source_id = "different-visit"
+    first.context = {}
+    store.ingest_event(first)
+    store.set_collector_checkpoint("browser", history.source_key)
+    assert compare_capture(store.data_dir, "browser")["counts"]["time_only"] == 1
+    with store._tx(True) as db:
+        db.execute("INSERT INTO replay_tombstones VALUES (?)", (key,))
+    result = compare_capture(store.data_dir, "browser")
+    assert result["counts"] == dict(eligible=3, matched=0, deleted=1, time_only=0, unmatched=2)
+    assert key not in json.dumps(result)
+
+
+def test_browser_review_hints_do_not_upgrade_or_replay_partial_evidence(store, history):
+    day = int(time.time() * 1000) // capture_audit.DAY - 1
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.execute("UPDATE visits SET visit_time=?+id*10000000",
+                   ((day * capture_audit.DAY + 11_644_473_600_000) * 1000,))
+        db.executescript("""
+        CREATE TABLE keyword_search_terms(url_id INTEGER, term TEXT);
+        INSERT INTO keyword_search_terms VALUES(1,'old-term');
+        UPDATE visits SET visit_duration=1000000 WHERE id=3;
+        """)
+    reader = browser.BrowserHistoryCollector(data_dir=store.data_dir)
+    events, _, _ = reader._read_chromium(history, 0, policy=reader._load_policy(), group_visits=False)
+    for event in events:
+        if event.kind == "search_query":
+            if event.context["visit_id"] == 2:
+                continue
+            event.provenance.source_id = event.provenance.source_id.partition(":v")[0]
+        store.ingest_event(event)
+    store.set_collector_checkpoint("browser", history.source_key)
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.executescript("""
+        CREATE TABLE content_annotations(visit_id INTEGER PRIMARY KEY, search_terms TEXT);
+        INSERT INTO content_annotations VALUES(1,'old-term'),(2,'old-term');
+        UPDATE urls SET visit_count=3 WHERE id=2;
+        """)
+    result = compare_capture(store.data_dir, "browser")
+    assert result["counts"] == dict(eligible=5, matched=2, deleted=0, time_only=1, unmatched=2)
+    assert result["gap_hints"]["page_visit"]["possible_short_revisit"] == 1
+    assert result["gap_hints"]["search_query"]["changed_search_source"] == 1
+    assert result["gap_hints"]["search_query"]["legacy_day_with_page"] == 1
+    assert "old-term" not in json.dumps(result)
+    assert len(store.list_raw()) == 3
 
 
 def test_browser_skips_untracked_and_unstable_input(store, history, monkeypatch):

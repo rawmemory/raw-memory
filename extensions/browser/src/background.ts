@@ -1,5 +1,5 @@
 import { aiSite } from './ai_routes';
-import { acceptAi, aiQueueStatus, flushAi, pruneAi } from './ai_delivery';
+import { acceptAi, aiQueueStatus, flushAi, probeAiReceiver, pruneAi } from './ai_delivery';
 import { ALL_SITES, siteHome } from './ai_backfill';
 import { HistoryWorker } from './ai_history_worker';
 
@@ -1899,6 +1899,15 @@ export async function desktopMessage(
         return;
       }
       sendResponse(await acceptAi(msg.batch as Parameters<typeof acceptAi>[0], sender, loadSettings));
+      return;
+    }
+    case 'CHECK_AI_CONNECTION': {
+      if (!isPrivilegedDesktopSender(sender)) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return;
+      }
+      const { enabled, hubUrl } = await loadSettings();
+      sendResponse({ base: hubUrl, state: enabled ? await probeAiReceiver(hubUrl) : 'off' });
       return;
     }
     case 'FLUSH_AI': {

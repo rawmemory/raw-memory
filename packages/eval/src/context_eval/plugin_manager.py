@@ -172,12 +172,22 @@ NON_OK_ACTION_STATUSES = frozenset(
         "auth_required",
         "cli_missing",
         "not_configured",
+        "permission_required",
+        "needs_permission",
         "permission_denied",
         "timeout",
         "degraded",
         "exec_error",
     }
 )
+
+
+def capture_counters(raw: Any) -> dict[str, int]:
+    """Copy only optional counts and observation times, never plugin text or identifiers."""
+    if not isinstance(raw, dict):
+        return {}
+    fields = ("eligible", "fetched", "limited", "last_complete_ms", "first_incomplete_ms")
+    return {k: raw[k] for k in fields if type(raw.get(k)) is int and 0 <= raw[k] < 2**53}
 
 
 def _coerce_ts_ms(value: Any) -> int:
@@ -1532,7 +1542,7 @@ class PluginManager:
                 self._log_locks[plugin_id] = lock
             return lock
 
-    def _load_state(self) -> dict[str, Any]:
+    def _load_state(self, *, read_only: bool = False) -> dict[str, Any]:
         default: dict[str, Any] = {
             "enabled": {},
             "meta": {},
@@ -1546,7 +1556,7 @@ class PluginManager:
         with self._state_lock:
             if not self.state_path.is_file():
                 return default
-            obj, is_corrupt = read_json_dict_safe(self.state_path)
+            obj, is_corrupt = read_json_dict_safe(self.state_path, backup_invalid=not read_only)
             if is_corrupt or not isinstance(obj, dict):
                 return {**default, "_corrupt": True}
             runs = dict(obj.get("last_runs") or {})
@@ -1768,8 +1778,16 @@ class PluginManager:
                 last_success = (
                     previous.get("at_ms") if previous.get("ok") else previous.get("last_success_at_ms")
                 )
+                # A recovery clears the run. Do not guess earlier failures from a counter
+                # when upgrading a state file that had no first-failure timestamp.
+                first_failure = None
+                if not rec_ok:
+                    if prev_failures:
+                        first_failure = _coerce_ts_ms(previous.get("first_failure_at_ms"))
+                    first_failure = first_failure or clean_record.get("at_ms")
                 enriched = {
                     **clean_record,
+                    "first_failure_at_ms": first_failure,
                     "last_success_at_ms": clean_record.get("at_ms") if rec_ok else last_success,
                     "consecutive_failures": consecutive_failures,
                     "consecutive_degraded": consecutive_degraded,
@@ -2667,6 +2685,9 @@ class PluginManager:
                 "duration_ms": dur_ms,
                 "trigger": trigger,
             }
+            metrics = capture_counters((parsed or {}).get("capture_health"))
+            if metrics and action_id in DELIVERY_ACTION_IDS:
+                last_run["capture_health"] = metrics
             last_run = self._record_last_run(plugin_id, last_run)
 
             log_parts = [
@@ -3225,14 +3246,29 @@ class PluginManager:
     ) -> list[dict[str, Any]]:
         return list(self.list_plugins_detailed(counts_map=counts_map)["plugins"])
 
-    def list_plugins_health_summary(self) -> list[dict[str, Any]]:
+    def list_capture_sources(self, *, read_only: bool = False) -> list[dict[str, Any]]:
+        """Private input to the owner snapshot. Do not return raw heartbeats via an API."""
+        sources = (
+            self.list_plugins_health_summary(read_only=True)
+            if read_only else self.list_plugins_health_summary()
+        )
+        for plugin in sources:
+            if (plugin.get("daemon_status") or {}).get("configured"):
+                plugin["sensor_status"] = self._read_daemon_health_doc(plugin["id"])
+        return sources
+
+    def list_plugins_health_summary(self, *, read_only: bool = False) -> list[dict[str, Any]]:
         """Lightweight plugin metadata for Context Health (zero SQLite scans, subprocess forks, or log reads)."""
         if not self.plugins_dir.is_dir():
             return []
-        state = self._load_state()
+        state = self._load_state(read_only=True) if read_only else self._load_state()
+        if read_only and state.get("_corrupt"):
+            raise ValueError("Unreadable plugin state")
         last_runs = state.get("last_syncs") or {}
         meta_map = state.get("meta") or {}
-        privacy_paused = is_plugin_privacy_paused(self.root)
+        # The owner monitor checks the shared pause itself. Avoid writing a
+        # backup when polling and skip the unrelated stopped-daemon diagnosis.
+        privacy_paused = read_only or is_plugin_privacy_paused(self.root)
         degraded_dh_statuses = {"degraded", "error", "failed", "permission_required", "unhealthy"}
         ok_dh_statuses = {"ok", "healthy", "running"}
         plugins: list[dict[str, Any]] = []
@@ -3246,6 +3282,8 @@ class PluginManager:
                 manifest = self._load_manifest(entry)
             except Exception:
                 continue
+            if read_only and type(state["enabled"].get(manifest.id, False)) is not bool:
+                raise ValueError("Invalid plugin setting")
             enabled = self._is_enabled(manifest.id, state, manifest=manifest)
             privacy_override = self.get_plugin_privacy_override(manifest.id, state=state)
             meta = meta_map.get(manifest.id) or {}

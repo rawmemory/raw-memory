@@ -268,6 +268,82 @@ Neither a workspace hit nor a reference in a different project changes
 assignment. Reuse one hidden signal, link to existing cards, and require
 owner review for a new quote. A source lookup never dispatches a task.
 
+The local Workbench opens `GET /api/todos/sources/health` on demand from
+Data Sources. It shares the owner's same-origin checks, audit lock and
+disconnect handling. `workbench_capture_health.py` uses one read-only
+SQLite snapshot and a 20-second query budget. Count undeleted index rows,
+including restricted and expired rows, in thirty rolling 24-hour intervals
+by event time. Report recent writes separately, including older imports
+and future appointments. Never return event payloads, names of private
+applications, domains, free-form plugin output or unregistered source names.
+
+A run of ten or more missing window titles is a field warning. Ignore
+malformed samples when calculating the run and count them separately.
+Only a previous good sample establishes a transition. For paired streams,
+require three prior active intervals, a silent 48 hours, and a recently
+active peer in the same source before suggesting a check. Browser visits
+and structured conversation turns are different units. None of these
+signals can establish the number of missing records. A comparison with
+a local source still requires an explicit owner action.
+
+Report bookmark device fields separately from the rolling chart. Check
+unexpired, undeleted indexed bookmarks of all ages. Check receipt identity
+before comparing device fields. Missing fields, unreadable JSON and
+unrelated receipts are unverified. At more than 20,000 records report
+an incomplete check without partial totals. Never infer that matching
+fields prove ownership or that a mismatch means an item is missing.
+The panel must never consult the live browser or rewrite an identity.
+
+The recovery panel reads settings without rewriting or backing up a broken
+file. A privacy pause or disabled source suppresses repair prompts. Keep the
+time of the first blank sample distinct from the first explicit denial.
+On a permission change the native focus sensor starts a new interval.
+Discard stale callbacks, retry an unavailable activation once after 250 ms
+and strip old titles and document metadata on revocation. A newer readable
+title clears an old denial even when no permission flag was emitted.
+
+For notification sensors use only a fresh heartbeat from the current
+installation and process. Require permission, explicit attachment and a
+positive subscription count. Only indexed events demonstrate delivery.
+Keep raw diagnostics inside the owner process. For web conversations split
+live DOM observations from history and archive records. The pairing route
+only opens the panel. Only the owner's manual action can approve an ID.
+Extension preflight carries no body and does not grant read access.
+
+The local menu and visible Workbench use a separate, read-only
+`GET /api/todos/sources/alerts` check. Return only time, pause state and three
+counts. An unavailable check is unknown. Never send system notifications,
+read external sources, write state, or call the thirty-day audit on a timer.
+Stop Workbench requests on hide and page exit. Use the existing menu refresh
+cycle and discard late responses after sleep or privacy changes.
+
+* A recent window denial or a fresh notification helper failure counts as
+  blocked. Ignore disabled inputs, startup, stale or superseded heartbeats and
+  ambiguous denials. A good title wins a tie. For windows, examine at most
+  65 current rows and require a prior readable title for an empty-run hint.
+* Two failed syncs in succession, or a plugin reporting a still incomplete
+  scope, can warrant review. The latest result must be within 48 hours.
+  Single transient failures remain visible in details only.
+* An unpaired receiver plus a supported visit in a recent sample (at most
+  512 page visits) offers optional setup. This never counts as a fault.
+  Both indexed samples are limited to 48 hours. The menu icon changes only
+  on blocked signals. Absence of these signals cannot prove completeness.
+
+The detailed snapshot also reports the most recent 24 historical intervals,
+including a truncation flag. Unlike chart totals, exclude expired rows as
+well as withdrawals. Record runs of ten empty window-title samples, their
+first explicit denial, and subsequent readable sample separately. For a
+notification or page body, require at least three earlier active 24-hour
+buckets and at least two consecutive buckets of same-source peer evidence
+without that target. Report the first and last observed samples, peer volume,
+and next target sample if observed. The moving bounds do not establish the
+cause, exact outage time, missed volume, or durable recovery.
+See `tests/test_capture_alerts.py`, `tests/test_capture_intervals.py` and
+`CaptureAlertTests.swift`.
+
+See `tests/test_capture_health.py`, `tests/test_capture_recovery.py`,
+`tests/test_window_permission_recovery.py` and `tests/test_plugin_sync_health.py`.
+
 `POST /api/todos/sources/audit` accepts only an empty object. It runs at
 most one 30-day comparison per Workbench at a time. The owner UI and
 `scripts/audit_raw_context.py` share `context_hub/context_audit.py`.
@@ -296,7 +372,14 @@ withdrawals and time-only matches distinct. No live source checks in sample
 or foreign archives. Leaving a pending comparison aborts its request. On
 disconnect the worker stops at a cancellation checkpoint and drops counts.
 Keep the shared audit lock until the worker exits. Do not cancel other reads.
-Test with `uv run pytest tests/test_owner_capture.py`.
+After a cold rebuild, a missing browser row can still have a native-key
+withdrawal. Check exact per-visit and eligible legacy daily search keys
+before reporting a gap. Never turn a time match into a withdrawal.
+Return only fixed numeric browser hints partitioning unmatched and
+time-only evidence for each kind. No hint counts as a receipt or grants
+permission to replay. Keep current URL visit counts distinct from the
+original collection decision.
+Test with `uv run pytest tests/test_owner_capture.py tests/test_capture_audit.py`.
 
 For voice, `capture_voice_history.py` checks retained cloud sync checkpoints
 in the same local SQL snapshot. Use no checkpoint key as a path. Never open a

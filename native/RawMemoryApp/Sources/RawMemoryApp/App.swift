@@ -210,7 +210,10 @@ private struct MenuBarIconView: View {
 
     var body: some View {
         Group {
-            if let nsImg = Self.cachedTemplateImage {
+            if (state.captureCheck?.blocked ?? 0) > 0 {
+                Image(systemName: "exclamationmark.circle")
+                    .accessibilityLabel("Raw Memory 采集受阻")
+            } else if let nsImg = Self.cachedTemplateImage {
                 Image(nsImage: nsImg)
                     .renderingMode(.template)
                     .opacity(state.isPrivacyPaused ? 0.45 : 1.0)

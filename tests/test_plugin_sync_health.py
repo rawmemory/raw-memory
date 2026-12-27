@@ -189,3 +189,56 @@ def test_update_and_deleted_receipts_survive_local_and_http_delivery(tmp_path, m
     assert [
         totals[k] for k in ("created", "updated", "existing", "deleted_skipped", "spooled")
     ] == [1, 1, 1, 1, 0]
+
+
+def test_owner_sync_streak_counts_and_recovery(manager):
+    from context_eval.plugin_manager import NON_OK_ACTION_STATUSES, capture_counters
+    from context_eval.workbench_capture_health import _syncs
+
+    assert {"not_configured", "needs_permission", "permission_required"} <= NON_OK_ACTION_STATUSES
+    now = now_ms()
+    failure = {"action": "sync", "ok": False, "status": "not_configured"}
+    counters = {
+        "fetched": 4,
+        "limited": 1,
+        "first_incomplete_ms": now,
+        "name": "SECRET",
+        "eligible": True,
+        "last_complete_ms": -1,
+    }
+    assert capture_counters(counters) == {"fetched": 4, "limited": 1, "first_incomplete_ms": now}
+    manager._record_last_run(PLUGIN, {**failure, "at_ms": now})
+    manager._record_last_run(PLUGIN, {**failure, "at_ms": now + 1, "capture_health": counters})
+    manager._record_last_run(PLUGIN, {"action": "diagnose", "ok": True, "at_ms": now + 2})
+    (row,) = _syncs(manager.list_plugins_health_summary())
+    assert row["first_failure_at_ms"] == now and row["at_ms"] == now + 1
+    assert row["scan"] == capture_counters(counters) and "SECRET" not in json.dumps(row)
+    manager._record_last_run(PLUGIN, {"action": "sync", "ok": True, "at_ms": now + 3})
+    (row,) = _syncs(manager.list_plugins_health_summary())
+    assert row["last_success_at_ms"] == now + 3 and "first_failure_at_ms" not in row
+    assert not row["scan"]
+
+
+def test_plugin_capture_projection_survives_real_sync_action(manager):
+    manifest_path = manager.plugins_dir / PLUGIN / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    payload = {
+        "status": "degraded",
+        "capture_health": {
+            "eligible": 8,
+            "fetched": 3,
+            "limited": 1,
+            "first_incomplete_ms": now_ms(),
+            "anything_else": "DROP",
+        },
+    }
+    action = next(row for row in manifest["actions"] if row["id"] == "sync")
+    action["command"] = [sys.executable, "-c", "print(" + repr(json.dumps(payload)) + ")"]
+    manifest_path.write_text(json.dumps(manifest))
+    result = manager.run_action(PLUGIN, "sync")
+    assert result["ok"] is False
+    row = manager.list_plugins_health_summary()[0]["last_run"]
+    assert row["first_failure_at_ms"] == row["at_ms"]
+    assert row["capture_health"] == {
+        k: v for k, v in payload["capture_health"].items() if k != "anything_else"
+    }
