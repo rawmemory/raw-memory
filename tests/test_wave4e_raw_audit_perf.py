@@ -517,15 +517,9 @@ def test_fast_indexed_helpers_match_bruteforce_parity_with_anomalies(tmp_path: P
         assert ra._query_empty_bodies(conn, raw_indexes) == 1  # only empty_id, not title-only
         assert ra._query_duplicate_source_keys(conn) == 0
 
-        # Blob refs parity for both small-DB and large-DB (`small_db_limit=0`) code paths
-        small_blobs = set(
-            ra._query_blob_refs(conn, total_raw=total_raw, raw_indexes=raw_indexes, small_db_limit=2_000)
-        )
-        large_blobs = set(
-            ra._query_blob_refs(conn, total_raw=total_raw, raw_indexes=raw_indexes, small_db_limit=0)
-        )
-        assert len(small_blobs) == 1
-        assert large_blobs == small_blobs
+        # Exact blob_refs matches brute-force SQL 100%
+        exact_blobs = set(ra._query_blob_refs(conn))
+        assert len(exact_blobs) == 1
 
         # Indexed `_find_local_only_ids` accurately isolates local_only IDs without loading corpus set
         leaked = ra._find_local_only_ids(
@@ -748,3 +742,188 @@ def test_audit_raw_data_symlink_cannot_spoof_l0_parity(tmp_path: Path) -> None:
     assert "skipped_unsafe=1" in checks["l0_l1_parity"].detail
     assert report.storage["raw_log_files"] == 0
     assert report.storage["raw_log_lines"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 5. Exact Compacted Blob Integrity & Cross-Channel Links Fallback Parity
+# ---------------------------------------------------------------------------
+
+
+def test_blob_refs_catches_compacted_low_threshold_and_null_len_missing_blobs(
+    tmp_path: Path,
+) -> None:
+    """`_query_blob_refs` & `blob_store_integrity` never drop compacted blobs (`<= 4096` or `NULL`)."""
+    hub_dir = tmp_path / "hub_compacted_blobs"
+    store = HubStore(hub_dir)
+    base_ts = now_ms() - 60_000
+    try:
+        # Seed events representing compacted rows at `body_char_len = 1500` (default compact threshold=1024),
+        # `body_char_len = 300` (minimum compact threshold=256), and a legacy `body_char_len = 0` row.
+        ev_1500 = store.ingest_event(
+            _mk_event(
+                source="ai_chat",
+                connector="codex",
+                source_id="cmp-1500",
+                title="Compacted 1500",
+                text="Wave4EBlobParity " + ("x" * 1480),
+                t_start=base_ts,
+            )
+        )["event"]["id"]
+        ev_300 = store.ingest_event(
+            _mk_event(
+                source="browser",
+                connector="browser-mv3",
+                source_id="cmp-300",
+                title="Compacted 300",
+                text="Wave4EBlobParity " + ("y" * 280),
+                t_start=base_ts + 1_000,
+            )
+        )["event"]["id"]
+        ev_deleted = store.ingest_event(
+            _mk_event(
+                source="clipboard",
+                connector="clip-for-agent",
+                source_id="cmp-del",
+                title="Deleted Blob Row",
+                text="Deleted row blob should be ignored",
+                t_start=base_ts + 2_000,
+            )
+        )["event"]["id"]
+
+        # Put a real blob for ev_1500, a MISSING blob digest for ev_300, and a MISSING blob on deleted row.
+        sha_present, _ = store.blobs.put_text("Wave4EBlobParity " + ("x" * 1480))
+        sha_missing_1500 = "a" * 64
+        sha_missing_300 = "b" * 64
+        sha_deleted_ignored = "c" * 64
+        assert not store.blobs.has_blob(sha_missing_1500)
+        assert not store.blobs.has_blob(sha_missing_300)
+
+        # Also test a third active row with missing blob at `body_char_len = 1500`
+        ev_1500_miss = store.ingest_event(
+            _mk_event(
+                source="notes.obsidian",
+                connector="obsidian",
+                source_id="cmp-1500-miss",
+                title="Compacted 1500 Missing",
+                text="Wave4EBlobParity missing 1500",
+                t_start=base_ts + 3_000,
+            )
+        )["event"]["id"]
+
+        with store._tx(True) as conn:
+            conn.execute(
+                "UPDATE raw_events SET body_blob_sha256 = ?, body_char_len = 1500 WHERE id = ?",
+                (sha_present, ev_1500),
+            )
+            conn.execute(
+                "UPDATE raw_events SET body_blob_sha256 = ?, body_char_len = 1500 WHERE id = ?",
+                (sha_missing_1500, ev_1500_miss),
+            )
+            conn.execute(
+                "UPDATE raw_events SET body_blob_sha256 = ?, body_char_len = 300 WHERE id = ?",
+                (sha_missing_300, ev_300),
+            )
+            conn.execute(
+                "UPDATE raw_events SET deleted = 1, body_blob_sha256 = ?, body_char_len = 1500 WHERE id = ?",
+                (sha_deleted_ignored, ev_deleted),
+            )
+    finally:
+        store.close()
+
+    # Verify `_query_blob_refs` returns all 3 active digests (and excludes soft-deleted) using sequential scan
+    conn = sqlite3.connect(f"file:{hub_dir / 'hub.sqlite3'}?mode=ro", uri=True)
+    try:
+        plan = " ".join(
+            str(r[3])
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT DISTINCT body_blob_sha256 FROM raw_events NOT INDEXED "
+                "WHERE deleted = 0 AND body_blob_sha256 IS NOT NULL AND body_blob_sha256 != ''"
+            ).fetchall()
+        )
+        assert "SCAN raw_events" in plan
+        assert "USING INDEX" not in plan
+
+        refs = set(ra._query_blob_refs(conn))
+        assert refs == {sha_present, sha_missing_1500, sha_missing_300}
+        assert sha_deleted_ignored not in refs
+    finally:
+        conn.close()
+
+    # Full `audit_raw_data` MUST fail `blob_store_integrity` with missing=2/3
+    report = audit_raw_data(hub_dir, probe_query="Wave4EBlobParity")
+    checks = {c.name: c for c in report.checks}
+    assert checks["blob_store_integrity"].passed is False
+    assert report.storage["blob_refs"] == 3
+    assert report.storage["missing_blobs"] == 2
+    assert checks["blob_store_integrity"].value == "missing=2/3"
+
+    # Also verify legacy DB with nullable `body_char_len IS NULL` returns exact blob digests
+    legacy_db = tmp_path / "legacy_null_len.sqlite3"
+    lconn = sqlite3.connect(str(legacy_db))
+    try:
+        lconn.execute(
+            """CREATE TABLE raw_events (
+                   id TEXT PRIMARY KEY,
+                   deleted INTEGER NOT NULL DEFAULT 0,
+                   body_char_len INTEGER,
+                   body_blob_sha256 TEXT
+               )"""
+        )
+        sha_null_len = "d" * 64
+        lconn.execute(
+            "INSERT INTO raw_events(id, deleted, body_char_len, body_blob_sha256) VALUES ('e1', 0, NULL, ?)",
+            (sha_null_len,),
+        )
+        lconn.commit()
+        assert ra._query_blob_refs(lconn) == [sha_null_len]
+    finally:
+        lconn.close()
+
+
+def test_cross_channel_links_indexed_and_fallback_parity_with_deleted_endpoints(
+    tmp_path: Path,
+) -> None:
+    """`_query_cross_channel_links` indexed and fallback branches both exclude soft-deleted endpoints."""
+    hub_dir = tmp_path / "hub_links_parity"
+    ids = _seed_multichannel_hub(hub_dir, run_analyze=False)
+    db_path = hub_dir / "hub.sqlite3"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        # Soft-delete `browser_blob` via raw SQL while leaving `lnk_cross_1` in `links`
+        conn.execute("UPDATE raw_events SET deleted = 1 WHERE id = ?", (ids["browser_blob"],))
+        # Ensure at least one active cross-channel link remains (`chat_1` -> `voice_1`)
+        conn.execute(
+            """INSERT OR IGNORE INTO links
+               (id, src_id, dst_id, relation, confidence, evidence, method, created_at)
+               VALUES ('lnk_active_cross', ?, ?, 'related', 0.9, 'test', 'unit', ?)""",
+            (ids["chat_1"], ids["voice_1"], now_ms()),
+        )
+        conn.commit()
+
+        raw_indexes = ra._get_table_indexes(conn, "raw_events")
+        assert "idx_raw_citation_state" in raw_indexes
+        links_total = int(conn.execute("SELECT COUNT(*) FROM links").fetchone()[0] or 0)
+
+        indexed_cnt = ra._query_cross_channel_links(
+            conn, links_total=links_total, raw_indexes=raw_indexes
+        )
+        fallback_cnt = ra._query_cross_channel_links(
+            conn, links_total=links_total, raw_indexes=set()
+        )
+        assert indexed_cnt >= 1
+        assert indexed_cnt == fallback_cnt
+
+        # Confirm the link to soft-deleted `browser_blob` was excluded by BOTH branches
+        unfiltered_cnt = int(
+            conn.execute(
+                """SELECT COUNT(*) FROM links l
+                   JOIN raw_events a ON a.id = l.src_id
+                   JOIN raw_events b ON b.id = l.dst_id
+                   WHERE a.source != b.source"""
+            ).fetchone()[0]
+            or 0
+        )
+        assert indexed_cnt < unfiltered_cnt
+    finally:
+        conn.close()

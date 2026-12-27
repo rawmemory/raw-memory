@@ -19,7 +19,6 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, Field
 
-from context_hub.blob_store import INLINE_BODY_LIMIT
 from context_hub.models import now_ms
 from context_hub.store import HubStore
 
@@ -410,36 +409,55 @@ def _query_empty_bodies(conn: sqlite3.Connection, raw_indexes: set[str]) -> int:
     )
 
 
-def _query_blob_refs(
-    conn: sqlite3.Connection,
-    *,
-    total_raw: int,
-    raw_indexes: set[str],
-    small_db_limit: int = _FTS_SMALL_DB_FALLBACK_LIMIT,
-) -> list[str]:
-    """Return distinct non-empty `body_blob_sha256` digests without scanning all inline heap rows."""
-    if total_raw > small_db_limit and "idx_raw_warehouse_stats" in raw_indexes:
-        try:
-            return [
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT DISTINCT body_blob_sha256 "
-                    "FROM raw_events INDEXED BY idx_raw_warehouse_stats "
-                    "WHERE deleted = 0 AND body_char_len > ? "
-                    "AND body_blob_sha256 IS NOT NULL AND body_blob_sha256 != ''",
-                    (INLINE_BODY_LIMIT,),
-                ).fetchall()
-            ]
-        except sqlite3.OperationalError:
-            pass
+def _query_blob_refs(conn: sqlite3.Connection) -> list[str]:
+    """Return every distinct active non-empty `body_blob_sha256` digest with 100% exactness.
 
+    Uses `NOT INDEXED` so SQLite scans the `raw_events` table B-tree sequentially rather than
+    issuing random heap seeks through secondary indexes, while never skipping blobs created by
+    `compact_l1_index` (which can offload down to `blob_threshold=256`) or legacy `NULL` lengths.
+    """
     return [
         str(r[0])
         for r in conn.execute(
-            "SELECT DISTINCT body_blob_sha256 FROM raw_events "
+            "SELECT DISTINCT body_blob_sha256 FROM raw_events NOT INDEXED "
             "WHERE deleted = 0 AND body_blob_sha256 IS NOT NULL AND body_blob_sha256 != ''"
         ).fetchall()
     ]
+
+
+def _query_cross_channel_links(
+    conn: sqlite3.Connection,
+    *,
+    links_total: int,
+    raw_indexes: set[str],
+) -> int:
+    """Count links connecting two distinct active (`deleted = 0`) channels."""
+    if links_total == 0:
+        return 0
+    if "idx_raw_citation_state" in raw_indexes:
+        try:
+            return int(
+                conn.execute(
+                    """SELECT COUNT(*) FROM links l
+                       JOIN raw_events a INDEXED BY idx_raw_citation_state
+                         ON a.id = l.src_id AND a.deleted = 0
+                       JOIN raw_events b INDEXED BY idx_raw_citation_state
+                         ON b.id = l.dst_id AND b.deleted = 0
+                       WHERE a.source != b.source"""
+                ).fetchone()[0]
+                or 0
+            )
+        except sqlite3.OperationalError:
+            pass
+    return int(
+        conn.execute(
+            """SELECT COUNT(*) FROM links l
+               JOIN raw_events a ON a.id = l.src_id AND a.deleted = 0
+               JOIN raw_events b ON b.id = l.dst_id AND b.deleted = 0
+               WHERE a.source != b.source"""
+        ).fetchone()[0]
+        or 0
+    )
 
 
 def _scan_raw_jsonl_logs(
@@ -705,7 +723,7 @@ def audit_raw_data(data_dir: Path, *, probe_query: str | None = None) -> RawAudi
         bad_timestamps = _query_bad_timestamps(conn, future_horizon_ms, raw_indexes)
         empty_bodies = _query_empty_bodies(conn, raw_indexes)
 
-        blob_refs = _query_blob_refs(conn, total_raw=total_raw, raw_indexes=raw_indexes)
+        blob_refs = _query_blob_refs(conn)
         missing_blobs = sum(1 for sha in blob_refs if not store.blobs.has_blob(sha))
 
         raw_log_files_count, raw_log_lines, raw_log_skipped_unsafe = _scan_raw_jsonl_logs(
@@ -717,41 +735,9 @@ def audit_raw_data(data_dir: Path, *, probe_query: str | None = None) -> RawAudi
             conn.execute("SELECT status, COUNT(*) FROM episodes GROUP BY status").fetchall()
         )
         links_total = int(conn.execute("SELECT COUNT(*) FROM links").fetchone()[0] or 0)
-        if links_total == 0:
-            cross_channel_links = 0
-        elif "idx_raw_citation_state" in raw_indexes:
-            try:
-                cross_channel_links = int(
-                    conn.execute(
-                        """SELECT COUNT(*) FROM links l
-                           JOIN raw_events a INDEXED BY idx_raw_citation_state
-                             ON a.id = l.src_id AND a.deleted = 0
-                           JOIN raw_events b INDEXED BY idx_raw_citation_state
-                             ON b.id = l.dst_id AND b.deleted = 0
-                           WHERE a.source != b.source"""
-                    ).fetchone()[0]
-                    or 0
-                )
-            except sqlite3.OperationalError:
-                cross_channel_links = int(
-                    conn.execute(
-                        """SELECT COUNT(*) FROM links l
-                           JOIN raw_events a ON a.id = l.src_id
-                           JOIN raw_events b ON b.id = l.dst_id
-                           WHERE a.source != b.source"""
-                    ).fetchone()[0]
-                    or 0
-                )
-        else:
-            cross_channel_links = int(
-                conn.execute(
-                    """SELECT COUNT(*) FROM links l
-                       JOIN raw_events a ON a.id = l.src_id
-                       JOIN raw_events b ON b.id = l.dst_id
-                       WHERE a.source != b.source"""
-                ).fetchone()[0]
-                or 0
-            )
+        cross_channel_links = _query_cross_channel_links(
+            conn, links_total=links_total, raw_indexes=raw_indexes
+        )
 
         # ---------------- Gate 2: Signal Hygiene & Anti-Echo ----------------
         ai_chat_total = int(by_source.get("ai_chat", 0))
