@@ -120,6 +120,56 @@ def test_catalog_is_inert_and_uses_only_the_reviewed_sources(manager, monkeypatc
             assert not field["secret"]
 
 
+def test_recovery_sources_do_not_expand_the_catalog_or_replace_the_delivery_sdk(manager):
+    lock = bundles._lock()
+    changed = {"github", "mail", "lark-docs"}
+    versions = {
+        r["id"].removeprefix(scope.PREFIX): r["version"] for r in bundles.list_bundled(manager)
+    }
+    assert set(versions) == set(lock["packages"]) == set(scope.FIELDS)
+    assert {slug for slug, version in versions.items() if version == "0.3.4"} == changed
+    assert lock["recovery_version"] == "0.3.4"
+    assert lock["files"]["rm_plugin_sdk.py.txt"] == lock["upstream_sha256"]["sdk/rm_plugin_sdk.py"]
+    assert set(lock["recovery_sha256"]) == {
+        "LICENSE",
+        "release-set.json",
+        "sdk/rm_plugin_sdk.py",
+        *(
+            f"plugins/{scope.PREFIX}{slug}/{name}"
+            for slug in changed
+            for name in ("manifest.json", "scripts/rm_plugin_sdk.py", "scripts/sync.py")
+        ),
+    }
+    assert not any("weread" in key or "wechat" in key for key in lock["files"])
+
+
+def test_gmail_opt_in_is_separate_and_old_approval_stays_unchanged(manager):
+    pid = scope.PREFIX + "mail"
+    assert (
+        next(f for f in scope.FIELDS["mail"] if f["key"] == "enable_gmail_api")["default"] is False
+    )
+    legacy = {"enable_gmail_cli": True, "enable_lark_mail_cli": False, "mail_dirs": []}
+    bundles.connect_bundled(manager, pid, legacy)
+    runtime = _runtime(manager, pid)
+    assert json.loads(runtime.config_path.read_text()) == legacy
+    assert runtime.load_config({"enable_gmail_api": True})["enable_gmail_api"] is False
+    for invalid in (
+        {"enable_gmail_api": True},
+        {"enable_gmail_api": "yes"},
+        {"gmail_query": "newer_than:90d"},
+        {"days_back": "90"},
+    ):
+        with pytest.raises(scope.ScopeError):
+            manager.save_config(pid, invalid)
+        assert json.loads(runtime.config_path.read_text()) == legacy
+    manager.save_config(pid, {"enable_gmail_cli": False, "enable_gmail_api": True})
+    with pytest.raises(PermissionError, match="privacy_review_required"):
+        runtime.ensure_active()
+    options = _runtime(manager, pid).load_config({})
+    assert options["enable_gmail_api"] and not options["enable_gmail_cli"]
+    assert options["gmail_query"] == "newer_than:14d -in:trash -in:spam"
+
+
 def test_owner_activation_requires_confirmation_and_never_executes_or_leaks(
     manager, files, monkeypatch
 ):

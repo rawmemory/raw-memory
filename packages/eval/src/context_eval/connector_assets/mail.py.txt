@@ -2,13 +2,13 @@
 """v2 Fail-closed email connector (`email.local`).
 
 Supports:
-  - Local RFC 5322 `.eml` / `.mbox` archives (default `{data_dir}/inbox/mail` + configured `mail_dirs`)
+  - Local RFC 5322 `.eml` / `.mbox` archives (explicitly configured `mail_dirs`)
 
-  - Optional read-only official `gmail` CLI (`enable_gmail_cli: true`, zero hardcoded credentials)
+  - Optional read-only Gmail API (`enable_gmail_api: true`) or legacy `gmail` CLI
   - Optional read-only official `lark-cli mail` (`enable_lark_mail_cli: true`, zero hardcoded credentials)
 
 v2 Context Contract & Commitment-Lifecycle Guarantees:
-  - New records can be used by manually connected local agents on this device.
+  - Strict fail-closed `local_only` default (honors explicit Workbench override via `PluginRuntime`)
   - Strips sensitive transport & auth headers (`Received`, `DKIM-Signature`, `Authentication-Results`, `ARC-*`, etc.)
   - RFC 5322 thread linking (`Message-ID` / `In-Reply-To` / `References` + provider thread IDs)
   - Direction (`inbound` / `outbound`) & thread reply-state tracking (`awaiting_reply` / `replied` / `sent_waiting_peer` / `peer_replied` / `informational`)
@@ -25,17 +25,25 @@ import email.errors
 import email.header
 import email.policy
 import email.utils
+import signal
+import subprocess
+import threading
+import http.client
 import json
 import mailbox
 import os
 import re
 import shutil
+import socket
+import stat
 import sys
+import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
@@ -46,7 +54,6 @@ from rm_plugin_sdk import (  # noqa: E402
     now_ms,
     parse_csv_list,
     parse_iso_to_ms,
-    run_cmd_safe,
     sha256_text,
 )
 
@@ -54,6 +61,16 @@ PLUGIN_ID = "rawmemory-connector-mail"
 SOURCE_NS = "email.local"
 DEFAULT_PRIVACY = "shareable"
 TTL_14D_MS = 14 * 24 * 3600 * 1000
+MAX_MAIL_MESSAGE_BYTES = 10 * 1024 * 1024  # 10 MiB per .eml / .emlx / mbox message
+MAX_MBOX_FILE_BYTES = 100 * 1024 * 1024  # 100 MiB per .mbox archive
+_SAFE_MAIL_CLI_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,255}$")
+INBOX_FOLDER_HINTS = frozenset({"inbox", "收件箱"})
+DRAFT_FOLDER_HINTS = frozenset({"draft", "drafts", "草稿", "草稿箱", "flagged", "starred", "important", "重要"})
+ARCHIVE_FOLDER_HINTS = frozenset({"archive", "archives", "all mail", "归档", "所有邮件", "全部邮件"})
+TRASH_FOLDER_HINTS = frozenset(
+    {"trash", "deleted messages", "deleted items", "bin", "junk", "spam", "废纸篓", "已删除", "垃圾邮件"}
+)
+CONTAINER_MBOX_NAMES = frozenset({"[gmail]", "[google mail]"})
 
 STRIPPED_HEADERS = frozenset(
     {
@@ -123,6 +140,183 @@ _REQUEST_CUES = (
     "麻烦", "请帮", "能不能", "帮我", "需要你", "请确认", "请提供", "请回复", "待确认",
     "please ", "could you", "can you", "need you to", "action required", "kindly confirm", "please review",
 )
+
+
+SF_DATALESS = 0x40000000  # macOS APFS / FileProvider cloud-evicted placeholder
+MAX_CMD_STDOUT_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_CMD_STDERR_BYTES = 1 * 1024 * 1024  # 1 MiB
+def is_cloud_dataless(st: os.stat_result) -> bool:
+    """Detect macOS iCloud / FileProvider evicted placeholder files whose read blocks."""
+    if getattr(st, "st_flags", 0) & SF_DATALESS:
+        return True
+    if st.st_size > 0 and getattr(st, "st_blocks", 1) == 0:
+        return True
+    return False
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """Terminate a spawned subprocess and its entire POSIX process group."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _drain_pipe_bounded(pipe: Any, cap: int, out_buf: bytearray, truncated: List[bool]) -> None:
+    """Read a pipe in fixed chunks while capping retained RAM at `cap` bytes."""
+    try:
+        while True:
+            chunk = pipe.read(65536)
+            if not chunk:
+                break
+            rem = cap - len(out_buf)
+            if rem > 0:
+                out_buf.extend(chunk[:rem])
+                if len(chunk) > rem:
+                    truncated[0] = True
+            else:
+                truncated[0] = True
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
+def _write_stdin_pipe(pipe: Any, data: bytes) -> None:
+    try:
+        pipe.write(data)
+        pipe.flush()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
+def run_cmd_safe(
+    cmd: Sequence[str],
+    timeout_s: float = 15.0,
+    *,
+    stdin_text: Optional[str] = None,
+    max_stdout_bytes: int = MAX_CMD_STDOUT_BYTES,
+    max_stderr_bytes: int = MAX_CMD_STDERR_BYTES,
+) -> Tuple[int, str, str]:
+    """Run an external CLI safely with bounded output caps and POSIX process-group kill on timeout."""
+    cmd_list = list(cmd)
+    if not cmd_list:
+        return 127, "", "command not found: "
+
+    stdin_bytes: Optional[bytes] = None
+    if stdin_text is not None:
+        try:
+            stdin_bytes = stdin_text.encode("utf-8")
+        except UnicodeError:
+            return 65, "", "invalid command encoding"
+
+    stdout_cap = max(0, int(max_stdout_bytes))
+    stderr_cap = max(0, int(max_stderr_bytes))
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(cmd_list, **popen_kwargs)
+    except UnicodeError:
+        return 65, "", "invalid command encoding"
+    except FileNotFoundError:
+        return 127, "", f"command not found: {cmd_list[0]}"
+    except OSError as exc:
+        return 126, "", str(exc)
+
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    stdout_trunc = [False]
+    stderr_trunc = [False]
+
+    t_out = threading.Thread(
+        target=_drain_pipe_bounded,
+        args=(proc.stdout, stdout_cap, stdout_buf, stdout_trunc),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_drain_pipe_bounded,
+        args=(proc.stderr, stderr_cap, stderr_buf, stderr_trunc),
+        daemon=True,
+    )
+    t_in: Optional[threading.Thread] = None
+    if stdin_bytes is not None and proc.stdin is not None:
+        t_in = threading.Thread(target=_write_stdin_pipe, args=(proc.stdin, stdin_bytes), daemon=True)
+        t_in.start()
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    timed_out = False
+    try:
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_process_group(proc)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+        if timed_out:
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+        else:
+            t_out.join(timeout=max(0.0, deadline - time.monotonic()))
+            t_err.join(timeout=max(0.0, deadline - time.monotonic()))
+            if t_out.is_alive() or t_err.is_alive():
+                # An orphan grandchild in the same process group is still holding stdout/stderr open.
+                timed_out = True
+                _kill_process_group(proc)
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+        if t_in is not None:
+            t_in.join(timeout=0.5)
+    except BaseException:
+        if proc.poll() is None:
+            _kill_process_group(proc)
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    finally:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    if timed_out:
+        return 124, "", f"command timed out after {timeout_s}s"
+    return (
+        proc.returncode if proc.returncode is not None else 0,
+        bytes(stdout_buf).decode("utf-8-sig", errors="replace"),
+        bytes(stderr_buf).decode("utf-8", errors="replace"),
+    )
 
 
 class _VisibleHTML(HTMLParser):
@@ -208,6 +402,52 @@ def _sanitize_filename(raw: Optional[str]) -> str:
     return base[:160]
 
 
+def _estimate_mime_part_size(part: email.message.Message) -> Optional[int]:
+    """Estimate attachment byte size without base64-decoding large payloads into RAM."""
+    payload = part.get_payload(decode=False)
+    if payload is None or isinstance(payload, list):
+        return None
+    cte = (part.get("Content-Transfer-Encoding") or "").strip().lower()
+    if isinstance(payload, str):
+        if cte == "base64":
+            total_chars = (
+                len(payload)
+                - payload.count("\n")
+                - payload.count("\r")
+                - payload.count(" ")
+                - payload.count("\t")
+            )
+            if total_chars < 4:
+                return 0
+            tail = payload[-16:].rstrip()
+            pad = 2 if tail.endswith("==") else (1 if tail.endswith("=") else 0)
+            return max(0, (total_chars // 4) * 3 - pad)
+        if cte == "quoted-printable":
+            soft_crlf = payload.count("=\r\n")
+            soft_lf = payload.count("=\n") - soft_crlf
+            hex_escapes = max(0, payload.count("=") - soft_crlf - soft_lf)
+            return max(0, len(payload) - soft_crlf * 3 - soft_lf * 2 - hex_escapes * 2)
+        if payload.isascii():
+            return len(payload)
+        return len(payload.encode("utf-8", errors="surrogateescape"))
+    if isinstance(payload, (bytes, bytearray)):
+        if cte == "base64":
+            total_chars = (
+                len(payload)
+                - payload.count(b"\n")
+                - payload.count(b"\r")
+                - payload.count(b" ")
+                - payload.count(b"\t")
+            )
+            if total_chars < 4:
+                return 0
+            tail = bytes(payload[-16:]).rstrip()
+            pad = 2 if tail.endswith(b"==") else (1 if tail.endswith(b"=") else 0)
+            return max(0, (total_chars // 4) * 3 - pad)
+        return len(payload)
+    return None
+
+
 def _extract_mime_attachments(msg: email.message.Message) -> List[Dict[str, Any]]:
     """Extract strictly safe attachment metadata (filename, content_type, byte_size, is_inline)."""
     attachments: List[Dict[str, Any]] = []
@@ -230,8 +470,7 @@ def _extract_mime_attachments(msg: email.message.Message) -> List[Dict[str, Any]
             return
         # Never leak raw forwarded message bodies via metadata
         fname = _sanitize_filename(raw_name) or f"attachment.{ctype.split('/')[-1][:12]}"
-        raw_bytes = part.get_payload(decode=True)
-        byte_size = len(raw_bytes) if isinstance(raw_bytes, (bytes, bytearray)) else None
+        byte_size = _estimate_mime_part_size(part)
         key = (fname.lower(), ctype, is_inline)
         if key in seen:
             return
@@ -365,35 +604,80 @@ def _resolve_emlx_folder_label(path: Path, root: Optional[Path] = None) -> str:
     return path.parent.name or "apple-mail"
 
 
-def _iter_emlx_newest_first(root: Path, max_files: int) -> List[Path]:
-    """Walk `.emlx` files safely (bounded scan) and return the newest `max_files` by mtime desc."""
-    if max_files <= 0 or root.is_symlink() or not root.is_dir():
-        return []
-    scan_cap = max(max_files * 25, 10000)
-    scored: List[Tuple[int, str, Path]] = []
-    scanned = 0
-    for dirpath, dirnames, filenames in os.walk(str(root)):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-        for fname in sorted(filenames):
-            if fname.startswith(".") or not fname.lower().endswith(".emlx"):
-                continue
-            p = Path(dirpath) / fname
-            if p.is_symlink():
-                continue
-            try:
-                st = p.stat()
-            except OSError:
-                continue
-            if not p.is_file():
-                continue
-            scored.append((int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), str(p), p))
-            scanned += 1
-            if scanned >= scan_cap:
-                break
-        if scanned >= scan_cap:
-            break
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    return [item[2] for item in scored[:max_files]]
+def _read_mail_file_bytes(
+    path: Path,
+    *,
+    max_bytes: Optional[int] = None,
+) -> Tuple[Optional[bytes], int]:
+    """Read a regular, non-dataless, non-symlink mail file safely with a hard RAM cap."""
+    limit = MAX_MAIL_MESSAGE_BYTES if max_bytes is None else max_bytes
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("Not a regular mail file")
+    if is_cloud_dataless(st) or st.st_size > limit:
+        return None, 0
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as fh:
+        current = os.fstat(fh.fileno())
+        if not os.path.samestat(current, st) or not stat.S_ISREG(current.st_mode):
+            raise OSError("Mail file changed during read")
+        if is_cloud_dataless(current) or current.st_size > limit:
+            return None, 0
+        raw = fh.read(limit + 1)
+    if len(raw) > limit:
+        return None, 0
+    return raw, int(current.st_mtime * 1000)
+
+
+def _open_safe_mbox(
+    path: Path,
+    *,
+    max_mbox_bytes: Optional[int] = None,
+) -> Tuple[Optional[mailbox.mbox], int]:
+    """Validate regular/non-symlink/non-dataless/size bounds before opening an mbox archive."""
+    limit = MAX_MBOX_FILE_BYTES if max_mbox_bytes is None else max_mbox_bytes
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("Not a regular mbox file")
+    if is_cloud_dataless(st) or st.st_size > limit:
+        return None, 0
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        current = os.fstat(fd)
+        if not os.path.samestat(current, st) or not stat.S_ISREG(current.st_mode):
+            raise OSError("mbox file changed before open")
+        if is_cloud_dataless(current) or current.st_size > limit:
+            return None, 0
+    finally:
+        os.close(fd)
+    mb = mailbox.mbox(str(path), create=False)
+    try:
+        mb_file = getattr(mb, "_file", None)
+        if mb_file is None or not os.path.samestat(os.fstat(mb_file.fileno()), st):
+            raise OSError("mbox target changed during open")
+    except Exception:
+        mb.close()
+        raise
+    return mb, int(st.st_mtime * 1000)
+
+
+def _read_mbox_message_bounded(
+    mb: mailbox.mbox,
+    key: Any,
+    *,
+    max_bytes: Optional[int] = None,
+) -> Optional[bytes]:
+    """Read a single mbox message bounded to `max_bytes` without unbounded RAM allocation."""
+    limit = MAX_MAIL_MESSAGE_BYTES if max_bytes is None else max_bytes
+    with closing(mb.get_file(key)) as mf:
+        raw = mf.read(limit + 1)
+    if len(raw) > limit:
+        return None
+    if os.linesep != "\n":
+        raw = raw.replace(os.linesep.encode("ascii"), b"\n")
+    return raw
 
 
 def _extract_commitment_and_deadlines(subject: str, body: str) -> Tuple[Optional[str], List[str]]:
@@ -581,6 +865,8 @@ def build_threaded_mail_events(
     for idx, rec in enumerate(items):
         pthr = str(rec.get("provider_thread_id") or "").strip()
         if pthr:
+            if rec.get("account_hash"):
+                pthr = rec["account_hash"] + ":" + pthr
             if pthr in provider_thr_owner:
                 union(idx, provider_thr_owner[pthr])
             else:
@@ -596,6 +882,8 @@ def build_threaded_mail_events(
                 all_ids.append(str(ref))
 
         for mid in all_ids:
+            if rec.get("account_hash"):
+                mid = rec["account_hash"] + ":" + mid
             if mid in id_owner:
                 union(idx, id_owner[mid])
             else:
@@ -609,6 +897,8 @@ def build_threaded_mail_events(
             subj_root = _normalize_subject_root(raw_subj).lower()
             is_reply_like = bool(SUBJECT_PREFIX_RE.match(raw_subj)) or not rec.get("message_id")
             if len(subj_root) >= 4 and subj_root != "(no subject)":
+                if rec.get("account_hash"):
+                    subj_root = rec["account_hash"] + ":" + subj_root
                 if is_reply_like and subj_root in subject_owner:
                     union(idx, subject_owner[subj_root])
                 elif subj_root not in subject_owner:
@@ -641,6 +931,8 @@ def build_threaded_mail_events(
             first = group[0]
             root_anchor = f"mid:{first['message_id']}" if first.get("message_id") else f"sid:{first['source_id']}"
 
+        if group[0].get("account_hash"):
+            root_anchor = group[0]["account_hash"] + ":" + root_anchor
         thread_id = f"mail_thr_{sha256_text(root_anchor)[:16]}"
         thread_root_id = str(group[0].get("message_id") or group[0]["source_id"])
         thread_size = len(group)
@@ -740,6 +1032,7 @@ def build_threaded_mail_events(
                 "thread_root_id": thread_root_id[:200],
                 "thread_position": pos,
                 "thread_size": thread_size,
+                "thread_scope": "batch",
                 "has_message_id": bool(rec.get("message_id")),
                 "auth_headers_stripped": True,
                 "attachments": attachments,
@@ -748,6 +1041,8 @@ def build_threaded_mail_events(
             if sender_email and "@" in sender_email:
                 ctx["from_email"] = sender_email[:200]
                 ctx["sender_email"] = sender_email[:200]
+            if rec.get("origin") == "gmail_api":
+                ctx["body_source"] = rec["body_source"]
             if rec.get("message_id"):
                 ctx["message_id"] = str(rec["message_id"])[:200]
             if in_reply_to:
@@ -815,6 +1110,7 @@ def build_threaded_mail_events(
                     context=ctx,
                     anchors=anchors,
                     locator=rec.get("locator"),
+                    privacy_tier="local_only" if rec.get("origin") == "gmail_api" else None,
                     pii_tags=["email_address"],
                     valid_until=valid_until,
                     signal_hint=signal_hint,
@@ -844,12 +1140,17 @@ def parse_mail_files(
         folder = p.parent.name or "mail"
         if suf == ".mbox":
             try:
-                file_time = int(p.stat().st_mtime * 1000)
-                with closing(mailbox.mbox(str(p), create=False)) as mb:
+                mb, file_time = _open_safe_mbox(p)
+                if mb is None:
+                    continue
+                with closing(mb):
                     for key in mb.iterkeys():
                         if len(records) >= max_messages:
                             break
-                        parsed = email.message_from_bytes(mb.get_bytes(key), policy=email.policy.default)
+                        raw_msg = _read_mbox_message_bounded(mb, key)
+                        if raw_msg is None:
+                            continue
+                        parsed = email.message_from_bytes(raw_msg, policy=email.policy.default)
                         rec = _mime_message_to_record(
                             rt,
                             parsed,
@@ -864,14 +1165,16 @@ def parse_mail_files(
                 continue
         else:
             try:
-                raw = p.read_bytes()
+                raw, file_time = _read_mail_file_bytes(p)
+                if raw is None:
+                    continue
                 parsed = email.message_from_bytes(raw, policy=email.policy.default)
                 rec = _mime_message_to_record(
                     rt,
                     parsed,
                     folder_label=folder,
                     locator=p.name,
-                    file_time=int(p.stat().st_mtime * 1000),
+                    file_time=file_time,
                     origin="eml",
                 )
                 if rec is not None:
@@ -879,27 +1182,6 @@ def parse_mail_files(
             except Exception:
                 continue
 
-    if include_emlx and len(records) < max_messages:
-        for p in _iter_emlx_newest_first(root, max_messages - len(records)):
-            if len(records) >= max_messages:
-                break
-            files_scanned += 1
-            try:
-                raw, emlx_meta = _parse_emlx_bytes(p.read_bytes())
-                parsed = email.message_from_bytes(raw, policy=email.policy.default)
-                rec = _mime_message_to_record(
-                    rt,
-                    parsed,
-                    folder_label=_resolve_emlx_folder_label(p, root=root),
-                    locator=p.name,
-                    file_time=int(p.stat().st_mtime * 1000),
-                    origin="emlx",
-                    emlx_meta=emlx_meta,
-                )
-                if rec is not None:
-                    records.append(rec)
-            except Exception:
-                continue
     return build_threaded_mail_events(rt, records, self_emails=self_emails), files_scanned
 
 
@@ -951,18 +1233,31 @@ def _decode_b64url_text(data_str: str) -> str:
         return ""
 
 
-def _extract_gmail_rest_parts(payload_obj: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]]]:
+def _extract_gmail_rest_parts(payload_obj: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], bool]:
     plain_parts: List[str] = []
     html_parts: List[str] = []
     atts: List[Dict[str, Any]] = []
+    suppress_snippet = False
 
     def walk(node: Any) -> None:
+        nonlocal suppress_snippet
         if not isinstance(node, dict):
             return
         mime = str(node.get("mimeType") or "").lower()
         fname = _sanitize_filename(node.get("filename"))
         body_obj = node.get("body") if isinstance(node.get("body"), dict) else {}
-        if fname or body_obj.get("attachmentId"):
+        headers = node.get("headers") or []
+        if isinstance(headers, dict):
+            headers = [{"name": k, "value": v} for k, v in headers.items()]
+        attached = any(
+            isinstance(h, dict) and str(h.get("name", "")).strip().lower() == "content-disposition"
+            and re.search(r"\battachment\b", str(h.get("value", "")), re.I)
+            for h in headers
+        )
+        if attached or fname or body_obj.get("attachmentId") or mime == "message/rfc822":
+            # A disposition on a parent covers every child, even without a filename.
+            # Provider snippets can repeat the excluded text.
+            suppress_snippet |= bool(attached or mime.startswith(("text/", "multipart/", "message/")))
             entry: Dict[str, Any] = {
                 "filename": fname or f"attachment.{mime.split('/')[-1][:12] or 'bin'}",
                 "content_type": mime or "application/octet-stream",
@@ -987,10 +1282,12 @@ def _extract_gmail_rest_parts(payload_obj: Dict[str, Any]) -> Tuple[str, List[Di
     text = "\n\n".join(plain_parts).strip()
     if not text and html_parts:
         text = _html_to_text("\n".join(html_parts))
-    return text, atts
+    return text, atts, suppress_snippet
 
 
-def _parse_gmail_cli_payload(rt: PluginRuntime, payload: Any) -> List[Dict[str, Any]]:
+def _parse_gmail_cli_payload(
+    rt: PluginRuntime, payload: Any, *, origin: str = "gmail_cli", account_hash: str = ""
+) -> List[Dict[str, Any]]:
     items: List[Dict[str, Any]] = []
     if isinstance(payload, list):
         items = [x for x in payload if isinstance(x, dict)]
@@ -1024,12 +1321,18 @@ def _parse_gmail_cli_payload(rt: PluginRuntime, payload: Any) -> List[Dict[str, 
         cc = str(item.get("cc") or headers_map.get("cc") or "").strip()
         body = str(item.get("body") or item.get("text") or item.get("plain_text") or "").strip()
         rest_atts: List[Dict[str, Any]] = []
+        suppress_snippet = False
         if payload_obj is not None:
-            rest_body, rest_atts = _extract_gmail_rest_parts(payload_obj)
+            rest_body, rest_atts, suppress_snippet = _extract_gmail_rest_parts(payload_obj)
+            if origin == "gmail_api" or suppress_snippet:
+                body = ""
             if not body and rest_body:
                 body = rest_body
-        if not body:
+        body_source = "mime_text" if body else "metadata_only"
+        if not body and not suppress_snippet:
             body = str(item.get("snippet") or "").strip()
+            if body:
+                body_source = "snippet"
 
         atts: List[Dict[str, Any]] = list(rest_atts)
         for att in item.get("attachments") or []:
@@ -1079,6 +1382,8 @@ def _parse_gmail_cli_payload(rt: PluginRuntime, payload: Any) -> List[Dict[str, 
                 break
 
         source_key = msg_id or gid or f"{sender}|{subject}|{t_start}"
+        if account_hash:
+            source_key = f"gmail:{account_hash}:{gid}"
         source_id = f"mail:{sha256_text(source_key)[:32]}"
         if t_start <= 0:
             t_start = rt.first_seen_ms(source_id, now_ms())
@@ -1095,6 +1400,7 @@ def _parse_gmail_cli_payload(rt: PluginRuntime, payload: Any) -> List[Dict[str, 
                 "in_reply_to": in_reply_to,
                 "references": references,
                 "provider_thread_id": f"gmail:{thread_id}" if thread_id else "",
+                "account_hash": account_hash,
                 "subject": subject,
                 "sender": sender,
                 "sender_addr": sender_addr,
@@ -1107,11 +1413,275 @@ def _parse_gmail_cli_payload(rt: PluginRuntime, payload: Any) -> List[Dict[str, 
                 "direction": "outbound" if "SENT" in labels else None,
                 "is_automated": bool(sender_addr and AUTO_SENDER_RE.search(sender_addr)),
                 "attachments": atts[:20],
-                "locator": f"gmail://message/{gid}" if gid else None,
-                "origin": "gmail_cli",
+                "locator": f"gmail://message/{source_id[5:] if account_hash else gid}" if gid else None,
+                "origin": origin,
+                "body_source": body_source,
             }
         )
     return records
+
+
+_GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+_GMAIL_MESSAGES = "/gmail/v1/users/me/messages"
+_GMAIL_MAX_BYTES = 10 * 1024 * 1024
+_GMAIL_MAX_PAGES = 10
+_GMAIL_MAX_DETAILS = 32
+_GMAIL_DEADLINE_SECONDS = 15.0
+
+
+class GmailError(Exception):
+    """Only constant diagnostic codes may cross the plugin boundary."""
+
+    def __init__(self, code: str, retry_at_ms: Optional[int] = None) -> None:
+        super().__init__(code)
+        self.retry_at_ms = retry_at_ms
+
+
+def _gmail_http_error(resp: http.client.HTTPResponse) -> GmailError:
+    """Distinguish throttling from consent errors. Never forward error text."""
+    code = {
+        401: "gmail_api_auth_required",
+        403: "gmail_api_forbidden",
+        429: "gmail_api_rate_limited",
+    }.get(resp.status, "gmail_api_server_error" if 500 <= resp.status < 600 else "gmail_api_http_error")
+    if resp.status == 403:
+        try:
+            # Only inspect the documented reason in a bounded error payload.
+            payload = json.loads(resp.read(16384))
+            error = payload.get("error") if isinstance(payload, dict) else None
+            reasons = error.get("errors") if isinstance(error, dict) else None
+            if isinstance(reasons, list) and any(
+                isinstance(item, dict) and item.get("reason") in ("rateLimitExceeded", "userRateLimitExceeded")
+                for item in reasons
+            ):
+                code = "gmail_api_rate_limited"
+        except (ValueError, TypeError, RecursionError, OSError, http.client.HTTPException):
+            pass
+    retry_at = None
+    if code in ("gmail_api_rate_limited", "gmail_api_server_error"):
+        header = resp.getheader("Retry-After")
+        if isinstance(header, str) and 0 < len(header) <= 64:
+            stamp = now_ms()
+            try:
+                if re.fullmatch(r"[0-9]{1,8}", header):
+                    retry_at = stamp + int(header) * 1000
+                else:
+                    dt = email.utils.parsedate_to_datetime(header)
+                    if dt.tzinfo is not None:
+                        retry_at = int(dt.timestamp() * 1000)
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
+            if retry_at is not None and not stamp < retry_at <= stamp + 86400000:
+                retry_at = None
+    return GmailError(code, retry_at)
+
+
+def _gmail_access_token() -> str:
+    # Never use ambient ADC, invoke a login flow, or inherit an unrelated Google account.
+    if os.name != "posix":
+        raise GmailError("gmail_api_requires_posix")
+    directory = Path.home() / ".config" / "rawmemory-gmail"
+    adc = directory / "application_default_credentials.json"
+    if directory.is_symlink() or adc.is_symlink() or not adc.is_file():
+        raise GmailError("gmail_api_auth_required")
+    gcloud = shutil.which("gcloud")
+    if not gcloud:
+        raise GmailError("gmail_api_gcloud_not_found")
+    rc, out, _ = run_cmd_safe(
+        [
+            "/usr/bin/env", "-i",
+            f"HOME={Path.home()}", f"PATH={os.environ.get('PATH', os.defpath)}",
+            f"CLOUDSDK_CONFIG={directory}", f"GOOGLE_APPLICATION_CREDENTIALS={adc}",
+            "CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true", "CLOUDSDK_CORE_DISABLE_PROMPTS=true",
+            gcloud, "auth", "application-default", "print-access-token",
+            f"--scopes={_GMAIL_SCOPE}", "--quiet",
+        ],
+        timeout_s=5.0,
+        max_stdout_bytes=8192,
+    )
+    if rc == 124:
+        raise GmailError("gmail_api_timeout")
+    token = out.strip()
+    if rc != 0 or not re.fullmatch(r"[A-Za-z0-9_~.+/-]{1,8192}={0,2}", token):
+        raise GmailError("gmail_api_auth_required")
+    return token
+
+
+def _gmail_get(token: str, path: str, params: Dict[str, Any], deadline: float) -> Dict[str, Any]:
+    # A fixed HTTPS origin and no redirect handling keep credentials and queries on Gmail.
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise GmailError("gmail_api_timeout")
+    conn = http.client.HTTPSConnection("gmail.googleapis.com", timeout=min(5.0, remaining))
+    try:
+        conn.request("GET", path + "?" + urlencode(params), headers={"Authorization": "Bearer " + token})
+        with conn.getresponse() as resp:
+            if resp.status != 200:
+                raise _gmail_http_error(resp)
+            raw = bytearray()
+            while True:
+                if time.monotonic() >= deadline:
+                    raise GmailError("gmail_api_timeout")
+                chunk = resp.read1(65536)
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                if len(raw) > _GMAIL_MAX_BYTES:
+                    raise GmailError("gmail_api_response_too_large")
+        data = json.loads(raw)
+        if not isinstance(data, dict) or "error" in data or data.get("ok") is False:
+            raise GmailError("gmail_api_invalid_response")
+        return data
+    except (TimeoutError, socket.timeout):
+        raise GmailError("gmail_api_timeout") from None
+    except (OSError, http.client.HTTPException):
+        raise GmailError("gmail_api_transport_error") from None
+    except (ValueError, RecursionError):
+        raise GmailError("gmail_api_invalid_response") from None
+    finally:
+        conn.close()
+
+
+def _gmail_account(token: str, deadline: float) -> str:
+    profile = _gmail_get(token, "/gmail/v1/users/me/profile", {"fields": "emailAddress"}, deadline)
+    address = profile.get("emailAddress")
+    if not isinstance(address, str) or not re.fullmatch(r"[^@\s]+@[^@\s]+", address):
+        raise GmailError("gmail_api_invalid_profile")
+    return sha256_text("gmail-account:" + address.casefold())
+
+
+class GmailApiBatch:
+    def __init__(self, note: Optional[str] = None, retry_at_ms: Optional[int] = None) -> None:
+        self.records: List[Dict[str, Any]] = []
+        self.seen: List[str] = []
+        self.limited: Dict[str, str] = {}
+        self.retry: List[str] = []
+        self.account = ""
+        self.listed = 0
+        self.previously_read = 0
+        self.enumerated = False
+        self.estimate: Optional[int] = None
+        self.note = note
+        self.retry_at_ms = retry_at_ms
+
+
+def _gmail_list(batch: GmailApiBatch, query: str, token: str, deadline: float) -> Dict[str, str]:
+    """Keep page tokens in memory. Only a terminal page establishes the denominator."""
+    params = {
+        "q": query, "maxResults": 500, "includeSpamTrash": "false",
+        "fields": "messages(id),nextPageToken,resultSizeEstimate",
+    }
+    page_tokens = set()
+    ids: Dict[str, str] = {}
+    for page_index in range(_GMAIL_MAX_PAGES):
+        data = _gmail_get(token, _GMAIL_MESSAGES, params, deadline)
+        messages = data.get("messages", [])
+        next_page = data.get("nextPageToken", "")
+        estimate = data.get("resultSizeEstimate")
+        if (
+            not isinstance(messages, list) or len(messages) > 500
+            or not isinstance(next_page, str) or len(next_page) > 4096 or next_page in page_tokens
+            or (estimate is not None and (type(estimate) is not int or estimate < 0))
+            or ("messages" not in data and estimate != 0)
+            or (not messages and not next_page and estimate)
+        ):
+            raise GmailError("gmail_api_invalid_page")
+        if page_index == 0:
+            batch.estimate = estimate
+        for item in messages:
+            mid = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(mid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,256}", mid):
+                raise GmailError("gmail_api_invalid_page")
+            ids[sha256_text(batch.account + ":" + query + "\x00" + mid)] = mid
+        batch.listed = len(ids)
+        if not next_page:
+            batch.enumerated = True
+            break
+        page_tokens.add(next_page)
+        params["pageToken"] = next_page
+    return ids
+
+
+def fetch_gmail_api_records(
+    rt: PluginRuntime, query: str, limit: int, seen: List[str], history: Dict[str, Any]
+) -> GmailApiBatch:
+    """Re-list from the head. Keep progress only for the verified account and query."""
+    retry_at = history.get("retry_at_ms")
+    stamp = now_ms()
+    if type(retry_at) is int and stamp < retry_at <= stamp + 86400000:
+        return GmailApiBatch("gmail_api_retry_pending", retry_at)
+    batch = GmailApiBatch()
+    deadline = time.monotonic() + _GMAIL_DEADLINE_SECONDS
+    try:
+        token = _gmail_access_token()
+        batch.account = _gmail_account(token, deadline)
+    except GmailError as exc:
+        return GmailApiBatch(str(exc), exc.retry_at_ms)
+    if batch.account == history.get("account_hash"):
+        batch.seen = list(seen)
+        limited = history.get("limited_ids")
+        if isinstance(limited, dict):
+            batch.limited = {k: limited[k] for k in seen if limited.get(k) in ("snippet", "metadata_only")}
+        retry = history.get("retry")
+        if isinstance(retry, list):
+            batch.retry = [k for k in retry[:5000] if isinstance(k, str) and re.fullmatch("[0-9a-f]{64}", k)]
+    try:
+        # Reserve time for the final identity check before releasing any records.
+        read_deadline = deadline - 2.0
+        ids = _gmail_list(batch, query, token, read_deadline)
+        if batch.enumerated:
+            batch.seen = [k for k in batch.seen if k in ids]
+            batch.limited = {k: v for k, v in batch.limited.items() if k in ids}
+        known = set(batch.seen)
+        batch.previously_read = len(known.intersection(ids))
+        retry = dict.fromkeys(k for k in batch.retry if k in ids and k not in known)
+        pending = [k for k in ids if k not in known and k not in retry] + list(retry)
+        for attempt, digest in enumerate(pending):
+            if len(batch.records) >= limit or attempt >= _GMAIL_MAX_DETAILS:
+                batch.note = batch.note or "gmail_api_more_pending"
+                break
+            mid = ids[digest]
+            try:
+                detail = _gmail_get(token, _GMAIL_MESSAGES + "/" + mid, {"format": "full"}, read_deadline)
+                if detail.get("id") != mid or not isinstance(detail.get("payload"), dict):
+                    raise GmailError("gmail_api_invalid_message")
+                records = _parse_gmail_cli_payload(rt, [detail], origin="gmail_api", account_hash=batch.account)
+                if len(records) != 1:
+                    raise GmailError("gmail_api_invalid_message")
+            except (ValueError, TypeError, RecursionError, OverflowError, UnicodeError, GmailError) as exc:
+                code = str(exc) if isinstance(exc, GmailError) else "gmail_api_invalid_message"
+                if code not in {
+                    "gmail_api_invalid_message", "gmail_api_response_too_large",
+                    "gmail_api_invalid_response", "gmail_api_http_error",
+                }:
+                    raise
+                # Retry per-message failures after untouched IDs so even a long
+                # sequence of malformed messages cannot starve later messages.
+                batch.note = batch.note or code
+                retry.pop(digest, None)
+                retry[digest] = None
+                batch.retry = list(retry)
+                continue
+            retry.pop(digest, None)
+            batch.retry = list(retry)
+            batch.records.extend(records)
+            batch.seen.append(digest)
+            if records[0]["body_source"] != "mime_text":
+                batch.limited[digest] = records[0]["body_source"]
+        if not batch.enumerated:
+            batch.note = "gmail_api_narrow_query"
+    except GmailError as exc:
+        if exc.retry_at_ms is not None:
+            # Do not issue even a profile request during a provider cooldown.
+            # Unverified records must be discarded and fetched again after it.
+            return GmailApiBatch(str(exc), exc.retry_at_ms)
+        batch.note = str(exc)
+    try:
+        if _gmail_account(token, deadline) != batch.account:
+            return GmailApiBatch(note="gmail_api_identity_changed")
+    except GmailError as exc:
+        return GmailApiBatch(str(exc), exc.retry_at_ms)
+    return batch
 
 
 def _resolve_gmail_binary(gmail_cli_path: str = "") -> Tuple[Optional[str], Optional[str]]:
@@ -1136,7 +1706,7 @@ def fetch_gmail_cli_records(
     gmail_cli_path: str = "",
     timeout_s: float = 15.0,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-    """Read-only Gmail sync via official local `gmail` CLI (`gmail readonly read --json`)."""
+    """Compatibility adapter for the local `gmail readonly read --json` command."""
     gmail_bin, bin_err = _resolve_gmail_binary(gmail_cli_path)
     if not gmail_bin:
         return [], bin_err
@@ -1244,6 +1814,31 @@ def _parse_lark_mail_messages(rt: PluginRuntime, messages: Sequence[Dict[str, An
     return records
 
 
+def _lark_mail_page(
+    rc: int, out: str, err: str, stage: str
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    if rc == 124:
+        return {}, "lark_mail_timeout"
+    parsed = _parse_cli_json(out)
+    for payload in (parsed, _parse_cli_json(err)):
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error, dict) and error.get("type") == "rate_limit":
+            return {}, "lark_mail_rate_limited"
+    if rc != 0 or not isinstance(parsed, dict):
+        return {}, "lark_mail_auth_required" if _is_auth_failure(out, err) else f"lark_mail_{stage}_error(rc={rc})"
+    if parsed.get("identity", "user") != "user":
+        return {}, "lark_mail_auth_required"
+    if parsed.get("ok", True) is not True or parsed.get("error") or parsed.get("code") not in (None, 0, "0"):
+        error = parsed.get("error")
+        if _is_auth_failure(json.dumps(error), err):
+            return {}, "lark_mail_auth_required"
+        return {}, f"lark_mail_{stage}_failed"
+    data = parsed.get("data", parsed)
+    if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
+        return {}, "lark_mail_invalid_response"
+    return data, None
+
+
 def fetch_lark_mail_cli_records(
     rt: PluginRuntime,
     *,
@@ -1257,7 +1852,10 @@ def fetch_lark_mail_cli_records(
         return [], "lark_mail_cli_missing"
     os.environ.setdefault("LARKSUITE_CLI_NO_UPDATE_NOTIFIER", "1")
     os.environ.setdefault("LARKSUITE_CLI_NO_SKILLS_NOTIFIER", "1")
+    os.environ.setdefault("LARK_CLI_NO_PROXY_WARN", "1")
     mb = (mailbox_id or "me").strip() or "me"
+    if not _SAFE_MAIL_CLI_ID_RE.match(mb):
+        return [], "lark_mail_invalid_mailbox"
     limit = max(1, min(200, int(max_messages)))
     bounded_days = max(1, min(90, int(days_back)))
     now_utc = datetime.now(timezone.utc)
@@ -1288,25 +1886,18 @@ def fetch_lark_mail_cli_records(
             ],
             timeout_s=timeout_s,
         )
-        if rc == 124:
-            return [], "lark_mail_timeout"
-        parsed = _parse_cli_json(out)
-        if rc != 0 or not isinstance(parsed, dict):
-            return [], "lark_mail_auth_required" if _is_auth_failure(out, err) else f"lark_mail_triage_error(rc={rc})"
-        if parsed.get("ok") is False or parsed.get("error"):
-            err_txt = json.dumps(parsed.get("error"), ensure_ascii=False) if parsed.get("error") else ""
-            return [], "lark_mail_auth_required" if _is_auth_failure(err_txt, err) else "lark_mail_triage_failed"
-        data_obj = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
-        if not isinstance(data_obj.get("messages"), list):
-            return [], "lark_mail_invalid_response"
+        data_obj, failure = _lark_mail_page(rc, out, err, "triage")
+        if failure:
+            return [], failure
         ids_for_folder: List[str] = []
-        for row in data_obj.get("messages") or []:
-            if isinstance(row, dict) and row.get("message_id"):
-                mid = str(row["message_id"]).strip()
-                if mid and mid not in ids_for_folder:
-                    ids_for_folder.append(mid)
-                    if len(ids_for_folder) >= limit:
-                        break
+        for row in data_obj["messages"]:
+            mid = row.get("message_id") if isinstance(row, dict) else None
+            if not isinstance(mid, str) or not _SAFE_MAIL_CLI_ID_RE.fullmatch(mid):
+                return [], "lark_mail_invalid_response"
+            if mid not in ids_for_folder:
+                ids_for_folder.append(mid)
+                if len(ids_for_folder) >= limit:
+                    break
         folder_ids.append(ids_for_folder)
 
     msg_ids: List[str] = []
@@ -1347,19 +1938,26 @@ def fetch_lark_mail_cli_records(
         ],
         timeout_s=timeout_s,
     )
-    if rc == 124:
-        return [], "lark_mail_timeout"
-    parsed = _parse_cli_json(out)
-    if rc != 0 or not isinstance(parsed, dict):
-        return [], "lark_mail_auth_required" if _is_auth_failure(out, err) else f"lark_mail_fetch_error(rc={rc})"
-    if parsed.get("ok") is False or parsed.get("error"):
-        err_txt = json.dumps(parsed.get("error"), ensure_ascii=False) if parsed.get("error") else ""
-        return [], "lark_mail_auth_required" if _is_auth_failure(err_txt, err) else "lark_mail_fetch_failed"
-    data_obj = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
-    raw_msgs = data_obj.get("messages")
-    if not isinstance(raw_msgs, list):
+    data_obj, failure = _lark_mail_page(rc, out, err, "fetch")
+    if failure:
+        return [], failure
+    raw_msgs = data_obj["messages"]
+    # +messages may exit successfully but omit inaccessible IDs. Do not move
+    # the provider cursor, or mix an unsolicited message into our selection.
+    returned = set()
+    for item in raw_msgs:
+        mid = item.get("message_id") if isinstance(item, dict) else None
+        if not isinstance(mid, str) or mid not in seen_mids or mid in returned:
+            return [], "lark_mail_invalid_response"
+        returned.add(mid)
+    total = data_obj.get("total", len(raw_msgs))
+    unavailable = data_obj.get("unavailable_message_ids", [])
+    if type(total) is not int or total != len(raw_msgs) or not isinstance(unavailable, list):
         return [], "lark_mail_invalid_response"
-    return _parse_lark_mail_messages(rt, raw_msgs), None
+    records = _parse_lark_mail_messages(rt, raw_msgs)
+    if unavailable or returned != seen_mids or len(records) != len(raw_msgs):
+        return records, "lark_mail_incomplete_batch"
+    return records, None
 
 
 def _iter_local_mail_files(
@@ -1381,7 +1979,9 @@ def _iter_local_mail_files(
             had_error = True
             continue
         for dirpath, dirnames, filenames in os.walk(str(root)):
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and not (Path(dirpath) / d).is_symlink()
+            )
             for fname in sorted(filenames):
                 if fname.startswith("."):
                     continue
@@ -1389,10 +1989,9 @@ def _iter_local_mail_files(
                 if not (low.endswith(".eml") or low.endswith(".mbox")):
                     continue
                 p = Path(dirpath) / fname
-                if p.is_symlink():
-                    continue
                 try:
-                    if not p.is_file():
+                    st = p.lstat()
+                    if not stat.S_ISREG(st.st_mode) or is_cloud_dataless(st):
                         continue
                     resolved = p.resolve()
                 except OSError:
@@ -1405,7 +2004,7 @@ def _iter_local_mail_files(
                 try:
                     rel = resolved.relative_to(root_real).as_posix()
                 except ValueError:
-                    rel = p.name
+                    continue
                 found.append((root_idx, rel, p))
                 if len(found) >= scan_cap:
                     break
@@ -1438,8 +2037,10 @@ def _collect_local_records(
             folder = p.parent.name or "mail"
             if suf == ".mbox":
                 try:
-                    file_time = int(p.stat().st_mtime * 1000)
-                    with closing(mailbox.mbox(str(p), create=False)) as mb:
+                    mb, file_time = _open_safe_mbox(p)
+                    if mb is None:
+                        continue
+                    with closing(mb):
                         for idx, key in enumerate(mb.iterkeys()):
                             item_hash = sha256_text(f"{root_idx}:{rel}#{idx:08d}")[:24]
                             if item_hash in active_seen:
@@ -1448,7 +2049,11 @@ def _collect_local_records(
                                 has_more = True
                                 return recs, newly_seen, has_more, had_err
                             try:
-                                parsed = email.message_from_bytes(mb.get_bytes(key), policy=email.policy.default)
+                                raw_msg = _read_mbox_message_bounded(mb, key)
+                                if raw_msg is None:
+                                    newly_seen.append(item_hash)
+                                    continue
+                                parsed = email.message_from_bytes(raw_msg, policy=email.policy.default)
                                 rec = _mime_message_to_record(
                                     rt,
                                     parsed,
@@ -1474,8 +2079,11 @@ def _collect_local_records(
                     has_more = True
                     return recs, newly_seen, has_more, had_err
                 try:
-                    file_time = int(p.stat().st_mtime * 1000)
-                    parsed = email.message_from_bytes(p.read_bytes(), policy=email.policy.default)
+                    raw_file, file_time = _read_mail_file_bytes(p)
+                    if raw_file is None:
+                        newly_seen.append(item_hash)
+                        continue
+                    parsed = email.message_from_bytes(raw_file, policy=email.policy.default)
                     rec = _mime_message_to_record(
                         rt,
                         parsed,
@@ -1543,6 +2151,7 @@ def main() -> int:
         {
             "mail_dirs": [],
             "self_emails": [],
+            "enable_gmail_api": False,
             "enable_gmail_cli": False,
             "gmail_cli_path": "",
             "gmail_query": "newer_than:14d -in:trash -in:spam",
@@ -1579,14 +2188,28 @@ def main() -> int:
     raw_progress = checkpoint.get("progress") if isinstance(checkpoint.get("progress"), dict) else {}
     raw_seen = raw_progress.get("seen") if isinstance(raw_progress.get("seen"), dict) else {}
     provider_seen: Dict[str, List[str]] = {}
-    for prov in ("local", "apple_mail", "gmail", "lark_mail"):
+    for prov in ("local", "gmail", "gmail_api", "lark_mail"):
         vals = raw_seen.get(prov)
         provider_seen[prov] = [str(v) for v in vals if isinstance(v, str) and v][:5000] if isinstance(vals, list) else []
     raw_turn = raw_progress.get("provider_turn")
     provider_turn = raw_turn if (isinstance(raw_turn, int) and not isinstance(raw_turn, bool) and raw_turn >= 0) else 0
 
     active_providers: List[str] = ["local"]
-    if cfg.get("enable_gmail_cli") is True:
+    use_api = cfg.get("enable_gmail_api") is True
+    use_legacy = cfg.get("enable_gmail_cli") is True
+    gmail_query = str(cfg.get("gmail_query") or "").strip()
+    if not gmail_query or gmail_query == "newer_than:14d -in:trash -in:spam":
+        gmail_query = f"newer_than:{days_back}d -in:trash -in:spam"
+    api_batch = GmailApiBatch(note="gmail_api_deferred")
+    api_history = checkpoint.get("gmail_api")
+    if not use_api or not isinstance(api_history, dict) or api_history.get("query_hash") != sha256_text(gmail_query):
+        provider_seen["gmail_api"] = []
+        api_history = {}
+    if use_api and use_legacy:
+        api_batch.note = "gmail_api_conflicting_adapters"
+    elif use_api:
+        active_providers.append("gmail_api")
+    elif use_legacy:
         active_providers.append("gmail")
     if cfg.get("enable_lark_mail_cli") is True:
         active_providers.append("lark_mail")
@@ -1608,7 +2231,7 @@ def main() -> int:
     remote_cache: Dict[str, List[Dict[str, Any]]] = {}
 
     def _run_provider(prov: str, quota: int, rem_total: int) -> int:
-        nonlocal local_files_cache
+        nonlocal local_files_cache, api_batch, api_history
         if quota <= 0:
             return 0
         if prov == "local":
@@ -1627,15 +2250,26 @@ def main() -> int:
             records.extend(recs)
             return len(recs)
 
+        if prov == "gmail_api":
+            # One bounded pass per sync, even when another provider leaves unused quota.
+            api_batch = fetch_gmail_api_records(rt, gmail_query, quota, provider_seen["gmail_api"], api_history)
+            if (api_batch.account and api_batch.account != api_history.get("account_hash")) or (
+                api_batch.note == "gmail_api_identity_changed"
+            ):
+                api_history = {}
+                provider_seen["gmail_api"] = []
+                next_provider_seen["gmail_api"] = []
+            if api_batch.account:
+                next_provider_seen["gmail_api"] = api_batch.seen if api_batch.note else []
+            records.extend(api_batch.records)
+            return len(api_batch.records)
+
         if prov == "gmail":
             if "gmail" not in remote_cache:
-                raw_gq = str(cfg.get("gmail_query") or "").strip()
-                if not raw_gq or raw_gq == "newer_than:14d -in:trash -in:spam":
-                    raw_gq = f"newer_than:{days_back}d -in:trash -in:spam"
                 fetch_limit = min(200, len(next_provider_seen["gmail"]) + max(quota, rem_total) + 1)
                 g_recs, g_note = fetch_gmail_cli_records(
                     rt,
-                    query=raw_gq,
+                    query=gmail_query,
                     max_messages=fetch_limit,
                     days_back=days_back,
                     gmail_cli_path=str(cfg.get("gmail_cli_path") or ""),
@@ -1677,7 +2311,8 @@ def main() -> int:
             recs, n_seen, has_more = _collect_remote_page(
                 remote_cache["lark_mail"], quota, next_provider_seen["lark_mail"]
             )
-            next_provider_seen["lark_mail"] = n_seen
+            if "lark_mail" not in provider_failed:
+                next_provider_seen["lark_mail"] = n_seen
             provider_has_more["lark_mail"] = has_more
             records.extend(recs)
             return len(recs)
@@ -1713,12 +2348,61 @@ def main() -> int:
     if not full_ack:
         notes.append("ingest_incomplete_ack")
 
+    summary = {}
+    api_checkpoint = {}
+    if use_api:
+        if api_batch.note:
+            notes.append(api_batch.note)
+        reason = api_batch.note if full_ack else "ingest_incomplete_ack"
+        if not reason and api_batch.limited:
+            reason = "gmail_api_limited_body"
+            notes.append(reason)
+        stamp = now_ms()
+        last_complete = api_history.get("last_complete_ms")
+        first_incomplete = api_history.get("first_incomplete_ms")
+        summary["gmail_api"] = {
+            "state": reason or "complete",
+            "listed": api_batch.listed,
+            "result_size_estimate": api_batch.estimate,
+            "fetched": len(api_batch.records),
+            "previously_read": api_batch.previously_read,
+            "snippet_only": sum(value == "snippet" for value in api_batch.limited.values()),
+            "metadata_only": sum(value == "metadata_only" for value in api_batch.limited.values()),
+            "last_complete_ms": stamp if not reason else (last_complete if type(last_complete) is int else None),
+            "first_incomplete_ms": (first_incomplete if type(first_incomplete) is int else stamp) if reason else None,
+        }
+        # Only publish measured quantities. Never treat an estimate as an exact denominator.
+        health = {
+            key: summary["gmail_api"][key] for key in ("last_complete_ms", "first_incomplete_ms")
+            if type(summary["gmail_api"][key]) is int and summary["gmail_api"][key] >= 0
+        }
+        if api_batch.enumerated:
+            health["eligible"] = api_batch.listed
+        if api_batch.account and full_ack and (api_batch.enumerated or api_batch.listed):
+            health["fetched"] = len(api_batch.seen)
+            health["limited"] = len(api_batch.limited)
+        summary["capture_health"] = health
+        if api_batch.note == "gmail_api_deferred" and type(api_history.get("retry_at_ms")) is int:
+            api_batch.retry_at_ms = api_history["retry_at_ms"]
+        if api_batch.retry_at_ms is not None:
+            summary["gmail_api"]["retry_at_ms"] = api_batch.retry_at_ms
+        checkpoint_api = {**summary["gmail_api"], "query_hash": sha256_text(gmail_query)}
+        if full_ack and api_batch.account:
+            checkpoint_api["account_hash"] = api_batch.account
+            if api_batch.note:
+                checkpoint_api.update(limited_ids=api_batch.limited, retry=api_batch.retry)
+        else:
+            for key in ("account_hash", "limited_ids", "retry"):
+                if key in api_history:
+                    checkpoint_api[key] = api_history[key]
+        api_checkpoint["gmail_api"] = checkpoint_api
+
     # If local/Apple Mail sources already produced events and the only issue is optional Gmail CLI
     # not being on system PATH, ingest cleanly without blocking overall channel health.
     degraded = bool(notes) or (bool(advisory_notes) and not events)
     all_notes = [*notes, *advisory_notes]
-    if not events and not all_notes:
-        all_notes.append("本地邮件投放目录 {data_dir}/inbox/mail 暂无邮件，且未开启外部邮箱通道。")
+    if not events and not all_notes and len(active_providers) == 1:
+        all_notes.append("所选目录暂无邮件，且未开启外部邮箱通道。")
 
     if full_ack:
         next_turn = (provider_turn + 1) if (len(active_providers) > 1 and (events or not degraded)) else provider_turn
@@ -1737,9 +2421,10 @@ def main() -> int:
             "last_sync_ms": checkpoint.get("last_sync_ms", 0) if degraded else now_ms(),
             "submitted": len(events),
             "progress": next_progress,
+            **api_checkpoint,
         }
     )
-    rt.emit_summary(status="degraded" if degraded else "ok", ingest=ingest, notes=all_notes)
+    rt.emit_summary(status="degraded" if degraded else "ok", ingest=ingest, notes=all_notes, extra=summary)
     return 0
 
 

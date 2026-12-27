@@ -75,8 +75,8 @@ _LABELS = {
         "邮件",
         "email.local",
         "整理邮件往来、回复状态及附件信息。",
-        "可使用邮件导出目录，或自行登录并勾选 Gmail 或飞书邮箱命令行工具。",
-        "至少指定一个导出目录或邮箱。不会自动扫描 Apple Mail。",
+        "选择导出目录或已授权的邮箱。直连 Gmail 需事先通过 gcloud 单独配置只读授权。",
+        "Gmail 两种方式只能选一种。API 直连邮件仅本人可见。不会自动登录或扫描 Apple Mail。",
     ),
     "lark-calendar": (
         "飞书日历与任务",
@@ -152,11 +152,16 @@ def _manifest(slug: str, metadata: bytes) -> dict:
         }
         for f in scope.FIELDS[slug]
     ]
+    access = (
+        "其余符合条件的新记录可供你手动连接的本机 Agent 使用。"
+        if slug == "mail"
+        else "新收录内容仅供你手动连接的本机 Agent 使用。"
+    )
     return {
         **item,
         "name": name,
         "description": description,
-        "disclaimer": f"{permission}{hint}新收录内容仅供你手动连接的本机 Agent 使用。",
+        "disclaimer": f"{permission}{hint}{access}",
         "default_privacy": "shareable",
         "default_device_bound": True,
         "platforms": ["darwin"] if slug == "things" else item["platforms"],

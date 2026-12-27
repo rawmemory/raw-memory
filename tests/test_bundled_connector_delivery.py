@@ -17,7 +17,7 @@ import pytest
 from context_eval.bundled_connectors import connect_bundled
 from context_eval.bundled_scope import PREFIX
 from context_eval.plugin_conformance import _SandboxIngestServer
-from context_eval.plugin_manager import PluginManager
+from context_eval.plugin_manager import PluginManager, build_sanitized_plugin_env
 from context_hub.store import HubStoreError
 
 pytestmark = pytest.mark.skipif(
@@ -152,6 +152,155 @@ def test_doc_metadata_never_expands_inline_body_or_excerpt(sandbox):
         "auth status",
         "drive +search",
     }
+
+
+def test_doc_continuation_obeys_same_metadata_selection(sandbox):
+    cli = Path.home() / "bin" / "lark-cli"
+    cli.write_text("""#!/bin/sh
+case "$1 $2" in
+  "auth status") printf '%s' '{"identities":{"user":{"available":true}}}' ;;
+  "drive +search")
+    case "$*" in
+      *"--page-token nextPage"*)
+        printf '%s' '{"results":[{"docs_token":"docTwo","title":"Second","snippet":"IgnoredLobelia"}],"has_more":false}' ;;
+      *) printf '%s' '{"results":[{"docs_token":"docOne","title":"ProjectCitrine","body":"IgnoredLobelia"}],"has_more":true,"page_token":"nextPage"}' ;;
+    esac ;;
+  *) exit 4 ;;
+esac
+""")
+    cli.chmod(0o700)
+    _exercise(sandbox, "lark-docs", {})
+    assert {event["content"]["title"] for event in sandbox.ingested_events} == {VISIBLE, "Second"}
+
+
+def test_github_partial_rows_keep_verified_issues_but_report_degraded(sandbox):
+    _command(
+        "gh",
+        {
+            "search issues": [
+                {},
+                {
+                    "title": VISIBLE,
+                    "number": 1,
+                    "repository": {"nameWithOwner": "example/project"},
+                    "updatedAt": datetime.now(UTC).isoformat(),
+                },
+            ]
+        },
+    )
+    _exercise(sandbox, "github", {"sync_prs": False}, warning="issues_incomplete_rows")
+
+
+def test_mail_missing_details_are_incomplete_and_not_silently_dropped(sandbox):
+    _command(
+        "lark-cli",
+        {
+            "mail +triage": {"data": {"messages": [{"message_id": "one"}, {"message_id": "two"}]}},
+            "mail +messages": {
+                "data": {
+                    "messages": [
+                        {"message_id": "one", "subject": VISIBLE, "body_plain_text": "Sample"}
+                    ],
+                    "unavailable_message_ids": ["two"],
+                }
+            },
+        },
+    )
+    _exercise(sandbox, "mail", {"enable_lark_mail_cli": True}, warning="lark_mail_incomplete_batch")
+
+
+def test_gmail_activation_never_launches_login_or_reuses_legacy_cli(sandbox):
+    manager = PluginManager(sandbox.store.data_dir)
+    _command("gcloud", {})
+    _command("gmail", {})
+    pid = PREFIX + "mail"
+    connect_bundled(manager, pid, {"enable_gmail_api": True})
+    result = manager.run_action(pid, "sync", workbench_url=sandbox.base_url)
+    assert not result["ok"] and "gmail_api_auth_required" in result["notes"]
+    assert not (Path.home() / "calls.txt").exists()
+    assert not sandbox.ingested_events
+
+
+def test_gmail_device_bound_local_only_delivery_through_installed_bundle(sandbox):
+    manager = PluginManager(sandbox.store.data_dir)
+    pid = PREFIX + "mail"
+    connect_bundled(manager, pid, {"enable_gmail_api": True})
+    directory = manager.plugins_dir / pid
+    manifest = manager._load_manifest(directory)
+    env = build_sanitized_plugin_env(
+        data_dir=manager.root,
+        workbench_url=sandbox.base_url,
+        plugin_dir=directory,
+        config_path=manager.resolve_config_path(manifest),
+        state_dir=manager.resolve_state_dir(pid),
+        plugin_device_bound=True,
+    )
+    adc = Path.home() / ".config/rawmemory-gmail/application_default_credentials.json"
+    adc.parent.mkdir(parents=True)
+    adc.write_text("{}")
+    script = Path.home() / "bin/gcloud"
+    script.write_text("""#!/bin/sh
+[ "$1 $2 $3" = "auth application-default print-access-token" ] || exit 1
+[ "$4" = "--scopes=https://www.googleapis.com/auth/gmail.readonly" ] || exit 1
+[ "$CLOUDSDK_CORE_DISABLE_PROMPTS" = "true" ] || exit 1
+printf 'synthetic-only'
+""")
+    script.chmod(0o700)
+    # Run the installed script, keeping the Hub transport real and substituting
+    # only the remote GET endpoint, with no possibility of live Gmail requests.
+    harness = """
+import base64, http.client, io, json, runpy, sys
+from urllib.parse import parse_qs, urlsplit
+from unittest.mock import patch
+class Response(io.BytesIO):
+    status = 200
+class Gmail(http.client.HTTPSConnection):
+    def connect(self):
+        raise AssertionError("No network")
+    def __init__(self, host, timeout):
+        assert host == 'gmail.googleapis.com'
+    def request(self, method, url, headers):
+        assert method == 'GET'
+        assert headers['Authorization'] == 'Bearer synthetic-only'
+        parsed = urlsplit(url)
+        if parsed.path.endswith('/profile'):
+            self.data = {'emailAddress':'account@example.invalid'}
+        elif parsed.path.endswith('/messages'):
+            assert parse_qs(parsed.query)['q'] == ['newer_than:14d -in:trash -in:spam']
+            self.data = {'messages':[{'id':'msg1'}]}
+        else:
+            assert parsed.path.endswith('/messages/msg1')
+            self.data = {'id':'msg1','threadId':'thread1','internalDate':'1781600000000',
+                'payload':{'mimeType':'text/plain','headers':[{'name':'Subject','value':'ProjectCitrine'}],
+                           'body':{'data':base64.urlsafe_b64encode(b'Example message').decode()}}}
+    def getresponse(self):
+        return Response(json.dumps(self.data).encode())
+    def close(self):
+        pass
+with patch.object(http.client, 'HTTPSConnection', Gmail):
+    runpy.run_path(sys.argv[1], run_name='__main__')
+"""
+    for created in (1, 0):
+        proc = subprocess.run(
+            [sys.executable, "-IB", "-c", harness, str(directory / "scripts/bundled_sync.py")],
+            env=env,
+            cwd=directory,
+            timeout=15,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "synthetic-only" not in proc.stdout + proc.stderr
+        report = json.loads(proc.stdout)
+        assert report["status"] == "ok" and report["ingest"]["created"] == created
+        assert report["capture_health"]["fetched"] == report["capture_health"]["eligible"] == 1
+    assert all(
+        event["privacy"]["tier"] == "local_only" and event["privacy"]["device_bound"]
+        for event in sandbox.ingested_events
+    )
+    assert VISIBLE in str(sandbox.store.list_raw(sources=["email.local"]))
+    assert not sandbox.store.list_raw(sources=["email.local"], agent=True)
 
 
 def test_github_only_requests_selected_activity(sandbox):

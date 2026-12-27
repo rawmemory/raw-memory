@@ -15,6 +15,7 @@ Uses the official local `lark-cli` in strictly read-only `--as user` mode:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sys
@@ -100,6 +101,28 @@ INLINE_SECRET_PATTERNS: Tuple[re.Pattern, ...] = (
 )
 
 
+def _user_response_ok(payload: Dict[str, Any]) -> bool:
+    """Older --as user responses omit identity. Explicit contradictions always fail."""
+    return (
+        payload.get("identity", "user") == "user"
+        and payload.get("ok", True) is True
+        and not payload.get("error")
+        and payload.get("code") in (None, 0, "0")
+    )
+
+
+def _authenticated_user(payload: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(payload, dict) or not _user_response_ok(payload) or payload.get("verified", True) is not True:
+        return None
+    identities = payload.get("identities")
+    user = identities.get("user") if isinstance(identities, dict) else None
+    if not isinstance(user, dict) or user.get("available") is not True or user.get("verified", True) is not True:
+        return None
+    if user.get("status", "ready") not in ("ready", "needs_refresh"):
+        return None
+    return user
+
+
 def _parse_cli_json(stdout: str) -> Any:
     """Parse JSON from `lark-cli` stdout while skipping diagnostic prefix lines like `[lark-cli] [WARN]`."""
     text = (stdout or "").lstrip("\ufeff").strip()
@@ -117,7 +140,7 @@ def _parse_cli_json(stdout: str) -> Any:
 def _extract_list(payload: Any, keys: Sequence[str]) -> Optional[List[Dict[str, Any]]]:
     """Keep a valid empty page distinct from a malformed or error CLI payload."""
     if isinstance(payload, dict):
-        if payload.get("error") or payload.get("code") not in (None, 0, "0") or payload.get("ok") is False:
+        if not _user_response_ok(payload):
             return None
         inner = payload.get("data", payload)
         if isinstance(inner, dict):
@@ -138,13 +161,15 @@ def _classify_cli_error(rc: int, stdout: str, stderr: str) -> str:
     for parsed in (_parse_cli_json(stderr), _parse_cli_json(stdout)):
         if not isinstance(parsed, dict):
             continue
+        if parsed.get("identity", "user") != "user":
+            return "auth_required"
         err = parsed.get("error")
         if isinstance(err, dict):
             etype = str(err.get("type") or "").strip().lower()
             emsg = str(err.get("message") or "").strip().lower()
             if etype == "authentication" or "need_user_authorization" in emsg or "unauthorized" in emsg or "no token" in emsg:
                 return "auth_required"
-            if etype in {"permission", "validation", "network", "rate_limit"}:
+            if etype in {"permission", "validation", "network", "rate_limit", "not_found"}:
                 return f"error:{etype}(rc={rc})"
         msg = str(parsed.get("msg") or parsed.get("message") or "").strip().lower()
         if "unauthorized" in msg or "need_user_authorization" in msg or "token" in msg and "invalid" in msg:
@@ -581,88 +606,108 @@ def build_lark_doc_event(
     return ev
 
 
+_SAFE_LARK_CLI_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
+def _ensure_lark_cli_env() -> None:
+    os.environ.setdefault("LARKSUITE_CLI_NO_UPDATE_NOTIFIER", "1")
+    os.environ.setdefault("LARKSUITE_CLI_NO_SKILLS_NOTIFIER", "1")
+    os.environ.setdefault("LARK_CLI_NO_PROXY_WARN", "1")
+
+
 def _check_user_auth_status() -> Tuple[bool, Optional[str]]:
     """Fast non-blocking check whether `lark-cli` has an active user OAuth token."""
+    _ensure_lark_cli_env()
     rc, out, err = run_cmd_safe(["lark-cli", "auth", "status", "--json"], timeout_s=6.0)
     parsed = _parse_cli_json(out)
-    if isinstance(parsed, dict):
-        identities = parsed.get("identities")
-        if isinstance(identities, dict):
-            user_id = identities.get("user")
-            if isinstance(user_id, dict):
-                if user_id.get("available") is True or str(user_id.get("status") or "").lower() == "ready":
-                    return True, None
-                return False, "auth_required"
-    if rc != 0:
-        reason = _classify_cli_error(rc, out, err)
-        if reason == "auth_required":
-            return False, "auth_required"
-    # Fall through to actual user call if older lark-cli omits `auth status` schema
+    if rc != 0 or not isinstance(parsed, dict):
+        return False, _classify_cli_error(rc, out, err)
+    if _authenticated_user(parsed) is None:
+        return False, "auth_required"
     return True, None
 
 
-def _run_drive_search(flag: str, since_arg: str, sort: str, page_size: int) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
-    rc, out, err = run_cmd_safe(
-        [
-            "lark-cli",
-            "drive",
-            "+search",
-            "--as",
-            "user",
-            "--query",
-            "",
-            flag,
-            since_arg,
-            "--sort",
-            sort,
-            "--page-size",
-            str(max(1, min(20, page_size))),
-            "--format",
-            "json",
-        ],
-        timeout_s=15.0,
+def _list_pages(
+    args: List[str], keys: Sequence[str], *, limit: int, deadline: float
+) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    """Read bounded user-mode pages. A continuation is opaque and never persisted."""
+    _ensure_lark_cli_env()
+    items: List[Dict[str, Any]] = []
+    seen_tokens = set()
+    cursor: List[str] = []
+    for _ in range(10):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return items, "time_budget"
+        rc, out, err = run_cmd_safe([*args, *cursor], timeout_s=min(15.0, remaining))
+        payload = _parse_cli_json(out)
+        rows = _extract_list(payload, keys)
+        if rc != 0 or rows is None:
+            reason = _classify_cli_error(rc, out, err)
+            # Discard the batch if a continuation contradicts the requesting identity.
+            return (None if reason == "auth_required" else items), reason
+        if len(items) + len(rows) > limit:
+            return items + rows[:limit - len(items)], "row_limit"
+        items.extend(rows)
+        page = payload.get("data", payload) if isinstance(payload, dict) else {}
+        if not isinstance(page, dict):
+            page = {}
+        marker = page.get("has_more", page.get("hasMore"))
+        token = page.get("page_token", page.get("next_page_token", ""))
+        if isinstance(payload, dict) and page is not payload:
+            marker = payload.get("has_more", marker)
+            token = payload.get("page_token", token)
+        if marker is False or (marker is None and not token):
+            return items, None
+        if marker is not True or not isinstance(token, str) or not re.fullmatch(
+            r"[a-zA-Z0-9_~+/=.][a-zA-Z0-9_~+/=.-]{0,4095}", token
+        ) or token in seen_tokens:
+            return items, "invalid_cursor"
+        if len(items) >= limit:
+            return items, "row_limit"
+        seen_tokens.add(token)
+        cursor = ["--page-token", token]
+    return items, "page_limit"
+
+
+def _run_drive_search(
+    flag: str, days_back: int, sort: str, until: int, deadline: float
+) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    # Relative dates would drift between CLI invocations and invalidate cursors.
+    return _list_pages(
+        ["lark-cli", "drive", "+search", "--as", "user", "--query", "",
+         flag, str(until - days_back * 86400), flag.replace("-since", "-until"), str(until),
+         "--sort", sort, "--page-size", "20", "--format", "json"],
+        ["results", "items", "docs_entities", "files", "entities"],
+        limit=200, deadline=deadline,
     )
-    items = _extract_list(_parse_cli_json(out), ["results", "items", "docs_entities", "files", "entities"])
-    if rc == 0 and items is not None:
-        return items, None
-    return None, _classify_cli_error(rc, out, err)
 
 
-def _fetch_wiki_spaces() -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
-    rc, out, err = run_cmd_safe(
+def _fetch_wiki_spaces(deadline: float) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    return _list_pages(
         ["lark-cli", "wiki", "+space-list", "--as", "user", "--page-size", "50", "--format", "json"],
-        timeout_s=15.0,
+        ["items", "spaces"], limit=MAX_WIKI_SPACES, deadline=deadline,
     )
-    items = _extract_list(_parse_cli_json(out), ["items", "spaces"])
-    if rc == 0 and items is not None:
-        return items, None
-    return None, _classify_cli_error(rc, out, err)
 
 
-def _fetch_wiki_nodes(space_id: str) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
-    rc, out, err = run_cmd_safe(
-        [
-            "lark-cli",
-            "wiki",
-            "+node-list",
-            "--as",
-            "user",
-            "--space-id",
-            space_id,
-            "--page-size",
-            "50",
-            "--format",
-            "json",
-        ],
-        timeout_s=15.0,
+def _fetch_wiki_nodes(
+    space_id: str, deadline: Optional[float] = None
+) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    clean_sid = str(space_id or "").strip()
+    if not _SAFE_LARK_CLI_ID_RE.fullmatch(clean_sid):
+        return None, "invalid_id"
+    return _list_pages(
+        ["lark-cli", "wiki", "+node-list", "--as", "user", "--space-id", clean_sid,
+         "--page-size", "50", "--format", "json"],
+        ["items", "nodes"], limit=200, deadline=deadline if deadline is not None else time.monotonic() + 14.0,
     )
-    items = _extract_list(_parse_cli_json(out), ["items", "nodes"])
-    if rc == 0 and items is not None:
-        return items, None
-    return None, _classify_cli_error(rc, out, err)
 
 
 def _fetch_doc_markdown(token: str) -> Tuple[str, Optional[int], Optional[str]]:
+    _ensure_lark_cli_env()
+    clean_tok = str(token or "").strip()
+    if not _SAFE_LARK_CLI_ID_RE.match(clean_tok):
+        return "", None, "invalid_id"
     rc, out, err = run_cmd_safe(
         [
             "lark-cli",
@@ -671,7 +716,7 @@ def _fetch_doc_markdown(token: str) -> Tuple[str, Optional[int], Optional[str]]:
             "--as",
             "user",
             "--doc",
-            token,
+            clean_tok,
             "--doc-format",
             "markdown",
             "--detail",
@@ -682,7 +727,7 @@ def _fetch_doc_markdown(token: str) -> Tuple[str, Optional[int], Optional[str]]:
         timeout_s=15.0,
     )
     parsed = _parse_cli_json(out)
-    if rc == 0 and parsed is not None:
+    if rc == 0 and isinstance(parsed, dict) and _user_response_ok(parsed):
         text, rev_id = _extract_fetch_body(parsed)
         if text:
             return text, rev_id, None
@@ -768,11 +813,13 @@ def main() -> int:
         return 0
 
     auth_ok, auth_reason = _check_user_auth_status()
-    if not auth_ok and auth_reason == "auth_required":
+    if not auth_ok:
+        needs_login = auth_reason == "auth_required"
         rt.emit_summary(
-            status="auth_required",
+            status="auth_required" if needs_login else "degraded",
             ingest={"submitted": 0, "created": 0, "updated": 0, "existing": 0},
-            notes=["飞书用户态未授权或已过期，请在终端执行 `lark-cli auth login` 完成授权后重试。"],
+            notes=["飞书用户态未授权或已过期，请在终端执行 `lark-cli auth login` 完成授权后重试。"
+                   if needs_login else f"lark_auth_check_failed({auth_reason})"],
         )
         return 0
 
@@ -802,65 +849,60 @@ def main() -> int:
     auth_needed = False
     degraded = False
 
-    if _parse_bool(cfg.get("sync_edited_docs"), True):
-        items, err = _run_drive_search("--edited-since", f"{days_back}d", "edit_time", min(20, max_docs))
+    until = now_ms() // 1000
+    list_deadline = t0 + 14.0
+    for channel in ("edited", "commented", "opened"):
+        if not _parse_bool(cfg.get(f"sync_{channel}_docs"), True):
+            continue
+        items, err = _run_drive_search(
+            f"--{channel}-since", days_back, "open_time" if channel == "opened" else "edit_time",
+            until, list_deadline,
+        )
         if err == "auth_required":
             auth_needed = True
-        elif err:
+            break
+        if err:
             degraded = True
-            notes.append(f"edited_docs_skipped({err})")
-        elif items is not None:
-            for item in items:
-                rec = normalize_doc_item(item, channel="edited")
-                if rec is not None:
-                    raw_records.append(rec)
-                    counts["edited"] += 1
-
-    if _parse_bool(cfg.get("sync_commented_docs"), True) and not auth_needed:
-        items, err = _run_drive_search("--commented-since", f"{days_back}d", "edit_time", min(20, max_docs))
-        if err == "auth_required":
-            auth_needed = True
-        elif err:
-            degraded = True
-            notes.append(f"commented_docs_skipped({err})")
-        elif items is not None:
-            for item in items:
-                rec = normalize_doc_item(item, channel="commented")
-                if rec is not None:
-                    raw_records.append(rec)
-                    counts["commented"] += 1
-
-    if _parse_bool(cfg.get("sync_opened_docs"), True) and not auth_needed:
-        items, err = _run_drive_search("--opened-since", f"{days_back}d", "open_time", min(15, max_docs))
-        if err == "auth_required":
-            auth_needed = True
-        elif err:
-            degraded = True
-            notes.append(f"opened_docs_skipped({err})")
-        elif items is not None:
-            for item in items:
-                rec = normalize_doc_item(item, channel="opened")
-                if rec is not None:
-                    raw_records.append(rec)
-                    counts["opened"] += 1
+            notes.append(f"{channel}_docs_incomplete({err})")
+        for item in items or []:
+            rec = normalize_doc_item(item, channel=channel)
+            if rec is None:
+                degraded = True
+                if "invalid_document_row" not in notes:
+                    notes.append("invalid_document_row")
+                continue
+            raw_records.append(rec)
+            counts[channel] += 1
 
     if _parse_bool(cfg.get("sync_wiki_spaces"), True) and not auth_needed:
-        explicit_spaces = parse_csv_list(cfg.get("wiki_space_ids"))
+        raw_spaces = cfg.get("wiki_space_ids")
+        explicit_spaces = list(dict.fromkeys(parse_csv_list(raw_spaces)))
         spaces_to_scan: List[Tuple[str, str]] = []
-        if explicit_spaces:
+        if (not isinstance(raw_spaces, (str, list))
+                or (isinstance(raw_spaces, list) and any(not isinstance(s, str) or not s.strip() for s in raw_spaces))
+                or (isinstance(raw_spaces, str) and raw_spaces.strip() and not explicit_spaces)):
+            degraded = True
+            notes.append("invalid_wiki_scope")
+        elif explicit_spaces:
+            if len(explicit_spaces) > MAX_WIKI_SPACES:
+                degraded = True
+                notes.append("wiki_spaces_incomplete(row_limit)")
             spaces_to_scan = [(sid, "") for sid in explicit_spaces[:MAX_WIKI_SPACES]]
         else:
-            sp_items, err = _fetch_wiki_spaces()
+            sp_items, err = _fetch_wiki_spaces(list_deadline)
             if err == "auth_required":
                 auth_needed = True
             elif err:
                 degraded = True
-                notes.append(f"wiki_spaces_skipped({err})")
-            elif sp_items is not None:
+                notes.append(f"wiki_spaces_incomplete({err})")
+            if sp_items and not auth_needed:
                 for sp in sp_items[:MAX_WIKI_SPACES]:
                     sid = str(sp.get("space_id") or "").strip()
                     if sid:
                         spaces_to_scan.append((sid, str(sp.get("name") or "").strip()))
+                    else:
+                        degraded = True
+                        notes.append("invalid_wiki_space")
             if not auth_needed and _parse_bool(cfg.get("include_my_library"), True):
                 if all(sid != "my_library" for sid, _ in spaces_to_scan):
                     spaces_to_scan.append(("my_library", "my_library"))
@@ -870,21 +912,24 @@ def main() -> int:
                 degraded = True
                 notes.append("wiki_scan_time_budget_reached")
                 break
-            nodes, err = _fetch_wiki_nodes(sid)
+            nodes, err = _fetch_wiki_nodes(sid, list_deadline)
             if err == "auth_required":
                 auth_needed = True
                 break
             if err:
-                # Personal library may not exist for every workspace; treat missing my_library softly
-                if sid != "my_library":
-                    degraded = True
-                    notes.append(f"wiki_nodes_skipped({err})")
-                continue
+                if sid == "my_library" and err.startswith("error:not_found("):
+                    continue
+                degraded = True
+                notes.append(f"wiki_nodes_incomplete({err})")
             for node in nodes or []:
                 rec = normalize_doc_item(node, channel="wiki_node", space_name=sname)
                 if rec is not None:
                     raw_records.append(rec)
                     counts["wiki_nodes"] += 1
+                else:
+                    degraded = True
+                    if "invalid_wiki_node" not in notes:
+                        notes.append("invalid_wiki_node")
 
     if auth_needed and not raw_records:
         rt.emit_summary(
@@ -894,11 +939,25 @@ def main() -> int:
         )
         return 0
 
-    merged = merge_doc_records(raw_records)[:max_docs]
-    fetch_body_enabled = _parse_bool(cfg.get("fetch_doc_body"), True)
+    enumerated = not (degraded or auth_needed)
+    merged = merge_doc_records(raw_records)
+    fetch_body_enabled = _parse_bool(cfg.get("fetch_doc_body"), True) and max_fetches > 0
     events: List[Dict[str, Any]] = []
     skipped_unchanged = 0
     fetches_done = 0
+    limited = 0
+    deferred = 0
+
+    def retry_order(item: Dict[str, Any]) -> int:
+        # Attempt newly discovered documents before retrying empty or unavailable
+        # bodies. Rotate retries by the last acknowledged attempt.
+        previous = seen_docs.get(f"lark_doc:{item['canonical_key']}")
+        if isinstance(previous, dict) and not previous.get("has_body"):
+            return int(previous.get("seen_at_ms") or 0)
+        return 0
+
+    if fetch_body_enabled:
+        merged.sort(key=retry_order)
 
     for rec in merged:
         if not fetch_body_enabled:
@@ -933,6 +992,12 @@ def main() -> int:
             skipped_unchanged += 1
             continue
 
+        # Apply the delivery budget after skipping previously acknowledged docs.
+        # Otherwise unchanged rows at the top can starve later pages forever.
+        if len(events) >= max_docs:
+            deferred += 1
+            continue
+
         # Incrementally fetch Markdown body for Docx/Doc when enabled and within budget
         fetch_token = str(rec.get("obj_token") or "")
         if (
@@ -959,7 +1024,12 @@ def main() -> int:
 
         ev = build_lark_doc_event(rt, rec)
         if ev is None:
+            degraded = True
+            if "invalid_document_row" not in notes:
+                notes.append("invalid_document_row")
             continue
+        if fetch_body_enabled and rec["doc_type"] in FETCHABLE_DOC_TYPES and not rec.get("body_markdown"):
+            limited += 1
         ev_hash = str((ev.get("provenance") or {}).get("content_hash") or "")
         if prev is not None and ev_hash and prev.get("content_hash") == ev_hash:
             seen_docs[source_id] = {
@@ -987,6 +1057,15 @@ def main() -> int:
             "seen_at_ms": now_ms(),
         }
 
+    if limited:
+        degraded = True
+        notes.append("doc_body_incomplete")
+    if deferred:
+        degraded = True
+        notes.append("doc_delivery_pending")
+    health = {"fetched": len(events) + skipped_unchanged, "limited": limited}
+    if enumerated:
+        health["eligible"] = len(merged)
     ingest = rt.post_events(events, chunk_size=40, timeout_s=15.0)
     if len(seen_docs) > MAX_CHECKPOINT_DOCS:
         newest = sorted(
@@ -1014,6 +1093,8 @@ def main() -> int:
         notes=notes,
         extra={
             "counts": counts,
+            "capture_health": health,
+            "deferred": deferred,
             "skipped_unchanged": skipped_unchanged,
             "elapsed_s": round(time.monotonic() - t0, 2),
         },

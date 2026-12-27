@@ -17,6 +17,12 @@ import bundled_scope as scope  # noqa: E402
 from context_eval.bundled_connectors import assemble_bundle  # noqa: E402
 
 VERSION = "0.3.2"
+RECOVERY_VERSION = "0.3.4"
+RECOVERY_DRIVERS = frozenset({"mail", "github", "lark-docs"})
+# Pin complete input inventories, including both release sets. The 14th external
+# package never enters the approved catalog, input driver set or wheel.
+BASE_INVENTORY = "1fa2f76548c617d2e1869731a0f47093d87164289088efd2b982299d9229a6b8"
+RECOVERY_INVENTORY = "f0c16781af527f6db7be68e081e1327a81dccb83a9516cc4b81dbd7ca4a6b832"
 
 
 def _trim(text: str, start: str, end: str, replacement: str = "") -> str:
@@ -33,8 +39,103 @@ def _replace(text: str, old: str, new: str) -> str:
     return text.replace(old, new)
 
 
-def _driver(slug: str, data: bytes) -> bytes:
+def _section(text: str, start: str, end: str) -> str:
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise ValueError("Review upstream section boundaries")
+    i = text.index(start)
+    return text[i : text.index(end, i + len(start))]
+
+
+def _docs_driver(base: str, update: str) -> str:
+    # Keep the device-bound event builder, redactor and inline-content filter.
+    updated = _replace(base, "import json\n", "import json\nimport os\n")
+    updated = _trim(
+        updated,
+        "def _parse_cli_json(",
+        "def _time_field_ms(",
+        _section(update, "def _user_response_ok(", "def _time_field_ms("),
+    )
+    updated = _trim(
+        updated,
+        "def _check_user_auth_status(",
+        "def _parse_bool(",
+        _section(update, "_SAFE_LARK_CLI_ID_RE =", "def _parse_bool("),
+    )
+    # The source-specific catalog rejects disabled feeds before a sync.
+    updated = _trim(
+        updated,
+        "    auth_ok, auth_reason =",
+        "    for rec in merged:\n        if not fetch_body_enabled:",
+        _section(
+            update, "    auth_ok, auth_reason =", "    for rec in merged:\n        source_id ="
+        ),
+    )
+    tail = "        source_id = f\"lark_doc:{rec['canonical_key']}\""
+    updated = _trim(
+        updated,
+        tail,
+        'if __name__ == "__main__":',
+        _section(update, tail, 'if __name__ == "__main__":'),
+    )
+    return updated
+
+
+def _mail_driver(text: str, sdk: str) -> str:
+    # Only borrow the bounded process and placeholder-file helpers. Never
+    # replace the reviewed device-bound SDK with the community delivery runtime.
+    helpers = (
+        _section(sdk, "SF_DATALESS =", "MAX_CONFIG_BYTES =")
+        + _section(sdk, "MAX_CMD_STDOUT_BYTES =", "REDACTED_SECRET_PLACEHOLDER =")
+        + _section(sdk, "def is_cloud_dataless(", "def _paused(")
+        + _section(sdk, "def _kill_process_group(", "def iter_files_limited(")
+    )
+    text = _replace(text, "import heapq\n", "import signal\nimport subprocess\nimport threading\n")
+    text = _replace(text, "default `{data_dir}/inbox/mail` + configured", "explicitly configured")
+    text = _replace(text, "本地邮件投放目录 {data_dir}/inbox/mail 暂无邮件", "所选目录暂无邮件")
+    text = _replace(text, '    for prov in ("local", "apple_mail",', '    for prov in ("local",')
+    text = _replace(text, "    is_cloud_dataless,\n", "")
+    text = _replace(text, "    run_cmd_safe,\n", "")
+    text = _replace(text, "class _VisibleHTML(", helpers + "class _VisibleHTML(")
+    text = _trim(text, "def _emlx_mailbox_priority(", "def _extract_commitment_and_deadlines(")
+    text = _trim(text, "    if include_emlx and ", "    return build_threaded_mail_events(")
+    text = _trim(text, "  - Optional read-only Apple Mail", "\n")
+    text = _replace(text, '            "read_apple_mail_emlx": False,\n', "")
+    text = _replace(text, 'roots = [rt.data_dir / "inbox" / "mail"]', "roots = []")
+    text = _trim(text, "def _collect_apple_mail_records(", "def _collect_remote_page(")
+    text = _trim(text, '    apple_enabled = cfg.get("read_apple_mail_emlx")', "    use_api =")
+    text = _trim(text, '    if apple_enabled and "apple_mail"', "    advisory_notes:")
+    text = _trim(text, '        if prov == "apple_mail":', '        if prov == "gmail_api":')
+    text = _replace(text, "    emlx_files_cache: Optional[List[Path]] = None\n", "")
+    text = _replace(
+        text, "nonlocal local_files_cache, emlx_files_cache", "nonlocal local_files_cache"
+    )
+    # Existing mail paths retain their device-only policy. The new API has
+    # independent, explicit approval and keeps the stricter local-only tier.
+    text = _replace(text, 'DEFAULT_PRIVACY = "local_only"', 'DEFAULT_PRIVACY = "shareable"')
+    text = _replace(
+        text,
+        'privacy_tier="local_only",',
+        'privacy_tier="local_only" if rec.get("origin") == "gmail_api" else None,',
+    )
+    # A policy failure or a short receipt must never write a checkpoint.
+    return _trim(
+        text,
+        "    try:\n        ingest = rt.post_events(events)",
+        "    full_ack =",
+        "    ingest = rt.post_events(events)\n",
+    )
+
+
+def _driver(slug: str, data: bytes, recovery: dict[str, bytes]) -> bytes:
     text = data.decode()
+    if slug in RECOVERY_DRIVERS:
+        update = recovery[f"plugins/{scope.PREFIX}{slug}/scripts/sync.py"].decode()
+        if slug == "mail":
+            text = _mail_driver(update, recovery["sdk/rm_plugin_sdk.py"].decode())
+        elif slug == "lark-docs":
+            text = _docs_driver(text, update)
+        else:
+            text = update
     # The integrated version may never add an implicit inbox or read an application's database.
     if slug == "apple-calendar":
         text = _replace(text, 'ics_roots = [rt.data_dir / "inbox" / "calendar"]', "ics_roots = []")
@@ -47,19 +148,6 @@ def _driver(slug: str, data: bytes) -> bytes:
             "        completed_cals:",
             '        cal_ids = parse_csv_list(cfg.get("calendar_ids")) or ["primary"]\n\n',
         )
-    if slug == "mail":
-        text = _trim(text, "  - Optional read-only Apple Mail", "\n")
-        text = _replace(text, '            "read_apple_mail_emlx": False,\n', "")
-        text = _replace(text, 'roots = [rt.data_dir / "inbox" / "mail"]', "roots = []")
-        text = _trim(text, "def _collect_apple_mail_records(", "def _collect_remote_page(")
-        text = _trim(
-            text, '    if cfg.get("read_apple_mail_emlx")', '    if cfg.get("enable_gmail_cli")'
-        )
-        text = _trim(text, '        if prov == "apple_mail":', '        if prov == "gmail":')
-        text = _replace(text, "    emlx_files_cache: Optional[List[Path]] = None\n", "")
-        text = _replace(
-            text, "nonlocal local_files_cache, emlx_files_cache", "nonlocal local_files_cache"
-        )
     if slug == "things":
         text = _trim(text, "across JXA, read-only SQLite", "  - Emits", "via JXA.\n")
         text = _replace(text, '            "sqlite_db_path": "",\n', "")
@@ -70,15 +158,16 @@ def _driver(slug: str, data: bytes) -> bytes:
         # The bundled version has one reader. An absent system tool cannot be
         # interpreted as an empty task list or advance its successful checkpoint.
         text = _replace(
-            text, "        known_list = sorted(open_tasks)[:200]",
-            '''        if not shutil.which("osascript"):
+            text,
+            "        known_list = sorted(open_tasks)[:200]",
+            """        if not shutil.which("osascript"):
             rt.emit_summary(
                 status="cli_missing",
                 ingest={"submitted": 0, "created": 0, "updated": 0, "existing": 0},
                 notes=["未找到 macOS 系统工具 osascript。请检查运行环境后重试。"],
             )
             return 0
-        known_list = sorted(open_tasks)[:200]''',
+        known_list = sorted(open_tasks)[:200]""",
         )
         text = _replace(
             text, "打开 Things 3 或在插件设置中指定 sqlite_db_path 后重试", "打开 Things 3 后重试"
@@ -147,32 +236,65 @@ def _sha(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def import_sources(source: Path) -> dict[str, bytes]:
-    release = json.loads((source / "release-set.json").read_bytes())
+def _inventory(root: Path, slugs: set[str] | frozenset[str], pin: str) -> dict[str, bytes]:
+    paths = ["LICENSE", "release-set.json", "sdk/rm_plugin_sdk.py"]
+    for slug in sorted(slugs):
+        for item in ("manifest.json", "scripts/sync.py", "scripts/rm_plugin_sdk.py"):
+            paths.append(f"plugins/{scope.PREFIX}{slug}/{item}")
+    inputs = {}
+    for name in paths:
+        path = root / name
+        if path.resolve() != path or not path.is_file() or path.stat().st_size > 2**21:
+            raise ValueError("Unexpected source path")
+        inputs[name] = path.read_bytes()
+    if _sha(_json({k: _sha(v) for k, v in inputs.items()})) != pin:
+        raise ValueError("Unreviewed connector inputs")
+    return inputs
+
+
+def import_sources(source: Path, recovery_source: Path) -> dict[str, bytes]:
+    base = _inventory(source, set(scope.FIELDS), BASE_INVENTORY)
+    recovery = _inventory(recovery_source, RECOVERY_DRIVERS, RECOVERY_INVENTORY)
+    release = json.loads(base["release-set.json"])
+    candidate = json.loads(recovery["release-set.json"])
     ids = {scope.PREFIX + slug for slug in scope.FIELDS}
     if release["version"] != VERSION or set(release["plugins"]) != ids:
         raise ValueError("Review the exact release set before importing")
+    if (
+        candidate["version"] != RECOVERY_VERSION
+        or len(candidate["plugins"]) != 14
+        or not ids < set(candidate["plugins"])
+        or recovery["LICENSE"] != base["LICENSE"]
+    ):
+        raise ValueError("Review the exact recovery set before importing")
     files = {
-        "LICENSE": (source / "LICENSE").read_bytes(),
-        "rm_plugin_sdk.py.txt": (source / "sdk/rm_plugin_sdk.py").read_bytes(),
+        "LICENSE": base["LICENSE"],
+        "rm_plugin_sdk.py.txt": base["sdk/rm_plugin_sdk.py"],
     }
     if not files["LICENSE"].startswith(b"MIT License"):
         raise ValueError("The reviewed distribution requires an MIT source license")
-    original = {}
     for plugin_id in sorted(ids):
         slug = plugin_id.removeprefix(scope.PREFIX)
-        directory = source / "plugins" / plugin_id
-        for item in ("manifest.json", "scripts/sync.py", "scripts/rm_plugin_sdk.py"):
-            path = directory / item
-            if path.resolve() != path or not path.is_file():
-                raise ValueError("Unexpected source path")
-            original[str(path.relative_to(source))] = _sha(path.read_bytes())
-        m = json.loads((directory / "manifest.json").read_bytes())
+        directory = f"plugins/{plugin_id}"
+        m = json.loads(base[f"{directory}/manifest.json"])
         if m["id"] != plugin_id or m["version"] != VERSION or m["schema_version"] != 2:
             raise ValueError("Unexpected manifest")
-        if files["rm_plugin_sdk.py.txt"] != (directory / "scripts/rm_plugin_sdk.py").read_bytes():
+        if files["rm_plugin_sdk.py.txt"] != base[f"{directory}/scripts/rm_plugin_sdk.py"]:
             raise ValueError("Each driver must use the reviewed SDK")
-        files[f"{slug}.py.txt"] = _driver(slug, (directory / "scripts/sync.py").read_bytes())
+        if slug in RECOVERY_DRIVERS:
+            updated = json.loads(recovery[f"{directory}/manifest.json"])
+            if (
+                updated["version"] != RECOVERY_VERSION
+                or any(
+                    updated[k] != m[k]
+                    for k in ("id", "source_namespace", "schema_version", "license")
+                )
+                or recovery[f"{directory}/scripts/rm_plugin_sdk.py"]
+                != recovery["sdk/rm_plugin_sdk.py"]
+            ):
+                raise ValueError("Incompatible recovery manifest or SDK")
+            m["version"] = RECOVERY_VERSION
+        files[f"{slug}.py.txt"] = _driver(slug, base[f"{directory}/scripts/sync.py"], recovery)
         # Do not import arbitrary actions, executables, capabilities, environment or paths.
         files[f"{slug}.json"] = _json(
             {
@@ -201,7 +323,9 @@ def import_sources(source: Path) -> dict[str, bytes]:
     lock = {
         "source": "https://github.com/BENZEMA216/rawmemory-connectors",
         "version": VERSION,
-        "upstream_sha256": original,
+        "upstream_sha256": {k: _sha(v) for k, v in base.items()},
+        "recovery_version": RECOVERY_VERSION,
+        "recovery_sha256": {k: _sha(v) for k, v in recovery.items()},
         "files": {k: _sha(v) for k, v in files.items()},
         "scope_sha256": _sha(scope_source),
         "packages": {k: _sha(assemble_bundle(k, files, scope_source)) for k in scope.FIELDS},
@@ -216,10 +340,19 @@ def main() -> None:
         "--source", type=Path, required=True, help="Local rawmemory-connectors checkout"
     )
     parser.add_argument(
+        "--recovery-source", type=Path, required=True, help="Reviewed local recovery checkout"
+    )
+    parser.add_argument(
         "--check", action="store_true", help="Check reproducibility without writing"
     )
     opts = parser.parse_args()
-    files = import_sources(opts.source.resolve(strict=True))
+    files = import_sources(
+        opts.source.resolve(strict=True), opts.recovery_source.resolve(strict=True)
+    )
+    if DEST.resolve() != DEST or (
+        DEST.exists() and any(f.is_symlink() or not f.is_file() for f in DEST.iterdir())
+    ):
+        raise SystemExit("Unexpected path in bundled connector assets")
     if not opts.check:
         DEST.mkdir(exist_ok=True)
         for name, value in files.items():
@@ -227,7 +360,9 @@ def main() -> None:
     actual = {f.name: f.read_bytes() for f in DEST.iterdir() if f.is_file() and not f.is_symlink()}
     if actual != files:
         raise SystemExit("Bundled sources differ from the reviewed checkout")
-    print(f"Verified {len(scope.FIELDS)} bundled connectors from v{VERSION}")
+    print(
+        f"Verified {len(scope.FIELDS)} bundled connectors, {len(RECOVERY_DRIVERS)} with reviewed updates"
+    )
 
 
 if __name__ == "__main__":

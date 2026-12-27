@@ -90,7 +90,8 @@ FIELDS = {
     ],
     "mail": [
         _items("mail_dirs", "邮件导出目录（.eml 或 .mbox）", "~/Exports/Mail"),
-        _switch("enable_gmail_cli", "读取已登录的 Gmail 最近 14 天邮件"),
+        _switch("enable_gmail_api", "直连已单独授权的 Gmail API，最近 14 天，仅本人可见"),
+        _switch("enable_gmail_cli", "使用旧版 Gmail CLI 读取最近 14 天邮件"),
         _switch("enable_lark_mail_cli", "读取已登录的飞书邮箱最近 14 天邮件"),
     ],
     "lark-calendar": [
@@ -142,7 +143,7 @@ ANY_OF = {
     "github": ("sync_prs", "sync_issues", "sync_commits", "sync_stars", "repos"),
     "git-local": ("sync_commits", "sync_tags", "sync_worktrees"),
     "releases": ("manifest_dirs", "repos", "vercel_projects", "asc_apps"),
-    "mail": ("mail_dirs", "enable_gmail_cli", "enable_lark_mail_cli"),
+    "mail": ("mail_dirs", "enable_gmail_cli", "enable_gmail_api", "enable_lark_mail_cli"),
     "lark-calendar": ("sync_calendar", "sync_tasks"),
     "lark-docs": ("sync_edited_docs", "sync_commented_docs", "sync_opened_docs", "wiki_space_ids"),
 }
@@ -263,6 +264,12 @@ def normalize_scope(slug: str, raw: dict[str, Any], data_dir: Path) -> dict:
         out[key] = value
     if slug in ANY_OF and not any(out[k] for k in ANY_OF[slug]):
         raise ScopeError(ANY_OF[slug][0])
+    if slug == "mail":
+        if out["enable_gmail_api"] and out["enable_gmail_cli"]:
+            raise ScopeError("enable_gmail_api")
+        if not out["enable_gmail_api"]:
+            # Preserve the exact pre-API approval shape, including on reinstall.
+            del out["enable_gmail_api"]
     if slug == "linear" and (out["auth_mode"] == "export_only") != bool(out["export_dirs"]):
         raise ScopeError("export_dirs")
     if slug == "lark-im" and not set(out["allow_chat_ids"]) - set(out["exclude_chat_ids"]):
@@ -290,6 +297,12 @@ def runtime_options(slug: str, approved: dict, defaults: dict) -> dict:
         )
     if slug == "github":
         cfg.update(sync_workflows=bool(cfg["repos"]), sync_releases=bool(cfg["repos"]))
+    if slug == "mail":
+        cfg.update(
+            enable_gmail_api=approved.get("enable_gmail_api") is True,
+            days_back="14",
+            gmail_query="newer_than:14d -in:trash -in:spam",
+        )
     if slug == "lark-docs":
         cfg["sync_wiki_spaces"] = bool(cfg["wiki_space_ids"])
     if slug == "releases":
@@ -346,7 +359,10 @@ def guarded_runtime(base, read_regular, error):
             try:
                 _require_enabled(read_regular, self.data_dir, self.plugin_id, self.source_namespace)
                 raw = _controls(read_regular, self.config_path)
-                if set(raw) != {f["key"] for f in FIELDS[slug]}:
+                required = {f["key"] for f in FIELDS[slug]}
+                if slug == "mail" and "enable_gmail_api" not in raw:
+                    required.remove("enable_gmail_api")
+                if set(raw) != required:
                     raise ScopeError("config")
                 checked = normalize_scope(slug, raw, self.data_dir)
                 if self._approved is not None and self._approved != checked:
