@@ -30,6 +30,7 @@
           </button>
         </div>
         <p id="pageMeta" role="status">正在检查当前页…</p>
+        <p id="aiReceiverHint" role="status" hidden></p>
         <div id="noteBox" hidden>
           <input id="pinNote" aria-label="批注" placeholder="批注会随标记或剪藏保存" autocomplete="off" />
         </div>
@@ -46,7 +47,7 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.85 5.82 6.45.93-4.67 4.55 1.1 6.41L12 17.69l-5.73 3.02 1.1-6.41L2.7 9.75l6.45-.93Z"/></svg>
             <span id="pinLabel" aria-live="polite">标为重要</span>
           </button>
-          <button id="aiSettingsBtn" aria-controls="aiSection" hidden>云端接入</button>
+          <button id="aiSettingsBtn" aria-controls="aiSection" hidden>对话接入</button>
           <button id="historyBtn" aria-controls="historySection" hidden>历史同步</button>
         </div>
       </section>
@@ -112,8 +113,13 @@
             <p>仅标注当前配置。历史和书签同步由工作台管理。</p>
           </details>
           <details id="aiSection">
-            <summary>AI 对话 · 云端接入</summary>
-            <p>在新版本机工作台（默认端口 8765）的「AI 对话 → 云端接入」中授权此扩展 ID。</p>
+            <summary>AI 对话 · 浏览器扩展配对</summary>
+            <p id="aiReceiverStatus" role="status"></p>
+            <div class="actions">
+              <button id="aiPairBtn">打开配对页</button>
+              <button id="aiReceiverCheck">重新检查</button>
+            </div>
+            <p>复制 ID，在本机工作台的「AI 对话 → 历史导入 → 浏览器扩展配对」中粘贴并确认。检查连接不会发送对话。</p>
             <div class="line" id="aiIdLine">
               <label for="aiExtensionId">扩展 ID</label>
               <button id="copyAiIdBtn">复制 ID</button>

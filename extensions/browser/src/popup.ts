@@ -89,12 +89,43 @@ const aiLabels = {
   waiting: '等待对话内容稳定',
   saved: '本机已确认收到对话批次',
   queued: '对话待补传到本机',
-  error: '对话保存失败，请检查云端接入',
+  error: '对话保存失败，请检查对话接入',
   disabled: '对话采集未启用',
   paused: '本机暂停采集，本次对话未写入',
   excluded: '此页不采集对话',
 };
 type AiStatus = { state: keyof typeof aiLabels; count: number };
+
+const aiReceiverLabels = {
+  ready: '扩展已配对，接收端就绪',
+  approval: '尚未授权此扩展，请先配对',
+  disabled: '工作台已关闭 AI 对话，请在渠道设置中开启',
+  paused: '工作台已暂停采集，请检查隐私设置',
+  unsupported: '此地址不支持 AI 对话，请检查本机地址和工作台版本',
+  unavailable: '接收端暂不可用，请检查工作台配对设置',
+  offline: '无法连接工作台，请检查本机地址和服务',
+  off: '扩展采集已暂停',
+  unknown: '无法确认接收状态，请重新检查',
+};
+
+let receiverCheck = 0;
+async function checkAiReceiver() {
+  const version = refreshVersion;
+  const check = ++receiverCheck;
+  const base = settings.hubUrl;
+  const hint = el('aiReceiverHint');
+  const status = el('aiReceiverStatus');
+  hint.textContent = status.textContent = '正在检查 AI 对话接收端…';
+  const result = await chrome.runtime.sendMessage({ type: 'CHECK_AI_CONNECTION' }).catch(() => null);
+  if (version !== refreshVersion || check !== receiverCheck) return;
+  const state: keyof typeof aiReceiverLabels = result?.base === base &&
+    typeof result.state === 'string' && Object.hasOwn(aiReceiverLabels, result.state) ? result.state : 'unknown';
+  const message = aiReceiverLabels[state];
+  hint.textContent = message;
+  status.textContent = base + ' · ' + message;
+  hint.toggleAttribute('data-issue', state !== 'ready');
+  status.toggleAttribute('data-issue', state !== 'ready');
+}
 
 async function showAiPage(tabId: number, url: string, provider: string, version: number) {
   el('aiSettingsBtn').hidden = false;
@@ -105,6 +136,8 @@ async function showAiPage(tabId: number, url: string, provider: string, version:
     meta.textContent = aiLabels.excluded;
     return;
   }
+  el('aiReceiverHint').hidden = false;
+  void checkAiReceiver();
   if (!settings.aiSites?.includes(provider)) {
     meta.textContent = '本站对话采集已关闭';
     return;
@@ -118,7 +151,7 @@ async function showAiPage(tabId: number, url: string, provider: string, version:
     return;
   }
   // The counter covers detected messages, including those still streaming.
-  const label = ai.state === 'queued' && queueDrained ? '本机已回执，当前无待补传批次' : aiLabels[ai.state];
+  const label = ai.state === 'queued' && queueDrained ? '当前无待补传批次，请在工作台核对本页记录' : aiLabels[ai.state];
   meta.textContent = label + (ai.count > 0 ? ' · 页面可见 ' + ai.count + ' 条' : '');
 }
 
@@ -145,7 +178,7 @@ async function showPage(tab?: chrome.tabs.Tab, version = refreshVersion) {
   const block = button('blockDomainBtn');
   pin.hidden = pin.disabled = block.hidden = block.disabled = true;
   el('noteBtn').hidden = el('selectionClipBox').hidden = true;
-  el('aiSettingsBtn').hidden = el('historyBtn').hidden = true;
+  el('aiReceiverHint').hidden = el('aiSettingsBtn').hidden = el('historyBtn').hidden = true;
   showNote(false);
   button('clipSelectionBtn').disabled = true;
   el('selectionPreview').textContent = '';
@@ -222,6 +255,8 @@ async function showPage(tab?: chrome.tabs.Tab, version = refreshVersion) {
 
 const aiIssues = {
   approval: '请在工作台授权扩展 ID',
+  disabled: aiReceiverLabels.disabled,
+  unavailable: aiReceiverLabels.unavailable,
   paused: '请检查本机隐私暂停与 AI 对话开关',
   blocked: '工作台拒绝接收，请检查站点授权',
   invalid: '已隔离被拒消息，可手动重试',
@@ -235,7 +270,7 @@ const aiIssues = {
 
 let queueDrained = false;
 function showAiQueue(queue?: {
-  pending: number; issue: keyof typeof aiIssues; rejected?: number; lastAckAt?: number;
+  pending: number; issue: keyof typeof aiIssues; rejected?: number; lastAckAt?: number; oldestPendingAt?: number;
   filtered?: number; writeFailedAt?: number;
 }) {
   const pending = queue?.pending || 0;
@@ -251,6 +286,7 @@ function showAiQueue(queue?: {
   el('aiNotice').textContent = text;
   el('aiQueueStatus').textContent = [
     text || (queue ? '暂无待补传的对话' : '无法确认队列状态'),
+    queue?.oldestPendingAt && '最早待补传消息采集于 ' + date(queue.oldestPendingAt),
     queue?.lastAckAt && '最近收到回执 ' + date(queue.lastAckAt),
     queue?.filtered && '回执累计过滤 ' + queue.filtered + ' 条次',
     queue?.writeFailedAt && date(queue.writeFailedAt) + ' 曾入队失败，请复核该时段对话',
@@ -578,6 +614,7 @@ document.addEventListener('DOMContentLoaded', () => {
   for (const detail of document.querySelectorAll('details')) {
     detail.addEventListener('toggle', () => {
       if (detail.open) detail.scrollIntoView?.({ block: 'nearest' });
+      if (detail.open && detail.id === 'aiSection') void checkAiReceiver();
     });
   }
   document.addEventListener('keydown', event => {
@@ -611,8 +648,18 @@ document.addEventListener('DOMContentLoaded', () => {
     else if (el('status').dataset.state === 'offline') feedback('请打开本机 Raw Memory 后重试');
   });
   action('openBtn', async () => {
-    const channel = aiSite(currentTab?.url || '') ? 'ai_chat' : 'browser';
-    await chrome.tabs.create({ url: workbench + '/#channels/' + channel });
+    const ai = aiSite(currentTab?.url || '');
+    if (ai && !isLocalHubUrl(settings.hubUrl)) return feedback('请检查本机地址');
+    await chrome.tabs.create({ url: ai ? settings.hubUrl + '/#channels/ai_chat' : workbench + '/#channels/browser' });
+  });
+  action('aiReceiverCheck', checkAiReceiver);
+  action('aiPairBtn', async () => {
+    const base = settings.hubUrl;
+    if (!isLocalHubUrl(base)) return feedback('请检查本机地址');
+    if (base !== (select('endpoint').value || input('hubUrl').value.trim())) {
+      return feedback('请先保存本机地址，再打开配对页');
+    }
+    await chrome.tabs.create({ url: base + '/#channels/ai_chat?pair=1' });
   });
   action('copyAiIdBtn', async () => {
     try {

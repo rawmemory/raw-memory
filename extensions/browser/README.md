@@ -26,6 +26,15 @@ The extension includes [three reviewed feed profiles](https://github.com/BENZEMA
 
 With default reading settings, eligible ordinary HTTPS pages can leave a truncated preview after ten seconds of foreground time. At thirty seconds a Markdown snapshot can replace that preview for the same visit. See the [capture contract](../../docs/browser-context.md) for limits and offline tests.
 
+### Connect web AI conversations in the desktop companion
+
+1. Open an existing supported conversation and select **对话接入** in the extension. The receiver check sends no conversation content. It uses the address saved in the extension, normally the Workbench on port 8765. The general online indicator can refer to another local service.
+2. If the extension is unpaired, click **复制 ID** and then **打开配对页**. Confirm the ID in the Workbench. In older versions, open **AI 对话 → 历史导入 → 浏览器扩展配对** manually. Return to the extension and choose **重新检查**.
+3. Select the sites you want to capture and save. Existing tabs with the active content script pick up this change. Reload tabs opened before installing or reloading the extension.
+4. Check the visible message count and the last receipt. The AI queue shows the observation time of the oldest pending message. Use **重试补传** after resolving a connection issue. A ready receiver confirms pairing only. Check the saved conversation in the Workbench to verify its contents.
+
+Only visible, settled messages on opted-in sites are eligible. Pending messages can remain in this browser profile until the Workbench accepts them. The queue cannot measure messages never observed. Syncing history requires a separate action.
+
 ## Build and verify the package
 
 Release packaging requires local copies of all three reviewed profiles. A missing or changed input stops packaging. The development command `npm --prefix extensions/browser run build` can use synthetic profiles for offline tests.

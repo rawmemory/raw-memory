@@ -14,7 +14,9 @@ async function mount(options: {
   url?: string;
   incognito?: boolean;
   page?: (Partial<PageLiveStatus> & { aiStatus?: { state: string; count: number } }) | null;
-  aiQueue?: { pending: number; issue: string; rejected?: number; lastAckAt?: number; filtered?: number; writeFailedAt?: number };
+  aiQueue?: { pending: number; issue: string; rejected?: number; lastAckAt?: number; oldestPendingAt?: number; filtered?: number; writeFailedAt?: number };
+  receiver?: () => unknown;
+  activeHubUrl?: string;
   history?: (action: string) => unknown;
   settings?: Partial<ExtensionSettings>;
   queued?: number;
@@ -39,8 +41,10 @@ async function mount(options: {
     switch (msg.type) {
       case 'GET_STATUS':
         if (options.unavailable) throw new Error('fixture failure');
-        return { online: !options.offline, activeHubUrl: settings.hubUrl,
+        return { online: !options.offline, activeHubUrl: options.activeHubUrl ?? settings.hubUrl,
           queuedCount: options.queued || 0, heldCount: options.held, lostCount: options.lost || 0, aiQueue, settings: { ...settings } };
+      case 'CHECK_AI_CONNECTION':
+        return options.receiver ? options.receiver() : { state: 'ready', base: settings.hubUrl };
       case 'FLUSH_AI':
         aiQueue = { pending: 0, issue: '' };
         return aiQueue;
@@ -636,6 +640,63 @@ it('refuses a manual snapshot when navigation has begun but the old URL is still
 
 const aiUrl = 'https://chatgpt.com/c/example';
 
+it('shows missing approval even before a first message and pairs at the configured AI destination only', async () => {
+  const base = 'http://127.0.0.1:8976';
+  let state = 'approval';
+  const { runtime, create, send } = await mount({
+    url: aiUrl, settings: { hubUrl: base, ownerToken: 'fixture' },
+    activeHubUrl: 'http://127.0.0.1:8741', receiver: () => ({ state, base }),
+  });
+  expect(el('status').textContent).toContain('在线');
+  expect(el('aiReceiverHint').textContent).toContain('尚未授权');
+  expect(el('pageMeta').textContent).toContain('已关闭');
+  expect(runtime).toHaveBeenCalledWith({ type: 'CHECK_AI_CONNECTION' });
+  el('openBtn').click();
+  el('aiSettingsBtn').click();
+  await settle();
+  expect(el('aiReceiverStatus').textContent).toContain(base);
+  el('aiPairBtn').click();
+  await settle();
+  expect(create.mock.calls).toEqual([
+    [{ url: base + '/#channels/ai_chat' }],
+    [{ url: base + '/#channels/ai_chat?pair=1' }],
+  ]);
+  state = 'ready';
+  el('aiReceiverCheck').click();
+  await settle();
+  expect(el('aiReceiverStatus').textContent).toContain('接收端就绪');
+  expect(el('pageMeta').textContent).toContain('已关闭');
+  expect(send).not.toHaveBeenCalled();
+  expect(runtime.mock.calls.map(([m]) => m.type)).not.toContain('SAVE_CONFIG');
+  expect(runtime.mock.calls.map(([m]) => m.type)).not.toContain('FLUSH_AI');
+});
+
+it.each([
+  ['disabled', '已关闭 AI 对话'], ['paused', '暂停采集'], ['unsupported', '不支持'],
+  ['unavailable', '暂不可用'], ['offline', '无法连接'], ['unexpected', '无法确认'],
+] as const)('surfaces %s without marking queued messages as delivered', async (state, label) => {
+  await mount({
+    url: aiUrl, settings: { aiSites: ['chatgpt'] }, page: { aiStatus: { state: 'queued', count: 2 } },
+    aiQueue: { pending: 2, issue: '' }, receiver: () => ({ state, base: DEFAULT_SETTINGS.hubUrl }),
+  });
+  expect(el('aiReceiverHint').textContent).toContain(label);
+  expect(el('aiReceiverHint').hasAttribute('data-issue')).toBe(true);
+  expect(el('pageMeta').textContent).toContain('待补传');
+});
+
+it.each([undefined, { state: 'ready', base: 'http://127.0.0.1:8741' }, { ok: false }])(
+  'does not infer approval from a missing or mismatched response %#', async reply => {
+    await mount({ url: aiUrl, receiver: () => reply });
+    expect(el('aiReceiverHint').textContent).toContain('无法确认');
+  });
+
+it.each([{ incognito: true }, { settings: { blockedDomains: ['chatgpt.com'] } }, { settings: { enabled: false } }])(
+  'does not initiate AI setup on restricted pages %#', async options => {
+    const { runtime } = await mount({ url: aiUrl, ...options });
+    expect(el('aiReceiverHint').hidden).toBe(true);
+    expect(runtime).not.toHaveBeenCalledWith({ type: 'CHECK_AI_CONNECTION' });
+  });
+
 it('keeps all AI providers off by default and saves only explicit choices', async () => {
   const { runtime, send } = await mount({ url: aiUrl });
   expect(send).not.toHaveBeenCalled();
@@ -693,7 +754,8 @@ it.each([
 
 it.each(['https://chatgpt.com/share/example', aiUrl + '?temporary-chat=true'])(
   'never falls back to web capture on %s', async url => {
-    const { send } = await mount({ url, settings: { aiSites: ['chatgpt'] } });
+    const { send, runtime } = await mount({ url, settings: { aiSites: ['chatgpt'] } });
+    expect(runtime).not.toHaveBeenCalledWith({ type: 'CHECK_AI_CONNECTION' });
     expect(send).not.toHaveBeenCalled();
     expect(el('pageMeta').textContent).toContain('不采集');
     expect(el('captureBtn').hidden).toBe(true);
@@ -708,9 +770,11 @@ it('rejects stale status from a previous session', async () => {
 });
 
 it('reports a pending authorization and retries only the local AI queue', async () => {
-  const { runtime } = await mount({ aiQueue: { pending: 4, issue: 'approval' } });
+  const oldestPendingAt = 1700000000200;
+  const { runtime } = await mount({ aiQueue: { pending: 4, issue: 'approval', oldestPendingAt } });
   expect(el('aiNotice').textContent).toContain('4 条');
   expect(el('aiNotice').textContent).toContain('授权');
+  expect(el('aiQueueStatus').textContent).toContain(new Date(oldestPendingAt).toLocaleString('zh-CN', { hour12: false }));
   expect(el('queueDetails').hidden).toBe(true);
   el('settingsBtn').click();
   el('flushAiBtn').click();
@@ -718,6 +782,7 @@ it('reports a pending authorization and retries only the local AI queue', async 
   expect(runtime).toHaveBeenCalledWith({ type: 'FLUSH_AI' });
   expect(runtime).not.toHaveBeenCalledWith({ type: 'FLUSH_SPOOL' });
   expect(el('aiNotice').hidden).toBe(true);
+  expect(el('aiQueueStatus').textContent).not.toContain('最早待补传');
   expect((el('flushAiBtn') as HTMLButtonElement).disabled).toBe(true);
 });
 
