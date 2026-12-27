@@ -183,6 +183,28 @@ def test_search_origin_totals_match_and_exclude_raw_terms(personal, monkeypatch)
         assert client.post(ENDPOINT, json={"collector": "browser"}).json() == {"status": "comparison_failed"}
 
 
+def test_browser_hints_must_partition_outstanding_evidence_and_drop_private_values(personal, monkeypatch):
+    client, _ = personal
+    obj = example("browser")
+    obj["counts"].update(matched=0, time_only=1, unmatched=1)
+    obj["by_kind"]["page_visit"] = dict(counts(1), matched=0, unmatched=1)
+    obj["by_kind"]["search_query"] = dict(counts(1), matched=0, time_only=1)
+    page = dict(possible_short_revisit=1, changed_route=0, unverified=0)
+    search = dict(legacy_day_with_page=0, changed_search_source=1, changed_term_or_route=0, unverified=0)
+    hints = obj["gap_hints"] = {"page_visit": page, "search_query": search, "debug": "never-forward"}
+    page["identity"] = "never-forward"
+    monkeypatch.setattr(capture_audit, "compare_capture", lambda *a, **kw: obj)
+    response = client.post(ENDPOINT, json={"collector": "browser"})
+    assert "never-forward" not in response.text
+    assert response.json()["gap_hints"]["search_query"] == search
+    for bad in (True, -1, 0, 2, "1"):
+        search["changed_search_source"] = bad
+        assert client.post(ENDPOINT, json={"collector": "browser"}).json() == {"status": "comparison_failed"}
+    search["changed_search_source"] = 1
+    del hints["page_visit"]["unverified"]
+    assert client.post(ENDPOINT, json={"collector": "browser"}).json() == {"status": "comparison_failed"}
+
+
 def test_fixed_projection_and_shared_lock(personal, monkeypatch):
     client, _ = personal
     obj = example("browser")
@@ -297,6 +319,8 @@ const next=()=>new Promise(resolve=>setImmediate(resolve));
   const sample={status:'partial',through_ms:1700000000000,counts:{eligible:16,matched:8,unmatched:6,time_only:1,deleted:1},
     sources:{compared:1,profiles:2,untracked:1,distinct_visits:12,any_matched_visits:7,fully_matched_visits:5},
     by_kind:{page_visit:{matched:7,eligible:11},search_query:{matched:1,eligible:5}},
+    gap_hints:{page_visit:{possible_short_revisit:2,unverified:1},
+      search_query:{legacy_day_with_page:3,changed_search_source:1,private:"untrusted-label"}},
     by_search_source:{url:{matched:1,eligible:2},content_annotations:{matched:0,eligible:0},
       keyword_search_terms:{matched:0,eligible:3}}};
   request[0].send(sample); await next();
@@ -310,6 +334,11 @@ const next=()=>new Promise(resolve=>setImmediate(resolve));
   assert.match(prompt(),/网址中的搜索词.*1\s*\/\s*2/);
   assert.match(prompt(),/网址关联词.*0\s*\/\s*3/);
   assert.match(prompt(),/不代表.*主动搜索/);
+  assert.match(prompt(),/复访.*2 条/);
+  assert.match(prompt(),/同日同词记录.*3 条/);
+  assert.match(prompt(),/搜索词来源变化.*1 条/);
+  assert.match(prompt(),/不会自动补录/);
+  assert.doesNotMatch(prompt(),/untrusted-label/);
   assert.doesNotMatch(prompt(),/访问标注词/);
   find('dialog [data-td="coverage"]').click(); await next();
   select('clipboard');await next();

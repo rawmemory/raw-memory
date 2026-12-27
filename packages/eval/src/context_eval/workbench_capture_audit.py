@@ -108,6 +108,7 @@ def _voice_history(raw: dict) -> dict[str, int]:
 def compare(hub: HubStore, source: str, provider: ChatProvider | None = None) -> dict:
     """Only named counts cross the boundary. Never forward an exception or a file label."""
     from context_collectors.capture_audit import compare_capture
+    from context_collectors.capture_browser_gaps import GAP_HINTS
 
     try:
         options = {"provider": provider} if provider is not None else {}
@@ -146,6 +147,18 @@ def compare(hub: HubStore, source: str, provider: ChatProvider | None = None) ->
             if any(sum(group[k] for group in kinds.values()) != counts[k] for k in _BUCKETS):
                 raise ValueError
             projection["by_kind"] = kinds
+            if "gap_hints" in result:
+                hints = {}
+                for kind, keys in GAP_HINTS.items():
+                    raw = result["gap_hints"][kind]
+                    if not isinstance(raw, dict):
+                        raise ValueError
+                    part = _numbers(raw, keys)
+                    outstanding = kinds[kind]["unmatched"] + kinds[kind]["time_only"]
+                    if len(part) != len(keys) or sum(part.values()) != outstanding:
+                        raise ValueError
+                    hints[kind] = part
+                projection["gap_hints"] = hints
             if "by_search_source" in result:
                 origins = {
                     key: _counts(result["by_search_source"][key])

@@ -292,7 +292,14 @@ withdrawals and time-only matches distinct. No live source checks in sample
 or foreign archives. Leaving a pending comparison aborts its request. On
 disconnect the worker stops at a cancellation checkpoint and drops counts.
 Keep the shared audit lock until the worker exits. Do not cancel other reads.
-Test with `uv run pytest tests/test_owner_capture.py`.
+After a cold rebuild, a missing browser row can still have a native-key
+withdrawal. Check exact per-visit and eligible legacy daily search keys
+before reporting a gap. Never turn a time match into a withdrawal.
+Return only fixed numeric browser hints partitioning unmatched and
+time-only evidence for each kind. No hint counts as a receipt or grants
+permission to replay. Keep current URL visit counts distinct from the
+original collection decision.
+Test with `uv run pytest tests/test_owner_capture.py tests/test_capture_audit.py`.
 
 For voice, `capture_voice_history.py` checks retained cloud sync checkpoints
 in the same local SQL snapshot. Use no checkpoint key as a path. Never open a
