@@ -30,7 +30,14 @@ def main(args):
         raise SystemExit("Use a built package.")
     root = Path(__file__).resolve().parent
     home = Path.home()
-    folder = check_path(home, Path(TARGET) / "raw-memory")
+    target = Path(TARGET)
+    if TARGET == ".codex/skills" and os.environ.get("CODEX_HOME"):
+        profile = Path(os.environ["CODEX_HOME"])
+        if (not profile.is_absolute() or ".." in profile.parts or profile == home
+                or not profile.is_relative_to(home) or any(ch in str(profile) for ch in ("\n", "\r"))):
+            raise SystemExit("Use a Codex profile inside the current home directory.")
+        target = profile.relative_to(home) / "skills"
+    folder = check_path(home, target / "raw-memory")
     source = check_path(root, Path(SOURCE))
     if args and not folder.exists():
         return
@@ -47,7 +54,8 @@ def main(args):
     if args:
         for _, dst in pairs:
             dst.unlink(missing_ok=True)
-        for path in [folder / "scripts", folder]:
+        parents = {dst.parent for _, dst in pairs}
+        for path in [*sorted(parents, key=lambda p: -len(p.parts)), folder]:
             if path.is_dir() and not any(path.iterdir()):
                 path.rmdir()
         print("已移除技能，保留本地记忆。 Skill removed. Memories retained.")

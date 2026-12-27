@@ -4,6 +4,16 @@
 
 假设你在 Codex 里确定了展台布置，第二天想在 Gemini 中接着做。让两个客户端连接同一个本机资料库。第一端保存你明确要求记住的原句，第二端凭关键词找出对应的 Markdown 卡片，再展开原始证据。未保存的终端内容、登录信息和内部推理不会通过这个流程自动传递。
 
+## 在 Codex 中以插件方式使用
+
+希望在插件目录和 Skill 选择器中找到 Raw Memory 时，可以选用[本地 Codex 插件包](../agent-plugins/README.md)。它和下面的工作台接入是两种独立的安装方式。已有同名 Skill 时先在客户端检查来源，避免重复安装。
+
+1. 将构建出的 `codex-plugin.zip` 解压到固定位置，进入包含 `.agents` 与 `plugins` 的目录。核对来源后运行 `codex plugin marketplace add "$PWD"`，再执行 `codex plugin add raw-memory@raw-memory-local`。
+2. 用 `codex plugin list` 核对插件。新开会话并选择 Raw Memory，试问“这个项目上次定了什么？请列出原文依据。” 如果工作区没有可用证据，返回未找到即可。
+3. 要卸载本地插件，运行 `codex plugin remove raw-memory@raw-memory-local`。若该本地源已不再需要，可用 `codex plugin marketplace remove raw-memory-local` 移除。记忆保留在本地。
+
+该插件按需运行本地工具，需要可用的 Raw Memory 命令。只装插件不会自动采集数据或开启 MCP。工作台的「验证连接」和下方 `agent verify` 只检查由工作台或 Raw Memory CLI 管理的连接。通过插件目录单独安装时，请从 Codex 里验证。
+
 ## 在工作台操作
 
 1. 在「接入 Agent」中选中一个本机客户端，核对后再连接。每个客户端单独选择。

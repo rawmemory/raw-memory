@@ -13,6 +13,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+import yaml
 
 from context_hub.store import HubStore
 
@@ -294,9 +295,15 @@ def test_marketplace_manifests_meet_live_platform_schema_requirements(built):
         names = set(zf.namelist())
         root_manifest = json.loads(zf.read("plugin.json"))
         codex_manifest = json.loads(zf.read(".codex-plugin/plugin.json"))
+        ui = yaml.safe_load(zf.read("skills/raw-memory/agents/openai.yaml"))["interface"]
+        assert ui["display_name"] == "Raw Memory" and "原文" in ui["short_description"]
+        assert ui["default_prompt"] == codex_manifest["interface"]["defaultPrompt"][0]
+        assert "原文" in ui["default_prompt"] and "记住" not in ui["default_prompt"]
+        assert zf.read("skills/raw-memory/" + ui["icon_large"].removeprefix("./")) == zf.read("assets/icon.png")
     assert "assets/icon.png" in names
     assert root_manifest["$schema"] == plugins.PORTABLE
     oa = root_manifest["extensions"]["com.openai"]
+    assert oa["interface"] == codex_manifest["interface"]
     assert oa["requires_local_executor"] is True
     assert len(oa["interface"]["shortDescription"]) <= 30
     assert oa["interface"]["websiteURL"] == plugins.SITE
@@ -373,6 +380,8 @@ def test_export_repo_produces_deterministic_multi_tool_public_layout(tmp_path):
         "plugin.json",
         "skills/raw-memory/SKILL.md",
         "skills/raw-memory/scripts/bridge.py",
+        "skills/raw-memory/agents/openai.yaml",
+        "skills/raw-memory/assets/icon.png",
     } == set(res_a["files"].keys())
 
     exported_readme = (first / "README.md").read_text(encoding="utf-8")
@@ -500,3 +509,39 @@ def test_build_openai_remote_plugin_zip_meets_directory_schema(tmp_path):
     assert auth["authorizationUrl"] == "https://mcp.rawmemory.app/oauth/authorize"
     assert auth["tokenUrl"] == "https://mcp.rawmemory.app/oauth/token"
     assert auth["registrationUrl"] == "https://mcp.rawmemory.app/oauth/register"
+
+def test_codex_skill_install_follows_the_selected_profile_and_removes_only_its_files(tmp_path, built):
+    out, _ = built
+    home = tmp_path / "test user"
+    home.mkdir()
+    profile = home / "project profile"
+    target = profile / "skills/raw-memory"
+    installer = out / "codex-plugin/install.py"
+
+    def install(config_dir, *opts):
+        return subprocess.run(
+            [sys.executable, str(installer), *opts], cwd=home,
+            env={"HOME": str(home), "CODEX_HOME": str(config_dir), "PATH": ""},
+            capture_output=True, text=True, timeout=10,
+        ).returncode
+
+    assert install(tmp_path / "elsewhere") != 0
+    assert not (tmp_path / "elsewhere").exists()
+    assert install(profile) == 0
+    assert (target / "agents/openai.yaml").is_file() and (target / "assets/icon.png").is_file()
+    assert not (home / ".codex").exists()
+    extra = target / "assets/extra.txt"
+    extra.write_text("local file")
+    assert install(profile, "remove") == 0
+    assert not (target / "agents").exists() and extra.read_text() == "local file"
+
+
+def test_codex_skill_rejects_unreviewed_metadata(tmp_path, built):
+    out, records = built
+    path = shutil.copytree(out / "codex-plugin", tmp_path / "check")
+    ui = path / "plugins/raw-memory/skills/raw-memory/agents/openai.yaml"
+    ui.write_text(ui.read_text() + "policy: {}\n")
+    meta = json.loads((ROOT / "agent-plugins/catalog.json").read_text())
+    client = next(r for r in records if r["client"] == "codex")
+    with pytest.raises(ValueError, match="unexpected Codex Skill metadata"):
+        plugins.validate_tree(path, client, meta)
