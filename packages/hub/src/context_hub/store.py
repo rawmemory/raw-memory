@@ -9209,11 +9209,18 @@ class HubStore:
 
         draft = self._batch.md_draft
         ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
+        manifest_sig = ms._manifest_stat_sig()
         manifest = ms.load_manifest()
         entries = manifest["entries"]
         wanted_project = _norm_project_key(project)
         candidates = []
-        for c in ms._scan_all_cards(include_archived=decisions and not for_agent, manifest=manifest):
+        cards = (
+            ms.read_current_cards() if for_agent and not draft else
+            ms._scan_all_cards(include_archived=decisions and not for_agent, manifest=manifest)
+        )
+        if for_agent and manifest_sig != ms._manifest_stat_sig():
+            return []
+        for c in cards:
             if (c.kind == "decision") != decisions or c.kind in {"user_profile", "project"}:
                 continue
             if status and c.status != status:
@@ -10544,7 +10551,7 @@ class HubStore:
         draft = self._batch.md_draft
         ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
         cards = [
-            card for card in ms._scan_all_cards()
+            card for card in ms.read_current_cards()
             if (not kind or card.kind == kind) and card.status == status
             and card.available(include_expired=include_expired)
         ]

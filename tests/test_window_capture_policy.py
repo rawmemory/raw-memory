@@ -102,7 +102,8 @@ def test_bridge_and_native_focus_apply_the_same_gate(tmp_path, monkeypatch):
 
 def _activitywatch(monkeypatch, buckets):
     """Mutable AW fixtures. The server excludes rows whose start is at or before its cursor."""
-    def request(url, timeout):
+    def request(url, timeout, *, loopback_only):
+        assert loopback_only is True
         parts = urlsplit(url if isinstance(url, str) else url.full_url)
         if parts.path == "/api/0/buckets/":
             body = {name: {"type": "currentwindow"} for name in buckets}

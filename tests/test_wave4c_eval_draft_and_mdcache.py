@@ -837,12 +837,16 @@ def test_p1_3b_all_store_write_methods_and_migration_invalidate_cache(tmp_path: 
 
         # Only verified independent exports can be replaced by force.
         export = tmp_path / "independent-export"
-        migrate_sqlite_to_markdown_memory(store, output_dir=export)
-        ms_export = MarkdownMemoryStore(export)
-        ms_export.upsert_card(card_id="mem_export", title="Export only", body="Extra", kind="fact")
-        assert "mem_export" in {c.id for c in ms_export.list_cards()}
-        migrate_sqlite_to_markdown_memory(store, output_dir=export, force=True)
-        assert "mem_export" not in {c.id for c in ms_export.list_cards()}
+        legacy = HubStore(tmp_path / "legacy-hub")
+        try:
+            migrate_sqlite_to_markdown_memory(legacy, output_dir=export)
+            ms_export = MarkdownMemoryStore(export)
+            ms_export.upsert_card(card_id="mem_export", title="Export only", body="Extra", kind="fact")
+            assert "mem_export" in {c.id for c in ms_export.list_cards()}
+            migrate_sqlite_to_markdown_memory(legacy, output_dir=export, force=True)
+            assert "mem_export" not in {c.id for c in ms_export.list_cards()}
+        finally:
+            legacy.close()
     finally:
         store.close()
 

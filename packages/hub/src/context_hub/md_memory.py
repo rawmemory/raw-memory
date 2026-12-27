@@ -39,6 +39,7 @@ import stat
 import tempfile
 import threading
 from collections import OrderedDict, defaultdict
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -482,6 +483,21 @@ _SINGLE_CARD_CACHE_MAX_ENTRIES = 256
 _SCAN_CACHE_LOCK = threading.RLock()
 _SCAN_CACHE: OrderedDict[tuple[str, bool], _ScanCacheEntry] = OrderedDict()
 _SINGLE_CARD_CACHE: OrderedDict[tuple[str, str], _SingleCardCacheEntry] = OrderedDict()
+
+
+_READ_CARDS: ContextVar[dict[tuple[str, bool], _ScanCacheEntry] | None] = ContextVar(
+    "markdown_read_cards", default=None,
+)
+
+
+@contextlib.contextmanager
+def markdown_read_scope():
+    """Share parsed originals across one recall, never visibility decisions or response data."""
+    token = _READ_CARDS.set({})
+    try:
+        yield
+    finally:
+        _READ_CARDS.reset(token)
 
 
 def _clone_card(card: MarkdownCard) -> MarkdownCard:
@@ -1359,6 +1375,24 @@ class MarkdownMemoryStore:
                 found.append((Path(*rel_parts).as_posix(), path))
         return found
 
+    def read_current_cards(self, *, include_archived: bool = False) -> list[MarkdownCard]:
+        """Reuse a verified scan during recall, including across relation and profile requests."""
+        scope = _READ_CARDS.get()
+        if scope is None or "_iter_card_files" in self.__dict__:
+            return self._scan_all_cards(include_archived=include_archived)
+        if self._offline():
+            return []
+        key = (str(self.root), include_archived)
+        previous = scope.get(key)
+        if previous is not None and previous.signature == self._dir_scan_signature(include_archived=include_archived):
+            return [_clone_card(c) for c in previous.cards]
+        cards = self._scan_all_cards(include_archived=include_archived)
+        with _SCAN_CACHE_LOCK:
+            entry = _SCAN_CACHE.get(key)
+            if entry is not None:
+                scope[key] = entry
+        return cards
+
     def _scan_all_cards(
         self,
         *,
@@ -1530,7 +1564,7 @@ class MarkdownMemoryStore:
         want_archive = include_archived or (
             effective_status is not None and effective_status in INACTIVE_STATUSES
         )
-        cards = self._scan_all_cards(include_archived=want_archive)
+        cards = self.read_current_cards(include_archived=want_archive)
         today = _today_iso()
         proj_filter = _norm_project_key(project)
         out: list[MarkdownCard] = []

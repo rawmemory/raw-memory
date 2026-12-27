@@ -13,6 +13,7 @@ from typing import Any, Literal
 from .agent_catalog import is_vault_lookup
 from .curation_rules import build_curator_prompt, build_dream_prompt, load_curation_rules
 from .markdown_sync import estimate_text_tokens
+from .md_memory import markdown_read_scope
 from .models import (
     CurationBatchIn,
     DynamicFocusItem,
@@ -1058,6 +1059,7 @@ def _enforce_unified_recall_budget(
             payload["approx_tokens"] = _json_tokens(payload)
 
 
+@markdown_read_scope()
 def execute_recall(
     store: HubStore,
     *,
