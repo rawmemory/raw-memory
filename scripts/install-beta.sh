@@ -2,14 +2,14 @@
 # Raw Memory · All-in-One Core Beta Installer (macOS)
 # Usage:
 #   Verify the installer first. See docs/AGENT_INSTALL.md.
-#   bash install-beta.sh --local-dir ./release-staging/v0.5.0-beta.10/assets
+#   bash install-beta.sh --local-dir ./release-staging/v0.5.0-beta.11/assets
 #
 # Compatible with macOS default Bash 3.2+. Never touches or deletes existing user memory data.
 
 set -euo pipefail
 
 RELEASE_REPO="${RAWMEMORY_RELEASE_REPO:-rawmemory/raw-memory}"
-DEFAULT_RELEASE_TAG="v0.5.0-beta.10"
+DEFAULT_RELEASE_TAG="v0.5.0-beta.11"
 RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-${DEFAULT_RELEASE_TAG}}"
 BASE_URL="${RAWMEMORY_BASE_URL:-https://github.com/${RELEASE_REPO}/releases/download/${RELEASE_TAG}}"
 BASE_URL_EXPLICIT=0
@@ -41,10 +41,10 @@ UV_BOOTSTRAP_VERSION="0.14.0"
 UV_BIN=""
 UV_MANAGED=0
 
-WHEEL_FILE="context_instrumentality-0.5.0b10-py3-none-any.whl"
+WHEEL_FILE="context_instrumentality-0.5.0b11-py3-none-any.whl"
 LEGACY_MV3_FILE="read-for-agent-mv3-v0.5.0.zip"
 MV3_FILE="${RAWMEMORY_MV3_FILE:-${LEGACY_MV3_FILE}}"
-DMG_FILE="RawMemory-v0.5.0-beta.10-darwin-arm64.dmg"
+DMG_FILE="RawMemory-v0.5.0-beta.11-darwin-arm64.dmg"
 CLIP_FILE="Clip-for-Agent-v0.1.5-darwin-arm64.zip"
 CLIP_EXPECTED_VERSION="0.1.5"
 CLIP_EXPECTED_BUILD="7"
@@ -108,10 +108,10 @@ derive_mv3_from_local_manifest() {
 
 usage() {
   cat <<'EOF'
-Raw Memory Core Beta Installer (v0.5.0-beta.10)
+Raw Memory Core Beta Installer (v0.5.0-beta.11)
 
 Options:
-  --tag <tag>           Select release assets (default: v0.5.0-beta.10)
+  --tag <tag>           Select release assets (default: v0.5.0-beta.11)
                         Use the matching installer or --wheelhouse for other dependency versions.
   --base-url <url>      Custom download base URL
   --local-dir <dir>     Install from local staged assets directory (offline-friendly)

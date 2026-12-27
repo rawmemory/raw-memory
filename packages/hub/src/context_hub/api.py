@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import hmac
 import logging
@@ -10,6 +12,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import tempfile
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
@@ -26,7 +29,7 @@ from starlette.responses import Response
 
 from . import __version__
 from .agent_pause import paused, paused_result
-from .atomic_io import atomic_write_text, read_json_dict_safe
+from .atomic_io import atomic_write_text, read_json_dict_safe, read_regular_bytes_bounded
 from .browser_ingest import (
     EXTENSION_ORIGINS,
     REVERSIBLE_KINDS,
@@ -328,10 +331,77 @@ class RevokeSourceBody(BaseModel):
     source_id: str = Field(..., min_length=1, max_length=2048)
 
 
+_MAX_TOKEN_FILE_BYTES = 4096
+
+
+def _atomic_create_token_file(path: Path, token: str) -> str:
+    """Atomically create a mode-0o600 secret token file without following or overwriting symlinks."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        if hasattr(os, "fchmod"):
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fd = -1
+            fh.write(token)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        try:
+            os.link(tmp_path, path)
+            return token
+        except FileExistsError:
+            raw, _st = read_regular_bytes_bounded(path, max_bytes=_MAX_TOKEN_FILE_BYTES)
+            existing = raw.decode("ascii").strip()
+            if existing:
+                return existing
+            if path.is_symlink():
+                raise OSError(errno.ELOOP, f"Refusing symlink token file: {path}") from None
+            os.replace(tmp_path, path)
+            return token
+        except OSError as exc:
+            if exc.errno not in {
+                errno.EPERM,
+                errno.EOPNOTSUPP,
+                errno.EXDEV,
+                getattr(errno, "ENOSYS", -1),
+            }:
+                raise
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                os.replace(tmp_path, path)
+                return token
+            raw, _st = read_regular_bytes_bounded(path, max_bytes=_MAX_TOKEN_FILE_BYTES)
+            existing = raw.decode("ascii").strip()
+            if existing:
+                return existing
+            os.replace(tmp_path, path)
+            return token
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+
+
 def _load_or_create_token(data_dir: Path, name: str) -> str:
-    path = data_dir / f"{name}.token"
-    if path.is_file() and not path.is_symlink():
-        return path.read_text(encoding="ascii").strip()
+    path = Path(data_dir).expanduser() / f"{name}.token"
+    try:
+        raw, _st = read_regular_bytes_bounded(path, max_bytes=_MAX_TOKEN_FILE_BYTES)
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise OSError(errno.ELOOP, f"Refusing symlink token file: {path}") from None
+        token = secrets.token_urlsafe(32)
+        return _atomic_create_token_file(path, token)
+    existing = raw.decode("ascii").strip()
+    if existing:
+        return existing
+    if path.is_symlink():
+        raise OSError(errno.ELOOP, f"Refusing symlink token file: {path}")
     token = secrets.token_urlsafe(32)
     atomic_write_text(path, token, mode=0o600)
     return token
@@ -1265,17 +1335,40 @@ def create_app(
             ms = MarkdownMemoryStore(memory_root_dir(data_dir))
             files: list[dict[str, Any]] = []
             for p in sorted(ms.root.rglob("*.md")):
-                if p.is_symlink() or not p.is_file():
+                try:
+                    rel_path = p.relative_to(ms.root)
+                except ValueError:
                     continue
-                rel = p.relative_to(ms.root).as_posix()
-                st = p.stat()
-                files.append({"path": rel, "size": st.st_size, "mtime_ms": int(st.st_mtime * 1000)})
+                cur = ms.root
+                has_sym_parent = False
+                for part in rel_path.parts[:-1]:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        has_sym_parent = True
+                        break
+                if has_sym_parent:
+                    continue
+                try:
+                    st = p.lstat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                files.append(
+                    {"path": rel_path.as_posix(), "size": st.st_size, "mtime_ms": int(st.st_mtime * 1000)}
+                )
             return {"root": str(ms.root), "storage": "markdown-first", "items": files}
         return {"root": str(store.markdown.root), "items": store.markdown.list_files()}
 
     @app.get("/api/v2/markdown/file")
     def read_markdown(path: str, _: str = Depends(require_owner)) -> PlainTextResponse:
-        from .md_memory import MarkdownMemoryStore
+        from .md_memory import (
+            MarkdownFileReadError,
+            MarkdownMemoryStore,
+        )
+        from .md_memory import (
+            read_regular_bytes_bounded as read_md_bytes_bounded,
+        )
         from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
 
         rel = (path or "").strip().lstrip("/")
@@ -1289,48 +1382,36 @@ def create_app(
 
         if is_markdown_memory_active(data_dir):
             ms = MarkdownMemoryStore(memory_root_dir(data_dir))
-            root_resolved = ms.root.resolve()
             target = ms.root / rel
-            cur_part = ms.root
-            for part in Path(rel).parts:
-                cur_part = cur_part / part
-                if cur_part.is_symlink():
-                    raise HTTPException(status_code=400, detail="Invalid markdown path")
             try:
-                target_resolved = target.resolve()
-                target_resolved.relative_to(root_resolved)
-            except ValueError:
-                raise HTTPException(status_code=400, detail="Invalid markdown path") from None
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            try:
-                fd = os.open(target_resolved, flags)
+                raw_bytes = read_md_bytes_bounded(
+                    target,
+                    max_bytes=_MAX_MARKDOWN_FILE_BYTES,
+                    root=ms.root,
+                )
             except FileNotFoundError:
                 raise HTTPException(status_code=404, detail=f"Markdown file not found: {rel}") from None
-            except OSError:
+            except MarkdownFileReadError as exc:
+                if exc.reason == "oversized":
+                    raise HTTPException(
+                        status_code=413, detail="Markdown file exceeds maximum allowed size"
+                    ) from None
                 raise HTTPException(status_code=400, detail="Invalid markdown path") from None
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    raise HTTPException(status_code=404, detail=f"Markdown file not found: {rel}")
-                if st.st_size > _MAX_MARKDOWN_FILE_BYTES:
-                    raise HTTPException(status_code=413, detail="Markdown file exceeds maximum allowed size")
-                with os.fdopen(fd, "rb") as fh:
-                    fd = -1
-                    raw_bytes = fh.read(_MAX_MARKDOWN_FILE_BYTES + 1)
-                if len(raw_bytes) > _MAX_MARKDOWN_FILE_BYTES:
-                    raise HTTPException(status_code=413, detail="Markdown file exceeds maximum allowed size")
-            finally:
-                if fd >= 0:
-                    os.close(fd)
             try:
                 content = raw_bytes.decode("utf-8")
             except UnicodeDecodeError:
                 raise HTTPException(status_code=400, detail="Invalid UTF-8 markdown file") from None
             return PlainTextResponse(content, media_type="text/markdown; charset=utf-8")
         try:
-            content = store.markdown.read_file(rel)
+            content = store.markdown.read_file(rel, max_bytes=_MAX_MARKDOWN_FILE_BYTES)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
+        except UnicodeDecodeError:
+            raise HTTPException(status_code=400, detail="Invalid UTF-8 markdown file") from None
+        except ValueError:
+            raise HTTPException(
+                status_code=413, detail="Markdown file exceeds maximum allowed size"
+            ) from None
         if len(content.encode("utf-8")) > _MAX_MARKDOWN_FILE_BYTES:
             raise HTTPException(status_code=413, detail="Markdown file exceeds maximum allowed size")
         return PlainTextResponse(content, media_type="text/markdown; charset=utf-8")

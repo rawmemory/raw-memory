@@ -18,8 +18,10 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
 import statistics
 from collections import Counter, defaultdict
 from contextlib import closing
@@ -45,6 +47,7 @@ from .markdown_sync import (
     _atomic_write,
     cap_markdown_index,
 )
+from .md_memory import MarkdownFileReadError, read_regular_bytes_bounded
 from .models import now_ms
 from .privacy import detect_outbound_sensitive
 from .project_resolver import _GENERIC_DIRS, normalize_project_slug
@@ -58,6 +61,7 @@ TYPE_ORDER_V6: tuple[tuple[str, str], ...] = (
 )
 
 ALLOWED_TYPES_V6 = {t for t, _ in TYPE_ORDER_V6}
+MAX_WIKI_FILE_BYTES = 2 * 1024 * 1024
 
 EV_VALID_RE = re.compile(r"^ev_[0-9A-Z]{26}$")
 DEC_VALID_RE = re.compile(r"^dec_[0-9A-Z]{26}$")
@@ -130,10 +134,53 @@ def parse_card_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     return fm, body
 
 
-def compute_file_sha256(path: Path) -> str | None:
-    if not path.is_file():
+def _is_regular_non_symlink(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def compute_file_sha256(path: Path, *, max_bytes: int = MAX_WIKI_FILE_BYTES) -> str | None:
+    """Compute SHA-256 of a regular non-symlink file via bounded O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC read."""
+    cap = max(0, int(max_bytes))
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+    except OSError:
         return None
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
+            return None
+        hasher = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            while True:
+                remaining = (cap + 1) - total
+                if remaining <= 0:
+                    return None
+                chunk = fh.read(min(65536, remaining))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > cap:
+                    return None
+                hasher.update(chunk)
+        return hasher.hexdigest()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def safe_write_wiki_card(
@@ -145,7 +192,7 @@ def safe_write_wiki_card(
 ) -> dict[str, Any]:
     """Create a card or replace a known generated version, unless explicitly overridden."""
     prior = file_version(path)
-    current_sha = None if path.is_symlink() else compute_file_sha256(path)
+    current_sha = compute_file_sha256(path)
     owned = current_sha is not None and current_sha == expected_base_sha256
     allowed = prior is None or (current_sha is not None and (force_overwrite or owned))
     if not allowed or not _atomic_write(path, content, still_current=lambda: file_version(path) == prior):
@@ -520,7 +567,14 @@ def render_memory_md_v6(
             continue
         if md.name in ("MEMORY.md", "_dream_audit.md"):
             continue
-        fm, _ = parse_card_frontmatter(md.read_text(encoding="utf-8"))
+        try:
+            raw_card = read_regular_bytes_bounded(
+                md, max_bytes=MAX_WIKI_FILE_BYTES, root=wiki_dir
+            )
+            card_text = raw_card.decode("utf-8")
+        except (FileNotFoundError, MarkdownFileReadError, OSError, UnicodeDecodeError):
+            continue
+        fm, _ = parse_card_frontmatter(card_text)
         t = str(fm.get("type") or "")
         if t not in buckets:
             continue
@@ -562,7 +616,7 @@ def render_memory_md_v6(
             "---",
             "_全通道覆盖率遥测、噪音拦截与底层隐患见 [_dream_audit.md](_dream_audit.md)（常规会话无需加载）。_",
         ]
-        if (wiki_dir / "_dream_audit.md").is_file()
+        if _is_regular_non_symlink(wiki_dir / "_dream_audit.md")
         else []
     )
 
@@ -681,10 +735,20 @@ def lint_wiki_v6(
     wiki_root = wiki_dir.resolve()
     md_files = sorted(wiki_dir.glob("*.md"))
     mem_path = wiki_dir / "MEMORY.md"
-    if mem_path.is_symlink():
-        errors.append("SYMLINK_FORBIDDEN: MEMORY.md")
-    elif not mem_path.is_file() or mem_path.stat().st_size == 0:
-        errors.append("MISSING_MEMORY_MD")
+    mem_pre_error: str | None = None
+    try:
+        mem_st = mem_path.lstat()
+    except OSError:
+        mem_pre_error = "MISSING_MEMORY_MD"
+    else:
+        if stat.S_ISLNK(mem_st.st_mode):
+            mem_pre_error = "SYMLINK_FORBIDDEN: MEMORY.md"
+        elif not stat.S_ISREG(mem_st.st_mode):
+            mem_pre_error = "NON_REGULAR_FILE_FORBIDDEN: MEMORY.md"
+        elif mem_st.st_size == 0:
+            mem_pre_error = "MISSING_MEMORY_MD"
+    if mem_pre_error is not None:
+        errors.append(mem_pre_error)
 
     cards = [f for f in md_files if f.name not in ("MEMORY.md", "_dream_audit.md")]
     if not cards:
@@ -695,11 +759,28 @@ def lint_wiki_v6(
     by_type: Counter[str] = Counter()
 
     for f in md_files:
-        if f.is_symlink():
-            if f.name != "MEMORY.md":
-                errors.append(f"SYMLINK_FORBIDDEN: {f.name}")
+        try:
+            raw_bytes = read_regular_bytes_bounded(
+                f, max_bytes=MAX_WIKI_FILE_BYTES, root=wiki_dir
+            )
+            text = raw_bytes.decode("utf-8")
+        except MarkdownFileReadError as exc:
+            if exc.reason in {"symlink", "path_escape"}:
+                err_msg = f"SYMLINK_FORBIDDEN: {f.name}"
+            elif exc.reason == "non_regular":
+                err_msg = f"NON_REGULAR_FILE_FORBIDDEN: {f.name}"
+            elif exc.reason == "oversized":
+                err_msg = f"FILE_TOO_LARGE: {f.name}"
+            else:
+                err_msg = f"UNREADABLE_FILE: {f.name}"
+            if err_msg not in errors:
+                errors.append(err_msg)
             continue
-        text = f.read_text(encoding="utf-8")
+        except (FileNotFoundError, OSError, UnicodeDecodeError):
+            err_msg = f"UNREADABLE_FILE: {f.name}"
+            if err_msg not in errors:
+                errors.append(err_msg)
+            continue
         fm, body = parse_card_frontmatter(text)
         sens_tags = detect_outbound_sensitive(text)
         if sens_tags:
@@ -870,12 +951,26 @@ def lint_wiki_v6(
                     continue
             verified_decs += 1
 
-    mem_text = mem_path.read_text(encoding="utf-8") if (mem_path.is_file() and not mem_path.is_symlink()) else ""
-    mem_lines = len(mem_text.splitlines())
-    mem_bytes = len(mem_text.encode("utf-8"))
-    if mem_lines > MEMORY_INDEX_MAX_LINES or mem_bytes > MEMORY_INDEX_MAX_BYTES:
+    mem_text: str | None = None
+    mem_oversized = False
+    try:
+        mem_raw = read_regular_bytes_bounded(
+            mem_path, max_bytes=MAX_WIKI_FILE_BYTES, root=wiki_dir
+        )
+        mem_text = mem_raw.decode("utf-8")
+    except MarkdownFileReadError as exc:
+        if exc.reason == "oversized":
+            mem_oversized = True
+    except (FileNotFoundError, OSError, UnicodeDecodeError):
+        pass
+
+    mem_lines = len(mem_text.splitlines()) if mem_text is not None else 0
+    mem_bytes = len(mem_text.encode("utf-8")) if mem_text is not None else 0
+    if mem_oversized:
+        errors.append(f"MEMORY_MD_TOO_LARGE: >{MAX_WIKI_FILE_BYTES} bytes")
+    elif mem_lines > MEMORY_INDEX_MAX_LINES or mem_bytes > MEMORY_INDEX_MAX_BYTES:
         errors.append(f"MEMORY_MD_TOO_LARGE: {mem_lines} lines / {mem_bytes} bytes")
-    if check_projection and mem_path.is_file() and mem_text != render_memory_md_v6(wiki_dir):
+    if check_projection and mem_text is not None and mem_text != render_memory_md_v6(wiki_dir):
         errors.append("MEMORY_MD_PROJECTION_DRIFT")
 
     return {

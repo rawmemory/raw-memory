@@ -21,19 +21,24 @@ Architecture invariants:
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import datetime
+import errno
 import html
 import json
+import math
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
 from contextlib import contextmanager
@@ -42,6 +47,7 @@ from typing import Any
 
 import yaml
 
+from . import dream_runner as _dream_runner
 from .atomic_io import atomic_write_json, ensure_valid_tempdir, read_json_dict_safe
 from .blob_store import BlobStore
 from .conversation_signals import OCRWindow, project_reply
@@ -50,13 +56,16 @@ from .curation_safety import untrusted_excerpt
 from .dream_runner import (
     CLI_RUNNER_ORDER,
     HEADLESS_DREAM_SENTINEL,
+    MAX_MODEL_HTTP_RESPONSE_BYTES,
     _analyze_codex_flag_rejection,
     _build_cli_invocation,
     _extended_search_path,
     _is_loopback_url,
     _is_model_flag_error,
+    _is_valid_https_url,
     _open_model_request,
     _private_model_route,
+    _read_bounded_http_body,
     _run_subprocess_with_pgkill,
     _unwrap_cli_response_text,
     cli_connected,
@@ -149,37 +158,91 @@ _LEADING_META_COLON_RE = re.compile(
 )
 
 
+MAX_MARKDOWN_PREVIEW_CHARS: int = 6000
+MAX_MARKDOWN_PREVIEW_BYTES: int = 24 * 1024  # 24 KiB >= 6000 * 4-byte UTF-8 chars; never slurps arbitrary files
+_DEFAULT_MODEL_HTTP_RESPONSE_BYTES: int = MAX_MODEL_HTTP_RESPONSE_BYTES
+_ORIG_OPEN_MODEL_REQUEST = _open_model_request
+
+
+def _effective_http_response_cap() -> int:
+    if MAX_MODEL_HTTP_RESPONSE_BYTES != _DEFAULT_MODEL_HTTP_RESPONSE_BYTES:
+        return max(1, int(MAX_MODEL_HTTP_RESPONSE_BYTES))
+    return max(1, int(_dream_runner.MAX_MODEL_HTTP_RESPONSE_BYTES))
+
+
+def _is_valid_openai_base_url(url: str) -> bool:
+    """Allow loopback http(s):// or strict remote https:// base URLs with zero query/fragment/userinfo/control chars."""
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" or ch.isspace() for ch in url):
+        return False
+    if _is_loopback_url(url):
+        return True
+    if not _is_valid_https_url(url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return not parsed.query and not parsed.fragment
+
+
 def _resolve_safe_archive_dir(root: Path, archive_subdir: str) -> Path:
     """Resolve `archive_subdir` strictly inside `root` with zero traversal or symlink escape."""
     root_res = root.resolve()
     raw_sub = (archive_subdir or "knowledge").strip()
-    if not raw_sub or "\x00" in raw_sub:
+    if (
+        not raw_sub
+        or "\x00" in raw_sub
+        or "\\" in raw_sub
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_sub)
+    ):
         raise ValueError("Invalid archive_subdir")
     sub_p = Path(raw_sub)
-    if sub_p.is_absolute():
+    if sub_p.is_absolute() or raw_sub.startswith("/"):
         raise ValueError("archive_subdir must be relative to data_dir")
+    raw_parts = [seg for seg in raw_sub.split("/") if seg != ""]
+    if not raw_parts:
+        raise ValueError("Invalid archive_subdir")
+    for seg in raw_parts:
+        if seg in {".", ".."} or seg.startswith("."):
+            raise ValueError("archive_subdir escapes data_dir")
     cur = root_res
     for part in sub_p.parts:
-        if part in {"", ".", ".."}:
+        if part in {"", ".", ".."} or part.startswith("."):
             raise ValueError("archive_subdir escapes data_dir")
         cur = cur / part
         if cur.is_symlink():
             raise ValueError("archive_subdir must not traverse symlinks")
     resolved = cur.resolve()
-    if not resolved.is_relative_to(root_res):
+    if resolved == root_res or not resolved.is_relative_to(root_res):
         raise ValueError("archive_subdir escapes data_dir")
     return resolved
 
 
-def _resolve_safe_archive_markdown_path(archive_root: Path, rel_path: Path) -> tuple[Path, Path]:
+def _resolve_safe_archive_markdown_path(archive_root: Path, rel_path: Path | str) -> tuple[Path, Path]:
     """Validate an archive `markdown_path` stays strictly inside `archive_root` with zero symlinks or traversal."""
     if archive_root.is_symlink():
         raise ValueError("Archive root must not be a symlink")
     root_res = archive_root.resolve()
     raw_str = str(rel_path)
-    if not raw_str or "\x00" in raw_str or rel_path.is_absolute():
+    if (
+        not raw_str
+        or "\x00" in raw_str
+        or "\\" in raw_str
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_str)
+    ):
         raise ValueError("Archive markdown_path must be a relative path inside archive_root")
-    parts = rel_path.parts
+    rel_p = Path(raw_str)
+    if rel_p.is_absolute() or raw_str.startswith("/"):
+        raise ValueError("Archive markdown_path must be a relative path inside archive_root")
+    raw_parts = [seg for seg in raw_str.split("/") if seg != ""]
+    if not raw_parts:
+        raise ValueError("Archive markdown_path cannot be empty")
+    for seg in raw_parts:
+        if seg in {".", ".."} or seg.startswith("."):
+            raise ValueError("Archive markdown_path contains forbidden segment")
+    parts = rel_p.parts
     if not parts:
         raise ValueError("Archive markdown_path cannot be empty")
     cur = root_res
@@ -195,6 +258,70 @@ def _resolve_safe_archive_markdown_path(archive_root: Path, rel_path: Path) -> t
     if resolved == root_res or not resolved.is_relative_to(root_res):
         raise ValueError("Archive markdown_path escapes archive_root")
     return resolved, resolved.relative_to(root_res)
+
+
+def _read_safe_archive_markdown_preview(
+    archive_root: Path,
+    safe_rel: Path,
+    *,
+    max_chars: int = MAX_MARKDOWN_PREVIEW_CHARS,
+    max_bytes: int = MAX_MARKDOWN_PREVIEW_BYTES,
+) -> str:
+    """Open an archived Markdown file via dir_fd + O_NOFOLLOW|O_NONBLOCK, verify S_ISREG, and read bounded bytes."""
+    char_cap = max(0, int(max_chars))
+    byte_cap = max(1, int(max_bytes))
+    if char_cap == 0:
+        return ""
+    parts = safe_rel.parts
+    if not parts:
+        raise ValueError("Archive markdown_path cannot be empty")
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    file_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dir_fd = -1
+    file_fd = -1
+    try:
+        dir_fd = os.open(archive_root, dir_flags)
+        root_st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(root_st.st_mode):
+            raise OSError(errno.ENOTDIR, f"Archive root is not a directory: {archive_root}")
+        for segment in parts[:-1]:
+            next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+            seg_st = os.fstat(dir_fd)
+            if not stat.S_ISDIR(seg_st.st_mode):
+                raise OSError(errno.ENOTDIR, f"Archive segment is not a directory: {segment}")
+        file_fd = os.open(parts[-1], file_flags, dir_fd=dir_fd)
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Refusing non-regular archive file: {safe_rel}")
+        with os.fdopen(file_fd, "rb") as fh:
+            file_fd = -1
+            raw = fh.read(byte_cap + 1)
+    finally:
+        if file_fd >= 0:
+            os.close(file_fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
+
+    truncated = len(raw) > byte_cap
+    if truncated:
+        raw = raw[:byte_cap]
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        text = decoder.decode(raw, final=False)
+    else:
+        text = raw.decode("utf-8", errors="replace")
+    return text[:char_cap]
 
 
 def _normalize_card_type(raw: str | None) -> str:
@@ -594,7 +721,8 @@ def _sanitize_knowledge_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         cfg["runner_mode"] = mode
     if "git_auto_commit" in raw:
         cfg["git_auto_commit"] = bool(raw["git_auto_commit"])
-    subdir = re.sub(r"[^A-Za-z0-9_/-]+", "", str(raw.get("archive_subdir") or "knowledge").strip()).strip("/")
+    subdir = re.sub(r"[^A-Za-z0-9_/-]+", "", str(raw.get("archive_subdir") or "knowledge").strip())
+    subdir = re.sub(r"/+", "/", subdir).strip("/")
     cfg["archive_subdir"] = subdir or "knowledge"
     return cfg
 
@@ -605,10 +733,13 @@ def load_knowledge_config(data_dir: Path) -> dict[str, Any]:
 
 
 def save_knowledge_config(data_dir: Path, patch: dict[str, Any]) -> dict[str, Any]:
+    cfg_path = knowledge_config_path(data_dir)
+    if cfg_path.is_symlink() or (cfg_path.exists() and not cfg_path.is_file()):
+        raise OSError("Refusing to write non-regular knowledge_config.json")
     current = load_knowledge_config(data_dir)
     merged = {**current, **(patch or {})}
     cleaned = _sanitize_knowledge_config(merged)
-    atomic_write_json(knowledge_config_path(data_dir), cleaned, mode=0o600)
+    atomic_write_json(cfg_path, cleaned, mode=0o600)
     return cleaned
 
 
@@ -1079,9 +1210,9 @@ class KnowledgeCardStore:
                 conn.execute("ALTER TABLE knowledge_cards ADD COLUMN card_type TEXT NOT NULL DEFAULT ''")
 
     def _connect_hub_ro(self) -> sqlite3.Connection | None:
-        if not self.hub_db_path.is_file():
+        if self.hub_db_path.is_symlink() or not self.hub_db_path.is_file():
             return None
-        conn = sqlite3.connect(f"file:{self.hub_db_path}?mode=ro", uri=True, timeout=15.0)
+        conn = sqlite3.connect(self.hub_db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15.0)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -2392,13 +2523,15 @@ class KnowledgeCardStore:
             return None, "", 0
         if allow_local_only and not _is_loopback_url(base_url):
             return None, "privacy_blocked", 0
-        if not _is_loopback_url(base_url) and not base_url.startswith("https://"):
+        if not _is_valid_openai_base_url(base_url):
             return None, "", 0
 
         headers = {"Content-Type": "application/json"}
         if api_key_env:
             token = os.environ.get(api_key_env, "").strip()
             if not token and not _is_loopback_url(base_url):
+                return None, "", 0
+            if any(ch in token for ch in "\r\n\x00"):
                 return None, "", 0
             if token:
                 headers["Authorization"] = f"Bearer {token}"
@@ -2421,11 +2554,28 @@ class KnowledgeCardStore:
             headers=headers,
             method="POST",
         )
+        try:
+            eff_timeout = float(timeout_seconds)
+        except (TypeError, ValueError):
+            eff_timeout = 95.0
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0:
+            eff_timeout = 95.0
+        opener = (
+            _open_model_request
+            if _open_model_request is not _ORIG_OPEN_MODEL_REQUEST
+            else _dream_runner._open_model_request
+        )
         t0 = time.monotonic()
         try:
-            with _open_model_request(req, timeout=float(timeout_seconds)) as resp:
-                raw_body = resp.read().decode("utf-8", errors="replace")
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+            with opener(req, timeout=eff_timeout) as resp:
+                raw_body = _read_bounded_http_body(
+                    resp, max_bytes=_effective_http_response_cap()
+                ).decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            with contextlib.suppress(Exception):
+                exc.close()
+            return None, "", 0
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             return None, "", 0
         dt_ms = int((time.monotonic() - t0) * 1000)
         try:
@@ -3563,12 +3713,14 @@ class KnowledgeCardStore:
         short_id = card_id[-8:]
         existing_rel = str(card.get("markdown_path") or "").strip()
         if existing_rel:
-            candidate_rel = Path(existing_rel)
+            candidate_rel: Path | str = existing_rel
         else:
             filename = f"{dt.strftime('%Y-%m-%d')}-{_slug(card['title'], 42)}-{short_id}.md"
             candidate_rel = Path(f"{dt.year:04d}") / f"{dt.month:02d}" / filename
 
         target_path, rel_path = _resolve_safe_archive_markdown_path(archive_root, candidate_rel)
+        if target_path.exists() and not target_path.is_file():
+            raise ValueError("Archive markdown_path target must be a regular file")
         target_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         accepted = [it for it in card["items"] if it["state"] == "accepted"]
@@ -3708,7 +3860,8 @@ class KnowledgeCardStore:
         git_bin = shutil.which("git")
         if not git_bin:
             return False
-        if archive_root.is_symlink() or (archive_root / ".git").is_symlink():
+        git_dir = archive_root / ".git"
+        if archive_root.is_symlink() or git_dir.is_symlink() or (git_dir.exists() and not git_dir.is_dir()):
             return False
         git_base = [
             git_bin,
@@ -3716,17 +3869,20 @@ class KnowledgeCardStore:
             "core.hooksPath=/dev/null",
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.symlinks=false",
         ]
         env = {
             **os.environ,
+            "GIT_CEILING_DIRECTORIES": str(archive_root.parent),
             "GIT_AUTHOR_NAME": "Raw Memory",
             "GIT_AUTHOR_EMAIL": "local@rawmemory.invalid",
             "GIT_COMMITTER_NAME": "Raw Memory",
             "GIT_COMMITTER_EMAIL": "local@rawmemory.invalid",
         }
         try:
-            if not (archive_root / ".git").exists():
-                subprocess.run(
+            if not git_dir.exists():
+                init_res = subprocess.run(
                     [*git_base, "init", "-q"],
                     cwd=str(archive_root),
                     env=env,
@@ -3734,7 +3890,9 @@ class KnowledgeCardStore:
                     timeout=5.0,
                     check=False,
                 )
-            subprocess.run(
+                if init_res.returncode != 0 or not git_dir.is_dir() or git_dir.is_symlink():
+                    return False
+            add_res = subprocess.run(
                 [*git_base, "add", "--", rel_path.as_posix()],
                 cwd=str(archive_root),
                 env=env,
@@ -3742,6 +3900,8 @@ class KnowledgeCardStore:
                 timeout=5.0,
                 check=False,
             )
+            if add_res.returncode != 0:
+                return False
             diff_chk = subprocess.run(
                 [*git_base, "diff", "--cached", "--quiet"],
                 cwd=str(archive_root),
@@ -4086,11 +4246,27 @@ class KnowledgeCardStore:
 
         cfg = load_knowledge_config(self.root)
         md_rel = str(row["markdown_path"] or "").strip() or None
-        md_abs = str(self.root / str(cfg.get("archive_subdir") or "knowledge") / md_rel) if md_rel else None
+        md_abs: str | None = None
         md_preview = ""
-        if md_abs and Path(md_abs).is_file():
-            with contextlib.suppress(OSError):
-                md_preview = Path(md_abs).read_text(encoding="utf-8")[:6000]
+        if md_rel:
+            try:
+                archive_root = _resolve_safe_archive_dir(
+                    self.root, str(cfg.get("archive_subdir") or "knowledge")
+                )
+                target_path, safe_rel = _resolve_safe_archive_markdown_path(archive_root, md_rel)
+                md_abs = str(target_path)
+                try:
+                    md_preview = _read_safe_archive_markdown_preview(archive_root, safe_rel)
+                except FileNotFoundError:
+                    md_preview = ""
+                except OSError:
+                    # Non-regular file (FIFO/dir), TOCTOU symlink (ELOOP), or unreadable file:
+                    # fail closed on both preview and exposed absolute path.
+                    md_abs = None
+                    md_preview = ""
+            except ValueError:
+                md_abs = None
+                md_preview = ""
 
         sources = _safe_json_list(row["sources_json"])
         card_type = _normalize_card_type(row["card_type"])
@@ -4421,6 +4597,10 @@ class KnowledgeCardStore:
                     "SELECT DISTINCT project FROM knowledge_cards WHERE status != 'dismissed' AND project IS NOT NULL AND project != '' ORDER BY project ASC"
                 ).fetchall()
             ]
+        try:
+            archive_dir = str(_resolve_safe_archive_dir(self.root, str(cfg.get("archive_subdir") or "knowledge")))
+        except ValueError:
+            archive_dir = ""
         skill_info = load_knowledge_skill(self.root, materialize_user_copy=False)
         return {
             "draft_count": draft_cnt,
@@ -4428,7 +4608,7 @@ class KnowledgeCardStore:
             "strong_links_count": strong_cnt,
             "weak_links_count": weak_cnt,
             "projects": projects,
-            "archive_dir": str(self.root / str(cfg.get("archive_subdir") or "knowledge")),
+            "archive_dir": archive_dir,
             "skill": {
                 "name": skill_info["name"],
                 "version": skill_info["version"],

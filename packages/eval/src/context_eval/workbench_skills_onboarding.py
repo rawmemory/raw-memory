@@ -52,9 +52,9 @@ from context_hub.models import now_ms
 from context_hub.store import HubStore
 
 from .agent_connect import (
-    DEFAULT_AGENT_CLIENTS,
     _check_skill_targets,
     _install_skills,
+    client_specs,
     get_agent_pause_state,
     get_agents_connect_status,
     invalidate_agents_connect_cache,
@@ -398,7 +398,7 @@ def build_skills_and_onboarding_router(
             include_token_bill=False,
         )
         clients = st.get("clients") if isinstance(st.get("clients"), list) else []
-        spec_by_id = {s.id: s for s in DEFAULT_AGENT_CLIENTS}
+        spec_by_id = {s.id: s for s in client_specs(home)}
         targets: list[tuple[str, Any, str]] = []
         for c in clients:
             if not isinstance(c, dict) or not c.get("connected"):

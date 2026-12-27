@@ -63,14 +63,26 @@ OPENAI_INTERFACE = {
     "privacyPolicyURL": f"{SITE}/privacy",
     "termsOfServiceURL": OPENAI_TERMS_URL,
     "defaultPrompt": [
-        "What did we decide last time?",
-        "Remember my preferred report format.",
+        "这个项目上次定了什么？请列出原文依据。",
+        "What did we decide last time? Show the sources.",
+        "Which report format did I ask you to use?",
     ],
     "brandColor": "#111111",
     "composerIcon": "./assets/icon.png",
     "logo": "./assets/icon.png",
 }
 ORIGIN = f"{SITE}/install?from="
+# The plugin directory and the Skill picker read separate presentation metadata.
+CODEX_SKILL_UI = {
+    "interface": {
+        "display_name": OPENAI_INTERFACE["displayName"],
+        "short_description": "找回项目决定与原文 · Recall decisions with sources",
+        "default_prompt": OPENAI_INTERFACE["defaultPrompt"][0],
+        "icon_large": "./assets/icon.png",
+        "brand_color": OPENAI_INTERFACE["brandColor"],
+    },
+}
+CODEX_SKILL_ASSETS = {"skills/raw-memory/agents/openai.yaml", "skills/raw-memory/assets/icon.png"}
 PRIVATE_LITERAL_RE = re.compile(
     r"(?i)(?:/Users/|/home/[\w.-]+/|[A-Z]:\\Users\\|[\w.+-]+@[\w.-]+\.[a-z]{2,}|"
     r"(?:ghp_|sk-|xox[baprs]-)[\w-]{16,}|(?:\d[ -]?){13,19}\b|-----BEGIN .*PRIVATE KEY)"
@@ -161,6 +173,10 @@ def package_skill(directory, meta, client, *, storefront=False):
         directory / "SKILL.md",
         skill_text(client["channel_id"], storefront=storefront, metadata=meta),
     )
+    if client["channel_id"] in ("codex-plugin", REPO_CHANNEL):
+        write(directory / "agents/openai.yaml", yaml.safe_dump(CODEX_SKILL_UI, allow_unicode=True))
+        (directory / "assets").mkdir(exist_ok=True)
+        (directory / "assets/icon.png").write_bytes((HERE / "icon.png").read_bytes())
     template = (HERE / "bridge.py").read_text(encoding="utf-8")
     write(directory / "scripts/bridge.py", template.replace("__CHANNEL__", client["channel_id"]))
 
@@ -383,7 +399,7 @@ This preserves your local memory. Remove any manually added MCP entry in the sam
         "claude_code": "在 `/plugin` 中选择本地目录。Use `/plugin` to browse the local marketplace. "
         "Optional stdio package for an existing host: `raw-memory-lite@raw-memory-local`.",
         "codex": "也可在桌面端的插件目录中选择此本地源。Open the Plugins directory in the desktop app. "
-        "The standalone installer targets `~/.codex/skills`. The optional TOML snippet requires an existing CLI.",
+        "The standalone installer uses the selected Codex profile. The optional TOML snippet requires an existing CLI.",
         "antigravity": "使用 `agy plugin disable raw-memory` 暂停，`agy plugin enable raw-memory` 恢复。"
         "Use the same commands to disable and re-enable the plugin.",
         "workbuddy": "办公场景可直接在工作台的连接中心选择 WorkBuddy。无终端时，打开自定义 MCP 连接器，"
@@ -491,6 +507,14 @@ def validate_skill(skill, channel):
     return estimate
 
 
+def validate_codex_skill_ui(root):
+    skill = root / "skills/raw-memory"
+    ui = skill / "agents/openai.yaml"
+    icon = skill / "assets/icon.png"
+    require(ui.is_file() and icon.is_file(), "missing Codex Skill presentation")
+    require(yaml.safe_load(ui.read_text(encoding="utf-8")) == CODEX_SKILL_UI, "unexpected Codex Skill metadata")
+
+
 def validate_tree(path, client, meta):
     primary = path / "plugins/raw-memory"
     channel = client["channel_id"]
@@ -577,6 +601,8 @@ def validate_tree(path, client, meta):
         allowed.add(".claude-plugin/icon.png")
     if cid == "codex":
         allowed.add("assets/icon.png")
+        allowed.update(CODEX_SKILL_ASSETS)
+        validate_codex_skill_ui(primary)
     if cid in ("antigravity", "codex"):
         allowed.add("plugin.json")
     if cid == "gemini_cli":
@@ -619,6 +645,7 @@ def validate_exported_repo(path: Path, meta: dict) -> int:
         "skills/raw-memory/SKILL.md",
         "skills/raw-memory/scripts/bridge.py",
     }
+    expected.update(CODEX_SKILL_ASSETS)
     files = set()
     budget = 0
     for target in sorted(path.rglob("*")):
@@ -712,6 +739,7 @@ def validate_exported_repo(path: Path, meta: dict) -> int:
                     obj["name"] == meta["name"] and obj["version"] == meta["version"],
                     "invalid gemini-extension.json",
                 )
+    validate_codex_skill_ui(path)
     require(files == expected, f"unexpected or missing exported repo files: {files ^ expected}")
     require(
         not any((path / x).exists() for x in UNSOLICITED_STARTUP_FILES),

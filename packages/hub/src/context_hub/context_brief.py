@@ -23,6 +23,7 @@ from .evidence_visibility import has_raw_blob_col, ordinary_source, raw_scope_sq
 from .markdown_sync import estimate_text_tokens
 from .models import now_ms
 from .privacy import is_outbound_identifier, redact_sensitive_text
+from .sqlite_generation import database_generation
 from .store import HubStore, HubStoreError
 from .tokenizer import index_tokens
 from .work_lifecycle import delivery_stage, normalize_work_lifecycle
@@ -85,26 +86,10 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
         return False
 
 
-def _file_version_sig(
-    path: Path,
-    *,
-    head_start: int = 0,
-    head_len: int = 0,
-    include_inode_mtime: bool = True,
-    treat_empty_as_absent: bool = False,
-) -> tuple[Any, ...] | None:
+def _file_version_sig(path: Path) -> tuple[int, ...] | None:
     try:
         st = path.stat()
-        if treat_empty_as_absent and st.st_size == 0:
-            return None
-        head = b""
-        if head_len > 0 and st.st_size >= head_start + head_len:
-            with path.open("rb") as fh:
-                fh.seek(head_start)
-                head = fh.read(head_len)
-        if include_inode_mtime:
-            return (st.st_ino, st.st_size, st.st_mtime_ns, head)
-        return (st.st_size, head)
+        return (st.st_ino, st.st_size, st.st_mtime_ns)
     except OSError:
         return None
 
@@ -145,21 +130,7 @@ def _brief_snapshot_fingerprint(store: HubStore, conn: sqlite3.Connection) -> tu
         sv,
         dv,
         conn.total_changes,
-        # Bytes 24..44 cover the SQLite file change counter + schema cookie.
-        _file_version_sig(db_path, head_start=24, head_len=20, include_inode_mtime=True),
-        # An empty 0-byte `-wal` is recreated with a fresh inode/mtime across clean opens.
-        _file_version_sig(
-            Path(f"{db_path}-wal"),
-            head_start=0,
-            head_len=32,
-            include_inode_mtime=True,
-            treat_empty_as_absent=True,
-        ),
-        # WAL-index header bytes 0..48 change on every WAL commit (`iChange`, `mxFrame`, checksums);
-        # omit inode/mtime because ephemeral `-shm` can be recreated across read-only opens.
-        _file_version_sig(
-            Path(f"{db_path}-shm"), head_start=0, head_len=48, include_inode_mtime=False
-        ),
+        database_generation(db_path) or object(),
         _file_version_sig(data_dir / "entity_registry.json"),
         _file_version_sig(data_dir / "project_aliases.json"),
         _memory_dir_version_sig(data_dir),

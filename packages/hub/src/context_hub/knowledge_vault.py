@@ -31,6 +31,8 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -41,6 +43,7 @@ from .atomic_io import (
     atomic_write_text,
     exclusive_file_lock,
     read_json_dict_safe,
+    read_regular_bytes_bounded,
 )
 from .curation_rules import _safe_model_token
 from .curation_safety import untrusted_excerpt
@@ -107,6 +110,7 @@ _FULL_MARKDOWN_MAX_CHARS = 200_000
 _PREVIEW_MARKDOWN_MAX_CHARS = 4000
 _LOCAL_NOTE_PREFIX_BYTES = 4096
 _MAX_VAULT_MARKDOWN_READ_BYTES = 2 * 1024 * 1024
+_MAX_TRIGGER_RUNS_READ_BYTES = 4 * 1024 * 1024
 _MAX_FRONTMATTER_PARSE_BYTES = 32 * 1024
 _TRIGGER_STAGING_SCAN_BYTES = 64 * 1024
 _READABLE_MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
@@ -130,15 +134,61 @@ _STORAGE_INSPECT_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 _MAX_INDEXED_VAULT_PAGES = 2500
 _VAULT_PAGES_CACHE_MAX = 16
 _VAULT_PAGES_CACHE_LOCK = threading.Lock()
-# vault_root_str -> (sig_tuple, per_file_map[(rel, cat, mtime_ns, size)] -> page_dict, sorted_pages)
-_VAULT_PAGES_CACHE: dict[
+# vault_root_str -> (sig_tuple, per_file_map[(rel, cat, mtime_ns, ctime_ns, size, ino)] -> page_dict, sorted_pages)
+_VAULT_PAGES_CACHE: OrderedDict[
     str,
     tuple[
-        tuple[tuple[str, str, int, int], ...],
-        dict[tuple[str, str, int, int], dict[str, Any]],
+        tuple[tuple[str, str, int, int, int, int], ...],
+        dict[tuple[str, str, int, int, int, int], dict[str, Any]],
         list[dict[str, Any]],
     ],
-] = {}
+] = OrderedDict()
+
+
+@dataclass(frozen=True)
+class _McpVaultPage:
+    category: str
+    privacy_tier: str
+    rel_path: str
+    abs_path: str
+    updated_date: str
+    mtime_ms: int
+    safe_title: str
+    safe_summary: str
+    safe_bullets: tuple[str, ...]
+    title_cf: str
+    slug_cf: str
+    summ_cf: str
+    bullets_cf: str
+    links_cf: str
+
+
+@dataclass(frozen=True)
+class _McpVaultCacheEntry:
+    sig: tuple[tuple[str, str, int, int, int, int], ...]
+    total_pages: int
+    top_topics: tuple[str, ...]
+    pages: tuple[_McpVaultPage, ...]
+
+
+_VAULT_MCP_RECALL_CACHE_MAX = 16
+_VAULT_MCP_RECALL_CACHE_LOCK = threading.Lock()
+_VAULT_MCP_RECALL_CACHE: OrderedDict[str, _McpVaultCacheEntry] = OrderedDict()
+
+
+def invalidate_vault_recall_cache(vault_root: Path | None = None) -> None:
+    """Clear cached scanned & redacted Vault MCP recall snapshots."""
+    target_str = str(vault_root.resolve()) if vault_root is not None else None
+    with _VAULT_MCP_RECALL_CACHE_LOCK:
+        if target_str is None:
+            _VAULT_MCP_RECALL_CACHE.clear()
+        else:
+            _VAULT_MCP_RECALL_CACHE.pop(target_str, None)
+    with _VAULT_PAGES_CACHE_LOCK:
+        if target_str is None:
+            _VAULT_PAGES_CACHE.clear()
+        else:
+            _VAULT_PAGES_CACHE.pop(target_str, None)
 _LOCAL_NOTES_CACHE_MAX = 16
 _LOCAL_NOTES_CACHE_LOCK = threading.Lock()
 # roots_key -> (sig_tuple, per_file_map[(rel_id, mtime_ns, size)] -> note_dict, notes, folders)
@@ -361,7 +411,12 @@ def _read_regular_text_nofollow(
     max_bytes: int = _MAX_VAULT_MARKDOWN_READ_BYTES,
 ) -> tuple[str, os.stat_result, bool]:
     """Open a regular file once via `O_NOFOLLOW | O_NONBLOCK` and read at most `max_bytes`."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     fd = os.open(str(path), flags)
     try:
         st = os.fstat(fd)
@@ -377,6 +432,19 @@ def _read_regular_text_nofollow(
     if truncated:
         raw = raw[:max_bytes]
     return raw.decode("utf-8", errors="replace"), st, truncated
+
+
+def _read_optional_vault_text_nofollow(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_VAULT_MARKDOWN_READ_BYTES,
+) -> str:
+    """Read a regular non-symlink vault text file bounded to `max_bytes`; return `""` on missing/symlink/FIFO/oversized."""
+    try:
+        raw, _st = read_regular_bytes_bounded(path, max_bytes=max_bytes)
+    except (OSError, ValueError):
+        return ""
+    return raw.decode("utf-8", errors="replace")
 
 
 def _extract_frontmatter_and_privacy(text: str) -> tuple[str, str]:
@@ -464,112 +532,144 @@ def _sanitize_mcp_text(text: str, max_len: int) -> tuple[str, list[str]]:
 
 def _has_non_system_symlink_component(path: Path) -> bool:
     """Return True if `path` itself or any non-OS-standard ancestor component is a symlink."""
+    cur_str = os.path.normpath(str(path))
     try:
-        if path.is_symlink():
+        if stat.S_ISLNK(os.lstat(cur_str).st_mode):
             return True
+    except FileNotFoundError:
+        pass
     except OSError:
         return True
-    cur = path
     while True:
-        parent = cur.parent
-        if parent == cur:
+        parent_str = os.path.dirname(cur_str)
+        if parent_str == cur_str:
             break
-        cur = parent
-        if str(cur) in _MACOS_SYSTEM_SYMLINK_DIRS:
+        cur_str = parent_str
+        if cur_str in _MACOS_SYSTEM_SYMLINK_DIRS:
             continue
         try:
-            if cur.is_symlink():
+            if stat.S_ISLNK(os.lstat(cur_str).st_mode):
                 return True
+        except FileNotFoundError:
+            continue
         except OSError:
             return True
     return False
 
 
-def _vault_root_block_reason(resolved: Path, *, data_dir: Path | None = None) -> str | None:
+_STATIC_EXACT_BLOCKED_VAULT_ROOTS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/private",
+        "/var",
+        "/private/var",
+        "/tmp",
+        "/private/tmp",
+        "/Users",
+        "/home",
+        "/Volumes",
+        "/Applications",
+        "/Library",
+    }
+)
+_STATIC_SUBTREE_BLOCKED_PREFIXES: tuple[str, ...] = (
+    "/System",
+    "/etc",
+    "/private/etc",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/var/db",
+    "/var/root",
+    "/var/log",
+    "/var/run",
+    "/var/mail",
+    "/var/spool",
+    "/var/audit",
+    "/private/var/db",
+    "/private/var/root",
+    "/private/var/log",
+    "/private/var/run",
+    "/private/var/mail",
+    "/private/var/spool",
+    "/private/var/audit",
+    "/private/var/protected",
+)
+_HOME_SUBTREE_BLOCKED_RELS: tuple[str, ...] = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".config",
+    ".kube",
+    ".docker",
+    ".gemini",
+    ".claude",
+    ".codex",
+    "Library/Keychains",
+    "Library/Cookies",
+    "Library/Mail",
+    "Library/Messages",
+    "Library/Application Support",
+    ".local/share/context-hub-v2",
+    ".local/share/raw-memory",
+)
+
+
+def _is_same_or_under(path_str: str, base_str: str) -> bool:
+    if path_str == base_str:
+        return True
+    if base_str == "/":
+        return path_str.startswith("/")
+    return path_str.startswith(base_str + "/")
+
+
+def _vault_root_block_reason(
+    resolved: Path,
+    *,
+    data_dir: Path | None = None,
+    _already_resolved: bool = False,
+) -> str | None:
     """Return a non-empty rejection reason if `resolved` is a sensitive system/user/Raw-Memory root."""
-    res = resolved.resolve()
-    if res.suffix.lower() in _BLOCKED_VAULT_ROOT_BUNDLE_SUFFIXES:
+    res_str = str(resolved) if _already_resolved else os.path.realpath(str(resolved))
+    if os.path.splitext(res_str)[1].lower() in _BLOCKED_VAULT_ROOT_BUNDLE_SUFFIXES:
         return "Refusing executable/application bundle directory as Vault root"
 
-    home = Path.home().resolve()
-    exact_blocked: set[Path] = {
-        Path("/"),
-        Path("/private"),
-        Path("/var"),
-        Path("/private/var"),
-        Path("/tmp"),
-        Path("/private/tmp"),
-        Path("/Users"),
-        Path("/home"),
-        Path("/Volumes"),
-        Path("/Applications"),
-        Path("/Library"),
-        home,
-        home / "Library",
-    }
-    if res in exact_blocked:
-        return f"Refusing sensitive root directory as Vault: {res}"
+    home_str = os.path.realpath(str(Path.home()))
+    if (
+        res_str in _STATIC_EXACT_BLOCKED_VAULT_ROOTS
+        or res_str == home_str
+        or res_str == f"{home_str}/Library"
+    ):
+        return f"Refusing sensitive root directory as Vault: {res_str}"
 
-    subtree_blocked: list[Path] = [
-        Path("/System"),
-        Path("/etc"),
-        Path("/private/etc"),
-        Path("/bin"),
-        Path("/sbin"),
-        Path("/usr"),
-        Path("/dev"),
-        Path("/proc"),
-        Path("/sys"),
-        Path("/var/db"),
-        Path("/var/root"),
-        Path("/var/log"),
-        Path("/var/run"),
-        Path("/var/mail"),
-        Path("/var/spool"),
-        Path("/var/audit"),
-        Path("/private/var/db"),
-        Path("/private/var/root"),
-        Path("/private/var/log"),
-        Path("/private/var/run"),
-        Path("/private/var/mail"),
-        Path("/private/var/spool"),
-        Path("/private/var/audit"),
-        Path("/private/var/protected"),
-        home / ".ssh",
-        home / ".gnupg",
-        home / ".aws",
-        home / ".config",
-        home / ".kube",
-        home / ".docker",
-        home / ".gemini",
-        home / ".claude",
-        home / ".codex",
-        home / "Library" / "Keychains",
-        home / "Library" / "Cookies",
-        home / "Library" / "Mail",
-        home / "Library" / "Messages",
-        home / "Library" / "Application Support",
-        home / ".local" / "share" / "context-hub-v2",
-        home / ".local" / "share" / "raw-memory",
-    ]
-    for blocked in subtree_blocked:
-        if res == blocked or res.is_relative_to(blocked):
-            return f"Refusing sensitive system/user directory as Vault: {res}"
+    for blocked in _STATIC_SUBTREE_BLOCKED_PREFIXES:
+        if _is_same_or_under(res_str, blocked):
+            return f"Refusing sensitive system/user directory as Vault: {res_str}"
+    home_prefix = home_str + "/"
+    if res_str.startswith(home_prefix):
+        rel_home = res_str[len(home_prefix) :]
+        for rel_blocked in _HOME_SUBTREE_BLOCKED_RELS:
+            if rel_home == rel_blocked or rel_home.startswith(rel_blocked + "/"):
+                return f"Refusing sensitive system/user directory as Vault: {res_str}"
 
     env_data_dir = (os.environ.get("CONTEXT_HUB_DATA_DIR") or "").strip()
     if env_data_dir:
         with contextlib.suppress(OSError):
-            env_dd = Path(env_data_dir).expanduser().resolve()
-            if res == env_dd or env_dd.is_relative_to(res):
+            env_dd_str = os.path.realpath(os.path.expanduser(env_data_dir))
+            if _is_same_or_under(env_dd_str, res_str):
                 return "Refusing CONTEXT_HUB_DATA_DIR (or its ancestor) as Vault root"
 
     if data_dir is not None:
-        dd = Path(data_dir).expanduser().resolve()
-        if res == dd or dd.is_relative_to(res):
+        dd_str = os.path.realpath(os.path.expanduser(str(data_dir)))
+        if _is_same_or_under(dd_str, res_str):
             return "Refusing Raw Memory data_dir (or its ancestor) as Vault root"
 
-    if (res / "hub.sqlite3").exists() or (res / "vault.sqlite3").exists() or (res / "vault.db").exists():
-        return "Refusing Raw Memory internal database directory as Vault root"
+    for db_name in ("hub.sqlite3", "vault.sqlite3", "vault.db"):
+        if os.path.exists(os.path.join(res_str, db_name)):
+            return "Refusing Raw Memory internal database directory as Vault root"
 
     return None
 
@@ -586,16 +686,17 @@ def _validate_vault_root(
         raise ValueError("Vault 目录路径不能为空")
     if "\x00" in s:
         raise ValueError("Vault 目录路径包含非法空字符")
-    p = Path(s).expanduser()
+    exp_str = os.path.expanduser(s)
+    p = Path(exp_str)
     if not allow_symlink and _has_non_system_symlink_component(p):
         raise ValueError(f"不允许将符号链接目录绑定为 Vault：{p}")
     if must_exist:
-        if not p.is_dir():
+        if not os.path.isdir(exp_str):
             raise ValueError(f"目录不存在：{p}")
-    elif p.exists() and not p.is_dir():
+    elif os.path.exists(exp_str) and not os.path.isdir(exp_str):
         raise ValueError(f"目标路径不是目录：{p}")
-    resolved = p.resolve()
-    reason = _vault_root_block_reason(resolved, data_dir=data_dir)
+    resolved = Path(os.path.realpath(exp_str))
+    reason = _vault_root_block_reason(resolved, data_dir=data_dir, _already_resolved=True)
     if reason:
         raise ValueError(reason)
     return resolved
@@ -790,11 +891,11 @@ def _parse_local_note_lightweight(
 ) -> dict[str, Any]:
     """Fast read-only metadata extractor using a bounded prefix read (never perturbs wiki page cache)."""
     try:
-        st = stat_res if stat_res is not None else fp.stat()
+        body, st, _truncated = _read_regular_text_nofollow(
+            fp, max_bytes=_LOCAL_NOTE_PREFIX_BYTES
+        )
         mtime_ms = int(st.st_mtime * 1000)
         byte_size = int(st.st_size)
-        with fp.open("r", encoding="utf-8", errors="replace") as fh:
-            body = fh.read(_LOCAL_NOTE_PREFIX_BYTES)
     except OSError:
         mtime_ms = 0
         byte_size = 0
@@ -1064,12 +1165,13 @@ def _parse_markdown_overview(path: Path, vault_root: Path, category: str) -> dic
 
 def _parse_wiki_log(vault_root: Path, *, limit: int = 25) -> list[dict[str, Any]]:
     log_path = vault_root / "wiki" / "log.md"
-    if not log_path.is_file():
-        return []
     try:
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        raw_bytes, _st = read_regular_bytes_bounded(
+            log_path, max_bytes=_MAX_VAULT_MARKDOWN_READ_BYTES
+        )
+    except (OSError, ValueError):
         return []
+    text = raw_bytes.decode("utf-8", errors="replace")
 
     entries: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
@@ -1306,16 +1408,26 @@ def _scan_pending_vault_files(
     seen_rel: set[str] = set()
 
     for folder_lbl, base_dir, max_depth in watch_specs:
-        if not base_dir.is_dir():
+        try:
+            bst = base_dir.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(bst.st_mode):
             continue
         base_parts = len(base_dir.parts)
-        for root_dir, dirs, files in os.walk(base_dir):
+        for root_dir, dirs, files in os.walk(base_dir, followlinks=False):
             cur_p = Path(root_dir)
             depth = len(cur_p.parts) - base_parts
             if depth >= max_depth:
                 dirs[:] = []
             else:
-                dirs[:] = [d for d in dirs if d not in _SKIP_DIR_NAMES and not d.startswith(".")]
+                dirs[:] = [
+                    d
+                    for d in dirs
+                    if d not in _SKIP_DIR_NAMES
+                    and not d.startswith(".")
+                    and not (cur_p / d).is_symlink()
+                ]
             for fn in files:
                 if not fn.lower().endswith(".md") or fn.startswith("."):
                     continue
@@ -1335,10 +1447,12 @@ def _scan_pending_vault_files(
                     continue
                 seen_rel.add(rel)
                 try:
-                    st = fp.stat()
-                    raw_txt = fp.read_text(encoding="utf-8", errors="replace")
-                except OSError:
+                    raw_bytes, st = read_regular_bytes_bounded(
+                        fp, max_bytes=_MAX_VAULT_MARKDOWN_READ_BYTES
+                    )
+                except (OSError, ValueError):
                     continue
+                raw_txt = raw_bytes.decode("utf-8", errors="replace")
                 if len(raw_txt.strip()) < 80:
                     continue
                 title = fp.stem
@@ -1391,16 +1505,18 @@ def _sanitize_vault_prompt_path(raw_path: str) -> str:
 def _control_entry_fingerprint(path: Path) -> tuple[Any, ...]:
     """Return content-hash & symlink-aware fingerprint for fail-closed control-file tamper detection."""
     try:
-        if path.is_symlink():
+        lst = path.lstat()
+        if stat.S_ISLNK(lst.st_mode):
             return ("symlink", os.readlink(path))
-        st = path.lstat()
-        if not path.is_file():
-            return ("other", int(st.st_mode))
-        digest = hashlib.sha256()
-        with path.open("rb") as fh:
-            while chunk := fh.read(65536):
-                digest.update(chunk)
-        return ("file", int(st.st_size), int(st.st_mode & 0o777), digest.hexdigest())
+        if not stat.S_ISREG(lst.st_mode):
+            return ("other", int(lst.st_mode))
+        raw_bytes, st = read_regular_bytes_bounded(
+            path, max_bytes=_MAX_VAULT_MARKDOWN_READ_BYTES
+        )
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        return ("file", int(st.st_size), int(st.st_mode & 0o777), digest)
+    except ValueError:
+        return ("oversized", _MAX_VAULT_MARKDOWN_READ_BYTES)
     except OSError as exc:
         return ("error", type(exc).__name__)
 
@@ -1610,8 +1726,7 @@ class KnowledgeVaultManager:
 
     def _extract_frontmatter_source_key(self, fp: Path) -> str:
         try:
-            with fp.open("r", encoding="utf-8", errors="replace") as fh:
-                head = fh.read(900)
+            head, _st, _truncated = _read_regular_text_nofollow(fp, max_bytes=900)
         except OSError:
             return ""
         if not head.startswith("---"):
@@ -1744,18 +1859,21 @@ class KnowledgeVaultManager:
         return {"ok": True, "vault_path": str(root), "created_files": created_files, "config": cfg}
 
     def list_trigger_runs(self, *, limit: int = 12) -> list[dict[str, Any]]:
-        if not self.runs_path.is_file():
-            return []
         rows: list[dict[str, Any]] = []
-        with contextlib.suppress(OSError):
-            for ln in self.runs_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                ln_s = ln.strip()
-                if not ln_s:
-                    continue
-                with contextlib.suppress(ValueError):
-                    obj = json.loads(ln_s)
-                    if isinstance(obj, dict):
-                        rows.append(obj)
+        try:
+            raw_bytes, _st = read_regular_bytes_bounded(
+                self.runs_path, max_bytes=_MAX_TRIGGER_RUNS_READ_BYTES
+            )
+        except (OSError, ValueError):
+            return []
+        for ln in raw_bytes.decode("utf-8", errors="replace").splitlines():
+            ln_s = ln.strip()
+            if not ln_s:
+                continue
+            with contextlib.suppress(ValueError):
+                obj = json.loads(ln_s)
+                if isinstance(obj, dict):
+                    rows.append(obj)
         rows.reverse()
         return rows[:limit]
 
@@ -1763,15 +1881,30 @@ class KnowledgeVaultManager:
         lock_path = self.root / ".vault_trigger_runs.lock"
         with contextlib.suppress(OSError), exclusive_file_lock(lock_path):
             self.runs_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd = os.open(self.runs_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+            flags = (
+                os.O_CREAT
+                | os.O_APPEND
+                | os.O_WRONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            fd = os.open(self.runs_path, flags, 0o600)
             try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(errno.EINVAL, f"Refusing non-regular runs log: {self.runs_path}")
+                if hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) != 0o600:
+                    with contextlib.suppress(OSError):
+                        os.fchmod(fd, 0o600)
                 with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                    fd = -1
                     fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
                     fh.flush()
                     os.fsync(fh.fileno())
             finally:
-                with contextlib.suppress(OSError):
-                    os.chmod(self.runs_path, 0o600)
+                if fd >= 0:
+                    os.close(fd)
 
     def get_daily_trigger_budget(self, *, now_ts_ms: int | None = None) -> dict[str, Any]:
         cfg = self.get_config()
@@ -1797,11 +1930,7 @@ class KnowledgeVaultManager:
         pages = wiki_pages if wiki_pages is not None else self._scan_all_wiki_pages(vault_root)
         valid_targets = _build_vault_file_lookup(vault_root)
         index_path = vault_root / "wiki" / "_index.md"
-        index_txt = (
-            index_path.read_text(encoding="utf-8", errors="replace").casefold()
-            if index_path.is_file()
-            else ""
-        )
+        index_txt = _read_optional_vault_text_nofollow(index_path).casefold()
 
         broken_links: list[dict[str, str]] = []
         orphan_pages: list[dict[str, str]] = []
@@ -1864,101 +1993,190 @@ class KnowledgeVaultManager:
             "issues": issues[:15],
         }
 
-    def _collect_vault_markdown_entries(self, vault_root: Path) -> list[tuple[str, Path, str, int, int]]:
-        """Discover Karpathy Wiki pages (`wiki/{concepts,maps,connections}/`) AND standard Markdown/Obsidian notes."""
-        entries: list[tuple[str, Path, str, int, int]] = []
-        seen_rel: set[str] = set()
-        root_res = vault_root.resolve()
+    def _collect_vault_markdown_entries(
+        self,
+        vault_root: Path,
+        *,
+        _already_resolved: bool = False,
+    ) -> list[tuple[str, Path, str, int, int, int, int]]:
+        """Discover Karpathy Wiki pages (`wiki/{concepts,maps,connections}/`) AND standard Markdown/Obsidian notes.
 
-        # 1. Canonical Karpathy Wiki subdirectories first
-        for cat, sub in (("concept", "wiki/concepts"), ("map", "wiki/maps"), ("connection", "wiki/connections")):
-            d = root_res / sub
-            if not d.is_dir():
-                continue
-            for root_dir, dirs, files in os.walk(d):
-                dirs[:] = sorted(x for x in dirs if x not in _SKIP_DIR_NAMES and not x.startswith("."))
-                for fn in sorted(files):
-                    if not fn.lower().endswith(".md") or fn.startswith((".", "_")):
+        Uses `os.scandir` with `follow_symlinks=False` so symlinks (directories or files) are never
+        followed and every entry carries `(rel, path, category, st_mtime_ns, st_ctime_ns, st_size, st_ino)`.
+        """
+        entries: list[tuple[str, Path, str, int, int, int, int]] = []
+        seen_rel: set[str] = set()
+        root_str = str(vault_root) if _already_resolved else os.path.realpath(str(vault_root))
+
+        def _is_real_dir(dir_str: str) -> bool:
+            try:
+                return stat.S_ISDIR(os.lstat(dir_str).st_mode)
+            except OSError:
+                return False
+
+        def _walk_canonical(cur_dir: str, rel_prefix: str, category: str) -> None:
+            if len(entries) >= _MAX_INDEXED_VAULT_PAGES:
+                return
+            try:
+                with os.scandir(cur_dir) as it:
+                    children = sorted(it, key=lambda e: e.name)
+            except OSError:
+                return
+            sub_dirs: list[tuple[str, str]] = []
+            for de in children:
+                name = de.name
+                if name.startswith("."):
+                    continue
+                try:
+                    st = de.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                mode = st.st_mode
+                if stat.S_ISLNK(mode):
+                    continue
+                rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                if stat.S_ISDIR(mode):
+                    if name not in _SKIP_DIR_NAMES:
+                        sub_dirs.append((de.path, rel))
+                elif stat.S_ISREG(mode):
+                    if not name.lower().endswith(".md") or name.startswith("_"):
                         continue
-                    if fn.casefold() in _SKIP_KNOWLEDGE_FILENAMES_CF:
+                    if name.casefold() in _SKIP_KNOWLEDGE_FILENAMES_CF:
                         continue
-                    fp = Path(root_dir) / fn
-                    try:
-                        real_fp = fp.resolve()
-                        if not real_fp.is_relative_to(root_res):
-                            continue
-                        if any(p.startswith(".") for p in real_fp.relative_to(root_res).parts):
-                            continue
-                        st = real_fp.stat()
-                    except OSError:
-                        continue
-                    rel = fp.relative_to(root_res).as_posix()
                     if is_excluded_self_maintained_path(rel) or rel in seen_rel:
                         continue
                     seen_rel.add(rel)
-                    entries.append((rel, fp, cat, st.st_mtime_ns, st.st_size))
+                    entries.append(
+                        (
+                            rel,
+                            Path(de.path),
+                            category,
+                            int(st.st_mtime_ns),
+                            int(st.st_ctime_ns),
+                            int(st.st_size),
+                            int(st.st_ino),
+                        )
+                    )
+                    if len(entries) >= _MAX_INDEXED_VAULT_PAGES:
+                        return
+            for sub_p, sub_rel in sub_dirs:
+                _walk_canonical(sub_p, sub_rel, category)
+                if len(entries) >= _MAX_INDEXED_VAULT_PAGES:
+                    return
+
+        # 1. Canonical Karpathy Wiki subdirectories first (zero symlink follow on `wiki/` or subdirs)
+        wiki_dir = os.path.join(root_str, "wiki")
+        if _is_real_dir(wiki_dir):
+            for cat, sub_name in (("concept", "concepts"), ("map", "maps"), ("connection", "connections")):
+                d = os.path.join(wiki_dir, sub_name)
+                if _is_real_dir(d):
+                    _walk_canonical(d, f"wiki/{sub_name}", cat)
                     if len(entries) >= _MAX_INDEXED_VAULT_PAGES:
                         return entries
 
         # 2. General top-level & nested Markdown/Obsidian knowledge notes outside raw/Clippings/output/templates
-        for root_dir, dirs, files in os.walk(root_res):
-            cur_p = Path(root_dir)
-            is_top = cur_p == root_res
-            next_dirs: list[str] = []
-            for dname in sorted(dirs):
-                if dname in _SKIP_DIR_NAMES or dname.startswith((".", "_")):
+        def _walk_general(cur_dir: str, rel_prefix: str, *, is_top: bool) -> None:
+            if len(entries) >= _MAX_INDEXED_VAULT_PAGES:
+                return
+            try:
+                with os.scandir(cur_dir) as it:
+                    children = sorted(it, key=lambda e: e.name)
+            except OSError:
+                return
+            sub_dirs: list[tuple[str, str]] = []
+            for de in children:
+                name = de.name
+                if name.startswith((".", "_")):
                     continue
-                dcf = dname.casefold()
-                if is_top and dcf in _SKIP_GENERAL_TOP_DIRS_CF:
-                    continue
-                if dcf in _SKIP_GENERAL_NESTED_DIRS_CF:
-                    continue
-                next_dirs.append(dname)
-            dirs[:] = next_dirs
-
-            for fn in sorted(files):
-                if not fn.lower().endswith(".md") or fn.startswith((".", "_")):
-                    continue
-                if fn.casefold() in _SKIP_KNOWLEDGE_FILENAMES_CF:
-                    continue
-                fp = cur_p / fn
                 try:
-                    real_fp = fp.resolve()
-                    if not real_fp.is_relative_to(root_res):
-                        continue
-                    if any(p.startswith(".") for p in real_fp.relative_to(root_res).parts):
-                        continue
-                    st = real_fp.stat()
+                    st = de.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                rel = fp.relative_to(root_res).as_posix()
-                if is_excluded_self_maintained_path(rel) or rel in seen_rel:
+                mode = st.st_mode
+                if stat.S_ISLNK(mode):
                     continue
-                if _is_daily_journal_note(rel, fp.stem):
-                    continue
-                seen_rel.add(rel)
-                entries.append((rel, fp, "concept", st.st_mtime_ns, st.st_size))
+                rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                if stat.S_ISDIR(mode):
+                    if name in _SKIP_DIR_NAMES:
+                        continue
+                    dcf = name.casefold()
+                    if is_top and dcf in _SKIP_GENERAL_TOP_DIRS_CF:
+                        continue
+                    if dcf in _SKIP_GENERAL_NESTED_DIRS_CF:
+                        continue
+                    if rel_prefix == "wiki" and name in ("concepts", "maps", "connections"):
+                        continue
+                    sub_dirs.append((de.path, rel))
+                elif stat.S_ISREG(mode):
+                    if not name.lower().endswith(".md"):
+                        continue
+                    if name.casefold() in _SKIP_KNOWLEDGE_FILENAMES_CF:
+                        continue
+                    if is_excluded_self_maintained_path(rel) or rel in seen_rel:
+                        continue
+                    stem = name[:-3]
+                    if _is_daily_journal_note(rel, stem):
+                        continue
+                    seen_rel.add(rel)
+                    entries.append(
+                        (
+                            rel,
+                            Path(de.path),
+                            "concept",
+                            int(st.st_mtime_ns),
+                            int(st.st_ctime_ns),
+                            int(st.st_size),
+                            int(st.st_ino),
+                        )
+                    )
+                    if len(entries) >= _MAX_INDEXED_VAULT_PAGES:
+                        return
+            for sub_p, sub_rel in sub_dirs:
+                _walk_general(sub_p, sub_rel, is_top=False)
                 if len(entries) >= _MAX_INDEXED_VAULT_PAGES:
-                    return entries
+                    return
+
+        if _is_real_dir(root_str):
+            _walk_general(root_str, "", is_top=True)
 
         return entries
 
-    def _scan_all_wiki_pages(self, vault_root: Path) -> list[dict[str, Any]]:
+    @staticmethod
+    def _clone_page_dicts(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {
+                **p,
+                "bullets": list(p.get("bullets") or []),
+                "links": list(p.get("links") or []),
+            }
+            for p in pages
+        ]
+
+    def _scan_all_wiki_pages(
+        self,
+        vault_root: Path,
+        *,
+        _entries: list[tuple[str, Path, str, int, int, int, int]] | None = None,
+    ) -> list[dict[str, Any]]:
         root_res = vault_root.resolve()
         cache_key = str(root_res)
-        entries = self._collect_vault_markdown_entries(root_res)
-        sig = tuple((rel, cat, mtime_ns, size) for rel, _fp, cat, mtime_ns, size in entries)
+        entries = _entries if _entries is not None else self._collect_vault_markdown_entries(root_res)
+        sig = tuple(
+            (rel, cat, mtime_ns, ctime_ns, size, ino)
+            for rel, _fp, cat, mtime_ns, ctime_ns, size, ino in entries
+        )
 
         with _VAULT_PAGES_CACHE_LOCK:
             cached = _VAULT_PAGES_CACHE.get(cache_key)
             if cached is not None and cached[0] == sig:
-                return [dict(p) for p in cached[2]]
+                _VAULT_PAGES_CACHE.move_to_end(cache_key)
+                return self._clone_page_dicts(cached[2])
             prev_file_map = cached[1] if cached is not None else {}
 
-        new_file_map: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+        new_file_map: dict[tuple[str, str, int, int, int, int], dict[str, Any]] = {}
         raw_pages: list[dict[str, Any]] = []
-        for rel, fp, cat, mtime_ns, size in entries:
-            fkey = (rel, cat, mtime_ns, size)
+        for rel, fp, cat, mtime_ns, ctime_ns, size, ino in entries:
+            fkey = (rel, cat, mtime_ns, ctime_ns, size, ino)
             parsed = prev_file_map.get(fkey)
             if parsed is None:
                 parsed = _parse_markdown_overview(fp, root_res, cat)
@@ -1969,11 +2187,11 @@ class KnowledgeVaultManager:
         pages = [_resolve_page_wikilinks(p, title_lookup) for p in raw_pages]
         pages.sort(key=lambda p: (-int(p["mtime_ms"]), p["title"]))
         with _VAULT_PAGES_CACHE_LOCK:
-            if len(_VAULT_PAGES_CACHE) >= _VAULT_PAGES_CACHE_MAX and cache_key not in _VAULT_PAGES_CACHE:
-                oldest_key = next(iter(_VAULT_PAGES_CACHE))
-                _VAULT_PAGES_CACHE.pop(oldest_key, None)
             _VAULT_PAGES_CACHE[cache_key] = (sig, new_file_map, pages)
-        return [dict(p) for p in pages]
+            _VAULT_PAGES_CACHE.move_to_end(cache_key)
+            while len(_VAULT_PAGES_CACHE) > _VAULT_PAGES_CACHE_MAX:
+                _VAULT_PAGES_CACHE.popitem(last=False)
+        return self._clone_page_dicts(pages)
 
     def _scan_local_notes(
         self,
@@ -2131,8 +2349,8 @@ class KnowledgeVaultManager:
         all_pages = self._scan_all_wiki_pages(vault_root)
         index_path = vault_root / "wiki" / "_index.md"
         summ_path = vault_root / "wiki" / "_summaries.md"
-        index_txt = index_path.read_text(encoding="utf-8", errors="replace") if index_path.is_file() else ""
-        summ_txt = summ_path.read_text(encoding="utf-8", errors="replace") if summ_path.is_file() else ""
+        index_txt = _read_optional_vault_text_nofollow(index_path)
+        summ_txt = _read_optional_vault_text_nofollow(summ_path)
         index_blob = (index_txt + "\n" + summ_txt).casefold()
         pending_total, _ = _scan_pending_vault_files(
             vault_root,
@@ -2238,8 +2456,8 @@ class KnowledgeVaultManager:
 
         index_path = vault_root / "wiki" / "_index.md"
         summ_path = vault_root / "wiki" / "_summaries.md"
-        index_txt = index_path.read_text(encoding="utf-8", errors="replace") if index_path.is_file() else ""
-        summ_txt = summ_path.read_text(encoding="utf-8", errors="replace") if summ_path.is_file() else ""
+        index_txt = _read_optional_vault_text_nofollow(index_path)
+        summ_txt = _read_optional_vault_text_nofollow(summ_path)
 
         last_updated = ""
         m_upd = _INDEX_UPDATED_RE.search(index_txt[:400])
@@ -2386,6 +2604,76 @@ class KnowledgeVaultManager:
             "trigger_runs": runs,
         }
 
+    def _get_redacted_mcp_pages_snapshot(
+        self, vault_root: Path, *, _already_resolved: bool = False
+    ) -> _McpVaultCacheEntry:
+        """Return cached, already-redacted shareable page summaries keyed by `(vault_root, stat_signature)`."""
+        root_res = vault_root if _already_resolved else Path(os.path.realpath(str(vault_root)))
+        cache_key = str(root_res)
+        entries = self._collect_vault_markdown_entries(root_res, _already_resolved=True)
+        sig = tuple(
+            (rel, cat, mtime_ns, ctime_ns, size, ino)
+            for rel, _fp, cat, mtime_ns, ctime_ns, size, ino in entries
+        )
+
+        with _VAULT_MCP_RECALL_CACHE_LOCK:
+            cached = _VAULT_MCP_RECALL_CACHE.get(cache_key)
+            if cached is not None and cached.sig == sig:
+                _VAULT_MCP_RECALL_CACHE.move_to_end(cache_key)
+                return cached
+
+        all_pages = self._scan_all_wiki_pages(root_res, _entries=entries)
+        shareable_pages = [
+            p for p in all_pages if _is_shareable_privacy_tier(str(p.get("privacy_tier") or "shareable"))
+        ]
+        raw_topics = [p["title"] for p in shareable_pages if p["category"] == "map"][:4]
+        if not raw_topics:
+            raw_topics = [p["title"] for p in shareable_pages[:4]]
+        top_topics = tuple(_sanitize_mcp_text(t, 160)[0] for t in raw_topics)
+
+        redacted_pages: list[_McpVaultPage] = []
+        for p in shareable_pages:
+            safe_title, _ = _sanitize_mcp_text(str(p.get("title") or ""), 240)
+            safe_summary, _ = _sanitize_mcp_text(str(p.get("summary") or ""), 220)
+            safe_bullets = tuple(
+                _sanitize_mcp_text(str(b or ""), 160)[0] for b in (p.get("bullets") or [])[:4]
+            )
+            safe_links = [
+                _sanitize_mcp_text(str(lk or ""), 160)[0] for lk in (p.get("links") or [])
+            ]
+            rel_p = str(p["rel_path"])
+            redacted_pages.append(
+                _McpVaultPage(
+                    category=str(p["category"]),
+                    privacy_tier=str(p.get("privacy_tier") or "shareable"),
+                    rel_path=rel_p,
+                    abs_path=str(root_res / rel_p),
+                    updated_date=str(p.get("updated_date") or ""),
+                    mtime_ms=int(p.get("mtime_ms") or 0),
+                    safe_title=safe_title,
+                    safe_summary=safe_summary,
+                    safe_bullets=safe_bullets,
+                    title_cf=safe_title.casefold(),
+                    slug_cf=str(p.get("slug") or "").replace("-", " ").casefold(),
+                    summ_cf=safe_summary.casefold(),
+                    bullets_cf=" ".join(safe_bullets).casefold(),
+                    links_cf=" ".join(safe_links).casefold(),
+                )
+            )
+
+        snapshot = _McpVaultCacheEntry(
+            sig=sig,
+            total_pages=len(redacted_pages),
+            top_topics=top_topics,
+            pages=tuple(redacted_pages),
+        )
+        with _VAULT_MCP_RECALL_CACHE_LOCK:
+            _VAULT_MCP_RECALL_CACHE[cache_key] = snapshot
+            _VAULT_MCP_RECALL_CACHE.move_to_end(cache_key)
+            while len(_VAULT_MCP_RECALL_CACHE) > _VAULT_MCP_RECALL_CACHE_MAX:
+                _VAULT_MCP_RECALL_CACHE.popitem(last=False)
+        return snapshot
+
     def recall_for_mcp(
         self,
         query: str | None = None,
@@ -2401,11 +2689,8 @@ class KnowledgeVaultManager:
         if vault_root is None:
             return None
 
-        all_pages = self._scan_all_wiki_pages(vault_root)
-        shareable_pages = [
-            p for p in all_pages if _is_shareable_privacy_tier(str(p.get("privacy_tier") or "shareable"))
-        ]
-        if not shareable_pages:
+        snapshot = self._get_redacted_mcp_pages_snapshot(vault_root, _already_resolved=True)
+        if not snapshot.pages:
             return None
 
         q_primary = (query or "").strip()
@@ -2413,86 +2698,66 @@ class KnowledgeVaultManager:
         q_raw = q_primary or p_extra
         q_cf = q_raw.casefold()
         if not q_cf:
-            raw_topics = [p["title"] for p in shareable_pages if p["category"] == "map"][:4]
-            if not raw_topics:
-                raw_topics = [p["title"] for p in shareable_pages[:4]]
-            top_maps = [_sanitize_mcp_text(t, 160)[0] for t in raw_topics]
             return {
                 "vault_name": vault_root.name,
                 "vault_path": str(vault_root),
-                "total_pages": len(shareable_pages),
-                "top_topics": top_maps,
+                "total_pages": snapshot.total_pages,
+                "top_topics": list(snapshot.top_topics),
                 "hits": [],
             }
 
-        # Hybrid CJK/EN term + substring scoring across redacted title, slug, summary, bullets, links
+        # Hybrid CJK/EN term + substring scoring across already-redacted title, slug, summary, bullets, links
         combined_for_terms = f"{q_primary} {p_extra}".strip() if (q_primary and p_extra) else q_raw
         q_terms = {t.casefold() for t in _salient_terms(combined_for_terms, limit=20) if len(t) >= 2}
         # Add whitespace tokens (e.g. "MCP", "KAN", "HITL") even if short
         for tok in re.findall(r"[A-Za-z0-9_-]{2,}|[\u4e00-\u9fff]{2,}", combined_for_terms):
             q_terms.add(tok.casefold())
 
-        scored: list[tuple[float, dict[str, Any], str, str, list[str]]] = []
-        for p in shareable_pages:
-            safe_title, _ = _sanitize_mcp_text(str(p.get("title") or ""), 240)
-            safe_summary, _ = _sanitize_mcp_text(str(p.get("summary") or ""), 220)
-            safe_bullets = [
-                _sanitize_mcp_text(str(b or ""), 160)[0] for b in (p.get("bullets") or [])[:4]
-            ]
-            safe_links = [
-                _sanitize_mcp_text(str(lk or ""), 160)[0] for lk in (p.get("links") or [])
-            ]
-
-            title_cf = safe_title.casefold()
-            slug_cf = str(p.get("slug") or "").replace("-", " ").casefold()
-            summ_cf = safe_summary.casefold()
-            bullets_cf = " ".join(safe_bullets).casefold()
-            links_cf = " ".join(safe_links).casefold()
-
+        scored: list[tuple[float, _McpVaultPage]] = []
+        for pg in snapshot.pages:
             score = 0.0
-            if q_cf in title_cf or q_cf in slug_cf:
+            if q_cf in pg.title_cf or q_cf in pg.slug_cf:
                 score += 12.0
-            elif q_cf in summ_cf:
+            elif q_cf in pg.summ_cf:
                 score += 6.0
-            elif q_cf in bullets_cf:
+            elif q_cf in pg.bullets_cf:
                 score += 3.5
 
             for term in q_terms:
-                if term in title_cf or term in slug_cf:
+                if term in pg.title_cf or term in pg.slug_cf:
                     score += 4.0
-                elif term in summ_cf:
+                elif term in pg.summ_cf:
                     score += 2.2
-                elif term in bullets_cf:
+                elif term in pg.bullets_cf:
                     score += 1.2
-                elif term in links_cf:
+                elif term in pg.links_cf:
                     score += 0.6
 
             if score >= 2.0:
-                if p.get("category") == "map":
+                if pg.category == "map":
                     score += 0.4
-                scored.append((score, p, safe_title, safe_summary, safe_bullets))
+                scored.append((score, pg))
 
         scored.sort(
             key=lambda item: (
                 item[0],
-                str(item[1].get("updated_date") or ""),
-                int(item[1].get("mtime_ms") or 0),
+                item[1].updated_date,
+                item[1].mtime_ms,
             ),
             reverse=True,
         )
         hits: list[dict[str, Any]] = []
-        for sc, p, safe_title, safe_summary, safe_bullets in scored[: max(1, min(limit, 8))]:
-            abs_p = str((vault_root / str(p["rel_path"])).resolve())
+        for sc, pg in scored[: max(1, min(limit, 8))]:
             hits.append(
                 {
-                    "title": safe_title,
-                    "category": p["category"],
-                    "privacy_tier": str(p.get("privacy_tier") or "shareable"),
-                    "rel_path": p["rel_path"],
-                    "abs_path": abs_p,
-                    "summary": safe_summary[:220],
-                    "bullets": [b[:160] for b in safe_bullets[:2]],
-                    "updated_date": p["updated_date"],
+                    "title": pg.safe_title,
+                    "category": pg.category,
+                    "privacy_tier": pg.privacy_tier,
+                    "rel_path": pg.rel_path,
+                    "abs_path": pg.abs_path,
+                    "summary": pg.safe_summary[:220],
+                    "bullets": [b[:160] for b in pg.safe_bullets[:2]],
+                    "updated_date": pg.updated_date,
                     "score": round(sc, 2),
                 }
             )
@@ -2502,7 +2767,7 @@ class KnowledgeVaultManager:
         return {
             "vault_name": vault_root.name,
             "vault_path": str(vault_root),
-            "total_pages": len(shareable_pages),
+            "total_pages": snapshot.total_pages,
             "hits": hits,
         }
 

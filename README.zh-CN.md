@@ -160,6 +160,8 @@ LongMemEval-S 的检索延迟取决于引擎配置。以下两项均不含模型
 
 在本地工作台打开「接入 Agent」，选中一个客户端，核对配置后点连接。新开一个对话，验证能否召回。`main` 上的 [11 个接入预设](docs/AGENT_INSTALL.md)中，9 个默认使用 CLI Skill，2 个默认使用 Lite MCP。支持自动写入 MCP 配置的有 9 个，DeepSeek Harness 和 WorkBuddy 需要手动配置 MCP。
 
+从 0.5.0-beta.11 开始，使用 `raw-memory agent verify` 可以[逐个连接和验证客户端](docs/agent-connections.md)，可以用 Codex 写入一条记忆，再让另一个助手核对原文。
+
 ## 源码开发快速开始
 
 ```bash

@@ -30,8 +30,8 @@ import re
 import sqlite3
 import stat
 import tempfile
-import threading
-from contextlib import closing, contextmanager, nullcontext
+import time
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
@@ -41,7 +41,6 @@ from .atomic_io import (
     atomic_write_json,
     atomic_write_text,
     ensure_valid_tempdir,
-    exclusive_file_lock,
 )
 from .audio_curation import transcript_hash
 from .audio_highlights import marked_turns, matches_reviewed_turn
@@ -63,8 +62,17 @@ from .markdown_sync import cap_markdown_index
 from .md_memory import MAX_MARKDOWN_CARD_BYTES, read_regular_text_bounded
 from .mobile_feedback import process_mobile_feedback_queues as process_mobile_feedback_queues
 from .mobile_grounding import commitment_versions, snapshot_index
+from .mobile_publish import (
+    DEFAULT_HYDRATE_TIMEOUT_SECONDS,
+    check_unchanged_snapshot_destination,
+    load_local_sync_state,
+    prewarm_owned_cloud_files,
+    publish_snapshot,
+    record_noop_check_sync_state,
+    record_published_sync_state,
+)
 from .mobile_publish import assert_no_symlink as _assert_not_symlink
-from .mobile_publish import prewarm_owned_cloud_files, publish_snapshot
+from .mobile_publish import mobile_publish_lock as _mobile_publish_lock
 from .models import now_ms
 from .privacy import redact_sensitive_text
 from .project_resolver import is_noise_project_slug
@@ -76,28 +84,7 @@ MAX_NARRATIVE_JSON_BYTES = MAX_MARKDOWN_CARD_BYTES
 _SLUG_RE = re.compile(r"[^\w\u4e00-\u9fff-]+", re.UNICODE)
 _CONFLICT_MSG = "Raw Memory changed while preparing mobile snapshot. Retry sync."
 _DEFAULT_PUBLISH_SNAPSHOT = publish_snapshot
-_PUBLISH_THREAD_LOCKS_GUARD = threading.Lock()
-_PUBLISH_THREAD_LOCKS: dict[str, threading.Lock] = {}
-
-
-@contextmanager
-def _mobile_publish_lock(data_dir: Path, resolved_out: Path):
-    """Serialize concurrent mobile publishes per destination across threads and processes without locking SQLite."""
-    key = hashlib.sha256(str(resolved_out).encode()).hexdigest()
-    exports_dir = Path(data_dir).expanduser() / "mobile_exports"
-    lock_path = exports_dir / f"{key}.lock"
-    _assert_not_symlink(lock_path)
-    exports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lock_key = str(lock_path.resolve(strict=False))
-    with _PUBLISH_THREAD_LOCKS_GUARD:
-        tlock = _PUBLISH_THREAD_LOCKS.get(lock_key)
-        if tlock is None:
-            tlock = threading.Lock()
-            _PUBLISH_THREAD_LOCKS[lock_key] = tlock
-    with tlock:
-        _assert_not_symlink(lock_path)
-        with exclusive_file_lock(lock_path):
-            yield
+_DEFAULT_PREWARM_OWNED_CLOUD_FILES = prewarm_owned_cloud_files
 
 
 def _stat_token(path: Path) -> tuple[Any, ...]:
@@ -1049,12 +1036,51 @@ def _verify_snapshot_ro(
     return verified_version
 
 
+def _snapshot_content_fingerprint(
+    *,
+    memory_md: str,
+    memory_v2_logical: dict[str, Any],
+    people_files: list[tuple[Path, str]],
+    selected_day_keys: list[str],
+    merged_days: dict[str, dict[str, Any]],
+    fts_docs: list[dict[str, Any]],
+    fts_index: list[tuple[str, str, str]],
+    quote_fidelity_stats: dict[str, int],
+) -> str:
+    """Compute a deterministic SHA-256 over all logical snapshot content, excluding wall-clock timestamps."""
+    deduped_fts: dict[str, dict[str, Any]] = {}
+    for d in fts_docs:
+        doc_id = str(d.get("id") or "").strip()
+        if doc_id:
+            deduped_fts[doc_id] = d
+    ordered_fts = sorted(
+        deduped_fts.values(),
+        key=lambda row: (-int(row.get("updated_at") or 0), str(row.get("id") or "")),
+    )
+    canonical = {
+        "fingerprint_version": 1,
+        "schema_version": MOBILE_SNAPSHOT_SCHEMA_VERSION,
+        "memory_md": memory_md,
+        "memory_v2": memory_v2_logical,
+        "people": sorted((path.name, text) for path, text in people_files),
+        "timeline": [(day_key, merged_days[day_key]) for day_key in selected_day_keys],
+        "fts_docs": ordered_fts,
+        "fts_index": fts_index,
+        "quote_fidelity": quote_fidelity_stats,
+    }
+    payload = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 @external_delivery()
 def export_mobile_snapshot(
     store: HubStore,
     output_dir: Path | str,
     *,
     max_days: int = 30,
+    skip_if_unchanged: bool = False,
+    hydrate_timeout_seconds: float = DEFAULT_HYDRATE_TIMEOUT_SECONDS,
+    hydrate_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Export strictly redacted, read-only mobile snapshot for Record for Agent 2.0 / Raw Memory Mobile."""
     out = Path(output_dir).expanduser()
@@ -1070,6 +1096,12 @@ def export_mobile_snapshot(
                 "Refusing to export mobile snapshot over live markdown directory", 400
             )
 
+    peek_fingerprint: str | None = None
+    if skip_if_unchanged:
+        peek_state = load_local_sync_state(store.data_dir, resolved_out)
+        if isinstance(peek_state, dict) and isinstance(peek_state.get("content_fingerprint"), str):
+            peek_fingerprint = peek_state["content_fingerprint"]
+
     # Build off-cloud without ever holding a SQLite write lock across guard verification or iCloud I/O.
     # Concurrent publishes to the same destination serialize via the dedicated publish file lock, while
     # read-only MVCC guard verification + PRAGMA data_version checks fail closed (409) on any revocation.
@@ -1084,10 +1116,69 @@ def export_mobile_snapshot(
     with guard as watcher, tempfile.TemporaryDirectory(prefix="rm-mobile-") as tmp:
         version = watcher.execute("PRAGMA data_version").fetchone()[0] if watcher else None
         stage = Path(tmp).resolve()
-        result = _render_snapshot(store, stage, max_days=max_days)
+        if (
+            skip_if_unchanged
+            and peek_fingerprint
+            and _render_snapshot is _DEFAULT_RENDER_SNAPSHOT
+        ):
+            result = _render_snapshot(
+                store,
+                stage,
+                max_days=max_days,
+                defer_stage_if_fingerprint=peek_fingerprint,
+            )
+        else:
+            result = _render_snapshot(store, stage, max_days=max_days)
         snapshot_guard = result.pop("_snapshot_guard", None)
+        materialize_stage = result.pop("_materialize_stage", None)
+        file_sizes = result.pop("_file_sizes", None)
+        content_fingerprint = result.get("content_fingerprint")
         with _mobile_publish_lock(store.data_dir, resolved_out):
-            prewarm_owned_cloud_files(store.data_dir, stage, resolved_out)
+            if skip_if_unchanged and isinstance(content_fingerprint, str):
+                manifest_mtime_ms = check_unchanged_snapshot_destination(
+                    store.data_dir, resolved_out, content_fingerprint
+                )
+                if manifest_mtime_ms is not None:
+                    _verify_snapshot_ro(store, snapshot_guard, watcher, version)
+                    record_noop_check_sync_state(
+                        store.data_dir,
+                        resolved_out,
+                        checked_at_ms=now_ms(),
+                        manifest_mtime_ms=manifest_mtime_ms,
+                    )
+                    result.update(
+                        {
+                            "ok": True,
+                            "skipped": "unchanged",
+                            "skipped_unchanged": True,
+                            "output_dir": str(resolved_out),
+                            "manifest_path": str(resolved_out / "snapshot_manifest.json"),
+                            "files_exported": 0,
+                            "files_written": 0,
+                            "files_pruned": 0,
+                        }
+                    )
+                    return result
+
+            if materialize_stage is not None:
+                staged = materialize_stage()
+                result["files_exported"] = staged["files_exported"]
+                file_sizes = staged["file_sizes"]
+
+            shared_hydrate_deadline = (
+                float(hydrate_deadline)
+                if hydrate_deadline is not None
+                else (time.monotonic() + max(0.5, float(hydrate_timeout_seconds)))
+            )
+            if prewarm_owned_cloud_files is _DEFAULT_PREWARM_OWNED_CLOUD_FILES:
+                prewarm_owned_cloud_files(
+                    store.data_dir,
+                    stage,
+                    resolved_out,
+                    deadline=shared_hydrate_deadline,
+                )
+            else:
+                prewarm_owned_cloud_files(store.data_dir, stage, resolved_out)
             last_verified_version = _verify_snapshot_ro(store, snapshot_guard, watcher, version)
 
             def _reverify_if_needed() -> None:
@@ -1121,6 +1212,7 @@ def export_mobile_snapshot(
                     stage,
                     resolved_out,
                     allow_hydrate=True,
+                    hydrate_deadline=shared_hydrate_deadline,
                     before_publish=_reverify_if_needed,
                     before_manifest=_reverify_if_needed,
                 )
@@ -1128,11 +1220,25 @@ def export_mobile_snapshot(
                 pub_result = publish_snapshot(
                     store.data_dir, stage, resolved_out, allow_hydrate=True
                 )
+            if isinstance(content_fingerprint, str) and isinstance(file_sizes, dict):
+                record_published_sync_state(
+                    store.data_dir,
+                    resolved_out,
+                    content_fingerprint=content_fingerprint,
+                    file_sizes=file_sizes,
+                    published_at_ms=now_ms(),
+                )
             result.update(pub_result)
         return result
 
 
-def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, Any]:
+def _render_snapshot(
+    store: HubStore,
+    out: Path,
+    *,
+    max_days: int,
+    defer_stage_if_fingerprint: str | None = None,
+) -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
     timeline_dir = out / "timeline"
     people_dir = out / "people"
@@ -1778,19 +1884,8 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
             earliest_expiry_ms=earliest_expiry_ms,
         )
 
-    # All SQLite reads complete and WAL read snapshot released; materialize staged files.
-    for day_key in selected_day_keys:
-        fname = f"{day_key}.json"
-        day_path = timeline_dir / fname
-        _assert_not_symlink(day_path)
-        atomic_write_json(day_path, merged_days[day_key])
-        exported_files.append(day_path)
-
-    for person_path, md_text in people_files_to_write:
-        _assert_not_symlink(person_path)
-        atomic_write_text(person_path, md_text)
-        exported_files.append(person_path)
-
+    # All SQLite reads complete and WAL read snapshot released; build logical payload & fingerprint
+    # before writing staged files (so unchanged periodic ticks skip SQLite FTS rebuilds & disk churn).
     # 3. Always render MEMORY.md freshly from strictly verified safe_* objects (never copy raw disk MEMORY.md)
     md_lines = ["# Raw Memory · Personal Memory Index (Mobile Redacted Snapshot)", ""]
     if profile_traits:
@@ -1804,6 +1899,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         for p in project_profiles[:20]:
             md_lines.append(f"- `{p['project']}` ({p['display_name']}) — {p['summary'][:120]}")
         md_lines.append("")
+
     def for_index(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [it for it in entries if it["id"] not in lookup_only]
 
@@ -1833,15 +1929,9 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         md_lines.append("")
 
     capped_md, _ = cap_markdown_index("\n".join(md_lines) + "\n")
-    memory_md_dest = out / "MEMORY.md"
-    _assert_not_symlink(memory_md_dest)
-    atomic_write_text(memory_md_dest, capped_md)
-    exported_files.append(memory_md_dest)
 
-    # 4. Write memory_v2.json
-    memory_v2 = {
+    memory_v2_logical = {
         "schema_version": MOBILE_SNAPSHOT_SCHEMA_VERSION,
-        "exported_at_ms": now,
         "about_me": {"traits": profile_traits, "memories": about_me[:60]},
         "active_projects": project_profiles,
         "decisions": decisions_out,
@@ -1860,44 +1950,105 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
             "fts_docs": len({d["id"] for d in fts_docs if d.get("id")}),
         },
     }
-    memory_v2_path = out / "memory_v2.json"
-    _assert_not_symlink(memory_v2_path)
-    atomic_write_json(memory_v2_path, memory_v2)
-    exported_files.append(memory_v2_path)
-
-    # 5. Write read-only mobile_fts.sqlite
-    fts_path = out / "mobile_fts.sqlite"
-    _build_mobile_fts_sqlite(fts_path, fts_docs, index)
-    exported_files.append(fts_path)
-
-    # 6. Write snapshot_manifest.json LAST with deterministic SHA-256 digests
-    manifest_entries: list[dict[str, Any]] = []
-    seen_rel: set[str] = set()
-    for fp in sorted(exported_files, key=lambda p: p.relative_to(out).as_posix()):
-        rel = fp.relative_to(out).as_posix()
-        if rel in seen_rel or not fp.is_file():
-            continue
-        seen_rel.add(rel)
-        digest, nbytes = _sha256_file(fp)
-        manifest_entries.append({"path": rel, "sha256": digest, "bytes": nbytes})
-
-    manifest_doc = {
-        "schema_version": MOBILE_SNAPSHOT_SCHEMA_VERSION,
-        "exported_at_ms": now,
-        "files": manifest_entries,
-        "stats": memory_v2["stats"],
-        "quote_fidelity": quote_fidelity_stats,
-    }
+    content_fingerprint = _snapshot_content_fingerprint(
+        memory_md=capped_md,
+        memory_v2_logical=memory_v2_logical,
+        people_files=people_files_to_write,
+        selected_day_keys=selected_day_keys,
+        merged_days=merged_days,
+        fts_docs=fts_docs,
+        fts_index=index,
+        quote_fidelity_stats=quote_fidelity_stats,
+    )
     manifest_path = out / "snapshot_manifest.json"
-    _assert_not_symlink(manifest_path)
-    atomic_write_json(manifest_path, manifest_doc)
 
+    def _materialize_stage() -> dict[str, Any]:
+        for day_key in selected_day_keys:
+            fname = f"{day_key}.json"
+            day_path = timeline_dir / fname
+            _assert_not_symlink(day_path)
+            atomic_write_json(day_path, merged_days[day_key])
+            exported_files.append(day_path)
+
+        for person_path, md_text in people_files_to_write:
+            _assert_not_symlink(person_path)
+            atomic_write_text(person_path, md_text)
+            exported_files.append(person_path)
+
+        memory_md_dest = out / "MEMORY.md"
+        _assert_not_symlink(memory_md_dest)
+        atomic_write_text(memory_md_dest, capped_md)
+        exported_files.append(memory_md_dest)
+
+        # 4. Write memory_v2.json
+        memory_v2 = {
+            "schema_version": MOBILE_SNAPSHOT_SCHEMA_VERSION,
+            "exported_at_ms": now,
+            **{k: v for k, v in memory_v2_logical.items() if k != "schema_version"},
+        }
+        memory_v2_path = out / "memory_v2.json"
+        _assert_not_symlink(memory_v2_path)
+        atomic_write_json(memory_v2_path, memory_v2)
+        exported_files.append(memory_v2_path)
+
+        # 5. Write read-only mobile_fts.sqlite
+        fts_path = out / "mobile_fts.sqlite"
+        _build_mobile_fts_sqlite(fts_path, fts_docs, index)
+        exported_files.append(fts_path)
+
+        # 6. Write snapshot_manifest.json LAST with deterministic SHA-256 digests
+        manifest_entries: list[dict[str, Any]] = []
+        file_sizes: dict[str, int] = {}
+        seen_rel: set[str] = set()
+        for fp in sorted(exported_files, key=lambda p: p.relative_to(out).as_posix()):
+            rel = fp.relative_to(out).as_posix()
+            if rel in seen_rel or not fp.is_file():
+                continue
+            seen_rel.add(rel)
+            digest, nbytes = _sha256_file(fp)
+            manifest_entries.append({"path": rel, "sha256": digest, "bytes": nbytes})
+            file_sizes[rel] = nbytes
+
+        manifest_doc = {
+            "schema_version": MOBILE_SNAPSHOT_SCHEMA_VERSION,
+            "exported_at_ms": now,
+            "files": manifest_entries,
+            "stats": memory_v2["stats"],
+            "quote_fidelity": quote_fidelity_stats,
+        }
+        _assert_not_symlink(manifest_path)
+        atomic_write_json(manifest_path, manifest_doc)
+        file_sizes["snapshot_manifest.json"] = manifest_path.stat().st_size
+        return {"files_exported": len(manifest_entries), "file_sizes": file_sizes}
+
+    if (
+        defer_stage_if_fingerprint is not None
+        and content_fingerprint == defer_stage_if_fingerprint
+    ):
+        return {
+            "ok": True,
+            "output_dir": str(out),
+            "manifest_path": str(manifest_path),
+            "files_exported": 0,
+            "stats": memory_v2_logical["stats"],
+            "quote_fidelity": quote_fidelity_stats,
+            "content_fingerprint": content_fingerprint,
+            "_snapshot_guard": snapshot_guard,
+            "_materialize_stage": _materialize_stage,
+        }
+
+    staged = _materialize_stage()
     return {
         "ok": True,
         "output_dir": str(out),
         "manifest_path": str(manifest_path),
-        "files_exported": len(manifest_entries),
-        "stats": memory_v2["stats"],
+        "files_exported": staged["files_exported"],
+        "stats": memory_v2_logical["stats"],
         "quote_fidelity": quote_fidelity_stats,
+        "content_fingerprint": content_fingerprint,
         "_snapshot_guard": snapshot_guard,
+        "_file_sizes": staged["file_sizes"],
     }
+
+
+_DEFAULT_RENDER_SNAPSHOT = _render_snapshot

@@ -80,6 +80,11 @@ Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py
   The brief handshake checks the two declared read-only tools and zero resources.
   The manual MCP templates and displayed tool list must match that test profile.
   A handshake alone should never display an unrelated context pack.
+  [Per-client verification](../agent-connections.md) in `context_eval/agent_probe.py`
+  checks the selected profile before and after reading a temporary, synthetic
+  library. Never execute commands from client config or infer a host request
+  from a local probe. Bind Skill launches and pause snapshots to the selected profile.
+  Test with `uv run pytest tests/test_agent_client_connection.py tests/test_agent_client_verify_ui.py tests/test_cli_skill_library.py`.
   Verify with `uv run pytest tests/test_agent_pause_reads.py tests/test_rec214_lightweight_agent_channel.py`.
   The opt-in local `brief` profile in `brief_mcp.py` opens the existing store read-only.
   Expose only `get_brief` and `expand_evidence`, with no Vault, resources or diagnostic writes.
@@ -451,6 +456,14 @@ artifact, and owner approval are separate outcomes.
 See [the local trial and audit guide](../context-workbench.md). Verify with
 `uv run pytest tests/test_codex_resume.py tests/test_todo_dispatch.py tests/test_todo_board.py tests/test_work_inventory_trial.py tests/test_poster_handoff.py`.
 
+### SQLite read connections and delivery scope
+
+The on-device WAL pool ranks candidate IDs. The calling connection checks
+visibility and reads evidence in its own snapshot. External delivery uses a
+fresh connection with the portable evidence view and skips parallel workers.
+Close that connection after the read to keep the two audiences separate.
+Verify with `uv run pytest tests/test_wave4g_fts_recall_speed.py tests/test_capture_audience.py`.
+
 ### Local retrieval benchmarks
 
 For `bench run` and `bench-e2e-academic prepare`, `--cache-dir` controls both the embedding database and
@@ -564,6 +577,12 @@ User policy persists atomically (`0o600`, fail-closed `.corrupt-*` backup on mal
 Verify with `uv run pytest tests/test_voice_dream_pipeline.py tests/test_audio_narrative_fidelity.py tests/test_mobile_export_and_bridge.py`.
 
 ### Collector delivery and source withdrawals
+
+Bookmark availability checks use the same local file and parent-directory
+rules as import. An alias to a Chromium profile can supply readable history
+while its bookmarks remain unavailable. Oversized, nonregular or replaced
+input files cannot advance the bookmark checkpoint. Verify with
+`uv run pytest tests/test_wave4g_collector_io_hardening.py tests/test_capture_bookmark_receipts.py`.
 
 The [bundled connector delivery contract](bundled-connector-delivery.md) records the
 two reviewed input revisions, opt-in scope and offline package verification steps.

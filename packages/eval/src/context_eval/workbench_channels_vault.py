@@ -18,6 +18,7 @@ import platform
 import re
 import secrets
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -63,7 +64,11 @@ from context_collectors.runtime import DirectHubSink, HubCheckpointStore, run_co
 from context_collectors.window import WindowFocusCollector
 from context_hub import browser_context
 from context_hub.agent_pause import paused as agent_paused
-from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
+from context_hub.atomic_io import (
+    atomic_write_json,
+    read_json_dict_safe,
+    read_regular_bytes_bounded,
+)
 from context_hub.browser_evidence import (
     browser_evidence,
     display_dwell,
@@ -149,11 +154,202 @@ from .plugin_manager import (
 )
 from .telemetry import maybe_send_daily_telemetry, maybe_send_error_telemetry
 from .workbench_decision_versions import restore_version
-from .workbench_md_memory import md_card_timestamp_ms, md_memory_dir_signature
-from .workbench_memory_atlas import fetch_derived_artifact_counts
+from .workbench_md_memory import (
+    md_card_timestamp_ms,
+    md_memory_dir_signature,
+)
+from .workbench_memory_atlas import (
+    append_adjudication_record_safe,
+    fetch_derived_artifact_counts,
+    read_adjudication_records_safe,
+)
 
 _UPLOAD_ALLOWED_SUFFIXES = (".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm", ".zip")
 _CHAT_IMPORT_BYTES = 50 * 1024 * 1024
+_MAX_REMOTE_MCP_JSON_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap on remote_mcp_{state,grants}.json
+_MAX_DIAG_TAIL_BYTES = 256 * 1024  # 256 KiB bounded tail-seek cap for scrubbed diagnostics logs
+
+
+def _assert_no_symlink_components_within(target_dir: Path, root_boundary: Path | None) -> None:
+    """Reject symlinked intermediate directory components inside `root_boundary` without rejecting OS ancestor symlinks."""
+    if root_boundary is None:
+        return
+    boundary = Path(root_boundary).expanduser()
+    try:
+        rel_dir = Path(target_dir).expanduser().relative_to(boundary)
+    except ValueError:
+        return
+    cur = boundary
+    for part in rel_dir.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise OSError(errno.ELOOP, f"Refusing symlinked directory: {cur}")
+
+
+def _atomic_write_bytes_private(
+    dest: Path,
+    data: bytes,
+    *,
+    mode: int = 0o600,
+    root_boundary: Path | None = None,
+) -> None:
+    """Atomically write bytes via unpredictable `0o600` sibling temp file + fsync + `os.replace`.
+
+    Refuses symlinked parent directories (checked component-by-component within `root_boundary`),
+    refuses pre-planted symlink/FIFO/directory targets at `dest` via `lstat`, and ensures the
+    temp file is created `0o600` (`mkstemp` + `os.fchmod`) before any bytes hit disk.
+    """
+    target = Path(dest).expanduser()
+    parent = target.parent
+
+    if root_boundary is not None:
+        boundary = Path(root_boundary).expanduser()
+        try:
+            rel_parent = parent.relative_to(boundary)
+        except ValueError:
+            rel_parent = None
+        if rel_parent is not None:
+            boundary.mkdir(parents=True, exist_ok=True)
+            cur = boundary
+            for part in rel_parent.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise OSError(errno.ELOOP, f"Refusing symlinked directory: {cur}")
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(cur, 0o700)
+                if cur.is_symlink() or not cur.is_dir():
+                    raise OSError(
+                        errno.ELOOP if cur.is_symlink() else errno.ENOTDIR,
+                        f"Unsafe directory: {cur}",
+                    )
+                if hasattr(os, "O_DIRECTORY") and hasattr(os, "fchmod"):
+                    dir_flags = (
+                        os.O_RDONLY
+                        | os.O_DIRECTORY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_CLOEXEC", 0)
+                    )
+                    dfd = os.open(cur, dir_flags)
+                    try:
+                        dst = os.fstat(dfd)
+                        if stat.S_IMODE(dst.st_mode) != 0o700:
+                            with contextlib.suppress(OSError):
+                                os.fchmod(dfd, 0o700)
+                    finally:
+                        os.close(dfd)
+
+    if parent.is_symlink():
+        raise OSError(errno.ELOOP, f"Refusing symlinked directory: {parent}")
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if parent.is_symlink() or not parent.is_dir():
+        raise OSError(
+            errno.ELOOP if parent.is_symlink() else errno.ENOTDIR,
+            f"Unsafe directory: {parent}",
+        )
+
+    def _reject_unsafe_target() -> None:
+        try:
+            st = target.lstat()
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, f"Refusing symlink target: {target}")
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Refusing non-regular target: {target}")
+
+    _reject_unsafe_target()
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(parent))
+    tmp_path = Path(tmp_name)
+    try:
+        if hasattr(os, "fchmod"):
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _reject_unsafe_target()
+        if parent.is_symlink():
+            raise OSError(errno.ELOOP, f"Refusing symlinked directory: {parent}")
+        os.replace(tmp_path, target)
+    except Exception:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _read_tail_lines_bounded(
+    path: Path,
+    *,
+    max_lines: int,
+    max_tail_bytes: int = _MAX_DIAG_TAIL_BYTES,
+    root_boundary: Path | None = None,
+) -> list[str] | None:
+    """Safely tail-read a regular non-symlink log file (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`).
+
+    Returns `None` when the file is absent (so callers may inspect fallbacks), `[]` if refused
+    (symlink, FIFO/non-regular, unreadable) or empty, or up to the last `max_lines` decoded lines.
+    """
+    target = Path(path).expanduser()
+    cap = max(1, int(max_tail_bytes))
+    line_cap = max(1, int(max_lines))
+
+    try:
+        _assert_no_symlink_components_within(target.parent, root_boundary)
+    except OSError:
+        return []
+    if target.parent.is_symlink():
+        return []
+
+    read_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dir_fd = -1
+    fd = -1
+    try:
+        if hasattr(os, "O_DIRECTORY") and os.open in getattr(os, "supports_dir_fd", set()):
+            dir_flags = (
+                os.O_RDONLY
+                | os.O_DIRECTORY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            dir_fd = os.open(target.parent, dir_flags)
+            fd = os.open(target.name, read_flags, dir_fd=dir_fd)
+        else:
+            fd = os.open(target, read_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return []
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            truncated = False
+            if st.st_size > cap:
+                fh.seek(st.st_size - cap)
+                truncated = True
+            raw = fh.read(cap)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return []
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
+
+    if truncated:
+        nl = raw.find(b"\n")
+        raw = raw[nl + 1 :] if nl != -1 else b""
+    return raw.decode("utf-8", errors="replace").splitlines()[-line_cap:]
 
 
 class SyncChannelIn(BaseModel):
@@ -4518,14 +4714,18 @@ def build_channels_and_vault_router(
         grants_path = root / "remote_mcp_grants.json"
 
         try:
-            st = state_path.stat()
-            state_sig: tuple[int, int] | None = (int(st.st_mtime_ns), int(st.st_size))
+            st = state_path.lstat()
+            state_sig: tuple[int, int] | None = (
+                (int(st.st_mtime_ns), int(st.st_size)) if stat.S_ISREG(st.st_mode) else None
+            )
         except OSError:
             state_sig = None
 
         try:
-            gst = grants_path.stat()
-            grants_sig: tuple[int, int] | None = (int(gst.st_mtime_ns), int(gst.st_size))
+            gst = grants_path.lstat()
+            grants_sig: tuple[int, int] | None = (
+                (int(gst.st_mtime_ns), int(gst.st_size)) if stat.S_ISREG(gst.st_mode) else None
+            )
         except OSError:
             grants_sig = None
 
@@ -4539,7 +4739,10 @@ def build_channels_and_vault_router(
             parsed_state: dict[str, Any] = {}
             if state_sig is not None:
                 try:
-                    raw_s = state_path.read_text(encoding="utf-8").strip()
+                    raw_s_bytes, _ = read_regular_bytes_bounded(
+                        state_path, max_bytes=_MAX_REMOTE_MCP_JSON_BYTES
+                    )
+                    raw_s = raw_s_bytes.decode("utf-8").strip()
                     loaded_s = json.loads(raw_s) if raw_s else {}
                     if isinstance(loaded_s, dict):
                         parsed_state = loaded_s
@@ -4554,7 +4757,10 @@ def build_channels_and_vault_router(
             parsed_grants: list[dict[str, Any]] = []
             if grants_sig is not None:
                 try:
-                    raw_g = grants_path.read_text(encoding="utf-8").strip()
+                    raw_g_bytes, _ = read_regular_bytes_bounded(
+                        grants_path, max_bytes=_MAX_REMOTE_MCP_JSON_BYTES
+                    )
+                    raw_g = raw_g_bytes.decode("utf-8").strip()
                     loaded_g = json.loads(raw_g) if raw_g else {}
                     if isinstance(loaded_g, dict):
                         items = loaded_g.get("grants")
@@ -6043,13 +6249,20 @@ def build_channels_and_vault_router(
         )
 
         def _tail_scrubbed(log_name: str, max_lines: int = 24, max_line_len: int = 480) -> list[str]:
-            candidates = [root / "logs" / log_name, root / log_name]
-            p = next((cand for cand in candidates if cand.is_file()), None)
-            if p is None:
+            if not log_name or Path(log_name).name != log_name:
                 return []
-            try:
-                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
-            except Exception:
+            candidates = [root / "logs" / log_name, root / log_name]
+            lines: list[str] | None = None
+            for cand in candidates:
+                lines = _read_tail_lines_bounded(
+                    cand,
+                    max_lines=max_lines,
+                    max_tail_bytes=_MAX_DIAG_TAIL_BYTES,
+                    root_boundary=root,
+                )
+                if lines is not None:
+                    break
+            if not lines:
                 return []
             if log_name.endswith(".jsonl"):
                 return [scrub_jsonl_line_for_export(ln, max_len=1400) for ln in lines if ln.strip()]
@@ -6184,8 +6397,6 @@ def build_channels_and_vault_router(
         """Persist a local receipt after user-confirmed feedback submission."""
         from datetime import UTC
 
-        from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
-
         gh_url = body.github_issue_url.strip()
         if gh_url and not gh_url.startswith("https://github.com/"):
             gh_url = ""
@@ -6205,12 +6416,14 @@ def build_channels_and_vault_router(
             "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         with feedback_history_lock:
+            if feedback_history_path.is_symlink():
+                raise HTTPException(status_code=400, detail="Feedback history path is unsafe")
             data, _ = read_json_dict_safe(feedback_history_path)
             raw_items = data.get("items") if isinstance(data, dict) else []
             items = [x for x in raw_items if isinstance(x, dict) and x.get("id") != entry["id"]] if isinstance(raw_items, list) else []
             items.insert(0, entry)
             items = items[:50]
-            atomic_write_json(feedback_history_path, {"items": items})
+            atomic_write_json(feedback_history_path, {"items": items}, mode=0o600)
         return {"ok": True, "item": entry, "count": len(items)}
 
     def _invalidate_event_caches(
@@ -7548,7 +7761,7 @@ def build_channels_and_vault_router(
         if target_path is None:
             raise HTTPException(status_code=404, detail=f"Resource path not available for '{body.target}'")
         if body.target in {"audio_inbox", "plugins_dir"} and not target_path.is_symlink():
-            target_path.mkdir(parents=True, exist_ok=True)
+            target_path.mkdir(parents=True, exist_ok=True, mode=0o700)
         if target_path.is_symlink():
             raise HTTPException(status_code=400, detail=f"Symlinked path is forbidden for '{body.target}'")
         if not target_path.exists():
@@ -7630,11 +7843,14 @@ def build_channels_and_vault_router(
         # Keep isolated workbenches out of the user's live inbox. AudioCollector discovers
         # JSON receipts, so write the audio first and publish its receipt last.
         audio_inbox = Path(os.environ.get("CONTEXT_AUDIO_INBOX_DIR") or (root / "inbox" / "audio")).expanduser()
-        audio_inbox.mkdir(parents=True, exist_ok=True, mode=0o700)
         digest = hashlib.sha256(raw_bytes).hexdigest()
         stem = f"upload-{digest}"
         dest = audio_inbox / f"{stem}{suffix}"
         receipt_path = dest.with_suffix(".json")
+        try:
+            _assert_no_symlink_components_within(audio_inbox, root)
+        except OSError:
+            raise HTTPException(status_code=400, detail="音频目录或文件不可用") from None
         if dest.is_symlink() or receipt_path.is_symlink() or audio_inbox.is_symlink():
             raise HTTPException(status_code=400, detail="音频目录或文件不可用")
         previous, corrupt = read_json_dict_safe(receipt_path)
@@ -7644,20 +7860,33 @@ def build_channels_and_vault_router(
         tier = body.privacy_tier
         if previous.get("privacyTier") == "local_only":
             tier = "local_only"
-        with tempfile.NamedTemporaryFile(dir=audio_inbox, delete=False) as tmp:
-            tmp_dest = Path(tmp.name)
-            try:
-                tmp.write(raw_bytes)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-                os.replace(tmp_dest, dest)
-            finally:
-                tmp_dest.unlink(missing_ok=True)
-        atomic_write_json(receipt_path, {
-            "id": stem, "fileName": dest.name, "sha256": digest, "byteCount": len(raw_bytes),
-            "startedAt": previous.get("startedAt") or now_ms(), "privacyTier": tier,
-            "sourceDevice": "manual", "deviceBound": True, "project": (body.project or "").strip() or None,
-        })
+        try:
+            _atomic_write_bytes_private(dest, raw_bytes, mode=0o600, root_boundary=root)
+        except OSError:
+            raise HTTPException(status_code=400, detail="音频目录或文件不可用") from None
+        try:
+            receipt_st = receipt_path.lstat()
+        except FileNotFoundError:
+            receipt_st = None
+        if receipt_st is not None and (
+            stat.S_ISLNK(receipt_st.st_mode) or not stat.S_ISREG(receipt_st.st_mode)
+        ):
+            raise HTTPException(status_code=400, detail="音频目录或文件不可用")
+        atomic_write_json(
+            receipt_path,
+            {
+                "id": stem,
+                "fileName": dest.name,
+                "sha256": digest,
+                "byteCount": len(raw_bytes),
+                "startedAt": previous.get("startedAt") or now_ms(),
+                "privacyTier": tier,
+                "sourceDevice": "manual",
+                "deviceBound": True,
+                "project": (body.project or "").strip() or None,
+            },
+            mode=0o600,
+        )
         rep = run_collector(
             AudioCollector(paths=AudioPaths(inbox_dir=audio_inbox)),
             DirectHubSink(store), HubCheckpointStore(store),
@@ -8114,7 +8343,7 @@ def build_channels_and_vault_router(
             try:
                 with tempfile.TemporaryDirectory(prefix="rm-chat-") as temp:
                     path = Path(temp) / f"{stem}_{digest}{suffix}"
-                    path.write_bytes(data)
+                    _atomic_write_bytes_private(path, data, mode=0o600, root_boundary=Path(temp))
                     events = parse_chat_export_file(path, allowlist=config, require_complete=True, manual_import=True)
             except OSError:
                 raise HTTPException(503, "临时文件不可用，请检查本机存储空间后重试。") from None
@@ -9393,10 +9622,10 @@ def build_channels_and_vault_router(
                 "token_sha256": tok_hash,
                 "paired_at": now_val,
             }
-            ext_pairing_path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_json(ext_pairing_path, record)
-            with contextlib.suppress(OSError):
-                os.chmod(ext_pairing_path, 0o600)
+            if ext_pairing_path.parent.is_symlink() or ext_pairing_path.is_symlink():
+                raise HTTPException(status_code=400, detail="Extension pairing path is unsafe")
+            ext_pairing_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            atomic_write_json(ext_pairing_path, record, mode=0o600)
             ext_activity["last_seen_ms"] = 0
             ext_activity["origin"] = ""
             entry["status"] = "approved"
@@ -9457,8 +9686,7 @@ def build_channels_and_vault_router(
             ext_activity["last_seen_ms"] = 0
             ext_activity["origin"] = ""
         with contextlib.suppress(OSError):
-            if ext_pairing_path.exists():
-                ext_pairing_path.unlink()
+            ext_pairing_path.unlink(missing_ok=True)
         if vault.is_initialized():
             vault.record_audit(None, "extension_unpaired", "workbench_owner", "Revoked paired browser extension")
         return {"ok": True, "paired": False}
@@ -10562,24 +10790,9 @@ def build_channels_and_vault_router(
         "noise",
     }
 
-    def _adjudications_path() -> Path:
-        d = root / "eval"
-        d.mkdir(parents=True, exist_ok=True)
-        return d / "human_adjudications.jsonl"
-
     def _load_timeline_adjudications() -> dict[str, dict[str, Any]]:
-        path = _adjudications_path()
         latest: dict[str, dict[str, Any]] = {}
-        if not path.is_file():
-            return latest
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        for obj in read_adjudication_records_safe(root):
             key = f"{obj.get('target_kind')}:{obj.get('target_id')}"
             latest[key] = obj
         return latest
@@ -10603,8 +10816,12 @@ def build_channels_and_vault_router(
             "recorded_at_ms": now_ms(),
         }
         def publish() -> None:
-            with _adjudications_path().open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            try:
+                append_adjudication_record_safe(root, record)
+            except OSError:
+                raise HTTPException(
+                    status_code=400, detail="Unable to persist adjudication record"
+                ) from None
 
         store._after_commit(publish)
         return {
