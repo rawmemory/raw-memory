@@ -585,4 +585,3 @@ def test_dirfd_reader_rejects_parent_symlink_leaf_symlink_fifo_and_oversized(tmp
             pc_mod._read_regular_under_dirfd(root_fd, root, ("sub", "big.txt"), max_bytes=64)
     finally:
         os.close(root_fd)
-
