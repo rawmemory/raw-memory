@@ -1105,7 +1105,11 @@ def execute_recall(
     ) -> None:
         if remaining_budget <= 0:
             return
-        from .knowledge_vault import KnowledgeVaultManager
+        try:
+            from .knowledge_vault import KnowledgeVaultManager
+        except ImportError:
+            # A running reader can still have older dependencies after an upgrade.
+            return
 
         with contextlib.suppress(Exception):
             kv = KnowledgeVaultManager(Path(store.data_dir), hub_store=store).recall_for_mcp(
@@ -2864,7 +2868,11 @@ def build_mcp_server(
             )
             if md_pack:
                 pack["markdown_memory"] = md_pack
-        from .knowledge_vault import KnowledgeVaultManager
+        try:
+            from .knowledge_vault import KnowledgeVaultManager
+        except ImportError:
+            # A running reader can still have older dependencies after an upgrade.
+            return redact_agent_payload(pack)
 
         with contextlib.suppress(Exception):
             kv = KnowledgeVaultManager(Path(store.data_dir), hub_store=store).recall_for_mcp(
