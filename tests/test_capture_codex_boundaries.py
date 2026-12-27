@@ -152,6 +152,33 @@ def test_active_and_closed_last_line_have_different_completion_rules(sessions, m
     assert stats["indexed_only_pending_session"] == 2
 
 
+def test_stable_shortened_transcript_does_not_hide_an_index_only_turn(sessions):
+    from context_eval.workbench_capture_audit import compare
+
+    path, _, hub, line, sync, verify = sessions
+    prefix = path.read_text() + line("event_msg", type="user_message", message=_TEXT, offset=1)
+    path.write_text(prefix + line("event_msg", type="agent_message", message="fictional reply", offset=2))
+    assert sync().created == 2
+    assert compare(hub, "ai_chat")["status"] == "compared"
+    path.write_text(prefix)
+    assert sync().created == 0
+    assert sync().events_emitted == 0
+    before = hub.list_collector_checkpoints()
+    for report in (verify(), capture_audit.compare_capture(hub.data_dir, "ai_chat"), compare(hub, "ai_chat")):
+        stats = report["sources"]
+        assert report["counts"]["eligible"] == stats["fully_matched"] == 1
+        assert stats["indexed_only_turns"] == stats["indexed_only_other"] == 1
+        assert stats["indexed_only_enrolled_session"] == 1
+        assert report["status"] == "partial"
+        assert "fictional" not in json.dumps(report) and _SESSION not in json.dumps(report)
+    assert hub.list_collector_checkpoints() == before and len(hub.list_raw()) == 2
+    # Until this file settles, neither turn can be independently verified.
+    path.write_text(prefix + '{"type":')
+    pending = compare(hub, "ai_chat")
+    assert pending["status"] == "no_comparable_source" and "counts" not in pending
+    assert pending["sources"]["indexed_only_pending_session"] == 2
+
+
 def test_complete_rename_preserves_receipts_but_equal_uuid_alone_is_insufficient(sessions):
     path, archive, _, line, sync, verify = sessions
     with path.open("a") as f:
