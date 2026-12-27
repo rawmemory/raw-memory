@@ -4080,7 +4080,7 @@ function renderWindowFocusWorkspace(ch) {
                           return `
                             <div class="feed-row ${STATE.rawJumpFocusEventId === it.id ? "is-jump-focus" : ""}" data-event-id="${esc(it.id)}">
                               <span class="feed-time">${esc(tRange)}</span>
-                              <span class="feed-monogram ${isAllow ? "ok" : "amber"}">${esc(_monogram(appName, "W"))}</span>
+                              <span class="feed-monogram">${esc(_monogram(appName, "W"))}</span>
                               <div class="feed-main">
                                 <div class="feed-title">
                                   <span class="feed-title-txt">${esc(appName)}</span>

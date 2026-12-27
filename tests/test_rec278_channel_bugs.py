@@ -231,6 +231,53 @@ def test_native_calendar_sensor_swift_fixes() -> None:
     assert 'body["includeSubscriptions"]' in web_src
 
 
+def test_window_focus_rows_preserve_legacy_restrictions(tmp_path: Path) -> None:
+    script = r"""
+const { JSDOM } = require('jsdom');
+const { html } = JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'));
+const dom = new JSDOM(html, {
+  url: 'http://127.0.0.1:8765/#channels/window',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(w) {
+    w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    w.fetch = () => new Promise(() => {});
+  },
+});
+const w = dom.window;
+const state = w.eval('STATE');
+const host = w.document.createElement('section');
+const render = items => {
+  state.rawStreamSource = 'window';
+  state.rawStreamData = { items, total: items.length };
+  host.innerHTML = w.renderRawStreamPluginWorkspace({ source: 'window', counts: { total: items.length } });
+};
+render([]);
+const empty = Boolean(host.querySelector('.window-stream .empty'));
+const row = { source: 'window', app_name: 'Editor', t_start: 1800000000000, dwell_ms: 12000 };
+render([
+  { ...row, id: 'current', privacy_tier: 'shareable', context: { window_title: 'Draft <em>1</em>' } },
+  { ...row, id: 'legacy', privacy_tier: 'local_only', context: {} },
+]);
+const legacy = host.querySelector('.window-stream .feed-row[data-event-id="legacy"]');
+console.log(JSON.stringify({
+  empty,
+  title: host.querySelector('.feed-row[data-event-id="current"] .feed-sub-clip').textContent,
+  promotable: Array.from(host.querySelectorAll('[data-ch-action="promote-raw"]'), el => el.dataset.eventId),
+  restricted: legacy.querySelector('.ch-legacy-label').textContent,
+  retractable: Boolean(legacy.querySelector('[data-ch-action="delete-raw"]')),
+}));
+w.close();
+"""
+    assert _run_jsdom_script(tmp_path, "window_focus", script) == {
+        "empty": True,
+        "title": "Draft <em>1</em>",
+        "promotable": ["current"],
+        "restricted": "旧版受限记录",
+        "retractable": True,
+    }
+
+
 def test_channel_ui_bugs_calendar_allday_permission_banner_and_title_sanitization(
     tmp_path: Path,
 ) -> None:

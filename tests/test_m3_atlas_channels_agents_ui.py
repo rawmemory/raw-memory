@@ -1473,6 +1473,10 @@ const dom = new JSDOM(data.html, {
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj, text: async () => JSON.stringify(obj) });
       const fail = (status, obj) => ({ ok: false, status, json: async () => obj, text: async () => JSON.stringify(obj) });
 
+      if (u === '/api/agents/uninstall' && method === 'POST') {
+        if (body.client_id !== 'ag_1') return fail(400, { detail: 'Unknown client' });
+        return ok({ ok: true, removed_layers: win.__paused ? ['paused_connection'] : ['skills'] });
+      }
       if (u.startsWith('/api/agents/status')) {
         const clients = [
           {
@@ -1653,6 +1657,9 @@ async function run() {
   await w.runAgentHandshakeTest(false);
   const hsText = agTab.textContent || '';
 
+  await w.uninstallAgentClient('ag_1', 'Demo');
+  const disconnected = w.__toasts.at(-1);
+
   // Paused bindings may still be revoked so resume cannot silently restore them.
   w.__paused = true;
   await w.loadAgents(true);
@@ -1662,6 +1669,11 @@ async function run() {
     && b.dataset.agAction === 'uninstall-client'
     && b.getAttribute('aria-label')?.includes(b.dataset.clientName)
     && b.getAttribute('aria-label')?.includes('保持断开'));
+
+  await w.uninstallAgentClient('ag_1', 'Demo');
+  const revoked = w.__toasts.at(-1);
+  await w.uninstallAgentClient('unknown', 'Demo');
+  const disconnectError = w.__toasts.at(-1);
 
   // Remote tab localized audit
   agTab.querySelector('[data-chub-action="set-tab"][data-chub-tab="remote"]')?.click();
@@ -1779,7 +1791,7 @@ async function run() {
     cardHasNoVerboseDesc,
     hsHumanized: hsText.includes('默认采用本地存储引擎') && !hsText.includes('storage_engine_policy') && hsText.includes('偏好'),
     pausedCardBtnTexts,
-    canRevokePaused,
+    canRevokePaused, disconnected, revoked, disconnectError,
     remoteAuditLocalized: remoteAuditText.includes('召回记忆') && remoteAuditText.includes('成功') && remoteAuditText.includes('权限不足'),
     failCardWarn,
     failCardDescClean: failCardDesc.includes('同步日程') && !/仅本机|local_only|旧版受限记录|  /.test(failCardDesc),
@@ -1820,6 +1832,9 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["hsHumanized"] is True
     assert out["pausedCardBtnTexts"] == ["断开", "断开"]
     assert out["canRevokePaused"] is True
+    assert out["disconnected"].startswith("已断开 Demo") and "原对话" in out["disconnected"]
+    assert out["revoked"].startswith("已断开 Demo") and "不会重新连接" in out["revoked"]
+    assert out["disconnectError"] == "断开失败：Unknown client"
     assert out["remoteAuditLocalized"] is True
     assert out["failCardWarn"] is True
     assert out["failCardDescClean"] is True

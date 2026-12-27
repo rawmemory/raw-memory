@@ -985,13 +985,13 @@ async function installAgentClient(clientId, name) {
 
 async function uninstallAgentClient(clientId, name) {
   try {
-    await _apFetchJson("/api/agents/uninstall", {
+    const data = await _apFetchJson("/api/agents/uninstall", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ client_id: clientId }),
     });
     await loadAgents(true);
-    showToast(data.removed_layers?.includes("paused_connection")
+    showToast(Array.isArray(data.removed_layers) && data.removed_layers.includes("paused_connection")
       ? `已断开 ${name}。恢复其他助手时不会重新连接它。`
       : `已断开 ${name}。已发送的内容仍在原对话中。`);
   } catch (err) {
