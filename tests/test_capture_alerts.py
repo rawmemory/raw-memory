@@ -197,7 +197,8 @@ const {JSDOM}=require("jsdom"), assert=require("node:assert/strict"), fs=require
 const dom=new JSDOM('<button id="captureAlert" hidden></button>', {
  url:"http://127.0.0.1:19543/",runScripts:"outside-only",pretendToBeVisual:true});
 const w=dom.window,d=w.document,button=d.querySelector("button"),calls=[];
-let opening=0;
+let opening=0, focused=false;
+d.hasFocus=()=>focused;
 w.openCaptureHealth=()=>opening++;
 w.fetchJsonChecked=(path,opts)=>new Promise((resolve,reject)=>calls.push({path,opts,resolve,reject}));
 w.eval(fs.readFileSync(process.argv[1]+"/capture_alerts.js","utf8"));
@@ -208,7 +209,8 @@ const change=(hidden)=>{
 const next=()=>new Promise(resolve=>setImmediate(resolve));
 const data={blocked:2,setup:1,review:0,paused:false,as_of_ms:Date.now()};
 (async()=>{
-  change(false); change(false);
+  change(false); assert.equal(calls.length,0);
+  focused=true; w.dispatchEvent(new w.Event("focus")); change(false);
   assert.equal(calls.length,1);
   assert.equal(calls[0].path,"/api/todos/sources/alerts");
   assert.equal(calls[0].opts.headers["X-Raw-Memory-Workbench"],"todos");

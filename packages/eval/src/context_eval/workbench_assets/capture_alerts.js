@@ -3,6 +3,9 @@
   const button = document.getElementById("captureAlert");
   if (!button || !["127.0.0.1","[::1]","localhost"].includes(location.hostname)) return;
 
+  // Background tabs and inactive native views must not compete with the
+  // menu's existing background checks. A focus event resumes immediately.
+  const viewing = ()=>!document.hidden && document.hasFocus();
   let timer, active;
   function display(text, tone) {
     if (button.textContent !== text) button.textContent = text;
@@ -29,7 +32,7 @@
   }
 
   async function check() {
-    if (document.hidden || active) return;
+    if (!viewing() || active) return;
     clearTimeout(timer);
     const job = active = new AbortController();
     const timeout = setTimeout(()=>job.abort(),4000);
@@ -37,14 +40,14 @@
       const data = await fetchJsonChecked("/api/todos/sources/alerts", {
         cache:"no-store", signal:job.signal, maxRetries:0, headers:{"X-Raw-Memory-Workbench":"todos"}
       });
-      if (active===job && !document.hidden) present(data);
+      if (active===job && viewing()) present(data);
     } catch (_) {
-      if (active===job && !document.hidden) display("采集 · 暂时无法检查","unknown");
+      if (active===job && viewing()) display("采集 · 暂时无法检查","unknown");
     } finally {
       clearTimeout(timeout);
       if (active===job) {
         active = null;
-        if (!document.hidden) timer = setTimeout(check,60000);
+        if (viewing()) timer = setTimeout(check,60000);
       }
     }
   }
@@ -53,8 +56,10 @@
     if (document.hidden) { stop(); display("","info"); }
     else check();
   });
+  window.addEventListener("blur",stop);
+  window.addEventListener("focus",check);
   window.addEventListener("pagehide",stop);
   window.addEventListener("pageshow",event=>{ if (event.persisted) check(); });
   document.addEventListener("capture-health-refreshed",()=>{ stop(); check(); });
-  if (!document.hidden) timer = setTimeout(check,1500);
+  if (viewing()) timer = setTimeout(check,1500);
 })();
