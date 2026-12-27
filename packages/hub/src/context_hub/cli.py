@@ -900,7 +900,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     agent_sub = agent_cmd.add_subparsers(dest="agent_action", required=True)
     for act_name, act_help in (
-        ("audit", "Inspect all 9 AI clients, modified files, active layers, and startup token bill"),
+        ("audit", "Inspect all supported AI clients, modified files, active layers, and startup token bill"),
         ("pause", "Clean-Room Pause: snapshot active layers and strip all Raw Memory injections"),
         ("resume", "Restore exact pre-pause Raw Memory layers across all clients"),
         ("slim", "1-click slim-down legacy 4-layer clients to CLI single skill (<=80 tok) or Lite MCP (<=500 tok)"),
@@ -912,6 +912,24 @@ def main(argv: list[str] | None = None) -> int:
         if act_name == "slim":
             p_act.add_argument("--client", default=None, help="Specific client_id to slim down")
             p_act.add_argument("--all", dest="slim_all", action="store_true", help="Slim down all legacy clients")
+
+    for action, help_text in (
+        ("connect", "Connect one selected client to this library, without replacing another connection"),
+        ("verify", "Check the actual binding and read an isolated sample through its CLI or MCP profile"),
+        ("disconnect", "Disconnect one client, including a connection saved during pause"),
+    ):
+        selected = agent_sub.add_parser(action, help=help_text)
+        selected.add_argument("--client", required=True, help="Client ID from agent audit (e.g. codex, claude_code, gemini_cli)")
+        selected.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS)
+        selected.add_argument("--home-dir", type=Path, default=None, help="Explicit home for client configuration")
+        selected.add_argument("--json", dest="as_json", action="store_true")
+        if action == "connect":
+            selected.add_argument(
+                "--mode", choices=("auto", "cli", "brief", "lite"), default="auto",
+                help="auto uses one Skill where supported, otherwise Lite MCP. brief is read-only MCP.",
+            )
+        if action != "verify":
+            selected.add_argument("--dry-run", action="store_true", help="Preview without changing files")
 
     hook_cmd = sub.add_parser(
         "hook-context",
@@ -2171,6 +2189,39 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         home_override = Path(args.home_dir).expanduser() if args.home_dir is not None else None
         act = args.agent_action
         try:
+            if act in ("connect", "disconnect", "verify"):
+                from context_eval.agent_probe import change_agent_connection, verify_agent_client
+
+                from .mcp_server import default_workbench_url
+
+                params = dict(
+                    data_dir=root.absolute(), home_dir=home_override.absolute() if home_override else None,
+                    workbench_url=default_workbench_url(),
+                )
+                try:
+                    if act == "verify":
+                        res = verify_agent_client(args.client, **params)
+                    else:
+                        res = change_agent_connection(
+                            args.client, connect=act == "connect", mode=getattr(args, "mode", "auto"),
+                            dry_run=args.dry_run, **params,
+                        )
+                except KeyError:
+                    res = {"status": "unknown_client", "ok": False}
+                except Exception:
+                    # Do not echo config contents, subprocess output, or user paths.
+                    res = {"status": "configuration_error", "ok": False}
+                if args.as_json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    print(" ".join(str(res[k]) for k in ("client_id", "mode", "status", "target") if res.get(k)))
+                    if res["status"] == "ready":
+                        print("Local sample verified. Open a new client session to confirm host access.")
+                    elif res["status"] == "configured":
+                        print(f"Check with raw-memory agent verify --client {res['client_id']}")
+                    elif res["status"] == "profile_conflict":
+                        print("Existing profile kept. Review it before disconnecting.")
+                return 0 if res["ok"] else 1
             if act == "audit":
                 res = ac.audit_all_agents(root, home_dir=home_override)
                 if args.as_json:

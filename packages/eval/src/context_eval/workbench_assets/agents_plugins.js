@@ -960,7 +960,72 @@ function _collectBriefProjects() {
   return Array.from(names).slice(0, 40);
 }
 
+// A refreshed client snapshot must never inherit a previous check, even for the same ID.
+const _agentClientChecks = new WeakMap();
+const _changingAgentClients = new Set();
+
+function _localAgentClients() {
+  const clients = STATE.agents?.clients;
+  const fallback = _getChubState().overview?.local?.clients;
+  return clients?.length ? clients : (Array.isArray(fallback) ? fallback : []);
+}
+
+function _clientCheckMessage(client, result, check) {
+  const failed = "未能验证连接。请刷新状态后重试。";
+  if (result?.client_id !== client.id || result.host_verified !== false) return failed;
+  if (result.status === "ready" && result.ok === true) {
+    const mode = result.mode;
+    if (!["cli", "brief", "lite", "compact", "full", "curator"].includes(mode)) return failed;
+    const channel = client.channel_mode || "";
+    const expected = channel === "cli" || channel.endsWith("_mcp")
+      ? channel.replace(/_mcp$/, "") : client.layers?.mcp?.profile;
+    if (expected && expected !== mode) return "配置已变化，请刷新状态后重新验证。";
+    check.passed = true;
+    const label = mode === "cli" ? "CLI" : `MCP · ${mode}`;
+    return `${label} 配置与当前资料库匹配，已读到隔离样例。请在 ${client.name} 新会话中问「用 Raw Memory 回顾近期工作并列出依据」，确认实际调用。`;
+  }
+  switch (result.status) {
+    case "disconnected": return "连接已断开。请刷新状态，按需手动接入。";
+    case "disabled": return "客户端已停用此连接，请检查客户端设置。";
+    case "paused": return "本机接入已暂停，恢复后可重新验证。";
+    case "configuration_error": return "无法确认配置，请检查客户端设置和资料库路径。";
+    case "configuration_changed": return "配置已变化，请刷新状态后重新验证。";
+    case "runtime_unavailable": return "本机运行环境不可用，请检查 Raw Memory 安装。";
+    case "probe_failed": return "未能读取隔离样例，请检查本机服务后重试。";
+    case "unsupported": return "暂不支持验证此配置，请在客户端新会话中手动核对。";
+    default: return failed;
+  }
+}
+
+async function verifyAgentClient(btn) {
+  const client = _localAgentClients().find(c => c.id === btn.dataset.clientId);
+  if (btn.disabled || !client?.connected || _agentClientChecks.get(client)?.pending) return;
+  const ctrl = new AbortController();
+  const check = { pending: true, ctrl };
+  _agentClientChecks.set(client, check);
+  renderAgents();
+  const timer = setTimeout(() => ctrl.abort(), 30000);
+  let result;
+  try {
+    result = await _apFetchJson(`/api/v1/connect/local/${encodeURIComponent(client.id)}/verify`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+      signal: ctrl.signal, maxRetries: 0,
+    });
+  } catch (_) {
+    // Transport errors can contain local paths. Only show the fixed, scoped messages.
+  } finally {
+    clearTimeout(timer);
+  }
+  if (_agentClientChecks.get(client) !== check || !_localAgentClients().includes(client)) return;
+  check.pending = false;
+  check.message = ctrl.signal.aborted ? "验证超时，请重试。" : _clientCheckMessage(client, result, check);
+  renderAgents();
+}
+
 async function installAgentClient(clientId, name) {
+  if (_changingAgentClients.has(clientId)) return;
+  _changingAgentClients.add(clientId);
+  renderAgents();
   try {
     const data = await _apFetchJson("/api/agents/install", {
       method: "POST",
@@ -980,10 +1045,16 @@ async function installAgentClient(clientId, name) {
     showToast(`已为 ${name} 接入 ${modeLabel}${tok ? ` · 常驻 ~${fmtNum(tok)} tokens` : ""}`);
   } catch (err) {
     showToast("接入失败：" + String(err.message || err));
+  } finally {
+    _changingAgentClients.delete(clientId);
+    renderAgents();
   }
 }
 
 async function uninstallAgentClient(clientId, name) {
+  if (_changingAgentClients.has(clientId)) return;
+  _changingAgentClients.add(clientId);
+  renderAgents();
   try {
     const data = await _apFetchJson("/api/agents/uninstall", {
       method: "POST",
@@ -996,6 +1067,9 @@ async function uninstallAgentClient(clientId, name) {
       : `已断开 ${name}。已发送的内容仍在原对话中。`);
   } catch (err) {
     showToast("断开失败：" + _apErrMsg(err, "断开失败"));
+  } finally {
+    _changingAgentClients.delete(clientId);
+    renderAgents();
   }
 }
 
@@ -1577,6 +1651,8 @@ function _bindAgentsEvents(host) {
     } else if (act === "set-snippet-tab") {
       STATE.agentsSnippetTab = btn.dataset.tab || "json";
       renderAgents();
+    } else if (act === "verify-client") {
+      verifyAgentClient(btn);
     } else if (act === "install-client") {
       installAgentClient(btn.dataset.clientId || "", btn.dataset.clientName || "");
     } else if (act === "uninstall-client") {
@@ -2025,12 +2101,11 @@ function renderAgents() {
     el.innerHTML = `<div class="empty md-surface-card">正在扫描本机 AI Agent 客户端与四层记忆接入状态…</div>`;
     return;
   }
-  const clients = ag.clients || [];
   const chub = _getChubState();
   const activeSubTab = chub.tab || "local";
   const ovLocal = (chub.overview && chub.overview.local) || null;
   const ovRemote = (chub.overview && chub.overview.remote) || null;
-  const effectiveClients = clients.length ? clients : ((ovLocal && Array.isArray(ovLocal.clients)) ? ovLocal.clients : []);
+  const effectiveClients = _localAgentClients();
   const needsRecovery = Boolean((ovLocal && ovLocal.pause_recovery_required) || ag.pause_recovery_required);
   const isLocalPaused = needsRecovery || Boolean((ovLocal && ovLocal.paused) || ag.paused);
   if (isLocalPaused && (STATE.agentsTesting || STATE.agentsTest)) _clearAgentTest();
@@ -2242,7 +2317,7 @@ function renderAgents() {
     >? 工作原理</button>
     ${pauseSwitchHtml}
     ${activeSubTab === "local"
-      ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" ${testBlocked ? "disabled" : ""} data-ag-action="run-handshake" data-scroll-preview="1">
+      ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" ${testBlocked ? "disabled" : ""} data-ag-action="run-handshake" data-scroll-preview="1" title="仅测试本机 MCP 服务，不调用客户端">
            ${STATE.agentsTesting ? "测试中…" : "测试连接"}
          </button>`
       : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="refresh-overview">刷新状态</button>`}
@@ -2280,7 +2355,7 @@ function renderAgents() {
       ${activeSubTab === "local" ? `
         <div class="chub-local-acts">
           <span class="chub-local-summary tnum">${isLocalPaused ? "本机读取已暂停" : hasNoClients ? "尚未检测到本机助手"
-            : `已接入 ${fmtNum(Math.max(connectedCount, connectedClientsCount))} / ${fmtNum(Math.max(detectedCount, connectedClientsCount, connectedCount))}`}</span>
+            : `已配置 ${fmtNum(Math.max(connectedCount, connectedClientsCount))} / ${fmtNum(Math.max(detectedCount, connectedClientsCount, connectedCount))}`}</span>
           ${slimTipHtml}
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="open-memory-import">导入已有记忆</button>
           ${hasNoClients
@@ -2292,6 +2367,7 @@ function renderAgents() {
         <div class="chub-local-scope-note">
           <strong>采集后，手动连接本机助手即可使用新记录。助手可能按自身设置将内容发送给模型服务。</strong>
           <div>默认按需读取记忆 · 知识库 · Vault T1。可在各客户端的「详情」里调整范围，云端接入需单独授权。</div>
+          <div>顶部「测试连接」仅检查本机 MCP 服务。接入后，点击卡片上的「验证连接」核对配置并试读隔离样例。</div>
         </div>
       ` : ""}
     </div>
@@ -2307,6 +2383,15 @@ function renderAgents() {
         const isDetailOpen = Boolean(detailOpenMap[c.id]);
         const isLegacy = Boolean(c.token_bill && c.token_bill.is_legacy_4layer);
         const isClientPaused = isLocalPaused && Boolean(c.paused || c.connected);
+        const canVerify = c.connected && !c.paused && !isLocalPaused && !c.layers?.mcp?.disabled;
+        const changing = chub.hygieneBusy || chub.layerBusyKey || chub.installingAll || _changingAgentClients.has(c.id);
+        if (!canVerify || changing) {
+          _agentClientChecks.get(c)?.ctrl.abort();
+          _agentClientChecks.delete(c);
+        }
+        const check = _agentClientChecks.get(c);
+        const needsReview = c.connected && !isClientPaused &&
+          (c.parse_error || c.layers?.mcp?.disabled || (check && !check.passed));
         const modeBadge = _formatChannelModeBadge(c, isLocalPaused);
         const detectPill = isDetected
           ? `<span class="chip chub-detect-chip">已安装</span>`
@@ -2314,9 +2399,11 @@ function renderAgents() {
         const stPill = isClientPaused
           ? `<span class="chip amber">已暂停</span>`
           : (c.connected
-            ? (!needsUp ? `<span class="chip ok">已接入</span>` : `<span class="chip accent">有新版</span>`)
+            ? (check?.passed || !needsUp ? `<span class="chip ok">${check?.passed ? "本机验证通过" : "已配置"}</span>` : `<span class="chip accent">有新版</span>`)
             : "");
-        const cardBadgesHtml = (isClientPaused || c.connected) ? stPill : detectPill;
+        const cardBadgesHtml = needsReview
+          ? `<span class="chip amber">${check?.pending ? "验证中" : "待核对"}</span>`
+          : (isClientPaused || c.connected) ? stPill : detectPill;
         const scopeLabel = _formatScopeSummary(c.scope_summary);
         const hasCustomScope = Boolean(c.connected && !isClientPaused && scopeLabel && scopeLabel !== "记忆 · 知识库 · Vault T1");
         const primaryConnectedAct = isLegacy && !isLocalPaused
@@ -2330,13 +2417,16 @@ function renderAgents() {
             : `<button type="button" class="md-btn md-btn--danger md-btn--compact" data-ag-action="uninstall-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" aria-label="断开 ${esc(c.name)}，恢复接入时保持断开" ${chub.hygieneBusy ? "disabled" : ""}>断开</button>`)
           : (c.connected
             ? `
+              ${canVerify ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact"
+                data-ag-action="verify-client" data-client-id="${esc(c.id)}" aria-label="验证 ${esc(c.name)} 的连接"
+                ${check?.pending || changing ? "disabled" : ""}>${check?.pending ? "验证中…" : "验证连接"}</button>` : ""}
               ${primaryConnectedAct}
               <button type="button" class="md-btn md-btn--danger md-btn--compact" data-ag-action="uninstall-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">断开</button>
             `
             : `<button type="button" class="md-btn ${isDetected ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" ${isLocalPaused ? "disabled" : ""}>${isLocalPaused ? "未接入" : "一键接入"}</button>`);
         const hasDetail = Boolean(c.connected || c.config_path || c.layers);
         return `
-          <article class="agent-card ${c.connected ? "connected" : ""}" data-client-id="${esc(c.id)}">
+          <article class="agent-card ${c.connected && !needsReview && !isClientPaused ? "connected" : ""}" data-client-id="${esc(c.id)}">
             <div>
               <div class="ag-client-head">
                 <div class="ag-client-title">
@@ -2351,6 +2441,7 @@ function renderAgents() {
               </div>` : ""}
               ${c.parse_error ? `<div style="font-size:11px;color:var(--red);margin-top:5px;">配置解析提示：${esc(c.parse_error)}</div>` : ""}
               ${isDetailOpen ? _renderClientDetailBlock(c, isLocalPaused, chub) : ""}
+              ${check ? `<div class="mem-fb-note" role="status" data-ag-verify-result>${check.pending ? "正在核对配置并读取隔离样例…" : esc(check.message)}</div>` : ""}
             </div>
             <div class="ag-client-foot">
               <div class="ag-client-foot-meta">

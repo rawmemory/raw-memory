@@ -80,6 +80,11 @@ Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py
   The brief handshake checks the two declared read-only tools and zero resources.
   The manual MCP templates and displayed tool list must match that test profile.
   A handshake alone should never display an unrelated context pack.
+  [Per-client verification](../agent-connections.md) in `context_eval/agent_probe.py`
+  checks the selected profile before and after reading a temporary, synthetic
+  library. Never execute commands from client config or infer a host request
+  from a local probe. Bind Skill launches and pause snapshots to the selected profile.
+  Test with `uv run pytest tests/test_agent_client_connection.py tests/test_agent_client_verify_ui.py tests/test_cli_skill_library.py`.
   Verify with `uv run pytest tests/test_agent_pause_reads.py tests/test_rec214_lightweight_agent_channel.py`.
   The opt-in local `brief` profile in `brief_mcp.py` opens the existing store read-only.
   Expose only `get_brief` and `expand_evidence`, with no Vault, resources or diagnostic writes.

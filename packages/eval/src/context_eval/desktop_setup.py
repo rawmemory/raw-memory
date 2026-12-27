@@ -33,32 +33,62 @@ def _app_runtime_bin() -> Path | None:
     return cli.parent
 
 
+def _skill_command(name: str, root: Path | None, bundled: Path | None) -> list[str]:
+    """Use the same executable for generated Skill commands and isolated probes."""
+    if bundled is not None:
+        return [str(bundled / name)]
+    assert root is not None
+    binary = root / "runtime" / "bin" / name
+    if binary.is_file() and os.access(binary, os.X_OK):
+        return [str(binary)]
+    module = "context_hub.cli" if name == "raw-memory" else "context_vault.cli"
+    return [sys.executable, "-P", "-m", module]
+
+
 def _cli_skill_for_client(source: str, data_dir: Path | None) -> str:
-    """GUI clients need executable commands even when their shell has no CLI on PATH."""
+    """Bind Skill examples to the selected Hub, independent of the agent's cwd and PATH."""
     bundled = _app_runtime_bin()
-    if bundled is None:
+    if bundled is None and data_dir is None:
         return source
-    args: list[str] = []
-    if data_dir is not None:
-        root = Path(data_dir).expanduser().absolute()
-        if root != Path.home() / ".local/share/context-hub-v2":
-            args = ["--data-dir", str(root)]
-    if any("\n" in part or "\r" in part for part in (str(bundled), *args)):
+    root = Path(data_dir).expanduser().absolute() if data_dir is not None else None
+    if bundled is not None and root == Path.home() / ".local/share/context-hub-v2":
+        root = None  # Preserve the standalone app's existing default-library Skill.
+    if any(re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", str(p)) for p in (bundled, root, sys.executable)):
         raise ValueError("应用或数据目录包含换行符，无法生成安全的 Skill 命令。")
 
+    def launcher(name: str) -> str:
+        argv = _skill_command(name, root, bundled)
+        if root is not None:
+            argv += ["--data-dir", str(root)]
+        return shlex.join(argv)
+
+    commands = {name: launcher(name) for name in ("raw-memory", "raw-vault")}
+
     def render(match: re.Match[str]) -> str:
-        command = shlex.join([str(bundled / (match["block"] or match["inline"])), *args])
         if match["block"]:
-            return match["indent"] + command
+            return match["indent"] + commands[match["block"]]
+        if match["path"]:
+            if root is None:
+                return match[0]
+            content = str(root / match["path"].removeprefix("~/.local/share/context-hub-v2/"))
+        else:
+            content = commands[match["inline"]] + match["tail"]
         # A backtick in a quoted filename is safe for the shell but can end Markdown code.
-        ticks = "`" * (1 + max(map(len, re.findall(r"`+", command)), default=0))
-        return ticks + command + match["tail"] + ticks
+        ticks = "`" * (1 + max(map(len, re.findall(r"`+", content)), default=0))
+        return ticks + content + ticks
 
     # Match commands in fenced examples and inline code, leaving YAML and prose intact.
     frontmatter, separator, body = source.partition("\n---\n")
+    if not separator:
+        frontmatter, body = "", source
+    body = body.replace(
+        "`raw-memory agent audit | pause | resume`",
+        "`raw-memory agent audit`, `raw-memory agent pause`, `raw-memory agent resume`",
+    )
     return frontmatter + separator + re.sub(
         r"(?m)^(?P<indent>[ \t]*)(?P<block>raw-memory|raw-vault)(?= )"
-        r"|`(?P<inline>raw-memory|raw-vault)(?P<tail> [^`\n]*)`",
+        r"|`(?P<inline>raw-memory|raw-vault)(?P<tail> [^`\n]*)`"
+        r"|`(?P<path>(?:~/\.local/share/context-hub-v2/)?memory/[^`\n]*)`",
         render,
         body,
     )
@@ -98,7 +128,10 @@ def connect_codex(home: Path, data_dir: Path) -> int:
     """Add only a missing Skill. Leave configuration, hooks, pause and existing layers intact."""
     from . import agent_connect as ac
 
-    spec = ac._find_client_spec("codex")
+    try:
+        spec = ac._find_client_spec("codex", home_dir=home)
+    except ValueError:
+        return PROTECTED
     assert spec.rel_skills_dir
     snapshot = data_dir / ac.PAUSE_SNAPSHOT_FILENAME
     if snapshot.exists() or snapshot.is_symlink():

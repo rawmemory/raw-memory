@@ -31,7 +31,7 @@ import threading
 import time
 import tomllib
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -995,7 +995,7 @@ def _inspect_rule(spec: AgentClientSpec, *, home_dir: Path) -> dict[str, Any]:
         }
     block = _extract_managed_rule_block(text)
     owners = _extract_rule_owners(block)
-    has_shared_peers = bool(_find_shared_rule_peers(spec))
+    has_shared_peers = bool(_find_shared_rule_peers(spec, home_dir))
     if has_shared_peers and owners is not None and spec.id not in owners:
         return {
             "supported": True,
@@ -1029,7 +1029,7 @@ def _install_rule(
     existing = _read_text_bounded(path, home_dir=home_dir) if (path.exists() or path.is_symlink()) else ""
     existing_block = _extract_managed_rule_block(existing) if existing else ""
     base = _strip_managed_rule_block(existing)
-    peers = _find_shared_rule_peers(spec)
+    peers = _find_shared_rule_peers(spec, home_dir)
     owners: set[str] | None = None
     if peers:
         existing_owners = _extract_rule_owners(existing_block) if existing_block else None
@@ -1059,12 +1059,12 @@ def _extract_managed_rule_block(text: str) -> str:
     return m.group(0) if m else ""
 
 
-def _find_shared_rule_peers(spec: AgentClientSpec) -> list[AgentClientSpec]:
+def _find_shared_rule_peers(spec: AgentClientSpec, home_dir: Path | None = None) -> list[AgentClientSpec]:
     if not spec.rel_rule_path:
         return []
     return [
         other
-        for other in DEFAULT_AGENT_CLIENTS
+        for other in client_specs(home_dir or Path.home())
         if other.id != spec.id and other.rel_rule_path == spec.rel_rule_path
     ]
 
@@ -1107,7 +1107,7 @@ def _uninstall_rule(
     existing = _read_text_bounded(path, home_dir=home_dir)
     if RULE_START_MARK not in existing:
         return False
-    if not force_strip and _find_shared_rule_peers(spec):
+    if not force_strip and _find_shared_rule_peers(spec, home_dir):
         existing_block = _extract_managed_rule_block(existing)
         existing_owners = _extract_rule_owners(existing_block)
         if existing_owners is not None:
@@ -1880,6 +1880,10 @@ def _restorable_snapshot(data: dict[str, Any]) -> bool:
     for name, entry in clients.items():
         if name not in known or not isinstance(entry, dict):
             return False
+        if "profile_path" in entry:
+            path = entry["profile_path"]
+            if not isinstance(path, str) or not path or Path(path).is_absolute() or ".." in Path(path).parts:
+                return False
         skills = entry.get("installed_skills")
         if (
             entry.get("mcp_profile", "") not in (None, *VALID_MCP_PROFILES, "legacy")
@@ -2108,6 +2112,7 @@ def _inspect_client_config(
     allow_host_probe: bool = False,
     pause_state: dict[str, Any] | None = None,
     include_token_bill: bool = True,
+    strict_binding: bool = False,
 ) -> dict[str, Any]:
     cfg_path = home_dir / spec.rel_config_path
     file_exists = cfg_path.is_file()
@@ -2234,6 +2239,25 @@ def _inspect_client_config(
                         and env_tbl.get("CONTEXT_HUB_WORKBENCH_URL")
                         == exp["env"]["CONTEXT_HUB_WORKBENCH_URL"]
                     )
+            if strict_binding:
+                # An edited launch environment or host tool filter cannot be
+                # reproduced by a trusted local sample. Preserve it unchanged.
+                key, build = {
+                    "opencode_mcp": ("mcp", build_opencode_mcp_entry),
+                    "zed_context_servers": ("context_servers", build_zed_context_server_entry),
+                }.get(spec.config_schema, (
+                    "mcp_servers" if spec.format == "toml" else "mcpServers", build_mcp_server_entry,
+                ))
+                section = obj.get(key, {})
+                if not isinstance(section, dict) or (MCP_SERVER_NAME in section and not isinstance(entry, dict)):
+                    raise ValueError("Invalid server configuration")
+                if isinstance(entry, dict):
+                    if not mcp_connected and entry.get("enabled") is not False:
+                        raise ValueError("Unrecognized server binding")
+                    expected = build(data_dir, workbench_url, profile=existing_profile)
+                    mcp_up_to_date = mcp_up_to_date and entry == expected
+                if key == "mcp" and isinstance(obj.get("mcpServers"), dict) and MCP_SERVER_NAME in obj["mcpServers"]:
+                    raise ValueError("Legacy or conflicting server configuration")
             if isinstance(entry, dict) and (entry.get("enabled") is False or entry.get("disabled") is True):
                 mcp_disabled = True
                 mcp_connected = False
@@ -2256,7 +2280,7 @@ def _inspect_client_config(
         and not hook_info.get("installed")
         and not skills_info.get("legacy_installed_names")
     ):
-        shared_peers = _find_shared_rule_peers(spec)
+        shared_peers = _find_shared_rule_peers(spec, home_dir)
         if shared_peers:
             owning_peers = [
                 p.id
@@ -2431,7 +2455,10 @@ def connected_for_curation(
     snapshot = read_pause_snapshot(data_dir)
     if snapshot is None or snapshot["paused"]:
         return False
-    spec = _find_client_spec(clients[kind])
+    try:
+        spec = _find_client_spec(clients[kind], home_dir=home_dir)
+    except ValueError:
+        return False
     home = home_dir or Path.home()
     receipt = _skill_binding(data_dir, spec)
     config = home / spec.rel_config_path
@@ -2459,10 +2486,64 @@ def connected_for_curation(
     return not corrupt and binding == {"client": spec.id, "version": 1}
 
 
-def _find_client_spec(client_id: str) -> AgentClientSpec:
+# Native clients resolve profiles at launch. Never apply the caller's environment
+# to a different explicit home, or let an override escape the selected home.
+_PROFILE_DIRS = {
+    "codex": ("CODEX_HOME", ".codex", ""),
+    "claude_code": ("CLAUDE_CONFIG_DIR", ".claude", ""),
+    "gemini_cli": ("GEMINI_CLI_HOME", ".gemini", ".gemini"),
+    "opencode": ("XDG_CONFIG_HOME", ".config/opencode", "opencode"),
+}
+
+
+def _profile_spec(spec: AgentClientSpec, home: Path) -> AgentClientSpec:
+    if spec.id not in _PROFILE_DIRS or home != Path.home():
+        return spec
+    variable, default, child = _PROFILE_DIRS[spec.id]
+    value = os.environ.get(variable)
+    if not value:
+        return spec
+    base = Path(value) / child
+    if (not base.is_absolute() or ".." in base.parts or not base.is_relative_to(home)
+            or base == home or any(ch in value for ch in ("\n", "\r"))):
+        raise ValueError(f"{variable} must point to a profile inside the selected home")
+    prefix = base.relative_to(home)
+    if str(prefix) == default and spec.id != "claude_code":
+        return spec
+
+    def relocate(path: str) -> str:
+        # Claude's global JSON sits beside ~/.claude by default but inside an override.
+        if spec.id == "claude_code" and path == ".claude.json":
+            return str(prefix / ".claude.json")
+        return str(prefix / Path(path).relative_to(default))
+
+    return replace(
+        spec, rel_config_path=relocate(spec.rel_config_path),
+        rel_skills_dir=relocate(spec.rel_skills_dir) if spec.rel_skills_dir else None,
+        rel_rule_path=relocate(spec.rel_rule_path) if spec.rel_rule_path else None,
+        rel_hook_path=relocate(spec.rel_hook_path) if spec.rel_hook_path else None,
+        detect_rel_paths=tuple(relocate(p) for p in spec.detect_rel_paths),
+    )
+
+
+def client_specs(home: Path) -> tuple[AgentClientSpec, ...]:
+    active = []
+    for spec in DEFAULT_AGENT_CLIENTS:
+        # A single unusable override must not prevent inspecting other clients.
+        with contextlib.suppress(ValueError):
+            active.append(_profile_spec(spec, home))
+    return tuple(active)
+
+
+def _same_profile(spec: AgentClientSpec, saved: dict[str, Any]) -> bool:
+    default = next(s for s in DEFAULT_AGENT_CLIENTS if s.id == spec.id)
+    return saved.get("profile_path", default.rel_config_path) == spec.rel_config_path
+
+
+def _find_client_spec(client_id: str, *, home_dir: Path | None = None) -> AgentClientSpec:
     for spec in DEFAULT_AGENT_CLIENTS:
         if spec.id == client_id:
-            return spec
+            return _profile_spec(spec, Path(home_dir).expanduser() if home_dir else Path.home())
     raise KeyError(f"Unknown client_id: {client_id}")
 
 
@@ -2620,7 +2701,7 @@ def _shared_rule_peers_needing_rule(
     workbench_url: str,
 ) -> list[str]:
     """Return peer client IDs sharing `spec.rel_rule_path` that still own or need the managed rule block."""
-    peers = _find_shared_rule_peers(spec)
+    peers = _find_shared_rule_peers(spec, home_dir)
     if not peers:
         return []
     rule_path = home_dir / spec.rel_rule_path if spec.rel_rule_path else None
@@ -2694,7 +2775,7 @@ def install_agent_mcp(
     Explicit `mode="compact"` / `profile="compact"` or explicit layer flags preserve full opt-in compatibility.
     """
     _require_editable(data_dir)
-    spec = _find_client_spec(client_id)
+    spec = _find_client_spec(client_id, home_dir=home_dir)
     allow_host_probe = home_dir is None
     home = Path(home_dir).expanduser() if home_dir else Path.home()
 
@@ -2830,7 +2911,7 @@ def uninstall_agent_mcp(
     profile: str = DEFAULT_MCP_PROFILE,
     force_strip_shared_rule: bool = False,
 ) -> dict[str, Any]:
-    spec = _find_client_spec(client_id)
+    spec = _find_client_spec(client_id, home_dir=home_dir)
     allow_host_probe = home_dir is None
     home = Path(home_dir).expanduser() if home_dir else Path.home()
     prof = profile if profile in VALID_MCP_PROFILES else DEFAULT_MCP_PROFILE
@@ -2847,6 +2928,9 @@ def uninstall_agent_mcp(
         snapshot = read_pause_snapshot(data_dir)
         if snapshot is None or not snapshot["paused"] or not _restorable_snapshot(snapshot):
             raise ValueError("Agent pause snapshot changed. Check the current settings before disconnecting.")
+        saved = snapshot["clients"].get(spec.id)
+        if saved and not _same_profile(spec, saved):
+            raise ValueError("Select the original paused profile before disconnecting.")
         if snapshot["clients"].pop(spec.id, None) is not None:
             atomic_write_json(_pause_snapshot_path(data_dir), snapshot, mode=0o600)
             removed_layers.append("paused_connection")
@@ -2900,7 +2984,7 @@ def set_agent_client_layers(
 ) -> dict[str, Any]:
     """Finely toggle individual Raw Memory layers (MCP, Rule, Skills, Hook) for one client."""
     _require_editable(data_dir)
-    spec = _find_client_spec(client_id)
+    spec = _find_client_spec(client_id, home_dir=home_dir)
     allow_host_probe = home_dir is None
     home = Path(home_dir).expanduser() if home_dir else Path.home()
 
@@ -2927,7 +3011,7 @@ def set_agent_client_layers(
             changed_layers.append(f"mcp:{prof}")
 
     if rule is not None and spec.rel_rule_path:
-        peers = [p.id for p in _find_shared_rule_peers(spec)]
+        peers = [p.id for p in _find_shared_rule_peers(spec, home_dir)]
         if rule:
             if _install_rule(spec, home_dir=home, data_dir=data_dir):
                 changed_layers.append("rule:on")
@@ -2986,7 +3070,7 @@ def slim_down_agent_client(
 ) -> dict[str, Any]:
     """1-click slim-down of a legacy 4-layer client to lightweight default (`cli` or `lite` MCP)."""
     _require_editable(data_dir)
-    spec = _find_client_spec(client_id)
+    spec = _find_client_spec(client_id, home_dir=home_dir)
     allow_host_probe = home_dir is None
     home = Path(home_dir).expanduser() if home_dir else Path.home()
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=DEFAULT_MCP_PROFILE)
@@ -3133,7 +3217,7 @@ def pause_all_agent_injections(
         }
 
     home = Path(home_dir).expanduser() if home_dir else Path.home()
-    for spec in DEFAULT_AGENT_CLIENTS:
+    for spec in client_specs(home):
         _check_skill_targets(spec, home, data_dir)
     st = get_agents_connect_status(
         data_dir,
@@ -3172,6 +3256,7 @@ def pause_all_agent_injections(
         tok = int((c.get("token_bill") or {}).get("startup_tokens") or 0)
         paused_client_objs.append(c)
         snapshot_clients[cid] = {
+            "profile_path": _find_client_spec(cid, home_dir=home).rel_config_path,
             "mcp_profile": (
                 str(mcp_l.get("profile") or DEFAULT_MCP_PROFILE)
                 if mcp_l.get("connected")
@@ -3203,7 +3288,7 @@ def pause_all_agent_injections(
     # config cannot strand other clients or leave an inconsistent pause snapshot.
     stripped_clients: dict[str, dict[str, Any]] = {}
     strip_errors: list[dict[str, str]] = []
-    for spec in DEFAULT_AGENT_CLIENTS:
+    for spec in client_specs(home):
         saved = snapshot_clients.get(spec.id)
         if not saved:
             continue
@@ -3314,7 +3399,13 @@ def resume_all_agent_injections(
     restored_ids: list[str] = []
     bundled = _load_bundled_skills(data_dir)
 
-    for spec in DEFAULT_AGENT_CLIENTS:
+    # A changed environment must never redirect a saved grant into another account.
+    for cid, saved in clients_snap.items():
+        active = _find_client_spec(cid, home_dir=home)
+        if not _same_profile(active, saved):
+            raise ValueError("Agent profile changed while paused. Select the original profile before resuming.")
+
+    for spec in client_specs(home):
         if spec.id in clients_snap and (clients_snap[spec.id] or {}).get("installed_skills"):
             _check_skill_targets(spec, home, data_dir, installing=True)
 
@@ -3322,7 +3413,7 @@ def resume_all_agent_injections(
         if not isinstance(saved, dict):
             continue
         try:
-            spec = _find_client_spec(str(cid))
+            spec = _find_client_spec(str(cid), home_dir=home)
         except KeyError:
             continue
         mcp_prof = saved.get("mcp_profile")
@@ -3387,7 +3478,7 @@ def get_client_injection_preview(
     workbench_url: str = "http://127.0.0.1:8765",
 ) -> dict[str, Any]:
     """Return verbatim injected files, exact modified paths, and per-layer token bill for a client."""
-    spec = _find_client_spec(client_id)
+    spec = _find_client_spec(client_id, home_dir=home_dir)
     home = Path(home_dir).expanduser() if home_dir else Path.home()
     allow_host_probe = home_dir is None
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=DEFAULT_MCP_PROFILE)
@@ -3668,7 +3759,7 @@ def _compute_clients_scan_fingerprint(
     """Fast (~0.3ms) filesystem stat fingerprint covering every client config/rule/skill/hook path."""
     root = Path(data_dir).expanduser()
     per_client: list[tuple[Any, ...]] = []
-    for spec in DEFAULT_AGENT_CLIENTS:
+    for spec in client_specs(home):
         cfg_path = home / spec.rel_config_path
         cfg_sig = _stat_sig(cfg_path)
         if spec.detect_rel_paths:
@@ -3688,7 +3779,7 @@ def _compute_clients_scan_fingerprint(
                     tuple((_stat_sig(sdir / nm), _stat_sig(sdir / nm / "SKILL.md")) for nm in names),
                 )
         host_sig = _probe_host_installed_cached(spec) if allow_host_probe else False
-        per_client.append((spec.id, cfg_sig, det_sig, rule_sig, hook_sig, skill_sigs, host_sig))
+        per_client.append((spec.id, spec.rel_config_path, cfg_sig, det_sig, rule_sig, hook_sig, skill_sigs, host_sig))
 
     skills_override_dir = root / "skills"
     override_sig = _stat_sig(skills_override_dir)
@@ -4007,7 +4098,7 @@ def get_agents_connect_status(
                 pause_state=pause_state,
                 include_token_bill=include_token_bill,
             )
-            for s in DEFAULT_AGENT_CLIENTS
+            for s in client_specs(home)
         ]
         if can_use_scan_cache and scan_cache_key is not None and scan_fp is not None:
             stored_hook_sig: tuple[Any, ...] | None = None

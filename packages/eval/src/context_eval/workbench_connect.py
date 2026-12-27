@@ -954,6 +954,17 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.post("/api/v1/connect/local/{client_id}/verify")
+    def verify_local_connection(client_id: str, request: Request) -> dict[str, Any]:
+        from .agent_probe import verify_agent_client
+
+        try:
+            return verify_agent_client(
+                client_id, data_dir=root, home_dir=home_dir, workbench_url=_resolve_workbench_url(request),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Unknown client") from exc
+
     @router.get("/api/v1/connect/local/{client_id}/injection-preview")
     def connect_local_injection_preview(client_id: str, request: Request) -> dict[str, Any]:
         wb_url = _resolve_workbench_url(request)

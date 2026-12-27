@@ -188,6 +188,8 @@ uv run raw-memory-eval bench run --suite longmemeval-s
 
 Open **Workbench → Connect Agents** at `http://127.0.0.1:8765/`. Choose one client, review the settings and connect it. Start a new conversation to verify recall. On `main`, the [11 agent integration presets](docs/AGENT_INSTALL.md) default to **9 CLI Skill** and **2 Lite MCP** installations. Nine support automatic MCP configuration. DeepSeek Harness and WorkBuddy require manual MCP setup.
 
+For builds with `raw-memory agent verify`, see [connecting and verifying individual clients](docs/agent-connections.md) to test Codex and a second assistant against the same library.
+
 For an optional Compact MCP connection in a client that uses `mcpServers`, replace `<HOME>` with your absolute home directory in this macOS installer example.
 
 ```json
