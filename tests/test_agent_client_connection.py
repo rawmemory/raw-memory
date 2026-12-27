@@ -208,9 +208,11 @@ def test_cross_profile_handoff_and_withdrawal(paths):
     async def session(binding):
         assert binding == ac.build_mcp_server_entry(root, profile="lite")
         params = StdioServerParameters(**binding, cwd=home)
-        async with stdio_client(params) as streams, ClientSession(*streams) as client:
-            await client.initialize()
-            yield client
+        # The SDK default may bind to a pytest capture stream without a file descriptor.
+        with (home / "sample-server.log").open("a") as err:
+            async with stdio_client(params, errlog=err) as streams, ClientSession(*streams) as client:
+                await client.initialize()
+                yield client
 
     async def exercise():
         subject = "OrchidLedger"
