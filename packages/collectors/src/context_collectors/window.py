@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -462,6 +462,15 @@ class WindowSample:
     from_document: str = ""
     accessibility_trusted: bool | None = None
 
+    def without_denied_labels(self) -> WindowSample:
+        """Never checkpoint or emit stale AX labels after an explicit denial."""
+        if self.accessibility_trusted is not False:
+            return self
+        return replace(
+            self, window_title="", document_path="", document_name="", document_ext="",
+            document_project="", from_app="", from_window_title="", from_document="",
+        )
+
     @property
     def wall_dwell_ms(self) -> int:
         return max(0, self.t_end - self.t_start)
@@ -566,17 +575,24 @@ def sample_macos_active_window() -> WindowSample | None:
         "  end try\n"
         '  set winTitle to ""\n'
         '  set axDoc to ""\n'
+        '  set axStatus to "unknown"\n'
         "  try\n"
         "    set fw to front window of frontApp\n"
-        "    try\n"
-        "      set winTitle to name of fw\n"
-        "    end try\n"
-        "    try\n"
-        '      set docVal to value of attribute "AXDocument" of fw\n'
-        "      if docVal is not missing value then set axDoc to docVal as text\n"
-        "    end try\n"
+        "    set candidateTitle to name of fw\n"
+        "    if candidateTitle is not missing value then\n"
+        "      set winTitle to candidateTitle as text\n"
+        '      set axStatus to "read"\n'
+        "      try\n"
+        '        set docVal to value of attribute "AXDocument" of fw\n'
+        "        if docVal is not missing value then set axDoc to docVal as text\n"
+        "      on error number docError\n"
+        '        if docError is -25211 then set axStatus to "denied"\n'
+        "      end try\n"
+        "    end if\n"
+        "  on error number windowError\n"
+        '    if windowError is -25211 then set axStatus to "denied"\n'
         "  end try\n"
-        '  return appName & "\t" & bundleId & "\t" & winTitle & "\t" & axDoc\n'
+        '  return axStatus & "\t" & appName & "\t" & bundleId & "\t" & winTitle & "\t" & axDoc\n'
         "end tell"
     )
     try:
@@ -591,19 +607,20 @@ def sample_macos_active_window() -> WindowSample | None:
         return None
     if proc.returncode != 0:
         return None
-    line = proc.stdout.strip()
-    if not line:
+    parts = proc.stdout.rstrip("\r\n").split("\t")
+    if len(parts) != 5:
         return None
-    parts = line.split("\t")
-    app_name = parts[0].strip() if len(parts) > 0 else ""
-    app_bundle = parts[1].strip() if len(parts) > 1 else ""
-    win_title = parts[2].strip() if len(parts) > 2 else ""
-    raw_doc = parts[3].strip() if len(parts) > 3 else ""
-    if not app_name:
+    ax_status, app_name, app_bundle, win_title, raw_doc = (value.strip() for value in parts)
+    if not app_name or ax_status not in {"read", "denied", "unknown"}:
         return None
     # Fail closed on blocked windows BEFORE exposing any title or AXDocument metadata
     if is_blocked_window(app_name, app_bundle, win_title):
         return None
+    # Only an explicit kAXErrorAPIDisabled (-25211) identifies denial. Missing
+    # windows and generic Automation errors are not evidence that AX is disabled.
+    trusted = {"read": True, "denied": False, "unknown": None}[ax_status]
+    if trusted is not True:
+        win_title = raw_doc = ""
     doc_meta = sanitize_ax_document(raw_doc) if raw_doc else None
     ts = now_ms()
     return WindowSample(
@@ -614,6 +631,7 @@ def sample_macos_active_window() -> WindowSample | None:
         t_end=ts,
         idle_seconds=idle,
         source_kind="macos_native",
+        accessibility_trusted=trusted,
         document_path=(doc_meta or {}).get("document_path", ""),
         document_name=(doc_meta or {}).get("document_name", ""),
         document_ext=(doc_meta or {}).get("document_ext", ""),
@@ -847,8 +865,8 @@ def fetch_activitywatch_window_samples(
     return samples
 
 
-def _sample_identity(sample: WindowSample) -> tuple[str, str, str]:
-    return (sample.app_name, sample.window_title, sample.document_path)
+def _sample_identity(sample: WindowSample) -> tuple[str, str, str, bool | None]:
+    return (sample.app_name, sample.window_title, sample.document_path, sample.accessibility_trusted)
 
 
 def _clone_sample(s: WindowSample) -> WindowSample:
@@ -928,7 +946,7 @@ def coalesce_window_samples(
     pending_flickers: list[WindowSample] = []
     pending_interrupted = False
     for seg, had_interrupt in merged:
-        if had_interrupt:
+        if had_interrupt or (collapsed and collapsed[-1].accessibility_trusted is not seg.accessibility_trusted):
             pending_interrupted = True
         if seg.active_dwell_ms < min_dwell_ms:
             pending_flickers.append(seg)
@@ -970,7 +988,8 @@ def coalesce_window_samples(
             prev_stable = collapsed[-1]
             # Fail-closed privacy: never leak a blocked or local_only window into a shareable window event
             if (
-                not is_blocked_window(prev_stable.app_name, prev_stable.app_bundle, prev_stable.window_title)
+                prev_stable.accessibility_trusted is seg.accessibility_trusted
+                and not is_blocked_window(prev_stable.app_name, prev_stable.app_bundle, prev_stable.window_title)
                 and (_is_shareable_window(prev_stable) or not _is_shareable_window(seg))
             ):
                 seg.from_app = prev_stable.app_name
@@ -985,6 +1004,7 @@ def coalesce_window_samples(
 
 def sample_to_raw_event(sample: WindowSample, *, device_id: str | None = None) -> RawEventIn:
     """Convert a coalesced `WindowSample` into a `RawEventIn` (`source='window'`)."""
+    sample = sample.without_denied_labels()
     dev = device_id or default_device_id()
     doc_label = sample.document_name.strip()
     if sample.window_title:
@@ -1031,6 +1051,9 @@ def sample_to_raw_event(sample: WindowSample, *, device_id: str | None = None) -
     # window's labels on this event, even when both are currently public.
     if sample.accessibility_trusted is not None:
         context["accessibility_trusted"] = bool(sample.accessibility_trusted)
+        context["window_title_status"] = (
+            "permission_denied" if not sample.accessibility_trusted else "present" if sample.window_title else "empty"
+        )
 
     summary_target = f"{sample.app_name} ({doc_label})" if doc_label else sample.app_name
     return RawEventIn(
@@ -1119,6 +1142,7 @@ class WindowFocusCollector:
             "activitywatch_reachable": aw_ok,
             "activitywatch_url": self.activitywatch_url,
             "native_macos_available": native_sample is not None,
+            "accessibility_trusted": native_sample.accessibility_trusted if native_sample else None,
             "native_sample_app": native_sample.app_name if native_sample else None,
             "native_sample_document": native_sample.document_name if (native_sample and native_sample.document_name) else None,
             "screen_locked": screen_locked,
@@ -1146,6 +1170,9 @@ class WindowFocusCollector:
             from_window_title=str(prev.get("from_window_title") or ""),
             from_document=str(prev.get("from_document") or ""),
             source_kind="macos_native",
+            accessibility_trusted=(
+                prev["accessibility_trusted"] if isinstance(prev.get("accessibility_trusted"), bool) else None
+            ),
         )
 
     @staticmethod
@@ -1183,6 +1210,7 @@ class WindowFocusCollector:
             "app_name": cur.app_name,
             "app_bundle": cur.app_bundle,
             "window_title": cur.window_title,
+            "accessibility_trusted": cur.accessibility_trusted,
             "document_path": cur.document_path,
             "document_name": cur.document_name,
             "document_ext": cur.document_ext,
@@ -1284,6 +1312,13 @@ class WindowFocusCollector:
 
             locked = bool(self._screen_lock_checker())
             cur = None if locked else self._native_sampler()
+            if cur is not None and cur.accessibility_trusted is False:
+                report.status = "degraded"
+                report.message = "macOS Accessibility denied. Only app-level focus is available."
+                cur = (
+                    None if is_blocked_window(cur.app_name, cur.app_bundle, cur.window_title)
+                    else cur.without_denied_labels()
+                )
 
             if locked or cur is None or cur.idle_seconds > self.max_idle_seconds:
                 # Screen lock or AFK threshold reached: flush any open session truncated at last real input
@@ -1317,6 +1352,7 @@ class WindowFocusCollector:
                     isinstance(prev, dict)
                     and prev.get("app_name") == cur.app_name
                     and prev.get("window_title") == cur.window_title
+                    and prev.get("accessibility_trusted") is cur.accessibility_trusted
                     and str(prev.get("document_path") or "") == cur.document_path
                     and cur.t_start - int(prev.get("t_end") or 0) <= 90_000
                 )
@@ -1382,6 +1418,9 @@ class WindowFocusCollector:
                         else:
                             # Sub-threshold switch (e.g. brief Cmd+Tab pass-through); preserve chain count
                             pending_flickers += 1 + flushed.flickers_skipped
+                    if isinstance(prev, dict) and prev.get("accessibility_trusted") is not cur.accessibility_trusted:
+                        prev_stable = None
+                        pending_flickers = 0
                     new_open = self._new_open_session(
                         cur,
                         prev_stable=prev_stable,

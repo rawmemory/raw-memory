@@ -456,6 +456,7 @@ final class AppState: ObservableObject {
             if seq > self.appliedPermissionSeq {
                 self.appliedPermissionSeq = seq
                 self.permissions = status
+                self.focusSensor?.recheckAccessibility()
             }
             self.isPermissionCheckInFlight = false
         }
@@ -471,6 +472,7 @@ final class AppState: ObservableObject {
         if seq > self.appliedPermissionSeq {
             self.appliedPermissionSeq = seq
             self.permissions = status
+            self.focusSensor?.recheckAccessibility()
         }
         return self.permissions
     }
