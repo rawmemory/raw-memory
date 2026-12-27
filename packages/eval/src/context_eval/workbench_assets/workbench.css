@@ -16458,3 +16458,22 @@
   @media (max-width: 580px) {
     .ch-repair-row { align-items: flex-start; flex-direction: column; gap: 7px; }
   }
+  .ch-watch { flex: none; }
+  .ch-watch button:not([hidden]) {
+    display: block; text-align: left; font: inherit; font-size: 12px; font-weight: 560;
+    width: calc(100% - 24px); margin: 0 12px 6px; padding: 8px 12px; cursor: pointer;
+    color: var(--accent); border: 0; border-radius: 10px; line-height: 1.5;
+    background: color-mix(in srgb,currentColor 8%,transparent);
+  }
+  .ch-watch button[data-tone="warn"] { color: var(--md-sys-color-warn, var(--fg)); }
+  .ch-watch button[data-tone="unknown"] { color: var(--muted); }
+  .ch-watch button:hover { background: color-mix(in srgb,currentColor 14%,transparent); }
+  .ch-history ol { padding: 0; margin: 10px 0; list-style: none; }
+  .ch-gap { padding: 8px 0 10px 16px; border-left: 2px solid var(--line); position: relative;
+    font-size: 13px; line-height: 1.7; color: var(--fg); overflow-wrap: anywhere; }
+  .ch-gap::before { position: absolute; content: ""; left: -5px; top: 15px; width: 8px; height: 8px;
+    background: var(--ch-check); border-radius: 50%; }
+  .ch-gap b { margin-right: 12px; }
+  .ch-range { font-size: 13px; }
+  .ch-next { color: var(--muted); font-size: 12px; }
+  .ch-next.seen { color: var(--ch-signal); }

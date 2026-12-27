@@ -664,6 +664,7 @@ _WORKBENCH_JS_MODULES: tuple[str, ...] = (
     "agents_plugins.js",
     "onboarding.js",
     "capture_health.js",
+    "capture_alerts.js",
     "channels.js",
     "vault.js",
     "debug.js",

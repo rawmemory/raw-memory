@@ -16,6 +16,7 @@ from context_hub.context_audit import report
 from context_hub.context_brief import build_brief, read_citation
 from context_hub.context_exchange import around, exchange
 from context_hub.context_http import check_query
+from context_hub.dream_runner import is_capture_privacy_paused
 from context_hub.models import now_ms
 from context_hub.store import HubStore, HubStoreError
 from context_hub.todo_attention import recent_reviews
@@ -25,8 +26,8 @@ from context_hub.todo_model import Lead, Pin, Record
 from context_hub.todo_review import Review
 from context_hub.todo_sources import Sources
 
+from . import workbench_capture_alerts, workbench_capture_health
 from . import workbench_capture_audit as capture
-from . import workbench_capture_health
 from .codex_resume import CodexResume
 from .plugin_manager import PluginManager
 
@@ -263,6 +264,24 @@ def build_todo_router(
         if result is None:
             raise HTTPException(409, "audit_busy")
         return result
+
+    alert_lock = Lock()
+
+    @api.get("/sources/alerts")
+    def source_alerts(request: Request) -> dict[str, int | bool]:
+        check_query(request)
+        if todos.hub.in_memory or not alert_lock.acquire(timeout=0.25):
+            raise HTTPException(503, "Capture check unavailable")
+        try:
+            path = todos.hub.db_path
+            installed = []
+            if plugins and not is_capture_privacy_paused(path.parent, read_only=True):
+                installed = plugins.list_capture_sources(read_only=True)
+            return workbench_capture_alerts.summary(path, now_ms(), installed)
+        except (sqlite3.Error, ValueError, TypeError, KeyError, OSError, AttributeError, OverflowError):
+            raise HTTPException(503, "Capture check unavailable") from None
+        finally:
+            alert_lock.release()
 
     @api.get("/sources/health")
     async def source_health(request: Request) -> dict[str, Any]:

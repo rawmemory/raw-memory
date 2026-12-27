@@ -2717,6 +2717,10 @@ function loadDebugBenchmarks(opts = {}) {
 }
 
 function switchTab(name, channelSource) {
+  if (name === "capture-health" && typeof window.openCaptureHealth === "function") {
+    window.openCaptureHealth();
+    return;
+  }
   if (name !== "feedback" && typeof _leaveBrowserSettings === "function" && !_leaveBrowserSettings(name, channelSource)) {
     _syncRouteHash();
     return;

@@ -73,6 +73,31 @@ function captureHealthContent(data, checks, labels, providers, actions=false) {
     return `<p><strong>${esc(webLabel(w.provider))}</strong> · ${fmt(w.visits)} 条访问 · ${fmt(w.turns)} 条结构化消息，其中 ${fmt(chat?.live_turns||0)} 条有实时采集标记${last}</p>`;
   }).join("");
   const webGaps = web.filter(w=>w.visits && !bySite.get(w.provider)?.live_turns).length;
+  function intervals() {
+    if (!Array.isArray(data.intervals)) return "";
+    const rows = data.intervals.map(item=>{
+      const peer = item.reason==="peer_only";
+      const stream = item.kind==="page_read" ? "网页正文" : "通知";
+      const other = item.kind==="page_read" ? "访问" : "可见消息";
+      const title = peer ? esc(labels.get(item.source)||item.source)+" · "+stream : "窗口标题";
+      const count = peer ? fmt(item.count)+" 条"+other+"，同期未见"+stream : fmt(item.count)+" 条前台记录缺少标题";
+      const detail = peer ? "" : [
+        item.prior_good_ms ? "前一次有标题 "+time(item.prior_good_ms) : "此前缺少可读样本，起点未知",
+        item.first_denied_ms ? "首次报告未授权 "+time(item.first_denied_ms) : ""
+      ].filter(Boolean).join(" · ");
+      const next = item.resumed_ms ? "再次观察到"+(peer?stream:"标题")+" "+time(item.resumed_ms) : "此后尚未观察到"+(peer?stream:"标题");
+      return `<li class="ch-gap"><div><b>${title}</b><span>${count}</span></div>
+        <div class="ch-range">${time(item.start_ms)} 至 ${time(item.last_ms)}</div>
+        ${detail?`<div class="ch-info">${detail}</div>`:""}
+        <div class="ch-next ${item.resumed_ms?"seen":""}">${next}</div></li>`;
+    });
+    const hint = data.intervals_truncated ? "最近 "+rows.length+" 段" : rows.length ? rows.length+" 段" : "未发现符合条件的时段";
+    return `<details class="ch-verify ch-history" ${rows.length && rows.length<=3?"open":""}>
+      <summary>近 30 天的异常时段 · ${hint}</summary>
+      <p class="ch-note">只看未删除且未过期的记录。时间标出首末样本，不能确定故障起止。连续 10 条空标题，或过去至少 3 天有记录、随后连续至少两个 24 小时仅有同来源对照活动时列出。对照数量不能用来估算漏采条数。</p>
+      ${rows.length?`<ol>${rows.join("")}</ol>`:""}
+    </details>`;
+  }
   function bookmarkDevices(check) {
     if (!check) return "";
     if (check.limit_exceeded) return '<p class="ch-note">有效书签超过 2 万条，本次未完成设备字段核对。</p>';
@@ -96,10 +121,11 @@ function captureHealthContent(data, checks, labels, providers, actions=false) {
       scan.last_complete_ms && "最近完成所选范围 "+time(scan.last_complete_ms),
       scan.first_incomplete_ms && "首次观察到未完成 "+time(scan.first_incomplete_ms)
     ].filter(Boolean).join(" · ");
-    const status = !row.enabled ? "未启用" : row.ok==null ? "暂无同步回执" : row.ok ? "上次成功" : "未完成";
+    const partial = scan.first_incomplete_ms && scan.first_incomplete_ms>(scan.last_complete_ms||0);
+    const status = !row.enabled ? "未启用" : partial ? "部分完成" : row.ok==null ? "暂无同步回执" : row.ok ? "上次成功" : "未完成";
     return `<p><strong>${label}</strong> · ${status}${facts?`<br><span class="ch-info">${facts}</span>`:""}</p>`;
   }
-  const failures = syncs.filter(r=>r.enabled && r.ok===false);
+  const failures = syncs.filter(r=>r.enabled && (r.ok===false || r.scan?.first_incomplete_ms>(r.scan?.last_complete_ms||0)));
   const seen = new Set(data.channels.map(r=>r.source));
   const missing = Array.from(labels).filter(([source])=>!seen.has(source) && source!=="vault").map(([,label])=>esc(label));
   return `<div class="ch-info">截至 ${time(data.as_of_ms)} · 按事件发生时间统计 · 仅本机可见</div>
@@ -112,6 +138,7 @@ function captureHealthContent(data, checks, labels, providers, actions=false) {
     ${captureRecoveryRows(data, labels, time, fmt, actions)}
     ${alerts.length ? `<section class="ch-warnings" aria-label="需要检查">${alerts.map(warning).join("")}</section>` : ""}
     ${web.length?`<details class="ch-verify"><summary>网页版 AI 对话${webGaps?" · "+webGaps+" 个站点有访问记录，未见实时采集标记":""}</summary><div class="ch-syncs">${webSummary}</div><p class="ch-note">按近 30 天支持的域名与对话来源分别计数。访问可能只是打开首页。历史导入不代表扩展正在采集，合并记录可能不再保留实时标记。</p></details>`:""}
+    ${intervals()}
     ${bookmarkDevices(data.bookmark_devices)}
     ${syncs.length?`<details class="ch-verify" ${failures.length?"open":""}><summary>插件同步记录${failures.length?" · "+failures.length+" 项未完成":""}</summary>
        <div class="ch-syncs">${syncs.map(syncDetail).join("")}</div>
@@ -230,6 +257,7 @@ function showCaptureHealth(tools) {
       const labels = new Map((STATE.warehouse?.sources||[]).map(s=>[s.source,_whSourceLabel(s)]));
       body.innerHTML = captureHealthContent(data, tools.checks(data.capture_windows), labels, tools.providers, true);
       body.scrollTop = 0;
+      document.dispatchEvent(new Event("capture-health-refreshed"));
     } catch (err) {
       if (!job.signal.aborted) body.innerHTML = '<p role="alert">暂时无法核对，请稍后刷新。当前采集状况未知。</p>';
     } finally {

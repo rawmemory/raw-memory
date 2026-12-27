@@ -270,6 +270,37 @@ live DOM observations from history and archive records. The pairing route
 only opens the panel. Only the owner's manual action can approve an ID.
 Extension preflight carries no body and does not grant read access.
 
+The local menu and visible Workbench use a separate, read-only
+`GET /api/todos/sources/alerts` check. Return only time, pause state and three
+counts. An unavailable check is unknown. Never send system notifications,
+read external sources, write state, or call the thirty-day audit on a timer.
+Stop Workbench requests on hide and page exit. Use the existing menu refresh
+cycle and discard late responses after sleep or privacy changes.
+
+* A recent window denial or a fresh notification helper failure counts as
+  blocked. Ignore disabled inputs, startup, stale or superseded heartbeats and
+  ambiguous denials. A good title wins a tie. For windows, examine at most
+  65 current rows and require a prior readable title for an empty-run hint.
+* Two failed syncs in succession, or a plugin reporting a still incomplete
+  scope, can warrant review. The latest result must be within 48 hours.
+  Single transient failures remain visible in details only.
+* An unpaired receiver plus a supported visit in a recent sample (at most
+  512 page visits) offers optional setup. This never counts as a fault.
+  Both indexed samples are limited to 48 hours. The menu icon changes only
+  on blocked signals. Absence of these signals cannot prove completeness.
+
+The detailed snapshot also reports the most recent 24 historical intervals,
+including a truncation flag. Unlike chart totals, exclude expired rows as
+well as withdrawals. Record runs of ten empty window-title samples, their
+first explicit denial, and subsequent readable sample separately. For a
+notification or page body, require at least three earlier active 24-hour
+buckets and at least two consecutive buckets of same-source peer evidence
+without that target. Report the first and last observed samples, peer volume,
+and next target sample if observed. The moving bounds do not establish the
+cause, exact outage time, missed volume, or durable recovery.
+See `tests/test_capture_alerts.py`, `tests/test_capture_intervals.py` and
+`CaptureAlertTests.swift`.
+
 See `tests/test_capture_health.py`, `tests/test_capture_recovery.py`,
 `tests/test_window_permission_recovery.py` and `tests/test_plugin_sync_health.py`.
 

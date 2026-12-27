@@ -1433,7 +1433,7 @@ class PluginManager:
                 self._log_locks[plugin_id] = lock
             return lock
 
-    def _load_state(self) -> dict[str, Any]:
+    def _load_state(self, *, read_only: bool = False) -> dict[str, Any]:
         default: dict[str, Any] = {
             "enabled": {},
             "meta": {},
@@ -1447,7 +1447,7 @@ class PluginManager:
         with self._state_lock:
             if not self.state_path.is_file():
                 return default
-            obj, is_corrupt = read_json_dict_safe(self.state_path)
+            obj, is_corrupt = read_json_dict_safe(self.state_path, backup_invalid=not read_only)
             if is_corrupt or not isinstance(obj, dict):
                 return {**default, "_corrupt": True}
             runs = dict(obj.get("last_runs") or {})
@@ -3052,22 +3052,29 @@ class PluginManager:
     ) -> list[dict[str, Any]]:
         return list(self.list_plugins_detailed(counts_map=counts_map)["plugins"])
 
-    def list_capture_sources(self) -> list[dict[str, Any]]:
+    def list_capture_sources(self, *, read_only: bool = False) -> list[dict[str, Any]]:
         """Private input to the owner snapshot. Do not return raw heartbeats via an API."""
-        sources = self.list_plugins_health_summary()
+        sources = (
+            self.list_plugins_health_summary(read_only=True)
+            if read_only else self.list_plugins_health_summary()
+        )
         for plugin in sources:
             if (plugin.get("daemon_status") or {}).get("configured"):
                 plugin["sensor_status"] = self._read_daemon_health_doc(plugin["id"])
         return sources
 
-    def list_plugins_health_summary(self) -> list[dict[str, Any]]:
+    def list_plugins_health_summary(self, *, read_only: bool = False) -> list[dict[str, Any]]:
         """Lightweight plugin metadata for Context Health (zero SQLite scans, subprocess forks, or log reads)."""
         if not self.plugins_dir.is_dir():
             return []
-        state = self._load_state()
+        state = self._load_state(read_only=True) if read_only else self._load_state()
+        if read_only and state.get("_corrupt"):
+            raise ValueError("Unreadable plugin state")
         last_runs = state.get("last_syncs") or {}
         meta_map = state.get("meta") or {}
-        privacy_paused = is_plugin_privacy_paused(self.root)
+        # The owner monitor checks the shared pause itself. Avoid writing a
+        # backup when polling and skip the unrelated stopped-daemon diagnosis.
+        privacy_paused = read_only or is_plugin_privacy_paused(self.root)
         degraded_dh_statuses = {"degraded", "error", "failed", "permission_required", "unhealthy"}
         ok_dh_statuses = {"ok", "healthy", "running"}
         plugins: list[dict[str, Any]] = []
@@ -3081,6 +3088,8 @@ class PluginManager:
                 manifest = self._load_manifest(entry)
             except Exception:
                 continue
+            if read_only and type(state["enabled"].get(manifest.id, False)) is not bool:
+                raise ValueError("Invalid plugin setting")
             enabled = self._is_enabled(manifest.id, state)
             privacy_override = self.get_plugin_privacy_override(manifest.id, state=state)
             meta = meta_map.get(manifest.id) or {}

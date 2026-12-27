@@ -56,7 +56,7 @@ def _notification_status(plugin: dict, end: int) -> dict[str, Any] | None:
     trust = doc.get("accessibility_trusted")
     if doc.get("paused") is True:
         state = "paused"
-    elif trust is False and state not in ("disabled", "paused", "no_scope"):
+    elif trust is False and state not in ("disabled", "paused", "no_scope", "starting"):
         state = "accessibility_denied"
     elif not isinstance(state, str) or state not in _NOTIF_STATES:
         if "notif_state" not in doc and doc.get("notif_attached") is False:
@@ -107,4 +107,9 @@ def capture_conditions(root: Path, plugins: list[dict], end: int) -> dict:
             if paused and status["state"] not in ("disabled", "no_scope"):
                 status = {"state": "paused"}
             notifications.append({"source": plugin["source_namespace"], **status})
-    return {"window": module("window"), "notifications": notifications, "web": receiver}
+    return {
+        "window": module("window"),
+        "browser": module("browser"),
+        "notifications": notifications,
+        "web": receiver,
+    }
