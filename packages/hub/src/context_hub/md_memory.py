@@ -1557,6 +1557,7 @@ class MarkdownMemoryStore:
         include_expired: bool = False,
         allow_local_only: bool = False,
         include_unbound: bool = False,
+        include_scheduled: bool = False,
     ) -> list[MarkdownCard]:
         effective_status: str | None = (
             (None if include_archived else "active") if status == "__default__" else status
@@ -1577,7 +1578,7 @@ class MarkdownMemoryStore:
             # active rows). Default listing, search and prompt injection are as of now.
             if not card.available(
                 today=today, include_expired=include_expired, allow_local_only=allow_local_only,
-                include_scheduled=status == "active", include_unbound=include_unbound,
+                include_scheduled=include_scheduled or status == "active", include_unbound=include_unbound,
             ):
                 continue
             if kind is not None and card.kind != kind.strip().lower():

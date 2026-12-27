@@ -230,6 +230,10 @@ in the same read-only snapshot as their rowid deltas. A missing trigger,
 older archive or revision change requires an exact query. Manual refresh
 recounts links immediately. A slower background result cannot replace a
 newer read. Active Markdown card caches also expire at local midnight.
+The memory timeline caches parsed file editions using the same card and manifest
+signatures as the Markdown store. Check scheduled start times, expiry and evidence
+access on every read, even if no files changed. Verify these transitions with
+`uv run pytest tests/test_wave3x_slow_apis.py tests/test_markdown_calendar_boundaries.py`.
 Unavailable onboarding evidence returns 503 and cannot establish first use.
 Verify with `uv run pytest tests/test_wave3r*.py tests/test_today_pulse_api.py`.
 

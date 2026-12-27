@@ -2086,72 +2086,46 @@ _MAX_VAULT_ATTACH_BODY_BYTES = 29 * 1024 * 1024
 _MD_TIMELINE_CARDS_LOCK = threading.Lock()
 _MD_TIMELINE_CARDS_CACHE: OrderedDict[str, tuple[tuple[Any, ...], list[Any]]] = OrderedDict()
 _MD_TIMELINE_CARDS_CACHE_MAX = 8
-_ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
-def _md_all_cards_signature(root: Path) -> tuple[Any, ...]:
-    """Full stat signature over `<data_dir>/memory/` (including `archive/`) for timeline card caching."""
-    base_sig = md_memory_dir_signature(root)
-    if not base_sig[0]:
-        return (False,)
-    mem_dir = memory_root_dir(root)
-    file_sigs: list[tuple[str, int, int]] = []
-    for sub in ("user", "projects", "decisions", ARCHIVE_DIR):
-        sub_dir = mem_dir / sub
-        if not sub_dir.is_dir() or sub_dir.is_symlink():
-            continue
-        with contextlib.suppress(OSError):
-            for path in sorted(sub_dir.rglob("*.md")):
-                if path.is_symlink():
-                    continue
-                rel = path.relative_to(mem_dir).as_posix()
-                if any(part.startswith(".") for part in Path(rel).parts):
-                    continue
-                st = path.lstat()
-                file_sigs.append((rel, int(st.st_mtime_ns), int(st.st_size)))
-    return (base_sig, tuple(file_sigs))
 
 
 def _get_md_all_cards_cached(root: Path) -> tuple[MarkdownMemoryStore, list[Any]]:
-    """Return `(md_store, md_all_cards)` cached by full directory/manifest/archive mtime+size signature."""
-    mem_dir = memory_root_dir(root)
-    md_store = MarkdownMemoryStore(mem_dir)
-    sig = _md_all_cards_signature(root)
-    if not sig[0]:
+    """Cache file editions, never the result of a time-sensitive visibility decision."""
+    md_store = MarkdownMemoryStore(memory_root_dir(root))
+    if md_store._offline():
+        raise ValueError("Markdown memory is offline")
+    if not is_markdown_memory_active(root):
         return md_store, []
-    cache_key = str(mem_dir.resolve()) if mem_dir.exists() else str(mem_dir)
-    with _MD_TIMELINE_CARDS_LOCK:
-        hit = _MD_TIMELINE_CARDS_CACHE.get(cache_key)
-        if hit is not None and hit[0] == sig:
-            _MD_TIMELINE_CARDS_CACHE.move_to_end(cache_key)
-            return md_store, list(hit[1])
-    cards = md_store.list_cards(
-        status=None,
-        include_archived=True,
-        include_expired=True,
-    )
-    with _MD_TIMELINE_CARDS_LOCK:
-        _MD_TIMELINE_CARDS_CACHE[cache_key] = (sig, list(cards))
-        _MD_TIMELINE_CARDS_CACHE.move_to_end(cache_key)
-        while len(_MD_TIMELINE_CARDS_CACHE) > _MD_TIMELINE_CARDS_CACHE_MAX:
-            _MD_TIMELINE_CARDS_CACHE.popitem(last=False)
-    return md_store, cards
+    # Same-byte-count external edits may restore the original modification time.
+    # Include inode and change time, including for the evidence manifest.
+    signature = md_store._dir_scan_signature(include_archived=True)
+    cache_key = str(md_store.root)
+    cards = None
+    if signature is not None:
+        with _MD_TIMELINE_CARDS_LOCK:
+            hit = _MD_TIMELINE_CARDS_CACHE.get(cache_key)
+            if hit is not None and hit[0] == signature:
+                _MD_TIMELINE_CARDS_CACHE.move_to_end(cache_key)
+                cards = hit[1]
+    if cards is None:
+        cards = md_store.list_cards(
+            status=None, include_archived=True, include_expired=True, include_scheduled=True,
+        )
+        if signature is not None:
+            with _MD_TIMELINE_CARDS_LOCK:
+                _MD_TIMELINE_CARDS_CACHE[cache_key] = (signature, cards)
+                _MD_TIMELINE_CARDS_CACHE.move_to_end(cache_key)
+                while len(_MD_TIMELINE_CARDS_CACHE) > _MD_TIMELINE_CARDS_CACHE_MAX:
+                    _MD_TIMELINE_CARDS_CACHE.popitem(last=False)
+    # Keep expired history in the timeline but never surface future entries early.
+    return md_store, [c for c in cards if c.available(include_expired=True)]
 
 
 def _filter_active_md_cards(all_cards: list[Any], *, today_iso: str) -> list[Any]:
-    """Derive active non-archived non-expired Markdown cards in memory (parity with `list_cards()`)."""
-    out: list[Any] = []
-    archive_prefix = f"{ARCHIVE_DIR}/"
-    for c in all_cards:
-        if c.rel_path.startswith(archive_prefix):
-            continue
-        if c.status != "active" or not c.available(today=today_iso):
-            continue
-        exp = (c.expires_at or "").strip()
-        if exp and len(exp) >= 10 and _ISO_DATE_PREFIX_RE.match(exp[:10]) and exp[:10] < today_iso:
-            continue
-        out.append(c)
-    return out
+    """Use the same precise date and millisecond validity checks as recall."""
+    return [
+        c for c in all_cards if c.status == "active" and not c.rel_path.startswith(f"{ARCHIVE_DIR}/")
+        and c.available(today=today_iso)
+    ]
 
 
 def _resolve_feed_target_ids(
