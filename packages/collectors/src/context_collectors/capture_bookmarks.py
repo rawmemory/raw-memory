@@ -36,9 +36,12 @@ def _receipt(db: sqlite3.Connection, src: BrowserProfileSource, sid: str, proof:
                   CASE WHEN deleted=0 AND (valid_until IS NULL OR valid_until>?)
                        THEN json_extract(event_json,'$.context') END,
                   CASE WHEN deleted=0 AND (valid_until IS NULL OR valid_until>?)
-                       THEN json_extract(event_json,'$.content.title') END
+                       THEN json_extract(event_json,'$.content.title') END,
+                  CASE WHEN deleted=0 AND (valid_until IS NULL OR valid_until>?)
+                            AND json_type(event_json,'$.device_id')='text'
+                       THEN json_extract(event_json,'$.device_id') END
            FROM raw_events WHERE source='browser' AND connector=? AND source_id=?""",
-        (now, now, connector, sid),
+        (now, now, now, connector, sid),
     ).fetchone()
     if not row:
         if withdrawals:
@@ -46,7 +49,7 @@ def _receipt(db: sqlite3.Connection, src: BrowserProfileSource, sid: str, proof:
             if db.execute("SELECT 1 FROM replay_tombstones WHERE key=?", (key,)).fetchone():
                 return "withdrawn"
         return "missing"
-    deleted, device_id, kind, expiry, stamp, tier, context, title = row
+    deleted, device_id, kind, expiry, stamp, tier, context, title, archived_device = row
     if kind != "bookmark":
         return "unverified"
     if deleted or (expiry is not None and expiry <= now):
@@ -59,10 +62,11 @@ def _receipt(db: sqlite3.Connection, src: BrowserProfileSource, sid: str, proof:
         return "unverified"
     if _bookmark_proof(ctx, title, tier, stamp) != proof:
         return "unverified"
-    # Device names can change. Equal metadata alone cannot prove that the
-    # receipt belongs to this device. Keep these records inside unverified.
-    if device != device_id:
-        return "device_id_only" if device_id and device else "unverified"
+    # A legacy index can still name the current device after a receipt changed.
+    if not all(isinstance(value, str) and value.strip() for value in (device, device_id, archived_device)):
+        return "unverified"
+    if device != device_id or device != archived_device:
+        return "device_id_only"
     return "matched"
 
 
