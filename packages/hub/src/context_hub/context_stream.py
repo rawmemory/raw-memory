@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
-from dataclasses import asdict, dataclass
+import threading
+from collections import OrderedDict
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from .context_changes import Cursor, Resnapshot, digest
@@ -64,27 +67,493 @@ def event_ref(raw_id: str) -> str:
     return digest("raw-context-v1", raw_id)
 
 
+_SAFE_NATIVE_ID_RE = re.compile(r"[a-zA-Z0-9_-]{1,128}")
+_OPAQUE_HANDLE_RE = re.compile(r"opaque\.[0-9a-f]{64}")
+_OPAQUE_HANDLE_LEN = 71  # len("opaque.") + 64 lowercase hex chars
+# Matches standard `ev_<ULID>` IDs accepted unconditionally by
+# `is_outbound_identifier("id", raw_id)`. Any row outside this exact Crockford
+# pattern is checked against `_is_safe_public_id` in Python so SQL filtering
+# can never drift from `public_id()` (including `""`, leading `-`, `>128` chars,
+# `opaque.*`, or `[A-Za-z0-9_-]` IDs containing redacted tokens like `cn_mobile`,
+# `cn_uscc`, or API key prefixes).
+_STANDARD_EV_ULID_GLOB = "ev_[0-7]" + "[0-9A-HJKMNP-TV-Z]" * 25
+_OPAQUE_CACHE_MAX_DBS = 32
+_OPAQUE_CACHE_MAX_ENTRIES_PER_DB = 16_384
+_OPAQUE_INCREMENTAL_ROWID_CAP = 2_000
+
+_RAW_EVENTS_BOUNDS_SQL = """
+SELECT
+    (SELECT rowid FROM raw_events ORDER BY rowid ASC LIMIT 1),
+    (SELECT id    FROM raw_events ORDER BY rowid ASC LIMIT 1),
+    (SELECT rowid FROM raw_events ORDER BY rowid DESC LIMIT 1),
+    (SELECT id    FROM raw_events ORDER BY rowid DESC LIMIT 1)
+"""
+
+_StatSig = tuple[int, int, int, int]
+_DiskSig = tuple[_StatSig | None, _StatSig | None]
+_DbCacheKey = tuple[str, int, int, bytes | None]
+
+
+@dataclass
+class _OpaqueDbCache:
+    refresh_lock: threading.Lock = field(default_factory=threading.Lock)
+    initialized: bool = False
+    schema_version: int = -1
+    bare_file_sig: tuple[int, int] | None = None
+    min_rowid: int = 0
+    min_rowid_id: str | None = None
+    high_water_rowid: int = 0
+    high_water_id: str | None = None
+    last_disk_sig: _DiskSig = (None, None)
+    event_ref_fn: Any = None
+    opaque_ids: set[str] = field(default_factory=set)
+    ref_to_id: dict[str, str] = field(default_factory=dict)
+    overflowed: bool = False
+
+
+_OPAQUE_CACHE_LOCK = threading.Lock()
+_OPAQUE_DB_CACHES: OrderedDict[_DbCacheKey, _OpaqueDbCache] = OrderedDict()
+
+
+def _clear_opaque_handle_cache() -> None:
+    """Reset the in-process opaque handle cache (used by tests and benchmarks)."""
+    with _OPAQUE_CACHE_LOCK:
+        _OPAQUE_DB_CACHES.clear()
+
+
+def _is_safe_public_id(raw_id: str) -> bool:
+    return not raw_id.startswith("-") and (
+        is_outbound_identifier("id", raw_id)
+        or (_SAFE_NATIVE_ID_RE.fullmatch(raw_id) is not None and _safe(raw_id) == raw_id)
+    )
+
+
 def public_id(raw_id: str) -> str:
     """Keep native event handles when safe. Never encode raw PII inside a cursor."""
-    if not raw_id.startswith("-") and (is_outbound_identifier("id", raw_id) or (
-        re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", raw_id) and _safe(raw_id) == raw_id
-    )):
+    if _is_safe_public_id(raw_id):
         return raw_id
     return "opaque." + event_ref(raw_id)
+
+
+def _main_db_file(conn: sqlite3.Connection) -> str:
+    for row in conn.execute("PRAGMA database_list"):
+        if row[1] == "main":
+            return row[2] if isinstance(row[2], str) else ""
+    return ""
+
+
+def _stat_file_sig(path: str) -> _StatSig | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _read_disk_sig(db_file: str) -> _DiskSig:
+    return (_stat_file_sig(db_file), _stat_file_sig(db_file + "-wal"))
+
+
+def _is_query_only(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("PRAGMA query_only").fetchone()
+    return bool(row and row[0])
+
+
+def _read_cursor_key(conn: sqlite3.Connection) -> bytes | None:
+    try:
+        row = conn.execute(
+            "SELECT secret FROM context_cursor_key WHERE singleton=1"
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return bytes(row[0]) if row and row[0] is not None else None
+
+
+def _read_raw_events_bounds(
+    conn: sqlite3.Connection,
+) -> tuple[int, str | None, int, str | None] | None:
+    try:
+        row = conn.execute(_RAW_EVENTS_BOUNDS_SQL).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if row is None:
+        return (0, None, 0, None)
+    min_rid = int(row[0]) if row[0] is not None else 0
+    min_id = row[1] if isinstance(row[1], str) else None
+    max_rid = int(row[2]) if row[2] is not None else 0
+    max_id = row[3] if isinstance(row[3], str) else None
+    return (min_rid, min_id, max_rid, max_id)
+
+
+def _rowid_matches(conn: sqlite3.Connection, rowid: int, expected_id: str | None) -> bool:
+    if rowid <= 0 or expected_id is None:
+        return False
+    row = conn.execute("SELECT id FROM raw_events WHERE rowid = ?", (rowid,)).fetchone()
+    return bool(row is not None and row[0] == expected_id)
+
+
+def _verify_raw_id_exists(conn: sqlite3.Connection, raw_id: str) -> str | None:
+    row = conn.execute(
+        "SELECT id FROM raw_events WHERE id = ? LIMIT 1", (raw_id,)
+    ).fetchone()
+    if row is not None and isinstance(row[0], str):
+        return row[0]
+    return None
+
+
+def _scan_non_ulid_ids(conn: sqlite3.Connection) -> list[str]:
+    """Scan only non-`ev_<ULID>` rows using the narrow PK covering index."""
+    try:
+        rows = conn.execute(
+            "SELECT id FROM raw_events INDEXED BY sqlite_autoindex_raw_events_1 "
+            "WHERE id IS NOT NULL AND id NOT GLOB ?",
+            (_STANDARD_EV_ULID_GLOB,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = conn.execute(
+            "SELECT id FROM raw_events WHERE id IS NOT NULL AND id NOT GLOB ?",
+            (_STANDARD_EV_ULID_GLOB,),
+        ).fetchall()
+    return [row[0] for row in rows if isinstance(row[0], str)]
+
+
+def _scan_non_ulid_ids_range(
+    conn: sqlite3.Connection, after_rowid: int, through_rowid: int
+) -> list[str]:
+    """Incrementally scan only rows with `after_rowid < rowid <= through_rowid`."""
+    rows = conn.execute(
+        "SELECT id FROM raw_events "
+        "WHERE rowid > ? AND rowid <= ? AND id IS NOT NULL AND id NOT GLOB ?",
+        (after_rowid, through_rowid, _STANDARD_EV_ULID_GLOB),
+    ).fetchall()
+    return [row[0] for row in rows if isinstance(row[0], str)]
+
+
+def _scan_opaque_direct(conn: sqlite3.Connection, target_ref: str) -> str | None:
+    current_ref_fn = event_ref
+    for raw_id in _scan_non_ulid_ids(conn):
+        if not _is_safe_public_id(raw_id) and current_ref_fn(raw_id) == target_ref:
+            return raw_id
+    return None
+
+
+def _get_or_create_db_cache(cache_key: _DbCacheKey) -> _OpaqueDbCache:
+    with _OPAQUE_CACHE_LOCK:
+        entry = _OPAQUE_DB_CACHES.get(cache_key)
+        if entry is None:
+            entry = _OpaqueDbCache()
+            _OPAQUE_DB_CACHES[cache_key] = entry
+            while len(_OPAQUE_DB_CACHES) > _OPAQUE_CACHE_MAX_DBS:
+                _OPAQUE_DB_CACHES.popitem(last=False)
+        else:
+            _OPAQUE_DB_CACHES.move_to_end(cache_key)
+        return entry
+
+
+def _resolve_in_write_tx(
+    conn: sqlite3.Connection,
+    entry: _OpaqueDbCache,
+    target_ref: str,
+    schema_version: int,
+    bare_sig: tuple[int, int] | None,
+    min_rid: int,
+    min_id: str | None,
+    max_rid: int,
+    max_id: str | None,
+) -> str | None:
+    """Resolve inside an uncommitted read-write tx without mutating shared cache."""
+    if max_rid == 0:
+        return None
+    current_ref_fn = event_ref
+    with _OPAQUE_CACHE_LOCK:
+        if entry.initialized:
+            if entry.event_ref_fn is current_ref_fn:
+                candidate = entry.ref_to_id.get(target_ref)
+            else:
+                candidate = next(
+                    (rid for rid in entry.opaque_ids if current_ref_fn(rid) == target_ref),
+                    None,
+                )
+            hw_rid = entry.high_water_rowid
+            hw_id = entry.high_water_id
+            cached_min_rid = entry.min_rowid
+            cached_min_id = entry.min_rowid_id
+            cached_schema = entry.schema_version
+            cached_bare_sig = entry.bare_file_sig
+        else:
+            candidate = None
+            hw_rid = 0
+            hw_id = None
+            cached_min_rid = 0
+            cached_min_id = None
+            cached_schema = -1
+            cached_bare_sig = None
+
+    if candidate is not None:
+        verified = _verify_raw_id_exists(conn, candidate)
+        if verified is not None:
+            return verified
+
+    if (
+        hw_rid > 0
+        and cached_schema == schema_version
+        and cached_bare_sig == bare_sig
+        and cached_min_rid == min_rid
+        and cached_min_id == min_id
+        and 0 < max_rid - hw_rid <= _OPAQUE_INCREMENTAL_ROWID_CAP
+        and _rowid_matches(conn, hw_rid, hw_id)
+    ):
+        for raw_id in _scan_non_ulid_ids_range(conn, hw_rid, max_rid):
+            if not _is_safe_public_id(raw_id) and current_ref_fn(raw_id) == target_ref:
+                return raw_id
+
+    return _scan_opaque_direct(conn, target_ref)
+
+
+def _lookup_and_verify(
+    conn: sqlite3.Connection,
+    entry: _OpaqueDbCache,
+    target_ref: str,
+    *,
+    allow_evict: bool,
+) -> str | None:
+    current_ref_fn = event_ref
+    with _OPAQUE_CACHE_LOCK:
+        if entry.event_ref_fn is not current_ref_fn:
+            entry.ref_to_id = {current_ref_fn(rid): rid for rid in entry.opaque_ids}
+            entry.event_ref_fn = current_ref_fn
+        candidate = entry.ref_to_id.get(target_ref)
+        overflowed = entry.overflowed
+
+    if candidate is not None:
+        verified = _verify_raw_id_exists(conn, candidate)
+        if verified is not None:
+            return verified
+        if allow_evict:
+            with _OPAQUE_CACHE_LOCK:
+                if entry.ref_to_id.get(target_ref) == candidate:
+                    entry.ref_to_id.pop(target_ref, None)
+                entry.opaque_ids.discard(candidate)
+        if not overflowed:
+            return None
+
+    if overflowed:
+        return _scan_opaque_direct(conn, target_ref)
+    return None
+
+
+def _sync_and_resolve_opaque(
+    conn: sqlite3.Connection,
+    entry: _OpaqueDbCache,
+    db_file: str,
+    target_ref: str,
+    schema_version: int,
+    bare_sig: tuple[int, int] | None,
+    min_rid: int,
+    min_id: str | None,
+    max_rid: int,
+    max_id: str | None,
+) -> str | None:
+    """Sync the bounded rowid-watermarked cache and resolve `target_ref`."""
+    current_ref_fn = event_ref
+
+    # Fast path: warm cache already matches current bounds (no refresh_lock needed).
+    with _OPAQUE_CACHE_LOCK:
+        warm_ready = (
+            entry.initialized
+            and entry.schema_version == schema_version
+            and entry.bare_file_sig == bare_sig
+            and entry.min_rowid == min_rid
+            and entry.min_rowid_id == min_id
+            and entry.high_water_rowid == max_rid
+            and entry.high_water_id == max_id
+        )
+    if warm_ready:
+        return _lookup_and_verify(conn, entry, target_ref, allow_evict=True)
+
+    # Refresh path: serialize per-DB refreshes to avoid cold-start thundering herd.
+    # Deadlock-free because uncommitted write transactions never acquire refresh_lock.
+    with entry.refresh_lock:
+        # Read disk signature BEFORE DB bounds so concurrent deletes cannot hide behind a newer sig.
+        disk_sig = _read_disk_sig(db_file)
+        if disk_sig[0] is not None and bare_sig is not None:
+            bare_sig = (disk_sig[0][2], disk_sig[0][3])
+        bounds = _read_raw_events_bounds(conn)
+        if bounds is None:
+            return _scan_opaque_direct(conn, target_ref)
+        min_rid, min_id, max_rid, max_id = bounds
+        schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+
+        with _OPAQUE_CACHE_LOCK:
+            initialized = entry.initialized
+            cached_schema = entry.schema_version
+            cached_bare_sig = entry.bare_file_sig
+            cached_min_rid = entry.min_rowid
+            cached_min_id = entry.min_rowid_id
+            hw_rid = entry.high_water_rowid
+            hw_id = entry.high_water_id
+            last_disk_sig = entry.last_disk_sig
+
+        # Already synced by a concurrent thread while waiting on refresh_lock.
+        if (
+            initialized
+            and cached_schema == schema_version
+            and cached_bare_sig == bare_sig
+            and cached_min_rid == min_rid
+            and cached_min_id == min_id
+            and hw_rid == max_rid
+            and hw_id == max_id
+        ):
+            return _lookup_and_verify(conn, entry, target_ref, allow_evict=True)
+
+        # Older concurrent read_snapshot(): never downgrade or evict shared cache.
+        if (
+            initialized
+            and conn.in_transaction
+            and cached_schema == schema_version
+            and cached_bare_sig == bare_sig
+            and max_rid < hw_rid
+            and disk_sig == last_disk_sig
+        ):
+            resolved = _lookup_and_verify(conn, entry, target_ref, allow_evict=False)
+            if resolved is not None:
+                return resolved
+            return _scan_opaque_direct(conn, target_ref)
+
+        # Incremental advance when rows were strictly appended within the cap.
+        # Note: on bare non-WAL DBs (`cursor_key is None`), normal INSERTs update
+        # the main DB file's mtime/size, so `bare_file_sig` changes on append;
+        # matching `min_rowid/min_rowid_id` + `high_water_rowid/high_water_id`
+        # validates strict append and updates `bare_file_sig` in lockstep.
+        can_advance = (
+            initialized
+            and cached_schema == schema_version
+            and hw_rid > 0
+            and cached_min_rid == min_rid
+            and cached_min_id == min_id
+            and 0 < max_rid - hw_rid <= _OPAQUE_INCREMENTAL_ROWID_CAP
+            and _rowid_matches(conn, hw_rid, hw_id)
+        )
+        if can_advance:
+            new_opaque = [
+                rid
+                for rid in _scan_non_ulid_ids_range(conn, hw_rid, max_rid)
+                if not _is_safe_public_id(rid)
+            ]
+            with _OPAQUE_CACHE_LOCK:
+                if entry.event_ref_fn is not current_ref_fn:
+                    entry.ref_to_id = {
+                        current_ref_fn(rid): rid for rid in entry.opaque_ids
+                    }
+                    entry.event_ref_fn = current_ref_fn
+                for rid in new_opaque:
+                    if rid in entry.opaque_ids:
+                        continue
+                    if len(entry.opaque_ids) < _OPAQUE_CACHE_MAX_ENTRIES_PER_DB:
+                        entry.opaque_ids.add(rid)
+                        entry.ref_to_id[current_ref_fn(rid)] = rid
+                    else:
+                        entry.overflowed = True
+                entry.bare_file_sig = bare_sig
+                entry.high_water_rowid = max_rid
+                entry.high_water_id = max_id
+                entry.last_disk_sig = disk_sig
+            return _lookup_and_verify(conn, entry, target_ref, allow_evict=True)
+
+        # Cold build or full rebuild (shrink, truncation, schema change, tail reuse, or large jump).
+        new_opaque_ids: set[str] = set()
+        new_ref_to_id: dict[str, str] = {}
+        new_overflowed = False
+        if max_rid > 0:
+            for rid in _scan_non_ulid_ids(conn):
+                if _is_safe_public_id(rid):
+                    continue
+                if len(new_opaque_ids) < _OPAQUE_CACHE_MAX_ENTRIES_PER_DB:
+                    new_opaque_ids.add(rid)
+                    new_ref_to_id[current_ref_fn(rid)] = rid
+                else:
+                    new_overflowed = True
+        with _OPAQUE_CACHE_LOCK:
+            entry.initialized = True
+            entry.schema_version = schema_version
+            entry.bare_file_sig = bare_sig
+            entry.min_rowid = min_rid
+            entry.min_rowid_id = min_id
+            entry.high_water_rowid = max_rid
+            entry.high_water_id = max_id
+            entry.last_disk_sig = disk_sig
+            entry.event_ref_fn = current_ref_fn
+            entry.opaque_ids = new_opaque_ids
+            entry.ref_to_id = new_ref_to_id
+            entry.overflowed = new_overflowed
+        return _lookup_and_verify(conn, entry, target_ref, allow_evict=True)
 
 
 def internal_id(conn: sqlite3.Connection, handle: str) -> str:
     if not handle.startswith("opaque."):
         return handle
-    # Only legacy/custom IDs require this scan. Even a forged handle still has
-    # to pass the caller's current access check.
-    if re.fullmatch(r"opaque\.[0-9a-f]{64}", handle):
-        conn.create_function("rm_event_ref", 1, event_ref, deterministic=True)
-        row = conn.execute(
-            "SELECT id FROM raw_events WHERE rm_event_ref(id)=?", (handle[7:],)
-        ).fetchone()
-        if row:
-            return row[0]
+    # Reject syntactically invalid `opaque.*` handles in O(1) without touching SQLite.
+    if len(handle) != _OPAQUE_HANDLE_LEN or not _OPAQUE_HANDLE_RE.fullmatch(handle):
+        raise HubStoreError("Evidence unavailable. Refresh the timeline.", 409)
+    target_ref = handle[7:]
+
+    db_file = _main_db_file(conn)
+    if not db_file:
+        # In-memory / temporary DBs stay strictly isolated from the shared file cache.
+        resolved = _scan_opaque_direct(conn, target_ref)
+        if resolved is not None:
+            return resolved
+        raise HubStoreError("Evidence unavailable. Refresh the timeline.", 409)
+
+    db_stat = _stat_file_sig(db_file)
+    if db_stat is None:
+        resolved = _scan_opaque_direct(conn, target_ref)
+        if resolved is not None:
+            return resolved
+        raise HubStoreError("Evidence unavailable. Refresh the timeline.", 409)
+
+    bounds = _read_raw_events_bounds(conn)
+    if bounds is None:
+        resolved = _scan_opaque_direct(conn, target_ref)
+        if resolved is not None:
+            return resolved
+        raise HubStoreError("Evidence unavailable. Refresh the timeline.", 409)
+
+    min_rid, min_id, max_rid, max_id = bounds
+    schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+    cursor_key = _read_cursor_key(conn)
+    bare_sig = (db_stat[2], db_stat[3]) if cursor_key is None else None
+    cache_key: _DbCacheKey = (db_file, db_stat[0], db_stat[1], cursor_key)
+    entry = _get_or_create_db_cache(cache_key)
+
+    in_write_tx = bool(conn.in_transaction) and not _is_query_only(conn)
+    if in_write_tx:
+        resolved = _resolve_in_write_tx(
+            conn,
+            entry,
+            target_ref,
+            schema_version,
+            bare_sig,
+            min_rid,
+            min_id,
+            max_rid,
+            max_id,
+        )
+    else:
+        resolved = _sync_and_resolve_opaque(
+            conn,
+            entry,
+            db_file,
+            target_ref,
+            schema_version,
+            bare_sig,
+            min_rid,
+            min_id,
+            max_rid,
+            max_id,
+        )
+    if resolved is not None:
+        return resolved
     raise HubStoreError("Evidence unavailable. Refresh the timeline.", 409)
 
 
