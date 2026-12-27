@@ -19,6 +19,8 @@ import os
 import re
 import sqlite3
 import stat
+import threading
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -102,8 +104,16 @@ _SELF_RECALL_RE = re.compile(
     r"\b(?:what|which|where|when|why|how)\s+(?:(?:did|do|have|was) )?I\b", re.I
 )
 
+_MODEL_CACHE_LOCK = threading.Lock()
 _MODEL_CACHE: dict[str, Any] = {}
 _RERANKER_CACHE: dict[str, Any] = {}
+
+_DIRECT_EMBED_CACHE_MAX_ENTRIES = 256
+_DIRECT_EMBED_CACHE_MAX_CHARS = 1024
+_DIRECT_EMBED_CACHE_MAX_BATCH = 16
+_DIRECT_EMBED_CACHE_LOCK = threading.Lock()
+# (model_name, clipped_text) -> (embedder_ref_or_id, dim, float32_vec_bytes)
+_DIRECT_EMBED_CACHE: OrderedDict[tuple[str, str], tuple[Any, int, bytes]] = OrderedDict()
 
 
 def query_targets_assistant(query: str) -> bool:
@@ -228,11 +238,17 @@ def text_sha256(text: str) -> str:
 
 def get_embedder(model_name: str = DEFAULT_EMBED_MODEL) -> Any:
     """Lazily load and cache a local ONNX `fastembed.TextEmbedding` model."""
-    if model_name not in _MODEL_CACHE:
-        from fastembed import TextEmbedding
+    cached = _MODEL_CACHE.get(model_name)
+    if cached is not None:
+        return cached
+    with _MODEL_CACHE_LOCK:
+        cached = _MODEL_CACHE.get(model_name)
+        if cached is None:
+            from fastembed import TextEmbedding
 
-        _MODEL_CACHE[model_name] = TextEmbedding(model_name=model_name)
-    return _MODEL_CACHE[model_name]
+            cached = TextEmbedding(model_name=model_name)
+            _MODEL_CACHE[model_name] = cached
+        return cached
 
 
 def get_reranker(model_name: str = DEFAULT_RERANK_MODEL) -> Any:
@@ -446,23 +462,100 @@ class PersistentEmbedCache:
         return mat
 
 
+def clear_direct_embed_cache() -> None:
+    """Clear the bounded in-memory query LRU cache used by `embed_texts_direct`."""
+    with _DIRECT_EMBED_CACHE_LOCK:
+        _DIRECT_EMBED_CACHE.clear()
+
+
+def _embedder_identity_token(embedder: Any) -> Any:
+    try:
+        return weakref.ref(embedder)
+    except TypeError:
+        return id(embedder)
+
+
+def _matches_embedder_token(token: Any, embedder: Any) -> bool:
+    if isinstance(token, weakref.ReferenceType):
+        return token() is embedder
+    return token == id(embedder)
+
+
 def embed_texts_direct(
     texts: list[str],
     *,
     model_name: str = DEFAULT_EMBED_MODEL,
     batch_size: int = 64,
 ) -> Any:
-    """Encode texts directly into L2-normalized float32 vectors without external cache."""
+    """Encode texts directly into L2-normalized float32 vectors with a bounded short-query RAM LRU."""
     import numpy as np
 
     if not texts:
         return np.zeros((0, 0), dtype=np.float32)
+
     embedder = get_embedder(model_name)
-    vecs = list(embedder.embed([t[:2000] for t in texts], batch_size=batch_size))
-    mat = np.asarray(vecs, dtype=np.float32)
-    norms = np.linalg.norm(mat, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0
-    return mat / norms
+    clipped = [t[:2000] for t in texts]
+
+    # Bulk indexing batches bypass the compact short-query LRU so they never evict hot recall queries.
+    if len(clipped) > _DIRECT_EMBED_CACHE_MAX_BATCH:
+        vecs = list(embedder.embed(clipped, batch_size=batch_size))
+        mat = np.asarray(vecs, dtype=np.float32)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        return mat / norms
+
+    cached_rows: dict[int, tuple[int, bytes]] = {}
+    missing_order: list[str] = []
+    missing_seen: set[str] = set()
+    dim = 0
+
+    with _DIRECT_EMBED_CACHE_LOCK:
+        for idx, txt in enumerate(clipped):
+            if len(txt) <= _DIRECT_EMBED_CACHE_MAX_CHARS:
+                key = (model_name, txt)
+                hit = _DIRECT_EMBED_CACHE.get(key)
+                if hit is not None and _matches_embedder_token(hit[0], embedder):
+                    _DIRECT_EMBED_CACHE.move_to_end(key)
+                    cached_rows[idx] = (hit[1], hit[2])
+                    if dim == 0:
+                        dim = hit[1]
+                    continue
+            if txt not in missing_seen:
+                missing_seen.add(txt)
+                missing_order.append(txt)
+
+    computed: dict[str, bytes] = {}
+    if missing_order:
+        vecs = list(embedder.embed(missing_order, batch_size=batch_size))
+        mat = np.asarray(vecs, dtype=np.float32)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        normed = np.asarray(mat / norms, dtype=np.float32)
+        if dim == 0 and normed.ndim == 2:
+            dim = int(normed.shape[1])
+        emb_tok = _embedder_identity_token(embedder)
+        to_cache: list[tuple[tuple[str, str], tuple[Any, int, bytes]]] = []
+        for i, txt in enumerate(missing_order):
+            row_vec = np.ascontiguousarray(normed[i], dtype=np.float32)
+            vec_bytes = row_vec.tobytes()
+            computed[txt] = vec_bytes
+            if len(txt) <= _DIRECT_EMBED_CACHE_MAX_CHARS:
+                to_cache.append(((model_name, txt), (emb_tok, int(row_vec.shape[0]), vec_bytes)))
+        if to_cache:
+            with _DIRECT_EMBED_CACHE_LOCK:
+                for key, val in to_cache:
+                    _DIRECT_EMBED_CACHE[key] = val
+                    _DIRECT_EMBED_CACHE.move_to_end(key)
+                while len(_DIRECT_EMBED_CACHE) > _DIRECT_EMBED_CACHE_MAX_ENTRIES:
+                    _DIRECT_EMBED_CACHE.popitem(last=False)
+
+    # Always allocate a fresh writable float32 array so callers can never mutate cached vectors.
+    out = np.empty((len(clipped), dim), dtype=np.float32)
+    for idx, txt in enumerate(clipped):
+        hit_pair = cached_rows.get(idx)
+        vec_bytes = hit_pair[1] if hit_pair is not None else computed[txt]
+        out[idx] = np.frombuffer(vec_bytes, dtype=np.float32)
+    return out
 
 
 def cosine_top_k(

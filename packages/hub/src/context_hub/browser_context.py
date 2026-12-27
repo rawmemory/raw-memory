@@ -6,10 +6,17 @@ identifiers and measurements, never titles, bodies, URLs, form fields or labels.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
+import os
 import re
 import sqlite3
-from collections import defaultdict
+import stat
+import threading
+from collections import OrderedDict, defaultdict
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -1361,11 +1368,11 @@ def _extract_en_token_set(norm_text: str) -> set[str]:
 
 
 def _ascii_bounded_in(needle: str, haystack: str) -> bool:
-    if not needle or not haystack:
+    if not needle or not haystack or needle not in haystack:
         return False
     if all(ord(ch) < 128 for ch in needle):
         return re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", haystack) is not None
-    return needle in haystack
+    return True
 
 
 def _generic_zh_char_mask(val: str, generic_set: frozenset[str]) -> list[bool]:
@@ -1417,10 +1424,15 @@ def _score_zh_unit_in_text(
     return 0.0, False
 
 
-def _score_en_unit_in_set(val: str, stem: str, doc_en: set[str]) -> bool:
+def _score_en_unit_in_set(
+    val: str,
+    stem: str,
+    doc_en: AbstractSet[str],
+    doc_prefix4: AbstractSet[str] | None = None,
+) -> bool:
     if val in doc_en or stem in doc_en:
         return True
-    if len(stem) >= 4:
+    if len(stem) >= 4 and (doc_prefix4 is None or stem[:4] in doc_prefix4):
         for tok in doc_en:
             if (tok.startswith(stem) and len(tok) - len(stem) <= 4) or (
                 stem.startswith(tok) and len(tok) >= 4 and len(stem) - len(tok) <= 4
@@ -1482,8 +1494,11 @@ def _prepare_browser_query_profile(q_raw: str, project: str | None) -> dict[str,
 def _score_browser_item_salience(
     profile: dict[str, Any],
     *,
-    title_dom: str,
-    extra_hay: str,
+    title_dom: str = "",
+    extra_hay: str = "",
+    precomputed: tuple[
+        str, str, str, frozenset[str], frozenset[str], frozenset[str], frozenset[str]
+    ] | None = None,
 ) -> tuple[bool, float, bool]:
     """Evaluate `(admitted, normalized_relevance_score, strong_match)` for one browser object."""
     q_norm = profile["q_norm"]
@@ -1493,11 +1508,16 @@ def _score_browser_item_salience(
     non_platform_spec_total: int = profile["non_platform_spec_total"]
     all_total: int = profile["all_total"]
 
-    title_norm = normalize_text(title_dom)
-    extra_norm = normalize_text(extra_hay)
-    all_norm = f"{title_norm}\n{extra_norm}"
-    title_en = _extract_en_token_set(title_norm)
-    all_en = title_en | _extract_en_token_set(extra_norm)
+    if precomputed is not None:
+        title_norm, extra_norm, all_norm, title_en, all_en, title_p4, all_p4 = precomputed
+    else:
+        title_norm = normalize_text(title_dom)
+        extra_norm = normalize_text(extra_hay)
+        all_norm = f"{title_norm}\n{extra_norm}"
+        title_en = frozenset(_extract_en_token_set(title_norm))
+        all_en = title_en | frozenset(_extract_en_token_set(extra_norm))
+        title_p4 = None
+        all_p4 = None
 
     has_cue_title = any(_ascii_bounded_in(c, title_norm) for c in cues)
     has_cue_any = has_cue_title or any(_ascii_bounded_in(c, extra_norm) for c in cues)
@@ -1516,10 +1536,10 @@ def _score_browser_item_salience(
         a_val = 0.0
         if kind == "en":
             assert isinstance(aux, str)
-            if _score_en_unit_in_set(val, aux, title_en):
+            if _score_en_unit_in_set(val, aux, title_en, title_p4):
                 t_val = 1.0
                 a_val = 1.0
-            elif _score_en_unit_in_set(val, aux, all_en):
+            elif _score_en_unit_in_set(val, aux, all_en, all_p4):
                 a_val = 0.85
         elif kind == "zh":
             assert isinstance(aux, tuple)
@@ -1757,67 +1777,343 @@ def _build_high_signal_queries(
     return delib_query, visit_query
 
 
-def recall_high_signal_objects(
+_HIGH_SIGNAL_RECALL_CACHE_MAX = 64
+_HIGH_SIGNAL_RECALL_CACHE_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class _HighSignalCandidate:
+    object_id: str
+    item_type: str
+    signal_kind: str
+    is_deliberate: bool
+    title: str
+    snippet: str
+    project: str | None
+    domain: str
+    url: str
+    last_seen_ms: int
+    visit_count: int
+    evidence_id: str
+    evidence_ids: tuple[str, ...]
+    stamp: str | None
+    proj_hay: str
+    title_norm: str
+    extra_norm: str
+    all_norm: str
+    title_en: frozenset[str]
+    all_en: frozenset[str]
+    title_p4: frozenset[str]
+    all_p4: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _HighSignalCacheEntry:
+    db_token: tuple[Any, ...]
+    built_cur_ms: int
+    earliest_valid_until_ms: int | None
+    min_t_start_ms: int | None
+    blob_sigs: tuple[tuple[str, tuple[int, int, int, int, int] | None], ...]
+    candidates: tuple[_HighSignalCandidate, ...]
+
+
+_HIGH_SIGNAL_RECALL_CACHE: OrderedDict[tuple[Any, ...], _HighSignalCacheEntry] = OrderedDict()
+
+
+def clear_high_signal_recall_cache() -> None:
+    """Clear the bounded high-signal browser recall candidate LRU cache."""
+    with _HIGH_SIGNAL_RECALL_CACHE_LOCK:
+        _HIGH_SIGNAL_RECALL_CACHE.clear()
+
+
+def _pread_bytes(fd: int, length: int, offset: int) -> bytes:
+    if length <= 0:
+        return b""
+    if hasattr(os, "pread"):
+        return os.pread(fd, length, offset)
+    os.lseek(fd, offset, os.SEEK_SET)
+    return os.read(fd, length)
+
+
+def _regular_file_sig_nofollow(
+    path: str,
+    *,
+    head_start: int = 0,
+    head_len: int = 0,
+    tail_len: int = 0,
+    include_inode_mtime: bool = True,
+    treat_empty_as_absent: bool = False,
+) -> tuple[Any, ...] | None:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return ("nonreg", int(st.st_mode))
+        if treat_empty_as_absent and st.st_size == 0:
+            return None
+        head = _pread_bytes(fd, head_len, head_start) if (head_len > 0 and st.st_size > head_start) else b""
+        tail = (
+            _pread_bytes(fd, min(tail_len, st.st_size), max(0, st.st_size - tail_len))
+            if (tail_len > 0 and st.st_size > 0)
+            else b""
+        )
+        if include_inode_mtime:
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, head, tail)
+        return (st.st_size, head, tail)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return ("oserr", int(exc.errno or errno.EIO))
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _file_token_for_conn(conn: sqlite3.Connection, db_resolved: str) -> tuple[Any, ...] | None:
+    """Compute `(schema_version, db_sig, wal_sig, shm_sig)` for an already-resolved file DB."""
+    try:
+        sv = int(conn.execute("PRAGMA schema_version").fetchone()[0] or 0)
+    except sqlite3.Error:
+        return None
+    db_sig = _regular_file_sig_nofollow(
+        db_resolved,
+        head_start=24,
+        head_len=20,
+        include_inode_mtime=True,
+    )
+    if db_sig is None or (db_sig and isinstance(db_sig[0], str)):
+        return None
+    wal_sig = _regular_file_sig_nofollow(
+        f"{db_resolved}-wal",
+        head_start=0,
+        head_len=32,
+        tail_len=32,
+        include_inode_mtime=True,
+        treat_empty_as_absent=True,
+    )
+    if wal_sig is not None and isinstance(wal_sig[0], str):
+        return None
+    shm_sig = _regular_file_sig_nofollow(
+        f"{db_resolved}-shm",
+        head_start=0,
+        head_len=48,
+        include_inode_mtime=False,
+    )
+    if shm_sig is not None and isinstance(shm_sig[0], str):
+        return None
+    return (sv, db_sig, wal_sig, shm_sig)
+
+
+def _open_fresh_ro_conn(db_resolved: str) -> sqlite3.Connection | None:
+    """Open a short-lived autocommit `?mode=ro` connection whose WAL read-mark is guaranteed current."""
+    ro: sqlite3.Connection | None = None
+    try:
+        ro = sqlite3.connect(
+            f"{Path(db_resolved).as_uri()}?mode=ro",
+            uri=True,
+            isolation_level=None,
+            timeout=5.0,
+        )
+        ro.row_factory = sqlite3.Row
+        ro.execute("PRAGMA query_only=ON")
+        ro.execute("PRAGMA busy_timeout=5000")
+        ro.execute("PRAGMA temp_store=MEMORY")
+        return ro
+    except sqlite3.Error:
+        if ro is not None:
+            with contextlib.suppress(sqlite3.Error):
+                ro.close()
+        return None
+
+
+def _conn_db_identity_and_token(
+    conn: sqlite3.Connection,
+) -> tuple[str | None, tuple[Any, ...] | None, bool]:
+    """Return `(resolved_db_path, db_change_token, is_pinned_ro_tx)` for file-backed SQLite connections.
+
+    - In-memory DBs or non-`query_only` transactions (`in_transaction and not query_only`) bypass
+      the shared cache completely (`(None, None, False)`).
+    - Read-only snapshot transactions (`in_transaction and query_only`, e.g. `HubStore.read_snapshot()`)
+      return `is_pinned_ro_tx=True` so callers may read warm cache hits, but on cache miss MUST
+      populate via a fresh autocommit `?mode=ro` connection rather than `conn`'s potentially older
+      WAL read-mark (preventing pre-revocation `V1` rows from poisoning `V2` cache entries).
+    """
+    try:
+        db_raw = ""
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            if row[1] == "main":
+                db_raw = str(row[2] or "")
+                break
+        if not db_raw:
+            return None, None, False
+        query_only = int(conn.execute("PRAGMA query_only").fetchone()[0] or 0)
+        if conn.in_transaction and not query_only:
+            return None, None, False
+        is_pinned_ro_tx = bool(conn.in_transaction and query_only)
+    except sqlite3.Error:
+        return None, None, False
+
+    try:
+        db_resolved = str(Path(db_raw).resolve())
+    except OSError:
+        return None, None, False
+
+    tok = _file_token_for_conn(conn, db_resolved)
+    if tok is None:
+        return None, None, False
+    return db_resolved, tok, is_pinned_ro_tx
+
+
+def _blob_lstat_sig(blobs: BlobStore | None, sha: str) -> tuple[int, int, int, int, int] | None:
+    if blobs is None or not sha:
+        return None
+    path_fn = getattr(blobs, "_path_for", None)
+    if not callable(path_fn):
+        return None
+    try:
+        bp = path_fn(sha)
+        st = os.lstat(bp)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return (int(st.st_mode), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))
+    except (OSError, ValueError):
+        return None
+
+
+def _blob_sigs_valid(
+    blobs: BlobStore | None,
+    blob_sigs: tuple[tuple[str, tuple[int, int, int, int, int] | None], ...],
+) -> bool:
+    if not blob_sigs:
+        return True
+    return all(_blob_lstat_sig(blobs, sha) == expected for sha, expected in blob_sigs)
+
+
+def _blobs_identity(blobs: BlobStore | None) -> str | None:
+    if blobs is None:
+        return None
+    root = getattr(blobs, "root", None)
+    if root is None:
+        return f"obj:{id(blobs)}"
+    try:
+        return str(Path(root).resolve())
+    except OSError:
+        return str(root)
+
+
+def _load_high_signal_candidates(
     conn: sqlite3.Connection,
     *,
-    query: str | None = None,
-    project: str | None = None,
-    limit: int = 4,
-    days: int = 30,
-    now: int | None = None,
-    blobs: BlobStore | None = None,
-    exclude_inferred_project: bool = False,
-    match_projected_only: bool = False,
-    include_stamp: bool = False,
-) -> list[_J]:
-    """Read-only, strictly `shareable`-only projection of high-signal browser objects for Agent recall.
+    project: str | None,
+    eff_days: int,
+    cur_ms: int,
+    scan_cap: int,
+    eff_blobs: BlobStore | None,
+    exclude_inferred_project: bool,
+    include_stamp: bool,
+) -> tuple[_HighSignalCandidate, ...]:
+    db_id, db_tok_before, is_pinned_ro_tx = _conn_db_identity_and_token(conn)
+    cache_key: tuple[Any, ...] | None = None
+    if db_id is not None and db_tok_before is not None:
+        cache_key = (
+            db_id,
+            _blobs_identity(eff_blobs),
+            project,
+            eff_days,
+            scan_cap,
+            bool(exclude_inferred_project),
+            bool(include_stamp),
+        )
+        with _HIGH_SIGNAL_RECALL_CACHE_LOCK:
+            cached = _HIGH_SIGNAL_RECALL_CACHE.get(cache_key)
+            if cached is not None:
+                _HIGH_SIGNAL_RECALL_CACHE.move_to_end(cache_key)
+        if cached is not None and cached.db_token == db_tok_before and cur_ms >= cached.built_cur_ms:
+            not_expired = (
+                cached.earliest_valid_until_ms is None or cur_ms < cached.earliest_valid_until_ms
+            )
+            in_days_window = (
+                eff_days <= 0
+                or cached.min_t_start_ms is None
+                or (cur_ms - eff_days * 86_400_000) <= cached.min_t_start_ms
+            )
+            if not_expired and in_days_window and _blob_sigs_valid(eff_blobs, cached.blob_sigs):
+                return cached.candidates
 
-    Hard invariants:
-      - 100% READ-ONLY: never acquires write locks, never runs DDL or mutates `browser_*` tables.
-      - Strictly `privacy_tier = 'shareable'`, `deleted = 0`, non-expired (`valid_until IS NULL OR valid_until > now`),
-        and excludes all `observation_only` kinds (`object_view`, `object_action`, `content_note`, etc.).
-      - Never reads owner-only `browser_object.summary` (which may aggregate `local_only` events).
-      - Filters out placeholders (`Loading…`, `请稍候…`) and bare `title\\nurl` metadata-only history stubs.
-    """
-    eff_limit = max(1, min(int(limit or 4), 12))
-    cur_ms = int(now) if now is not None else now_ms()
-    q_raw = (query or "").strip()
-    q_low = q_raw.casefold()
-    query_profile = _prepare_browser_query_profile(q_raw, project) if (q_low and not match_projected_only) else None
+    fresh_ro: sqlite3.Connection | None = None
+    query_conn = conn
+    store_tok_before: tuple[Any, ...] | None = db_tok_before
+    if is_pinned_ro_tx and db_id is not None:
+        # Never populate the shared cache from rows queried on a pinned `read_snapshot()` whose
+        # WAL read-mark may predate concurrent revocations. Query a fresh autocommit `?mode=ro`
+        # connection between `fresh_tok_before` and `fresh_tok_after`, falling back to uncached
+        # `conn` if opening `?mode=ro` fails.
+        store_tok_before = None
+        fresh_ro = _open_fresh_ro_conn(db_id)
+        if fresh_ro is not None:
+            fresh_tok = _file_token_for_conn(fresh_ro, db_id)
+            if fresh_tok is not None:
+                query_conn = fresh_ro
+                store_tok_before = fresh_tok
+            else:
+                with contextlib.suppress(sqlite3.Error):
+                    fresh_ro.close()
+                fresh_ro = None
 
-    has_blob = _has_blob_column(conn)
-    eff_blobs = blobs if blobs is not None else _blobs_for_conn(conn)
-    scan_cap = max(80, eff_limit * 25)
-
-    # Split deliberate/full-read kinds from page_visit so noisy history stubs never starve pins/bookmarks/excerpts.
-    (delib_sql, delib_args), (visit_sql, visit_args) = _build_high_signal_queries(
-        conn,
-        project=project,
-        days=days,
-        cur_ms=cur_ms,
-        scan_cap=scan_cap,
-        has_blob=has_blob,
-        exclude_inferred_project=exclude_inferred_project,
-    )
-    deliberate_rows = conn.execute(delib_sql, delib_args).fetchall()
-    if len(deliberate_rows) > 1:
-        deliberate_rows = sorted(
-            deliberate_rows,
-            key=lambda r: (int(r["t_start"] or 0), str(r["id"])),
-            reverse=True,
-        )[:scan_cap]
-    visit_rows = conn.execute(visit_sql, visit_args).fetchall()
+    try:
+        has_blob = _has_blob_column(query_conn)
+        # Split deliberate/full-read kinds from page_visit so noisy history stubs never starve pins/bookmarks/excerpts.
+        (delib_sql, delib_args), (visit_sql, visit_args) = _build_high_signal_queries(
+            query_conn,
+            project=project,
+            days=eff_days,
+            cur_ms=cur_ms,
+            scan_cap=scan_cap,
+            has_blob=has_blob,
+            exclude_inferred_project=exclude_inferred_project,
+        )
+        deliberate_rows = query_conn.execute(delib_sql, delib_args).fetchall()
+        if len(deliberate_rows) > 1:
+            deliberate_rows = sorted(
+                deliberate_rows,
+                key=lambda r: (int(r["t_start"] or 0), str(r["id"])),
+                reverse=True,
+            )[:scan_cap]
+        visit_rows = query_conn.execute(visit_sql, visit_args).fetchall()
+        store_tok_after = (
+            _file_token_for_conn(query_conn, db_id)
+            if (cache_key is not None and db_id is not None and store_tok_before is not None)
+            else None
+        )
+    finally:
+        if fresh_ro is not None:
+            with contextlib.suppress(sqlite3.Error):
+                fresh_ro.close()
 
     seen_raw_ids: set[str] = set()
     rows: list[sqlite3.Row] = []
+    earliest_valid_until_ms: int | None = None
+    min_t_start_ms: int | None = None
     for r in (*deliberate_rows, *visit_rows):
         rid = str(r["id"])
         if rid not in seen_raw_ids:
             seen_raw_ids.add(rid)
             rows.append(r)
-
-    if not rows:
-        return []
+            t_s = int(r["t_start"] or 0)
+            if min_t_start_ms is None or t_s < min_t_start_ms:
+                min_t_start_ms = t_s
+            raw_vu = r["valid_until"]
+            if raw_vu is not None:
+                vu_i = int(raw_vu)
+                if earliest_valid_until_ms is None or vu_i < earliest_valid_until_ms:
+                    earliest_valid_until_ms = vu_i
 
     if include_stamp:
         from .context_stream import event_stamp, public_id
@@ -1825,6 +2121,7 @@ def recall_high_signal_objects(
         event_stamp = None
         public_id = None
 
+    blob_sig_map: dict[str, tuple[int, int, int, int, int] | None] = {}
     groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         kind = str(row["kind"] or "")
@@ -1849,6 +2146,8 @@ def recall_high_signal_objects(
         blob_text: str | None = None
         blob_sha = str(row["body_blob_sha256"] or "").strip() if has_blob else ""
         if blob_sha and eff_blobs is not None:
+            if blob_sha not in blob_sig_map:
+                blob_sig_map[blob_sha] = _blob_lstat_sig(eff_blobs, blob_sha)
             blob_text = eff_blobs.verify_blob_text(blob_sha)
             if blob_text is None:
                 continue
@@ -1905,7 +2204,7 @@ def recall_high_signal_objects(
             }
         )
 
-    scored: list[tuple[tuple[int, float, int, int, int], _J]] = []
+    candidates: list[_HighSignalCandidate] = []
     for oid, members in groups.items():
         members.sort(key=lambda m: (m["rank"], m["t_end"], m["t_start"], str(m["row"]["id"])), reverse=True)
         best = members[0]
@@ -1922,65 +2221,187 @@ def recall_high_signal_objects(
         domain = _clean_agent_domain(best["domain"], 96)
         safe_url = _clean_agent_url(best["url"], 320)
         clean_author = _clean_agent_text(best["author"], 64) if best["author"] else ""
+        clean_blob = _clean_agent_text(best["blob_text"][:1600], 1600) if best["blob_text"] else ""
 
+        stamp_val: str | None = None
+        if include_stamp and event_stamp is not None:
+            try:
+                stamp_val = event_stamp(best_row)
+            except Exception:
+                continue
+
+        # Pre-compute redacted-only scoring surfaces so warm queries never re-redact or re-tokenize.
+        proj_hay = " ".join(
+            part for part in (clean_title, domain, clean_project or "", clean_snippet) if part
+        ).casefold()
+        title_dom = f"{clean_title} {domain} {clean_project or ''}"
+        extra_hay = " ".join(
+            part for part in (clean_snippet, safe_url, clean_author, clean_blob) if part
+        )
+        title_norm = normalize_text(title_dom)
+        extra_norm = normalize_text(extra_hay)
+        all_norm = f"{title_norm}\n{extra_norm}"
+        title_en = frozenset(_extract_en_token_set(title_norm))
+        all_en = title_en | frozenset(_extract_en_token_set(extra_norm))
+        title_p4 = frozenset(tok[:4] for tok in title_en if len(tok) >= 4)
+        all_p4 = title_p4 | frozenset(tok[:4] for tok in all_en if len(tok) >= 4)
+
+        shareable_eids = list(dict.fromkeys([best_id, *(str(m["row"]["id"]) for m in members)]))[:4]
+        ev_id = public_id(best_id) if (include_stamp and public_id is not None) else best_id
+        ev_ids = tuple(
+            public_id(e) if (include_stamp and public_id is not None) else e for e in shareable_eids
+        )
+        candidates.append(
+            _HighSignalCandidate(
+                object_id=oid,
+                item_type=best["item_type"],
+                signal_kind=best["kind"],
+                is_deliberate=bool(best["is_deliberate"]),
+                title=clean_title,
+                snippet=clean_snippet,
+                project=clean_project,
+                domain=domain,
+                url=safe_url,
+                last_seen_ms=latest_ms,
+                visit_count=len(members),
+                evidence_id=ev_id,
+                evidence_ids=ev_ids,
+                stamp=stamp_val,
+                proj_hay=proj_hay,
+                title_norm=title_norm,
+                extra_norm=extra_norm,
+                all_norm=all_norm,
+                title_en=title_en,
+                all_en=all_en,
+                title_p4=title_p4,
+                all_p4=all_p4,
+            )
+        )
+
+    cand_tuple = tuple(candidates)
+    if (
+        cache_key is not None
+        and store_tok_before is not None
+        and store_tok_after == store_tok_before
+    ):
+        entry = _HighSignalCacheEntry(
+            db_token=store_tok_before,
+            built_cur_ms=cur_ms,
+            earliest_valid_until_ms=earliest_valid_until_ms,
+            min_t_start_ms=min_t_start_ms,
+            blob_sigs=tuple(sorted(blob_sig_map.items())),
+            candidates=cand_tuple,
+        )
+        with _HIGH_SIGNAL_RECALL_CACHE_LOCK:
+            _HIGH_SIGNAL_RECALL_CACHE[cache_key] = entry
+            _HIGH_SIGNAL_RECALL_CACHE.move_to_end(cache_key)
+            while len(_HIGH_SIGNAL_RECALL_CACHE) > _HIGH_SIGNAL_RECALL_CACHE_MAX:
+                _HIGH_SIGNAL_RECALL_CACHE.popitem(last=False)
+    return cand_tuple
+
+
+def recall_high_signal_objects(
+    conn: sqlite3.Connection,
+    *,
+    query: str | None = None,
+    project: str | None = None,
+    limit: int = 4,
+    days: int = 30,
+    now: int | None = None,
+    blobs: BlobStore | None = None,
+    exclude_inferred_project: bool = False,
+    match_projected_only: bool = False,
+    include_stamp: bool = False,
+) -> list[_J]:
+    """Read-only, strictly `shareable`-only projection of high-signal browser objects for Agent recall.
+
+    Hard invariants:
+      - 100% READ-ONLY: never acquires write locks, never runs DDL or mutates `browser_*` tables.
+      - Strictly `privacy_tier = 'shareable'`, `deleted = 0`, non-expired (`valid_until IS NULL OR valid_until > now`),
+        and excludes all `observation_only` kinds (`object_view`, `object_action`, `content_note`, etc.).
+      - Never reads owner-only `browser_object.summary` (which may aggregate `local_only` events).
+      - Filters out placeholders (`Loading…`, `请稍候…`) and bare `title\\nurl` metadata-only history stubs.
+    """
+    eff_limit = max(1, min(int(limit or 4), 12))
+    cur_ms = int(now) if now is not None else now_ms()
+    q_raw = (query or "").strip()
+    q_low = q_raw.casefold()
+    query_profile = _prepare_browser_query_profile(q_raw, project) if (q_low and not match_projected_only) else None
+
+    eff_blobs = blobs if blobs is not None else _blobs_for_conn(conn)
+    eff_days = int(days) if int(days) > 0 else 0
+    scan_cap = max(80, eff_limit * 25)
+
+    candidates = _load_high_signal_candidates(
+        conn,
+        project=project,
+        eff_days=eff_days,
+        cur_ms=cur_ms,
+        scan_cap=scan_cap,
+        eff_blobs=eff_blobs,
+        exclude_inferred_project=exclude_inferred_project,
+        include_stamp=include_stamp,
+    )
+    if not candidates:
+        return []
+
+    scored: list[tuple[tuple[int, float, int, int, int], _J]] = []
+    for cand in candidates:
         rel_score = 0.0
         strong_match = False
         if q_low:
-            proj_hay = " ".join(part for part in (clean_title, domain, clean_project or "", clean_snippet) if part).casefold()
             if match_projected_only:
-                if q_low not in proj_hay:
+                if q_low not in cand.proj_hay:
                     continue
                 rel_score = 1.0
                 strong_match = True
             else:
                 assert query_profile is not None
-                title_dom = f"{clean_title} {domain} {clean_project or ''}"
-                extra_hay = " ".join(
-                    part
-                    for part in (
-                        clean_snippet,
-                        safe_url,
-                        clean_author,
-                        _clean_agent_text(best["blob_text"][:1600], 1600) if best["blob_text"] else "",
-                    )
-                    if part
-                )
                 admitted, rel_score, strong_match = _score_browser_item_salience(
                     query_profile,
-                    title_dom=title_dom,
-                    extra_hay=extra_hay,
+                    precomputed=(
+                        cand.title_norm,
+                        cand.extra_norm,
+                        cand.all_norm,
+                        cand.title_en,
+                        cand.all_en,
+                        cand.title_p4,
+                        cand.all_p4,
+                    ),
                 )
                 if not admitted:
                     continue
 
-        shareable_eids = list(dict.fromkeys([best_id, *(str(m["row"]["id"]) for m in members)]))[:4]
+        # Return fresh defensive copies so callers can never mutate cached candidate state.
         item: _J = {
-            "object_id": oid,
-            "type": best["item_type"],
-            "signal_kind": best["kind"],
-            "quality": "action" if best["is_deliberate"] else "content",
-            "title": clean_title,
-            "url": safe_url,
-            "domain": domain,
-            "last_seen_ms": latest_ms,
-            "visit_count": len(members),
-            "evidence_id": public_id(best_id) if (include_stamp and public_id is not None) else best_id,
-            "evidence_ids": [public_id(e) if (include_stamp and public_id is not None) else e for e in shareable_eids],
+            "object_id": cand.object_id,
+            "type": cand.item_type,
+            "signal_kind": cand.signal_kind,
+            "quality": "action" if cand.is_deliberate else "content",
+            "title": cand.title,
+            "url": cand.url,
+            "domain": cand.domain,
+            "last_seen_ms": cand.last_seen_ms,
+            "visit_count": cand.visit_count,
+            "evidence_id": cand.evidence_id,
+            "evidence_ids": list(cand.evidence_ids),
         }
-        if clean_snippet:
-            item["snippet"] = clean_snippet
-        if clean_project:
-            item["project"] = clean_project
+        if cand.snippet:
+            item["snippet"] = cand.snippet
+        if cand.project:
+            item["project"] = cand.project
         if q_low:
             item["relevance_score"] = rel_score
             item["strong_match"] = strong_match
-        if include_stamp and event_stamp is not None:
-            try:
-                item["stamp"] = event_stamp(best_row)
-            except Exception:
-                continue
+        if include_stamp and cand.stamp is not None:
+            item["stamp"] = cand.stamp
 
-        scored.append(((1 if strong_match else 0, rel_score, 1 if best["is_deliberate"] else 0, latest_ms, len(members)), item))
+        scored.append(
+            (
+                (1 if strong_match else 0, rel_score, 1 if cand.is_deliberate else 0, cand.last_seen_ms, cand.visit_count),
+                item,
+            )
+        )
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
     return [item for _, item in scored[:eff_limit]]
