@@ -16375,8 +16375,8 @@
 
   /* Local capture health. The list shares a scale per row, never across channels. */
   .ch-health {
-    --ch-signal: light-dark(#287568,#8ad9c2);
-    --ch-check: light-dark(#925211,#f9c37c);
+    --ch-signal: var(--md-sys-color-ok, var(--accent));
+    --ch-check: var(--md-sys-color-warn, var(--fg));
     color: var(--fg);
     background: var(--md-sys-color-surface-card);
     width: min(940px, 96vw);
