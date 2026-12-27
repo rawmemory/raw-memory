@@ -30,6 +30,7 @@ import sqlite3
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections import deque
@@ -1276,12 +1277,88 @@ def build_error_telemetry_preview(
     )
 
 
+MAX_TELEMETRY_HTTP_RESPONSE_BYTES: int = 64 * 1024  # 64 KiB cap for telemetry HTTP responses
+_TELEMETRY_STREAM_CHUNK_BYTES: int = 16384
+
+
+class _NoTelemetryRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def _validate_telemetry_url(url: str) -> tuple[bool, bool]:
+    """Validate telemetry endpoint URL and return `(is_valid, is_loopback)`.
+
+    Allows strict `https://` endpoints and loopback `http://` endpoints (`127.0.0.1`,
+    `localhost`, `[::1]`) for local test servers, blocking prefix spoofing and non-HTTP schemes.
+    """
+    if not isinstance(url, str) or not url.strip():
+        return False, False
+    if any(ch in url for ch in "\r\n\x00\\") or any(ch.isspace() for ch in url):
+        return False, False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False, False
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or port == 0:
+        return False, False
+    if parsed.username is not None or parsed.password is not None:
+        return False, False
+    is_loopback = (
+        re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?", parsed.netloc, re.I)
+        is not None
+    )
+    if parsed.scheme == "https":
+        return True, is_loopback
+    return is_loopback, is_loopback
+
+
+def _read_bounded_telemetry_body(
+    resp: Any,
+    *,
+    max_bytes: int = MAX_TELEMETRY_HTTP_RESPONSE_BYTES,
+) -> bytes:
+    """Read telemetry HTTP response body with a strict upper bound to prevent OOM."""
+    limit = max(1, int(max_bytes))
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        content_length = headers.get("Content-Length")
+        if content_length is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                if int(content_length) > limit:
+                    raise ValueError(f"Telemetry response exceeds maximum size ({limit} bytes)")
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        to_read = min(_TELEMETRY_STREAM_CHUNK_BYTES, limit - total + 1)
+        try:
+            chunk = resp.read(to_read)
+        except TypeError:
+            if total != 0:
+                raise
+            chunk = resp.read()
+            if not chunk:
+                break
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise ValueError("Expected bytes from telemetry response") from None
+            if len(chunk) > limit:
+                raise ValueError(f"Telemetry response exceeds maximum size ({limit} bytes)") from None
+            return bytes(chunk)
+        if not chunk:
+            break
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise ValueError("Expected bytes from telemetry response")
+        total += len(chunk)
+        if total > limit:
+            raise ValueError(f"Telemetry response exceeds maximum size ({limit} bytes)")
+        chunks.append(bytes(chunk))
+    return b"".join(chunks)
+
+
 def _post_telemetry_json(url: str, payload: dict[str, Any], timeout_s: float = 5.0) -> tuple[bool, str]:
-    if not url or not (
-        url.startswith("https://")
-        or url.startswith("http://127.0.0.1")
-        or url.startswith("http://localhost")
-    ):
+    valid, is_loopback = _validate_telemetry_url(url)
+    if not valid:
         return False, "invalid_endpoint"
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(
@@ -1294,13 +1371,29 @@ def _post_telemetry_json(url: str, payload: dict[str, Any], timeout_s: float = 5
         },
         method="POST",
     )
+    handlers: list[Any] = [_NoTelemetryRedirect()]
+    if is_loopback:
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with opener.open(req, timeout=timeout_s) as resp:
+            _read_bounded_telemetry_body(resp, max_bytes=MAX_TELEMETRY_HTTP_RESPONSE_BYTES)
             code = int(getattr(resp, "status", 200))
             if 200 <= code < 300:
                 return True, f"http_{code}"
             return False, f"http_{code}"
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+    except urllib.error.HTTPError as exc:
+        code = int(getattr(exc, "code", 0) or 0)
+        with contextlib.suppress(Exception):
+            exc.close()
+        if 300 <= code < 400:
+            return False, f"redirect_blocked_{code}"
+        return False, f"http_{code}" if code else "offline"
+    except ValueError as exc:
+        if "exceeds maximum size" in str(exc):
+            return False, "response_too_large"
+        return False, "offline"
+    except (urllib.error.URLError, TimeoutError, OSError):
         return False, "offline"
 
 

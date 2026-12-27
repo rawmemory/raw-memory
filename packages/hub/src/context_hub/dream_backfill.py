@@ -45,6 +45,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Callable
@@ -1116,6 +1117,219 @@ class _VertexTokenCache:
 _VERTEX_TOKEN_CACHE = _VertexTokenCache()
 
 
+MAX_METADATA_HTTP_RESPONSE_BYTES: int = 64 * 1024  # 64 KiB cap for GCE metadata token JSON
+MAX_VERTEX_HTTP_RESPONSE_BYTES: int = 16 * 1024 * 1024  # 16 MiB cap for Vertex AI response/SSE total
+MAX_VERTEX_SSE_LINE_BYTES: int = 4 * 1024 * 1024  # 4 MiB cap per SSE line
+MAX_VERTEX_SSE_LINES: int = 100_000  # Max SSE lines per Vertex AI response
+MAX_VERTEX_HTTP_ERROR_BYTES: int = 64 * 1024  # 64 KiB cap for HTTP error diagnostic excerpts
+_BACKFILL_HTTP_CHUNK_BYTES: int = 65536
+_ORIG_URLOPEN = urllib.request.urlopen
+
+_VERTEX_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_VERTEX_LOCATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
+_VERTEX_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+class _ResponseTooLargeError(ValueError):
+    """Raised when an outbound HTTP response exceeds its configured byte or line limit."""
+
+
+class _NoBackfillRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _check_content_length_cap(resp: Any, *, max_bytes: int) -> None:
+    headers = getattr(resp, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return
+    content_length = headers.get("Content-Length")
+    if content_length is None:
+        return
+    with contextlib.suppress(TypeError, ValueError):
+        if int(content_length) > max_bytes:
+            raise _ResponseTooLargeError(f"HTTP response exceeds maximum size ({max_bytes} bytes)")
+
+
+def _read_bounded_http_body(
+    resp: Any,
+    *,
+    max_bytes: int,
+    chunk_size: int = _BACKFILL_HTTP_CHUNK_BYTES,
+) -> bytes:
+    """Read an HTTP response body in bounded chunks, aborting before OOM if `max_bytes` is exceeded."""
+    limit = max(1, int(max_bytes))
+    step = max(1, int(chunk_size))
+    _check_content_length_cap(resp, max_bytes=limit)
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        to_read = min(step, limit - total + 1)
+        try:
+            chunk = resp.read(to_read)
+        except TypeError:
+            if total != 0:
+                raise
+            chunk = resp.read()
+            if not chunk:
+                break
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise ValueError("Expected bytes from HTTP response stream") from None
+            if len(chunk) > limit:
+                raise _ResponseTooLargeError(
+                    f"HTTP response exceeds maximum size ({limit} bytes)"
+                ) from None
+            return bytes(chunk)
+        if not chunk:
+            break
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise ValueError("Expected bytes from HTTP response stream")
+        total += len(chunk)
+        if total > limit:
+            raise _ResponseTooLargeError(f"HTTP response exceeds maximum size ({limit} bytes)")
+        chunks.append(bytes(chunk))
+    return b"".join(chunks)
+
+
+def _iter_bounded_sse_lines(
+    resp: Any,
+    *,
+    max_line_bytes: int = MAX_VERTEX_SSE_LINE_BYTES,
+    max_total_bytes: int = MAX_VERTEX_HTTP_RESPONSE_BYTES,
+    max_lines: int = MAX_VERTEX_SSE_LINES,
+):
+    """Yield lines from an SSE/streaming HTTP response with strict line-size, total-byte, and line-count caps."""
+    line_limit = max(1, int(max_line_bytes))
+    total_limit = max(1, int(max_total_bytes))
+    count_limit = max(1, int(max_lines))
+    _check_content_length_cap(resp, max_bytes=total_limit)
+    total_bytes = 0
+    line_count = 0
+
+    readline_fn = getattr(resp, "readline", None)
+    if callable(readline_fn):
+        accepts_limit = True
+        while True:
+            rem_bytes = max(0, total_limit - total_bytes)
+            read_cap = min(line_limit, rem_bytes) + 1
+            if accepts_limit:
+                try:
+                    raw_ln = readline_fn(read_cap)
+                except TypeError:
+                    if line_count != 0:
+                        raise
+                    accepts_limit = False
+                    raw_ln = readline_fn()
+            else:
+                raw_ln = readline_fn()
+            if not raw_ln:
+                break
+            line_len = (
+                len(raw_ln)
+                if isinstance(raw_ln, (bytes, bytearray))
+                else len(str(raw_ln).encode("utf-8", errors="replace"))
+            )
+            if line_len > line_limit:
+                raise _ResponseTooLargeError(
+                    f"Vertex AI SSE line exceeds maximum size ({line_limit} bytes)"
+                )
+            total_bytes += line_len
+            if total_bytes > total_limit:
+                raise _ResponseTooLargeError(
+                    f"Vertex AI SSE response exceeds maximum size ({total_limit} bytes)"
+                )
+            line_count += 1
+            if line_count > count_limit:
+                raise _ResponseTooLargeError(
+                    f"Vertex AI SSE response exceeds maximum line count ({count_limit})"
+                )
+            yield raw_ln
+        return
+
+    for raw_ln in resp:
+        line_len = (
+            len(raw_ln)
+            if isinstance(raw_ln, (bytes, bytearray))
+            else len(str(raw_ln).encode("utf-8", errors="replace"))
+        )
+        if line_len > line_limit:
+            raise _ResponseTooLargeError(
+                f"Vertex AI SSE line exceeds maximum size ({line_limit} bytes)"
+            )
+        total_bytes += line_len
+        if total_bytes > total_limit:
+            raise _ResponseTooLargeError(
+                f"Vertex AI SSE response exceeds maximum size ({total_limit} bytes)"
+            )
+        line_count += 1
+        if line_count > count_limit:
+            raise _ResponseTooLargeError(
+                f"Vertex AI SSE response exceeds maximum line count ({count_limit})"
+            )
+        yield raw_ln
+
+
+def _read_http_error_excerpt(
+    exc: urllib.error.HTTPError,
+    *,
+    max_bytes: int = MAX_VERTEX_HTTP_ERROR_BYTES,
+) -> str:
+    """Read a bounded error excerpt from an HTTPError without risking OOM."""
+    if not getattr(exc, "fp", None):
+        return str(exc)
+    try:
+        try:
+            raw = exc.read(max_bytes)
+        except TypeError:
+            raw = exc.read()
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw[:max_bytes]).decode("utf-8", errors="replace")
+        return str(raw)[:max_bytes]
+    except Exception:
+        return str(exc)
+    finally:
+        with contextlib.suppress(Exception):
+            exc.close()
+
+
+def _open_metadata_request(req: urllib.request.Request, *, timeout: float) -> Any:
+    """Open the GCE metadata endpoint directly: never via user HTTP proxies and never following redirects."""
+    url = req.full_url
+    if any(ch in url for ch in "\r\n\x00\\") or any(ch.isspace() for ch in url):
+        raise ValueError("Metadata request URL contains forbidden characters")
+    parsed = urllib.parse.urlsplit(url)
+    if (
+        parsed.scheme != "http"
+        or (parsed.hostname or "").lower() != "metadata.google.internal"
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError("Metadata request must target http://metadata.google.internal")
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoBackfillRedirect(),
+    )
+    return opener.open(req, timeout=timeout)
+
+
+def _open_vertex_request(req: urllib.request.Request, *, timeout: float) -> Any:
+    """Open a Vertex AI HTTPS request without following 30x redirects (protects OAuth Bearer tokens)."""
+    url = req.full_url
+    if any(ch in url for ch in "\r\n\x00\\") or any(ch.isspace() for ch in url):
+        raise ValueError("Vertex AI request URL contains forbidden characters")
+    parsed = urllib.parse.urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError("Vertex AI request URL must use https://")
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return urllib.request.build_opener(_NoBackfillRedirect()).open(req, timeout=timeout)
+
+
 def _fetch_vertex_access_token() -> str:
     gcloud_bin = shutil.which("gcloud")
     if gcloud_bin:
@@ -1135,13 +1349,19 @@ def _fetch_vertex_access_token() -> str:
         headers={"Metadata-Flavor": "Google"},
         method="GET",
     )
-    with contextlib.suppress(urllib.error.URLError, TimeoutError, OSError, ValueError), urllib.request.urlopen(
-        meta_req, timeout=2.0
-    ) as resp:
-        obj = json.loads(resp.read().decode("utf-8", errors="replace"))
-        tok = str(obj.get("access_token") or "").strip()
-        if tok:
-            return tok
+    try:
+        with _open_metadata_request(meta_req, timeout=2.0) as resp:
+            raw = _read_bounded_http_body(resp, max_bytes=MAX_METADATA_HTTP_RESPONSE_BYTES)
+            obj = json.loads(raw.decode("utf-8", errors="replace"))
+            if isinstance(obj, dict):
+                tok = str(obj.get("access_token") or "").strip()
+                if tok:
+                    return tok
+    except urllib.error.HTTPError as exc:
+        with contextlib.suppress(Exception):
+            exc.close()
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        pass
     return ""
 
 
@@ -1258,11 +1478,18 @@ def call_vertex_ai_json(
     """Invoke Vertex AI Gemini `:streamGenerateContent?alt=sse` in JSON mode with retry & thought filtering."""
     if not project:
         raise RuntimeError("Vertex AI project is not configured (set vertex_ai.project or GOOGLE_CLOUD_PROJECT)")
-    loc = location or VERTEX_DEFAULT_LOCATION
-    mdl = model.split("/", 1)[1] if model.startswith("gemini/") else (model or VERTEX_DEFAULT_MODEL)
+    loc = (location or VERTEX_DEFAULT_LOCATION).strip()
+    mdl = (model.split("/", 1)[1] if model.startswith("gemini/") else (model or VERTEX_DEFAULT_MODEL)).strip()
+    proj = project.strip()
+    if not _VERTEX_PROJECT_RE.fullmatch(proj) or ".." in proj:
+        raise ValueError("Invalid Vertex AI project identifier")
+    if not _VERTEX_LOCATION_RE.fullmatch(loc):
+        raise ValueError("Invalid Vertex AI location identifier")
+    if not _VERTEX_MODEL_RE.fullmatch(mdl) or ".." in mdl:
+        raise ValueError("Invalid Vertex AI model identifier")
     host = "aiplatform.googleapis.com" if loc == "global" else f"{loc}-aiplatform.googleapis.com"
     url = (
-        f"https://{host}/v1/projects/{project}/locations/{loc}"
+        f"https://{host}/v1/projects/{proj}/locations/{loc}"
         f"/publishers/google/models/{mdl}:streamGenerateContent?alt=sse"
     )
     gen_cfg: dict[str, Any] = {
@@ -1303,12 +1530,23 @@ def call_vertex_ai_json(
             text_chunks: list[str] = []
             um: dict[str, Any] = {}
             finish_reason = ""
-            with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
-                if hasattr(resp, "__iter__") and not isinstance(resp, (bytes, str)):
+            with _open_vertex_request(req, timeout=float(timeout_seconds)) as resp:
+                if hasattr(resp, "readline") or (
+                    hasattr(resp, "__iter__") and not isinstance(resp, (bytes, str))
+                ):
                     raw_lines: list[str] = []
                     sse_found = False
-                    for raw_ln in resp:
-                        ln = (raw_ln.decode("utf-8", errors="replace") if isinstance(raw_ln, bytes) else str(raw_ln)).strip()
+                    for raw_ln in _iter_bounded_sse_lines(
+                        resp,
+                        max_line_bytes=MAX_VERTEX_SSE_LINE_BYTES,
+                        max_total_bytes=MAX_VERTEX_HTTP_RESPONSE_BYTES,
+                        max_lines=MAX_VERTEX_SSE_LINES,
+                    ):
+                        ln = (
+                            raw_ln.decode("utf-8", errors="replace")
+                            if isinstance(raw_ln, (bytes, bytearray))
+                            else str(raw_ln)
+                        ).strip()
                         if ln.startswith("data:"):
                             sse_found = True
                             data_s = ln[5:].strip()
@@ -1335,7 +1573,9 @@ def call_vertex_ai_json(
                                     text_chunks.append(str(p["text"]))
                         um = resp_obj.get("usageMetadata") or {}
                 else:
-                    raw_body = resp.read().decode("utf-8", errors="replace")
+                    raw_body = _read_bounded_http_body(
+                        resp, max_bytes=MAX_VERTEX_HTTP_RESPONSE_BYTES
+                    ).decode("utf-8", errors="replace")
                     resp_obj = json.loads(raw_body)
                     cands = resp_obj.get("candidates") or []
                     if cands:
@@ -1355,11 +1595,11 @@ def call_vertex_ai_json(
                 "cached_tokens": int(um.get("cachedContentTokenCount") or 0),
             }
             return parsed, usage
+        except _ResponseTooLargeError as exc:
+            raise RuntimeError(f"Vertex AI response exceeded maximum size: {_clean_excerpt(str(exc), 260)}") from exc
         except urllib.error.HTTPError as exc:
             last_exc = exc
-            err_body = ""
-            with contextlib.suppress(Exception):
-                err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            err_body = _read_http_error_excerpt(exc, max_bytes=MAX_VERTEX_HTTP_ERROR_BYTES)[:500]
             if exc.code in {401, 429, 500, 502, 503, 504} and attempt + 1 < max_retries:
                 time.sleep(min(20.0, (1.5**attempt) * 1.5))
                 continue
@@ -2101,7 +2341,7 @@ def _make_generic_json_caller(
         return _call_vertex, f"autodream:vertex_ai:{vcfg['model']}"
 
     if runner_kind == "openai_compat":
-        from .dream_runner import _is_loopback_url, _open_model_request
+        from . import dream_runner as _dr
 
         oai = config.get("openai_compat") or {}
         base_url = str(oai.get("base_url") or "").strip().rstrip("/")
@@ -2109,12 +2349,12 @@ def _make_generic_json_caller(
         api_key_env = str(oai.get("api_key_env") or "").strip()
         if not base_url or not model:
             raise RuntimeError("openai_compat requires base_url and model")
-        if not _is_loopback_url(base_url) and not base_url.startswith("https://"):
+        if not _dr._is_loopback_url(base_url) and not _dr._is_valid_https_url(base_url):
             raise RuntimeError("Non-loopback openai_compat endpoint must use HTTPS")
         headers = {"Content-Type": "application/json"}
         if api_key_env:
             tok = os.environ.get(api_key_env, "").strip()
-            if not tok and not _is_loopback_url(base_url):
+            if not tok and not _dr._is_loopback_url(base_url):
                 raise RuntimeError(f"Environment variable {api_key_env} is not set")
             if tok:
                 headers["Authorization"] = f"Bearer {tok}"
@@ -2136,8 +2376,9 @@ def _make_generic_json_caller(
                 headers=headers,
                 method="POST",
             )
-            with _open_model_request(req, timeout=float(config.get("timeout_seconds") or 240)) as resp:
-                obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+            with _dr._open_model_request(req, timeout=float(config.get("timeout_seconds") or 240)) as resp:
+                raw_oai = _read_bounded_http_body(resp, max_bytes=_dr.MAX_MODEL_HTTP_RESPONSE_BYTES)
+                obj = json.loads(raw_oai.decode("utf-8", errors="replace"))
             content = str(obj["choices"][0]["message"]["content"])
             parsed = _extract_json_object_strict(content)
             u = obj.get("usage") or {}

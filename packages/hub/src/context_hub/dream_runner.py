@@ -264,6 +264,11 @@ def _which_cli(binary: str) -> str | None:
     return shutil.which(binary, path=_extended_search_path())
 
 
+MAX_MODEL_HTTP_RESPONSE_BYTES: int = 16 * 1024 * 1024  # 16 MiB cap for model JSON responses
+MAX_MODEL_HTTP_ERROR_BYTES: int = 64 * 1024  # 64 KiB cap for HTTP error diagnostic excerpts
+_HTTP_STREAM_CHUNK_BYTES: int = 65536
+
+
 def _is_loopback_url(url: str) -> bool:
     try:
         parsed = urllib.parse.urlsplit(url)
@@ -275,6 +280,25 @@ def _is_loopback_url(url: str) -> bool:
         and not parsed.query and not parsed.fragment
         and not any(c.isspace() or c == "\\" for c in url)
         and re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?", parsed.netloc, re.I) is not None
+        and port != 0
+    )
+
+
+def _is_valid_https_url(url: str) -> bool:
+    if not isinstance(url, str) or not url.strip():
+        return False
+    if any(c in url for c in "\r\n\x00\\") or any(c.isspace() for c in url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
         and port != 0
     )
 
@@ -293,10 +317,80 @@ class _NoModelRedirect(urllib.request.HTTPRedirectHandler):
 
 def _open_model_request(request: urllib.request.Request, *, timeout: float):
     """A loopback model must never follow environment proxies or HTTP redirects."""
+    url = request.full_url
+    if not _is_loopback_url(url) and not _is_valid_https_url(url):
+        raise ValueError("Model endpoint URL must use https:// or loopback http(s)://")
     handlers: list[Any] = [_NoModelRedirect()]
-    if _is_loopback_url(request.full_url):
+    if _is_loopback_url(url):
         handlers.append(urllib.request.ProxyHandler({}))
     return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
+
+
+def _read_bounded_http_body(
+    resp: Any,
+    *,
+    max_bytes: int = MAX_MODEL_HTTP_RESPONSE_BYTES,
+    chunk_size: int = _HTTP_STREAM_CHUNK_BYTES,
+) -> bytes:
+    """Read an HTTP response body in bounded chunks, rejecting payloads larger than `max_bytes`."""
+    limit = max(1, int(max_bytes))
+    step = max(1, int(chunk_size))
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        content_length = headers.get("Content-Length")
+        if content_length is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                if int(content_length) > limit:
+                    raise ValueError(f"HTTP response exceeds maximum size ({limit} bytes)")
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        to_read = min(step, limit - total + 1)
+        try:
+            chunk = resp.read(to_read)
+        except TypeError:
+            if total != 0:
+                raise
+            chunk = resp.read()
+            if not chunk:
+                break
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise ValueError("Expected bytes from HTTP response stream") from None
+            if len(chunk) > limit:
+                raise ValueError(f"HTTP response exceeds maximum size ({limit} bytes)") from None
+            return bytes(chunk)
+        if not chunk:
+            break
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise ValueError("Expected bytes from HTTP response stream")
+        total += len(chunk)
+        if total > limit:
+            raise ValueError(f"HTTP response exceeds maximum size ({limit} bytes)")
+        chunks.append(bytes(chunk))
+    return b"".join(chunks)
+
+
+def _read_http_error_excerpt(
+    exc: urllib.error.HTTPError,
+    *,
+    max_bytes: int = MAX_MODEL_HTTP_ERROR_BYTES,
+) -> str:
+    """Read a bounded error excerpt from an HTTPError without risking OOM."""
+    if not getattr(exc, "fp", None):
+        return str(exc)
+    try:
+        try:
+            raw = exc.read(max_bytes)
+        except TypeError:
+            raw = exc.read()
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw[:max_bytes]).decode("utf-8", errors="replace")
+        return str(raw)[:max_bytes]
+    except Exception:
+        return str(exc)
+    finally:
+        with contextlib.suppress(Exception):
+            exc.close()
 
 
 def dream_config_path(data_dir: Path) -> Path:
@@ -753,7 +847,7 @@ def detect_dream_runners(
         if _is_loopback_url(base_url):
             oai_ready = True
             oai_reason = f"本机端点已就绪（{model}）"
-        elif not base_url.startswith("https://"):
+        elif not _is_valid_https_url(base_url):
             oai_ready = False
             oai_reason = "非本机端点必须使用 HTTPS"
         elif api_key_env and os.environ.get(api_key_env):
@@ -4646,7 +4740,7 @@ def _execute_openai_compat_runner(
     api_key_env = str(oai.get("api_key_env") or "").strip()
     if not base_url or not model:
         return False, "runner_missing", "未配置 openai_compat.base_url 或 model", ""
-    if not _is_loopback_url(base_url) and not base_url.startswith("https://"):
+    if not _is_loopback_url(base_url) and not _is_valid_https_url(base_url):
         return False, "invalid_config", "非本机 OpenAI 兼容端点必须使用 HTTPS", ""
     if allow_local_only and not _is_loopback_url(base_url):
         return False, "privacy_blocked", "安全门禁：禁止将 local_only 隐私数据发送到非本机 OpenAI 兼容端点", ""
@@ -4689,13 +4783,15 @@ def _execute_openai_compat_runner(
     _validate_daily_inputs(store, brief, allow_local_only)
     try:
         with _open_model_request(req, timeout=float(config.get("timeout_seconds") or 180)) as resp:
-            raw_body = resp.read().decode("utf-8", errors="replace")
+            raw_body = _read_bounded_http_body(
+                resp, max_bytes=MAX_MODEL_HTTP_RESPONSE_BYTES
+            ).decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        err_body = _read_http_error_excerpt(exc, max_bytes=MAX_MODEL_HTTP_ERROR_BYTES)
         atomic_write_text(log_path, _redact_only(err_body[:4000]))
         code = "auth_required" if exc.code in {401, 403} else ("rate_limited" if exc.code == 429 else "failed")
         return False, code, f"Endpoint HTTP {exc.code}: {_clean_excerpt(err_body, 220)}", str(log_path)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         atomic_write_text(log_path, _redact_only(str(exc)))
         code = "timeout" if isinstance(exc, TimeoutError) else "failed"
         return False, code, _clean_excerpt(str(exc), 220), str(log_path)

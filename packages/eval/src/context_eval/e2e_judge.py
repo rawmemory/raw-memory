@@ -14,10 +14,13 @@ Implements the standardized 5-stage evaluation contract:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -89,7 +92,103 @@ def _detect_llm_config() -> dict[str, str] | None:
     return {"api_key": api_key, "base_url": base_url, "model": model}
 
 
+MAX_JUDGE_HTTP_RESPONSE_BYTES: int = 4 * 1024 * 1024  # 4 MiB cap for judge LLM responses
+_JUDGE_STREAM_CHUNK_BYTES: int = 65536
+
+
+class _NoJudgeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def _validate_judge_base_url(base_url: str) -> tuple[str, bool]:
+    """Validate OpenAI-compatible judge base URL and return `(normalized_url, is_loopback)`.
+
+    Rejects non-HTTP(S) schemes (e.g. `file://`), control chars, userinfo, and plaintext
+    `http://` for non-loopback hosts so `Authorization: Bearer` tokens are never leaked.
+    """
+    cleaned = str(base_url or "").strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("Judge endpoint base_url must not be empty")
+    if any(ch in cleaned for ch in "\r\n\x00\\") or any(ch.isspace() for ch in cleaned):
+        raise ValueError("Judge endpoint base_url contains forbidden characters")
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Judge endpoint base_url is malformed") from exc
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or port == 0:
+        raise ValueError("Judge endpoint base_url must use https:// (or loopback http://)")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Judge endpoint base_url must not embed credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Judge endpoint base_url must not include query or fragment")
+    is_loopback = (
+        re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?", parsed.netloc, re.I)
+        is not None
+    )
+    if parsed.scheme != "https" and not is_loopback:
+        raise ValueError("Non-loopback judge endpoint base_url must use https://")
+    return cleaned, is_loopback
+
+
+def _read_bounded_judge_body(
+    resp: Any,
+    *,
+    max_bytes: int = MAX_JUDGE_HTTP_RESPONSE_BYTES,
+) -> bytes:
+    """Read an HTTP response body with a strict size limit to prevent OOM."""
+    limit = max(1, int(max_bytes))
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        content_length = headers.get("Content-Length")
+        if content_length is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                if int(content_length) > limit:
+                    raise ValueError(f"Judge HTTP response exceeds maximum size ({limit} bytes)")
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        to_read = min(_JUDGE_STREAM_CHUNK_BYTES, limit - total + 1)
+        try:
+            chunk = resp.read(to_read)
+        except TypeError:
+            if total != 0:
+                raise
+            chunk = resp.read()
+            if not chunk:
+                break
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise ValueError("Expected bytes from judge HTTP response") from None
+            if len(chunk) > limit:
+                raise ValueError(f"Judge HTTP response exceeds maximum size ({limit} bytes)") from None
+            return bytes(chunk)
+        if not chunk:
+            break
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise ValueError("Expected bytes from judge HTTP response")
+        total += len(chunk)
+        if total > limit:
+            raise ValueError(f"Judge HTTP response exceeds maximum size ({limit} bytes)")
+        chunks.append(bytes(chunk))
+    return b"".join(chunks)
+
+
+def _open_judge_request(
+    req: urllib.request.Request,
+    *,
+    is_loopback: bool,
+    timeout: float = 45.0,
+) -> Any:
+    """Open a judge LLM request without following 30x redirects (and bypassing proxies for loopback)."""
+    handlers: list[Any] = [_NoJudgeRedirect()]
+    if is_loopback:
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
+
+
 def _call_openai_chat(cfg: dict[str, str], system: str, user: str) -> str:
+    base_url, is_loopback = _validate_judge_base_url(cfg.get("base_url", ""))
     payload = json.dumps(
         {
             "model": cfg["model"],
@@ -101,7 +200,7 @@ def _call_openai_chat(cfg: dict[str, str], system: str, user: str) -> str:
         }
     ).encode("utf-8")
     req = urllib.request.Request(
-        f"{cfg['base_url']}/chat/completions",
+        f"{base_url}/chat/completions",
         data=payload,
         headers={
             "Authorization": f"Bearer {cfg['api_key']}",
@@ -109,8 +208,9 @@ def _call_openai_chat(cfg: dict[str, str], system: str, user: str) -> str:
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    with _open_judge_request(req, is_loopback=is_loopback, timeout=45.0) as resp:
+        raw = _read_bounded_judge_body(resp, max_bytes=MAX_JUDGE_HTTP_RESPONSE_BYTES)
+        body = json.loads(raw.decode("utf-8"))
     return str(body["choices"][0]["message"]["content"]).strip()
 
 
