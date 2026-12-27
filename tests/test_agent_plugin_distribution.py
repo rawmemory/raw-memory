@@ -128,9 +128,12 @@ def test_offline_mount_guidance_no_host_and_no_request_payload(tmp_path, built, 
         assert keep.read_text() == "retain" and not (target / "SKILL.md").exists()
 
 
-def test_probes_never_echo_input_or_treat_an_unknown_port_as_the_hub(built, monkeypatch, capsys):
+def test_probes_never_echo_input_or_treat_an_unknown_port_as_the_hub(tmp_path, built, monkeypatch, capsys):
     out, _ = built
-    bridge = module(out / "codex-plugin/plugins/raw-memory/skills/raw-memory/scripts/bridge.py")
+    # Import a private copy so Python cannot add __pycache__ to the shared
+    # package that other tests validate byte for byte.
+    plugin = shutil.copytree(out / "codex-plugin", tmp_path / "codex-plugin")
+    bridge = module(plugin / "plugins/raw-memory/skills/raw-memory/scripts/bridge.py")
     monkeypatch.setattr(bridge, "find_runtime", lambda: None)
     for status, expected in [(True, "check_path"), (False, "install_optional")]:
         monkeypatch.setattr(bridge, "listening", lambda status=status: status)
