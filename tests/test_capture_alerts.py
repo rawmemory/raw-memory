@@ -4,6 +4,7 @@ import json
 import sqlite3
 import subprocess
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -191,6 +192,16 @@ def test_owner_only_route_ignores_audit_and_fails_closed(tmp_path, monkeypatch):
         assert client.get(ENDPOINT).json()["paused"] is True
 
 
+def _run_ui_script(code: str) -> None:
+    # CI installs jsdom with the browser extension, outside the repository root's module path.
+    subprocess.run(
+        ["node", "-e", code, str(_ASSETS_DIR)],
+        cwd=Path(__file__).resolve().parents[1] / "extensions/browser",
+        check=True,
+        timeout=15,
+    )
+
+
 def test_alert_ui_hides_aborts_rechecks_and_handles_stale_responses():
     code = r"""
 const {JSDOM}=require("jsdom"), assert=require("node:assert/strict"), fs=require("node:fs");
@@ -235,7 +246,7 @@ const data={blocked:2,setup:1,review:0,paused:false,as_of_ms:Date.now()};
   w.dispatchEvent(new w.Event("pagehide"));
 })().catch(e=>{console.error(e);process.exitCode=1}).finally(()=>w.close());
 """
-    subprocess.run(["node", "-e", code, str(_ASSETS_DIR)], check=True, timeout=15)
+    _run_ui_script(code)
 
 
 def test_history_rendering_protects_source_labels_and_distinguishes_first_denial():
@@ -258,4 +269,4 @@ assert.match(d.body.textContent,/再次观察到标题/);
 assert.match(d.body.textContent,/部分完成/);
 dom.window.close();
 """
-    subprocess.run(["node", "-e", code, str(_ASSETS_DIR)], check=True, timeout=15)
+    _run_ui_script(code)
