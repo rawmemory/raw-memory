@@ -31,6 +31,7 @@ from .browser import (
     _scoped_id,
     _snapshot_sqlite_run,
 )
+from .capture_browser_gaps import GAP_HINTS, BrowserEvidence, legacy_search_id
 from .registry import is_builtin_module_enabled
 from .runtime import default_device_id, is_privacy_paused
 
@@ -205,13 +206,17 @@ def _matches_receipt(
     return all(old is None or old == new for old, new in zip(old_signature, signature, strict=True))
 
 
-def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict, dict, set]:
+_VisitIndex = tuple[dict, dict, set, BrowserEvidence]
+
+
+def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> _VisitIndex:
     """Only accept the current device and the matching native history connector.
 
     A visit number can repeat across profiles, and telemetry can share its timestamp.
     Legacy records without a profile may still carry a profile-scoped source ID.
     """
     ids, anchors, times = {}, {}, set()
+    evidence = BrowserEvidence(db)
     # A grouped event can start just before the comparison window.
     for row in db.execute(
         """SELECT connector,source_id,kind,t_start,deleted,json_extract(event_json,'$.context')
@@ -224,6 +229,7 @@ def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict,
         if raw is None and deleted:
             # Tombstones keep the device and scoped source ID but no body or context.
             ids[connector, sid, kind, stamp] = (None, deleted, None, (None, None, None))
+            evidence.remember(connector, sid, kind, None, None, stamp, deleted, (None, None, None))
             continue
         if not isinstance(raw, str):
             continue
@@ -247,6 +253,7 @@ def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict,
             if not isinstance(visit, dict) or type(visit.get("t_start")) is not int:
                 continue
             at = visit["t_start"]
+            evidence.remember(connector, sid, kind, profile, visit.get("visit_id"), at, deleted, signature)
             times.add((connector, profile, kind, at))
             if profile and type(visit.get("visit_id")) is int:
                 key = (connector, profile, kind, visit["visit_id"], at, signature)
@@ -254,7 +261,7 @@ def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict,
                     # A grouped child is proved by the archived membership,
                     # independent of where the comparator splits pages.
                     anchors[key] = (deleted, native is not None and visit["visit_id"] != native)
-    return ids, anchors, times
+    return ids, anchors, times, evidence
 
 
 class _BrowserCounts:
@@ -267,6 +274,7 @@ class _BrowserCounts:
             search_content_annotations=0,
         )
         self.by_kind = {"page_visit": _counts(), "search_query": _counts()}
+        self.gap_hints = {kind: Counter(dict.fromkeys(labels, 0)) for kind, labels in GAP_HINTS.items()}
         self.origins = {name: _counts() for name in ("url", "keyword_search_terms", "content_annotations")}
         self.counts = _counts()
 
@@ -275,14 +283,15 @@ class _BrowserCounts:
         self.counts.update(other.counts)
         for kind, counts in other.by_kind.items():
             self.by_kind[kind].update(counts)
+            self.gap_hints[kind].update(other.gap_hints[kind])
         for origin, counts in other.origins.items():
             self.origins[origin].update(counts)
 
     def add_page(
         self, src: BrowserProfileSource, events: list, namespace: str,
-        index: tuple[dict, dict, set], start: int, end: int,
+        index: _VisitIndex, start: int, end: int, minimum_ms: int,
     ) -> None:
-        ids, anchors, times = index
+        ids, anchors, times, evidence = index
         stats, counts, by_kind, origins = self.stats, self.counts, self.by_kind, self.origins
         # One navigation can yield both a search annotation and a page.
         # Keep per-kind evidence and distinct visit denominators separate.
@@ -296,6 +305,7 @@ class _BrowserCounts:
             if event.kind == "search_query" or namespace:
                 _scope_events([event], namespace)
             sid = event.provenance.source_id
+            daily = legacy_search_id(event)
             signature = _visit_signature(event.context, event.kind)
             for visit in _visits(event.context, event.t_start, event.kind):
                 stamp = visit["t_start"]
@@ -315,12 +325,17 @@ class _BrowserCounts:
                     entry = ids.get((connector, own_id, event.kind, stamp))
                     if _matches_receipt(entry, src.profile_ref, visit["visit_id"], signature):
                         deleted = entry[1]
-                    elif event.kind == "search_query":
-                        old = ids.get((connector, sid.partition(":v")[0], event.kind, stamp))
+                    elif daily:
+                        old = ids.get((connector, daily, event.kind, stamp))
                         if _matches_receipt(old, src.profile_ref, visit["visit_id"], signature, daily=True):
                             deleted = old[1]
+                    if deleted is None and evidence.withdrawn(connector, own_id, daily):
+                        deleted = 1
                 weak = any((connector, p, event.kind, stamp) in times for p in (None, src.profile_ref))
                 result = _record(counts, deleted, weak)
+                if result in ("time_only", "unmatched"):
+                    hint = evidence.hint(event, src.profile_ref, visit, signature, minimum_ms)
+                    self.gap_hints[event.kind][hint] += 1
                 if event.kind == "search_query":
                     origin = event.context.get("search_source")
                     if origin not in origins:
@@ -345,7 +360,7 @@ class _BrowserCounts:
 
 def _compare_profile(
     root: Path, src: BrowserProfileSource, collector: BrowserHistoryCollector, policy: dict,
-    namespace: str, index: tuple[dict, dict, set], start: int, end: int, pending: _BrowserCounts,
+    namespace: str, index: _VisitIndex, start: int, end: int, pending: _BrowserCounts,
 ) -> str | None:
     before = _db_freshness_signature(src.db_path)
     if before is None:
@@ -385,7 +400,7 @@ def _compare_profile(
                 return "incomplete_read"
             for key in ("rows_scanned", "filtered_short", "invalid_times"):
                 pending.stats[key] += meta.get(key, 0)
-            pending.add_page(src, events, namespace, index, start, end)
+            pending.add_page(src, events, namespace, index, start, end, collector.min_dwell_ms)
             if not more:
                 return None
             after = next_id
@@ -442,6 +457,7 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
     return {
         "unit": "visit_evidence", "counts": dict(totals.counts), "sources": dict(stats),
         "by_kind": totals.by_kind, "by_search_source": totals.origins,
+        "gap_hints": totals.gap_hints,
     }
 
 
