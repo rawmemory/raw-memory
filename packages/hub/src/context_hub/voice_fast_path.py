@@ -27,15 +27,18 @@ import contextlib
 import datetime
 import json
 import logging
+import math
 import os
 import shutil
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from . import dream_runner as _dream_runner
 from .atomic_io import (
     atomic_write_json,
     atomic_write_text,
@@ -56,6 +59,8 @@ from .dream_checkpoints import digest
 from .dream_runner import (
     DREAM_LOCK_FILENAME,
     HEADLESS_DREAM_SENTINEL,
+    MAX_MODEL_HTTP_ERROR_BYTES,
+    MAX_MODEL_HTTP_RESPONSE_BYTES,
     VOICE_FAST_PATH_LOCK_FILENAME,
     DreamRunLock,
     _classify_runner_error,
@@ -64,8 +69,11 @@ from .dream_runner import (
     _extract_json_object,
     _format_ts_local,
     _is_loopback_url,
+    _is_valid_https_url,
     _open_model_request,
     _private_model_route,
+    _read_bounded_http_body,
+    _read_http_error_excerpt,
     _redact_only,
     _run_cli_with_model_fallback,
     _unwrap_cli_response_text,
@@ -107,6 +115,50 @@ MAX_VOICE_SNIPPET_LEN = 420
 MAX_RETAINED_RUN_DIRS = 50
 DEFAULT_VOICE_SEMANTIC_LIMIT = 8
 DEFAULT_VOICE_SEMANTIC_TIME_BUDGET_S = 1.0
+
+_DEFAULT_MODEL_HTTP_RESPONSE_BYTES: int = MAX_MODEL_HTTP_RESPONSE_BYTES
+_DEFAULT_MODEL_HTTP_ERROR_BYTES: int = MAX_MODEL_HTTP_ERROR_BYTES
+_ORIG_OPEN_MODEL_REQUEST = _open_model_request
+
+
+def _effective_http_response_cap() -> int:
+    if MAX_MODEL_HTTP_RESPONSE_BYTES != _DEFAULT_MODEL_HTTP_RESPONSE_BYTES:
+        return max(1, int(MAX_MODEL_HTTP_RESPONSE_BYTES))
+    return max(1, int(_dream_runner.MAX_MODEL_HTTP_RESPONSE_BYTES))
+
+
+def _effective_http_error_cap() -> int:
+    if MAX_MODEL_HTTP_ERROR_BYTES != _DEFAULT_MODEL_HTTP_ERROR_BYTES:
+        return max(1, int(MAX_MODEL_HTTP_ERROR_BYTES))
+    return max(1, int(_dream_runner.MAX_MODEL_HTTP_ERROR_BYTES))
+
+
+def _is_valid_openai_base_url(url: str) -> bool:
+    """Allow loopback http(s):// or strict remote https:// base URLs with zero query/fragment/userinfo/control chars."""
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" or ch.isspace() for ch in url):
+        return False
+    if _is_loopback_url(url):
+        return True
+    if not _is_valid_https_url(url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return not parsed.query and not parsed.fragment
+
+
+def _safe_write_run_file(path: Path, content: str, *, mode: int = 0o600) -> None:
+    """Atomically write a private run artifact while refusing symlinked parent dirs or non-regular targets."""
+    target = Path(path).expanduser()
+    parent = target.parent
+    if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+        raise OSError(f"Refusing non-directory/symlink run directory: {parent}")
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        raise OSError(f"Refusing non-regular/symlink run artifact: {target}")
+    atomic_write_text(target, content, mode=mode)
 
 _STATE_INT_FIELDS = (
     "last_attempt_at_ms",
@@ -665,10 +717,13 @@ def _prepare_voice_fast_path_brief(
         f"{voice_block}\n"
     )
 
-    run_dir = store.data_dir / "dream_runs" / run_key
+    runs_root = store.data_dir / "dream_runs"
+    run_dir = runs_root / run_key
     brief_path = run_dir / "brief.md"
     if not dry_run:
-        atomic_write_text(brief_path, voice_block + "\n", mode=0o600)
+        if runs_root.is_symlink() or (runs_root.exists() and not runs_root.is_dir()):
+            raise OSError(f"Refusing non-directory/symlink dream_runs directory: {runs_root}")
+        _safe_write_run_file(brief_path, voice_block + "\n", mode=0o600)
 
     return {
         "has_work": True,
@@ -912,7 +967,7 @@ def _invoke_openai_compat_voice(
     api_key_env = str(oai.get("api_key_env") or "").strip()
     if not base_url or not model:
         return None, "runner_missing", "未配置 openai_compat.base_url 或 model", "", {}
-    if not _is_loopback_url(base_url) and not base_url.startswith("https://"):
+    if not _is_valid_openai_base_url(base_url):
         return None, "invalid_config", "非本机 OpenAI 兼容端点必须使用 HTTPS", "", {}
     if cfg.get("allow_local_only") and not _is_loopback_url(base_url):
         return None, "privacy_blocked", "安全门禁：allow_local_only 仅允许本机回环端点", "", {}
@@ -922,6 +977,8 @@ def _invoke_openai_compat_voice(
         token = os.environ.get(api_key_env, "").strip()
         if not token and not _is_loopback_url(base_url):
             return None, "auth_required", f"环境变量 {api_key_env} 未设置", "", {}
+        if any(ch in token for ch in "\r\n\x00"):
+            return None, "invalid_config", f"环境变量 {api_key_env} 包含非法控制字符", "", {}
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
@@ -947,21 +1004,34 @@ def _invoke_openai_compat_voice(
         headers=headers,
         method="POST",
     )
+    try:
+        eff_timeout = float(timeout_seconds)
+    except (TypeError, ValueError):
+        eff_timeout = float(DEFAULT_TIMEOUT_SECONDS)
+    if not math.isfinite(eff_timeout) or eff_timeout <= 0:
+        eff_timeout = float(DEFAULT_TIMEOUT_SECONDS)
+    opener = (
+        _open_model_request
+        if _open_model_request is not _ORIG_OPEN_MODEL_REQUEST
+        else _dream_runner._open_model_request
+    )
     log_path = run_dir / "runner_openai_compat.log"
     try:
-        with _open_model_request(req, timeout=float(timeout_seconds)) as resp:
-            raw_body = resp.read().decode("utf-8", errors="replace")
+        with opener(req, timeout=eff_timeout) as resp:
+            raw_body = _read_bounded_http_body(
+                resp, max_bytes=_effective_http_response_cap()
+            ).decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-        atomic_write_text(log_path, _redact_only(err_body[:4000]), mode=0o600)
+        err_body = _read_http_error_excerpt(exc, max_bytes=_effective_http_error_cap())
+        _safe_write_run_file(log_path, _redact_only(err_body[:4000]), mode=0o600)
         code = "auth_required" if exc.code in {401, 403} else ("rate_limited" if exc.code == 429 else "failed")
         return None, code, f"Endpoint HTTP {exc.code}: {_clean_excerpt(err_body, 200)}", model, {}
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        atomic_write_text(log_path, _redact_only(str(exc)), mode=0o600)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        _safe_write_run_file(log_path, _redact_only(str(exc)), mode=0o600)
         code = "timeout" if isinstance(exc, TimeoutError) else "failed"
         return None, code, _clean_excerpt(str(exc), 200), model, {}
 
-    atomic_write_text(log_path, _redact_only(raw_body[:16000]), mode=0o600)
+    _safe_write_run_file(log_path, _redact_only(raw_body[:16000]), mode=0o600)
     try:
         obj = json.loads(raw_body)
         u = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
@@ -1005,7 +1075,7 @@ def _invoke_vertex_voice(
             max_output_tokens=8192,
             timeout_seconds=float(timeout_seconds),
         )
-        atomic_write_text(
+        _safe_write_run_file(
             log_path,
             _redact_only(json.dumps({"usage": usage_raw, "payload": parsed}, ensure_ascii=False, indent=2)[:16000]),
             mode=0o600,
@@ -1017,11 +1087,11 @@ def _invoke_vertex_voice(
         }
         return parsed, "", "", vcfg["model"], usage
     except (ValueError, KeyError, TypeError) as exc:
-        atomic_write_text(log_path, _redact_only(str(exc)), mode=0o600)
+        _safe_write_run_file(log_path, _redact_only(str(exc)), mode=0o600)
         return None, "invalid_output", f"Vertex AI 返回非合法 JSON：{exc}", vcfg["model"], {}
     except RuntimeError as exc:
         msg = str(exc)
-        atomic_write_text(log_path, _redact_only(msg), mode=0o600)
+        _safe_write_run_file(log_path, _redact_only(msg), mode=0o600)
         low = msg.lower()
         code = (
             "auth_required"
@@ -1081,7 +1151,7 @@ def _invoke_cli_voice(
         return None, "failed", _clean_excerpt(str(exc), 200), model or "", {}
 
     log_path = run_dir / f"runner_{cand_kind}.log"
-    atomic_write_text(
+    _safe_write_run_file(
         log_path,
         _redact_only(f"--- VOICE FAST-PATH ({used_model}, rc={rc}) STDOUT ---\n{out[:12000]}\n--- STDERR ---\n{err[:4000]}\n"),
         mode=0o600,
@@ -1165,17 +1235,32 @@ def run_voice_fast_path(
         ):
             return {"ok": True, "status": "skipped_dream_running", "run_key": run_key}
 
-        brief = _prepare_voice_fast_path_brief(
-            store,
-            candidates,
-            now=started_ms,
-            max_clips=resolved_max_clips,
-            force=force,
-            min_clip_settle_seconds=min_clip_settle_seconds,
-            run_key=run_key,
-            dry_run=dry_run,
-            config_digest=None if force else digest(cfg),
-        )
+        try:
+            brief = _prepare_voice_fast_path_brief(
+                store,
+                candidates,
+                now=started_ms,
+                max_clips=resolved_max_clips,
+                force=force,
+                min_clip_settle_seconds=min_clip_settle_seconds,
+                run_key=run_key,
+                dry_run=dry_run,
+                config_digest=None if force else digest(cfg),
+            )
+        except OSError as exc:
+            finished_ms = now_ms()
+            err_msg = _clean_excerpt(str(exc), 200)
+            with contextlib.suppress(OSError):
+                _record_failure_state(
+                    data_dir, prev_state, finished_ms=finished_ms, status="io_error", message=err_msg
+                )
+            return {
+                "ok": False,
+                "status": "io_error",
+                "run_key": run_key,
+                "message": err_msg,
+                "duration_ms": max(0, finished_ms - started_ms),
+            }
         if not brief.get("has_work"):
             return {"ok": True, "status": "skipped_empty", "run_key": run_key, "clips_selected": 0}
 
@@ -1296,6 +1381,10 @@ def run_voice_fast_path(
                 except StaleCurationError as exc:
                     last_err_code = "stale_voice_input"
                     last_err_msg = str(exc)
+                    break
+                except OSError as exc:
+                    last_err_code = "io_error"
+                    last_err_msg = _clean_excerpt(str(exc), 200)
                     break
 
                 if p_obj is not None:
