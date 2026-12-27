@@ -27,11 +27,20 @@ from .mobile_bridge import process_mobile_agent_inbox
 from .mobile_export import export_mobile_snapshot
 from .mobile_feedback import process_mobile_feedback_queues
 from .mobile_grounding import verified_citations
-from .mobile_publish import assert_no_symlink
+from .mobile_publish import (
+    DEFAULT_HYDRATE_TIMEOUT_SECONDS,
+    assert_no_symlink,
+    load_local_sync_state,
+    mobile_publish_lock,
+    record_hydration_deferred_sync_state,
+    record_noop_check_sync_state,
+)
 from .models import now_ms
 from .store import HubStore, HubStoreError
 
 _MAX_MOBILE_SETTINGS_BYTES = 256 * 1024
+_MOBILE_REFRESH_INTERVAL_MS = 300_000
+_DEFAULT_EXPORT_MOBILE_SNAPSHOT = export_mobile_snapshot
 
 
 def configure_mobile_sync(
@@ -165,22 +174,53 @@ def export_mobile_snapshot_with_retry(
     max_attempts: int = 3,
     retry_delay_s: float = 0.25,
     pre_attempt: Callable[[], bool] | None = None,
+    skip_if_unchanged: bool = False,
+    hydrate_timeout_seconds: float = DEFAULT_HYDRATE_TIMEOUT_SECONDS,
+    defer_on_cloud_placeholder: bool = False,
 ) -> dict[str, Any] | None:
-    """Retry transient 409 snapshot/placeholder conflicts and SQLite lock/busy errors while preserving consistency.
+    """Retry transient 409 snapshot conflicts and SQLite lock/busy errors under a single bounded hydration budget.
 
-    Returns ``None`` if ``pre_attempt()`` reports settings changed or privacy paused before a retry.
-    All permanent conflicts (external edits, unmanaged/foreign files, hardlinks, malformed receipts,
-    or non-409 errors) fail closed immediately without retrying.
+    - Returns ``None`` if ``pre_attempt()`` reports settings changed or privacy paused before/after an attempt.
+    - When ``defer_on_cloud_placeholder=True``, an ``SF_DATALESS`` cloud hydration timeout after one bounded
+      attempt returns a structured deferred status instead of synchronously retrying and freezing watch loops.
+    - Even when ``defer_on_cloud_placeholder=False``, once the single shared hydration deadline is spent,
+      placeholder timeouts stop immediately instead of stacking multiple synchronous hydration waits.
+    - All permanent conflicts (external edits, unmanaged/foreign files, hardlinks, malformed receipts,
+      or non-409 errors) fail closed immediately without retrying.
     """
     attempts = max(1, int(max_attempts))
+    hydrate_deadline = time.monotonic() + max(0.5, float(hydrate_timeout_seconds))
     for attempt in range(attempts):
         if pre_attempt is not None and not pre_attempt():
             return None
         try:
+            if export_mobile_snapshot is _DEFAULT_EXPORT_MOBILE_SNAPSHOT:
+                return export_mobile_snapshot(
+                    store,
+                    out,
+                    max_days=max_days,
+                    skip_if_unchanged=skip_if_unchanged,
+                    hydrate_timeout_seconds=hydrate_timeout_seconds,
+                    hydrate_deadline=hydrate_deadline,
+                )
             return export_mobile_snapshot(store, out, max_days=max_days)
         except HubStoreError as exc:
             is_transient, is_placeholder_delay = _is_transient_snapshot_409(exc)
-            if not is_transient or attempt + 1 >= attempts:
+            if not is_transient:
+                raise
+            if is_placeholder_delay:
+                if pre_attempt is not None and not pre_attempt():
+                    return None
+                if defer_on_cloud_placeholder:
+                    return {
+                        "ok": True,
+                        "skipped": "cloud_placeholder_hydrating",
+                        "deferred": True,
+                        "reason": "cloud_placeholder_hydrating",
+                    }
+                if attempt + 1 >= attempts or time.monotonic() >= hydrate_deadline:
+                    raise
+            elif attempt + 1 >= attempts:
                 raise
             if retry_delay_s > 0:
                 delay = (
@@ -297,16 +337,53 @@ def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str,
         if agent_paused and not force_export:
             return {**report, "skipped": "agent_paused"}
         manifest = _manifest_stat_for_freshness(out / "snapshot_manifest.json")
-        if force_export or not manifest or now_ms() - int(manifest.st_mtime * 1000) >= 300_000:
+        local_state = load_local_sync_state(store.data_dir, out)
+        hydration_pending = bool(local_state and local_state.get("hydration_pending"))
+        needs_refresh = force_export or not manifest or hydration_pending
+        if not needs_refresh and manifest is not None:
+            manifest_mtime_ms = int(manifest.st_mtime * 1000)
+            freshness_ms = manifest_mtime_ms
+            if (
+                local_state
+                and isinstance(local_state.get("last_checked_at_ms"), int)
+                and local_state.get("checked_manifest_mtime_ms") == manifest_mtime_ms
+            ):
+                freshness_ms = max(manifest_mtime_ms, local_state["last_checked_at_ms"])
+            needs_refresh = now_ms() - freshness_ms >= _MOBILE_REFRESH_INTERVAL_MS
+        if needs_refresh:
+            attempt_started_at_ms = now_ms()
             snapshot = export_mobile_snapshot_with_retry(
                 store,
                 out,
                 max_days=settings["max_days"],
                 pre_attempt=lambda: settings == _settings(store.data_dir)
                 and not is_capture_privacy_paused(store.data_dir),
+                skip_if_unchanged=not force_export and manifest is not None,
+                defer_on_cloud_placeholder=True,
             )
             if snapshot is None:
                 return {"ok": True, "skipped": "settings_changed"}
+            if snapshot.get("deferred"):
+                with mobile_publish_lock(store.data_dir, out.resolve()):
+                    record_hydration_deferred_sync_state(
+                        store.data_dir,
+                        out,
+                        deferred_at_ms=now_ms(),
+                        attempt_started_at_ms=attempt_started_at_ms,
+                    )
+            elif snapshot.get("skipped_unchanged") and manifest is not None:
+                with mobile_publish_lock(store.data_dir, out.resolve()):
+                    record_noop_check_sync_state(
+                        store.data_dir,
+                        out,
+                        checked_at_ms=now_ms(),
+                        manifest_mtime_ms=int(manifest.st_mtime * 1000),
+                        expected_content_fingerprint=(
+                            snapshot.get("content_fingerprint")
+                            if isinstance(snapshot.get("content_fingerprint"), str)
+                            else None
+                        ),
+                    )
             previously_ok = report["ok"]
             report.update(snapshot)
             report["ok"] = previously_ok and snapshot["ok"]
