@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib.util
 import json
 import os
@@ -16,6 +17,8 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.request
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +27,7 @@ from packaging.version import InvalidVersion, Version
 from context_hub.dream_runner import load_dream_config
 from context_hub.mcp_server import default_data_dir
 
-from .runtime import open_loopback_aware
+from .runtime import open_loopback_aware, read_bounded_response
 
 WORKBENCH_LABEL = "app.rawmemory.workbench"
 COLLECTORS_LABEL = "app.rawmemory.collectors"
@@ -33,6 +36,70 @@ DEFAULT_WATCH_COLLECTORS = "ai_chat,browser,clipcontext,audio"
 DREAM_LOG_MAX_BYTES = 4 * 1024 * 1024  # 4 MiB (matches dream.catchup.log / voice_fast_path.log)
 DREAM_LOG_FILENAMES: tuple[str, ...] = ("dream.out.log", "dream.err.log")
 _MACOS_TCC_DIRS = ("Downloads", "Desktop", "Documents")
+_MAX_HEALTH_RESPONSE_BYTES: int = 256 * 1024  # 256 KiB cap for /api/v2/health
+_MAX_LOCK_FILE_BYTES: int = 64 * 1024  # 64 KiB cap for dream.lock
+_MAX_MANIFEST_BYTES: int = 256 * 1024  # 256 KiB cap for local extension/plugin manifest.json
+_HUB_INVENTORY_FULL_KIND_MAX_ROWS: int = 5_000
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP 3xx redirects on local Workbench health probes."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url, code, "Refusing HTTP redirect on health probe", headers, fp
+        )
+
+
+_HEALTH_PROBE_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+_DEFAULT_OPEN_LOOPBACK_AWARE = open_loopback_aware
+
+
+def _is_regular_file(path: Path) -> bool:
+    """Return True only when `path` is a regular file (never following a final symlink)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _read_regular_json_file(
+    path: Path,
+    *,
+    max_bytes: int,
+) -> tuple[Any, os.stat_result]:
+    """Read and parse a local JSON file with O_NOFOLLOW | O_NONBLOCK, S_ISREG, and a byte cap."""
+    limit = max(1, int(max_bytes))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Refusing non-regular file: {path.name}")
+        if st.st_size > limit:
+            raise ValueError(f"JSON file exceeds maximum size ({limit} bytes): {path.name}")
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    with fh:
+        raw = fh.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"JSON file exceeds maximum size ({limit} bytes): {path.name}")
+    return json.loads(raw.decode("utf-8")), st
 
 
 def _is_dream_run_active(data_dir: Path) -> bool:
@@ -45,9 +112,15 @@ def _is_dream_run_active(data_dir: Path) -> bool:
     if not stat.S_ISREG(st.st_mode):
         return False
     try:
-        payload = json.loads(lock_path.read_text(encoding="utf-8"))
+        payload, st = _read_regular_json_file(lock_path, max_bytes=_MAX_LOCK_FILE_BYTES)
+        if not isinstance(payload, dict):
+            raise ValueError("dream.lock payload must be a JSON object")
         pid = int(payload.get("pid") or 0)
-    except (OSError, ValueError, TypeError, AttributeError):
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.EINVAL, errno.ENOENT, errno.ENOTDIR}:
+            return False
+        return (time.time() - st.st_mtime) < 900.0
+    except (ValueError, TypeError, AttributeError):
         return (time.time() - st.st_mtime) < 900.0
     if pid <= 0:
         return False
@@ -580,12 +653,24 @@ def _run_launchctl(args: list[str]) -> tuple[int, str, str]:
 
 
 def _probe_workbench_health(port: int) -> dict[str, Any]:
-    url = f"http://127.0.0.1:{port}/api/v2/health"
     try:
-        with open_loopback_aware(url, timeout=1.5) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        port_num = int(port)
+    except (TypeError, ValueError):
+        return {"reachable": False, "url": "", "error": f"Invalid workbench port: {port!r}"}
+    if not (1 <= port_num <= 65535):
+        return {"reachable": False, "url": "", "error": f"Invalid workbench port: {port_num}"}
+    url = f"http://127.0.0.1:{port_num}/api/v2/health"
+    try:
+        opener_cm = (
+            _HEALTH_PROBE_OPENER.open(url, timeout=1.5)
+            if open_loopback_aware is _DEFAULT_OPEN_LOOPBACK_AWARE
+            else open_loopback_aware(url, timeout=1.5)
+        )
+        with opener_cm as resp:
+            raw = read_bounded_response(resp, max_bytes=_MAX_HEALTH_RESPONSE_BYTES)
+            payload = json.loads(raw.decode("utf-8"))
             return {"reachable": True, "url": url, "status": resp.status, "payload": payload}
-    except (OSError, urllib.error.URLError, ValueError) as exc:
+    except (OSError, urllib.error.URLError, HTTPException, ValueError) as exc:
         return {"reachable": False, "url": url, "error": str(exc)}
 
 
@@ -834,20 +919,23 @@ def macos_services_status(
 
 def _hub_inventory(data_dir: Path) -> dict[str, Any]:
     db_path = data_dir / "hub.sqlite3"
-    if not db_path.is_file():
+    if not _is_regular_file(db_path):
         return {"db_exists": False, "by_source": {}, "episodes": 0}
     conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
     conn.row_factory = sqlite3.Row
     by_source: dict[str, dict[str, Any]] = {}
     episodes = 0
+    kinds_omitted_sources: list[str] = []
     try:
         conn.execute("PRAGMA query_only = ON")
         conn.execute("PRAGMA busy_timeout = 2000")
+        # Covering-index aggregation (`idx_raw_active_source_health`) — avoids reading `kind`
+        # from the multi-GB `raw_events` heap across all rows.
         for row in conn.execute(
-            """SELECT source, kind, privacy_tier, COUNT(*) AS cnt
+            """SELECT source, privacy_tier, COUNT(*) AS cnt
                FROM raw_events WHERE deleted = 0
-               GROUP BY source, kind, privacy_tier
-               ORDER BY source, kind"""
+               GROUP BY source, privacy_tier
+               ORDER BY source, privacy_tier"""
         ).fetchall():
             src = str(row["source"])
             entry = by_source.setdefault(
@@ -858,13 +946,55 @@ def _hub_inventory(data_dir: Path) -> dict[str, Any]:
             tier = str(row["privacy_tier"])
             if tier in ("shareable", "local_only", "redacted"):
                 entry[tier] += cnt
-            k = str(row["kind"])
-            entry["kinds"][k] = entry["kinds"].get(k, 0) + cnt
+
+        total_active = sum(entry["total"] for entry in by_source.values())
+        if total_active > 0:
+            if total_active <= _HUB_INVENTORY_FULL_KIND_MAX_ROWS:
+                for row in conn.execute(
+                    """SELECT source, kind, COUNT(*) AS cnt
+                       FROM raw_events WHERE deleted = 0
+                       GROUP BY source, kind
+                       ORDER BY source, kind"""
+                ).fetchall():
+                    src = str(row["source"])
+                    entry = by_source.get(src)
+                    if entry is not None:
+                        entry["kinds"][str(row["kind"])] = int(row["cnt"])
+            else:
+                idx_names = {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'raw_events'"
+                    ).fetchall()
+                }
+                has_browser_cov = "idx_raw_active_browser_breakdown_cov" in idx_names
+                if "browser" in by_source and has_browser_cov:
+                    for row in conn.execute(
+                        """SELECT kind, COUNT(*) AS cnt
+                           FROM raw_events
+                           WHERE deleted = 0 AND source = 'browser'
+                           GROUP BY kind
+                           ORDER BY kind"""
+                    ).fetchall():
+                        by_source["browser"]["kinds"][str(row["kind"])] = int(row["cnt"])
+                for src in sorted(by_source):
+                    if src == "browser" and has_browser_cov:
+                        continue
+                    kinds_omitted_sources.append(src)
+
         ep_row = conn.execute("SELECT COUNT(*) AS cnt FROM episodes").fetchone()
         episodes = int(ep_row["cnt"]) if ep_row else 0
     finally:
         conn.close()
-    return {"db_exists": True, "db_path": str(db_path), "by_source": by_source, "episodes": episodes}
+    result: dict[str, Any] = {
+        "db_exists": True,
+        "db_path": str(db_path),
+        "by_source": by_source,
+        "episodes": episodes,
+    }
+    if kinds_omitted_sources:
+        result["kinds_omitted_sources"] = kinds_omitted_sources
+    return result
 
 
 def _discover_extension_artifacts(data_dir: Path | None = None) -> dict[str, Any]:
@@ -872,27 +1002,36 @@ def _discover_extension_artifacts(data_dir: Path | None = None) -> dict[str, Any
     ext_root: Path | None = None
     for parent in here.parents:
         cand = parent / "extensions" / "browser"
-        if cand.is_dir():
+        if not cand.is_symlink() and cand.is_dir():
             ext_root = cand
             break
     if ext_root is None and data_dir is not None:
         staged = data_dir / "extensions" / "browser"
-        if staged.is_dir():
+        if not staged.is_symlink() and staged.is_dir():
             ext_root = staged
     if ext_root is None:
         return {"found": False}
     dist_dir = ext_root / "dist"
+    if dist_dir.is_symlink():
+        return {"found": False}
     manifest_path = dist_dir / "manifest.json"
     version = None
-    if manifest_path.is_file():
+    manifest_is_reg = _is_regular_file(manifest_path)
+    if manifest_is_reg:
         with contextlib.suppress(OSError, ValueError):
-            version = json.loads(manifest_path.read_text(encoding="utf-8")).get("version")
+            parsed, _ = _read_regular_json_file(manifest_path, max_bytes=_MAX_MANIFEST_BYTES)
+            if isinstance(parsed, dict):
+                version = parsed.get("version")
     rel_dir = ext_root / "dist-release"
-    zips = sorted(str(p) for p in rel_dir.glob("*.zip")) if rel_dir.is_dir() else []
+    zips = (
+        sorted(str(p) for p in rel_dir.glob("*.zip") if _is_regular_file(p))
+        if (not rel_dir.is_symlink() and rel_dir.is_dir())
+        else []
+    )
     return {
         "found": True,
         "dist_dir": str(dist_dir),
-        "built": manifest_path.is_file() and (dist_dir / "background.js").is_file(),
+        "built": manifest_is_reg and _is_regular_file(dist_dir / "background.js"),
         "version": version,
         "release_zips": zips,
     }
@@ -900,15 +1039,17 @@ def _discover_extension_artifacts(data_dir: Path | None = None) -> dict[str, Any
 
 def _discover_installed_plugins(data_dir: Path) -> list[dict[str, Any]]:
     plugins_dir = data_dir / "plugins"
-    if not plugins_dir.is_dir():
+    if plugins_dir.is_symlink() or not plugins_dir.is_dir():
         return []
     out: list[dict[str, Any]] = []
     for child in sorted(plugins_dir.iterdir()):
+        if child.is_symlink() or not child.is_dir():
+            continue
         manifest = child / "manifest.json"
-        if not child.is_dir() or not manifest.is_file():
+        if not _is_regular_file(manifest):
             continue
         with contextlib.suppress(OSError, ValueError):
-            raw = json.loads(manifest.read_text(encoding="utf-8"))
+            raw, _ = _read_regular_json_file(manifest, max_bytes=_MAX_MANIFEST_BYTES)
             if isinstance(raw, dict):
                 out.append(
                     {
