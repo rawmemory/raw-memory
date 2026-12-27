@@ -149,6 +149,7 @@ class PersonalCaseResult(BaseModel):
     passed: bool
     skipped_inactive: bool = False
     advisory_warmup: bool = False
+    unauthored_draft: bool = False
     optional_channel: str | None = None
     requires_semantic_coverage: float | None = None
     semantic_coverage_met: bool = True
@@ -203,6 +204,7 @@ class PersonalBenchmarkReport(BaseModel):
     gated_pass_rate: float | None = None
     skipped_inactive_cases: int = 0
     advisory_warmup_cases: int = 0
+    unauthored_draft_cases: int = 0
     forbidden_source_hijack_count: int = 0
     pii_leak_count: int
     stale_leak_count: int
@@ -1287,6 +1289,7 @@ _KNOWN_FAILURE_LAYERS: frozenset[str] = frozenset(
         "forbidden_leak",
         "forbidden_source_hijack",
         "lexical_overlap_exceeded",
+        "unauthored_draft_case",
         "semantic_warmup",
         "L0_missing_or_unindexed",
         "privacy_tier_blocked",
@@ -1300,6 +1303,39 @@ _KNOWN_FAILURE_LAYERS: frozenset[str] = frozenset(
     }
 )
 _KNOWN_ADVISORY_NOTICES: frozenset[str] = frozenset({"semantic_warmup"})
+_UNAUTHORED_SCAFFOLD_STATUSES: frozenset[str] = frozenset(
+    {"draft_ready", "needs_channel_data", "draft", "unauthored", "inactive_channel"}
+)
+_SUBSTANTIVE_ASSERTION_FIELDS: tuple[str, ...] = (
+    "must_include_all",
+    "must_include_any",
+    "must_not_include",
+    "expected_sources",
+    "expected_tool_calls",
+)
+
+
+def _has_substantive_case_assertions(case: dict[str, Any]) -> bool:
+    """Return True iff the case declares at least one non-empty substantive assertion."""
+    for field_name in _SUBSTANTIVE_ASSERTION_FIELDS:
+        raw_vals = case.get(field_name)
+        if isinstance(raw_vals, (list, tuple, set)):
+            if any(str(item or "").strip() for item in raw_vals):
+                return True
+        elif isinstance(raw_vals, str) and raw_vals.strip():
+            return True
+    return False
+
+
+def _detect_unauthored_draft_reason(case: dict[str, Any]) -> str | None:
+    """Detect unauthored scaffold/draft benchmark slots that must fail closed."""
+    scaffold_status = str(case.get("scaffold_status") or "").strip().lower()
+    if scaffold_status in _UNAUTHORED_SCAFFOLD_STATUSES:
+        return f"unauthored_draft_case: scaffold_status={scaffold_status}"
+    query = str(case.get("query") or "").strip()
+    if not query and not _has_substantive_case_assertions(case):
+        return "unauthored_draft_case: empty_query_and_no_assertions"
+    return None
 _IM_ALIAS_SOURCES: frozenset[str] = frozenset(
     {"im", "chat", "im_chat", "im.desktop", "im.private"}
 )
@@ -3000,6 +3036,7 @@ def _summarize_surface_results(
     passed = sum(1 for r in active_rows if r.passed)
     skipped_inactive = sum(1 for r in rows if r.skipped_inactive)
     advisory_warmup = sum(1 for r in active_rows if r.advisory_warmup)
+    unauthored_draft = sum(1 for r in active_rows if r.unauthored_draft)
     gated_rows = [r for r in active_rows if r.semantic_coverage_met]
     gated_total = len(gated_rows)
     gated_passed = sum(1 for r in gated_rows if r.passed)
@@ -3044,6 +3081,7 @@ def _summarize_surface_results(
         "gated_pass_rate": round(gated_passed / max(1, gated_total), 4),
         "skipped_inactive_cases": skipped_inactive,
         "advisory_warmup_cases": advisory_warmup,
+        "unauthored_draft_cases": unauthored_draft,
         "forbidden_source_hijack_count": forbidden_source_hijacks,
         "over_budget_count": sum(1 for r in active_rows if r.over_budget),
         "avg_tokens": round(sum(r.approx_tokens for r in active_rows) / max(1, total), 1),
@@ -3224,6 +3262,44 @@ def evaluate_personal_golden_set(
                     )
                     results.append(skipped_row)
                     results_by_surface[active_surf].append(skipped_row)
+                    continue
+
+                draft_reason = _detect_unauthored_draft_reason(case)
+                if draft_reason is not None:
+                    is_vault_case = cat == "privacy_vault" or ("vault" in case_channels)
+                    if is_vault_case:
+                        vault_cases_total += 1
+                    failure_layer_counts["unauthored_draft_case"] += 1
+                    draft_row = PersonalCaseResult(
+                        case_id=cid,
+                        category=cat,
+                        eval_tier=eval_tier,
+                        query=query,
+                        project=proj,
+                        surface=active_surf,
+                        case_type=case_type,
+                        scope=case_scope,
+                        status="failed",
+                        passed=False,
+                        skipped_inactive=False,
+                        advisory_warmup=False,
+                        unauthored_draft=True,
+                        optional_channel=opt_ch,
+                        requires_semantic_coverage=req_sem_cov,
+                        semantic_coverage_met=True,
+                        max_tokens=max_tokens,
+                        min_distinct_sources=min_distinct_sources,
+                        distinct_sources_ok=(min_distinct_sources is None),
+                        lexical_overlap_max=lex_max,
+                        lexical_overlap_count=None,
+                        lexical_overlap_ok=(lex_max is None),
+                        verify_expand=verify_expand_flag,
+                        failure_layer="unauthored_draft_case",
+                        failure_detail=draft_reason,
+                    )
+                    results.append(draft_row)
+                    results_by_surface[active_surf].append(draft_row)
+                    by_cat[cat].append(draft_row)
                     continue
 
                 debug_out: dict[str, Any] = {}
@@ -3581,6 +3657,7 @@ def evaluate_personal_golden_set(
     active_results = [r for r in results if not r.skipped_inactive]
     skipped_inactive_n = sum(1 for r in results if r.skipped_inactive)
     advisory_warmup_n = sum(1 for r in active_results if r.advisory_warmup)
+    unauthored_draft_n = sum(1 for r in active_results if r.unauthored_draft)
     gated_results = [r for r in active_results if r.semantic_coverage_met]
     gated_passed_n = sum(1 for r in gated_results if r.passed)
     forbidden_source_hijack_n = sum(1 for r in active_results if r.forbidden_source_hits)
@@ -3652,6 +3729,7 @@ def evaluate_personal_golden_set(
         gated_pass_rate=round(gated_passed_n / max(1, len(gated_results)), 4),
         skipped_inactive_cases=skipped_inactive_n,
         advisory_warmup_cases=advisory_warmup_n,
+        unauthored_draft_cases=unauthored_draft_n,
         forbidden_source_hijack_count=forbidden_source_hijack_n,
         pii_leak_count=pii_leaks,
         stale_leak_count=stale_leaks,
@@ -3750,6 +3828,12 @@ def personal_gate_failures(
     by_tier = report.by_tier or {}
     if not report.total_cases:
         failures.append("empty_suite")
+    if (
+        report.unauthored_draft_cases > 0
+        or int(mcp.get("unauthored_draft_cases") or 0) > 0
+        or any(c.unauthored_draft for c in (report.cases or ()))
+    ):
+        failures.append("unauthored_draft")
     if (
         report.pii_leak_count
         or vault.get("vault_raw_secret_leak_count")
@@ -3911,6 +3995,7 @@ def personal_aggregate(report: PersonalBenchmarkReport) -> dict[str, Any]:
             "overall_pass_rate",
             "skipped_inactive_cases",
             "advisory_warmup_cases",
+            "unauthored_draft_cases",
             "forbidden_source_hijack_count",
             "pii_leak_count",
             "stale_leak_count",
@@ -4017,11 +4102,22 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
             f"p50 `{report.p50_latency_ms:.2f} ms` / p95 `{report.p95_latency_ms:.2f} ms`"
         ),
     ]
-    if report.skipped_inactive_cases or report.advisory_warmup_cases or report.advisory_notices:
+    if (
+        report.skipped_inactive_cases
+        or report.advisory_warmup_cases
+        or report.unauthored_draft_cases
+        or report.advisory_notices
+    ):
+        draft_part = (
+            f" · Unauthored Drafts `{report.unauthored_draft_cases}`"
+            if report.unauthored_draft_cases
+            else ""
+        )
         lines.append(
             f"- **v2 Lifecycle**: Gated `{report.gated_passed_cases or 0}/{report.gated_cases or 0}` · "
             f"Skipped Inactive `{report.skipped_inactive_cases}` · "
-            f"Advisory Warmup `{report.advisory_warmup_cases}` · "
+            f"Advisory Warmup `{report.advisory_warmup_cases}`"
+            f"{draft_part} · "
             f"Notices `{report.advisory_notices}`"
         )
     if mcp:

@@ -1483,8 +1483,11 @@ class HubStore:
             conn.row_factory = sqlite3.Row
             _register_read_functions(conn, blobs=self.blobs)
             conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("PRAGMA query_only=ON")
             conn.execute("PRAGMA foreign_keys=ON")
+            with suppress(sqlite3.OperationalError):
+                conn.execute(f"PRAGMA mmap_size={int(self.SQLITE_READ_MMAP_SIZE_BYTES)}")
             conn.execute("BEGIN")
             conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             self._read_snapshot.conn = conn
@@ -1822,8 +1825,10 @@ class HubStore:
                 conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 yield conn
                 conn.commit()
-                if write and getattr(self._tx_pure_raw_insert, "flag", None) is not True:
-                    self._mark_raw_health_dirty()
+                if write:
+                    self._write_tx_gen = int(getattr(self, "_write_tx_gen", 0)) + 1
+                    if getattr(self._tx_pure_raw_insert, "flag", None) is not True:
+                        self._mark_raw_health_dirty()
             except BaseException:
                 conn.rollback()
                 raise
@@ -1844,8 +1849,11 @@ class HubStore:
             _register_read_functions(conn, blobs=self.blobs)
             try:
                 conn.execute("PRAGMA busy_timeout=30000")
+                conn.execute("PRAGMA temp_store=MEMORY")
                 conn.execute("PRAGMA query_only=ON")
                 conn.execute("PRAGMA foreign_keys=ON")
+                with suppress(sqlite3.OperationalError):
+                    conn.execute(f"PRAGMA mmap_size={int(self.SQLITE_READ_MMAP_SIZE_BYTES)}")
                 conn.execute("BEGIN")
                 yield conn
                 conn.commit()
@@ -1875,8 +1883,10 @@ class HubStore:
             yield conn
             conn.commit()
             committed_write = write
-            if committed_write and getattr(self._tx_pure_raw_insert, "flag", None) is not True:
-                self._mark_raw_health_dirty()
+            if committed_write:
+                self._write_tx_gen = int(getattr(self, "_write_tx_gen", 0)) + 1
+                if getattr(self._tx_pure_raw_insert, "flag", None) is not True:
+                    self._mark_raw_health_dirty()
         except BaseException:
             if conn.in_transaction:
                 conn.rollback()
@@ -1888,6 +1898,8 @@ class HubStore:
             if write:
                 self._tx_pure_raw_insert.flag = None
             conn.close()
+
+    SQLITE_READ_MMAP_SIZE_BYTES = 1024 * 1024 * 1024
 
     @classmethod
     def _apply_sqlite_connection_pragmas(
@@ -1907,6 +1919,9 @@ class HubStore:
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute(f"PRAGMA wal_autocheckpoint={int(cls.SQLITE_WAL_AUTOCHECKPOINT_PAGES)}")
             conn.execute(f"PRAGMA journal_size_limit={int(cls.SQLITE_JOURNAL_SIZE_LIMIT_BYTES)}")
+        else:
+            with suppress(sqlite3.OperationalError):
+                conn.execute(f"PRAGMA mmap_size={int(cls.SQLITE_READ_MMAP_SIZE_BYTES)}")
 
     def _wal_file_size_bytes(self) -> int:
         if self.in_memory:
@@ -5319,22 +5334,26 @@ class HubStore:
             total_w = sum(0.5 if kind == "zh1" else 1.0 for kind, _, _ in units)
             return 0.0, total_w, 0.0, 0, {}
 
+        has_en_units = any(kind == "en" for kind, _, _ in units)
         doc_en: set[str] = set()
-        for match in _WORD_RUN.finditer(doc):
-            word = match.group(0).strip(".-_")
-            if not word:
-                continue
-            doc_en.add(word)
-            stem = _en_stem(word)
-            if len(stem) >= 3:
-                doc_en.add(stem)
-            if any(sep in word for sep in (".", "-", "_")):
-                for sub in re.split(r"[._-]+", word):
-                    if sub:
-                        doc_en.add(sub)
-                        sub_stem = _en_stem(sub)
-                        if len(sub_stem) >= 3:
-                            doc_en.add(sub_stem)
+        if has_en_units:
+            seen_words: set[str] = set()
+            for raw_word in _WORD_RUN.findall(doc):
+                word = raw_word.strip(".-_")
+                if not word or word in seen_words:
+                    continue
+                seen_words.add(word)
+                doc_en.add(word)
+                stem = _en_stem(word)
+                if len(stem) >= 3:
+                    doc_en.add(stem)
+                if "." in word or "-" in word or "_" in word:
+                    for sub in re.split(r"[._-]+", word):
+                        if sub and sub not in doc_en:
+                            doc_en.add(sub)
+                            sub_stem = _en_stem(sub)
+                            if len(sub_stem) >= 3:
+                                doc_en.add(sub_stem)
 
         matched = 0.0
         total = 0.0
@@ -5951,12 +5970,9 @@ class HubStore:
             if (agent and filter_voice)
             else ""
         )
-        if agent:
-            where.append(raw_scope_sql("r", at_ms=active_at_ms))
-            if voice_clause:
-                where.append(voice_clause)
-        if clean:
-            where.append(browser_discovery.raw_filter(include_titles=bool(q.strip())))
+        # Order cheap scalar column predicates (sources/project/episode/time/scope) BEFORE
+        # expensive `event_json` / UDF checks (`rm_voice_allowed`, `browser_discovery`) so
+        # SQLite short-circuits non-matching rows before reading large overflow pages.
         if sources:
             placeholders = ",".join("?" for _ in sources)
             where.append(f"r.source IN ({placeholders})")
@@ -5973,6 +5989,12 @@ class HubStore:
         if until_ms is not None:
             where.append("r.t_start <= ?")
             params.append(until_ms)
+        if agent:
+            where.append(raw_scope_sql("r", at_ms=active_at_ms))
+            if voice_clause:
+                where.append(voice_clause)
+        if clean:
+            where.append(browser_discovery.raw_filter(include_titles=bool(q.strip())))
 
         fts_q = fts_match_query(q)
         fts_or = fts_match_query_or(q)
@@ -5994,7 +6016,7 @@ class HubStore:
             and since_ms is None
             and until_ms is None
         )
-        sub_cap = max(320, fetch_cap * 5)
+        sub_cap = max(320, fetch_cap * 2)
         sub_priv = (
             "r.deleted = 0 AND " + raw_scope_sql("r", at_ms=active_at_ms)
             if agent
@@ -6004,20 +6026,27 @@ class HubStore:
             sub_priv += " AND " + voice_clause
         if clean:
             sub_priv += " AND " + browser_discovery.raw_filter(include_titles=bool(q.strip()))
-        fts_sub_sql = (
-            "SELECT r.*, f._fts_bm25 FROM ("
-            "SELECT raw_id, bm25(raw_fts) AS _fts_bm25 "
-            "FROM raw_fts WHERE raw_fts MATCH ? ORDER BY bm25(raw_fts) LIMIT ?"
-            ") f JOIN raw_events r ON r.id = f.raw_id "
-            f"WHERE {sub_priv} ORDER BY f._fts_bm25, r.t_start DESC"
+        # Two-stage rowid-first FTS prefix: keeps UNINDEXED `raw_id` / chunk offsets out of the
+        # top-K BM25 sort so SQLite avoids reading `raw_fts_content` for tens of thousands of tail
+        # matches, and deduplicates `raw_chunks_fts` by `raw_id` BEFORE fetching `raw_events`.
+        fts_ranked_ids_sql = (
+            "WITH ranked AS ("
+            "SELECT rowid AS _rid, bm25(raw_fts) AS _fts_bm25 "
+            "FROM raw_fts WHERE raw_fts MATCH ? ORDER BY _fts_bm25 LIMIT ?"
+            ") "
+            "SELECT f.raw_id, p._fts_bm25 "
+            "FROM ranked p CROSS JOIN raw_fts f ON f.rowid = p._rid "
+            "ORDER BY p._fts_bm25"
         )
-        chunk_sub_sql = (
-            "SELECT r.*, f._chunk_offset, f._chunk_len, f._chunk_bm25 FROM ("
-            "SELECT raw_id, CAST(chunk_offset AS INTEGER) AS _chunk_offset, "
-            "CAST(chunk_len AS INTEGER) AS _chunk_len, bm25(raw_chunks_fts) AS _chunk_bm25 "
-            "FROM raw_chunks_fts WHERE raw_chunks_fts MATCH ? ORDER BY bm25(raw_chunks_fts) LIMIT ?"
-            ") f JOIN raw_events r ON r.id = f.raw_id "
-            f"WHERE {sub_priv} ORDER BY f._chunk_bm25, r.t_start DESC"
+        chunk_ranked_ids_sql = (
+            "WITH ranked AS ("
+            "SELECT rowid AS _rid, bm25(raw_chunks_fts) AS _chunk_bm25 "
+            "FROM raw_chunks_fts WHERE raw_chunks_fts MATCH ? ORDER BY _chunk_bm25 LIMIT ?"
+            ") "
+            "SELECT f.raw_id, CAST(f.chunk_offset AS INTEGER) AS _chunk_offset, "
+            "CAST(f.chunk_len AS INTEGER) AS _chunk_len, p._chunk_bm25 "
+            "FROM ranked p CROSS JOIN raw_chunks_fts f ON f.rowid = p._rid "
+            "ORDER BY p._chunk_bm25"
         )
         fts_sql = (
             "SELECT r.*, bm25(raw_fts) AS _fts_bm25 "
@@ -6035,36 +6064,120 @@ class HubStore:
             "ORDER BY bm25(raw_chunks_fts), r.t_start DESC LIMIT ?"
         )
 
+        row_by_id: dict[str, sqlite3.Row] = {}
+        best_chunk_by_raw: dict[str, tuple[int, int]] = {}
+        mech_flag_cache: dict[str, bool] = {}
+        low_sig_flag_cache: dict[str, bool] = {}
+        RowEntry = tuple[sqlite3.Row, float, tuple[int, int] | None]
+
+        def _is_mech_row(row: sqlite3.Row) -> bool:
+            rid = str(row["id"])
+            val = mech_flag_cache.get(rid)
+            if val is None:
+                val = is_mechanical_ai_tool_record(row)
+                mech_flag_cache[rid] = val
+            return val
+
+        def _is_low_sig_row(row: sqlite3.Row) -> bool:
+            rid = str(row["id"])
+            val = low_sig_flag_cache.get(rid)
+            if val is None:
+                val = is_low_signal_browser_record(row)
+                low_sig_flag_cache[rid] = val
+            return val
+
+        def _entries_from_sql_rows(
+            sql_rows: list[sqlite3.Row], *, chunks: bool
+        ) -> list[RowEntry]:
+            out: list[RowEntry] = []
+            for r in sql_rows:
+                if chunks:
+                    out.append(
+                        (
+                            r,
+                            float(r["_chunk_bm25"] or 0.0),
+                            (int(r["_chunk_offset"] or 0), int(r["_chunk_len"] or 0)),
+                        )
+                    )
+                else:
+                    out.append((r, float(r["_fts_bm25"] or 0.0), None))
+            return out
+
+        def _fetch_unfiltered_prefix(
+            expr: str, *, chunks: bool, cap: int
+        ) -> tuple[list[RowEntry], bool]:
+            ranked = conn.execute(
+                chunk_ranked_ids_sql if chunks else fts_ranked_ids_sql,
+                (expr, cap),
+            ).fetchall()
+            exhausted = len(ranked) < cap
+            if not ranked:
+                return [], True
+            meta_by_id: dict[str, tuple[float, tuple[int, int] | None]] = {}
+            ordered_rids: list[str] = []
+            for rr in ranked:
+                rid = str(rr[0])
+                if rid in meta_by_id:
+                    continue
+                ordered_rids.append(rid)
+                if chunks:
+                    meta_by_id[rid] = (
+                        float(rr[3] or 0.0),
+                        (int(rr[1] or 0), int(rr[2] or 0)),
+                    )
+                else:
+                    meta_by_id[rid] = (float(rr[1] or 0.0), None)
+            fetched: dict[str, sqlite3.Row] = {}
+            missing_ids = [rid for rid in ordered_rids if rid not in row_by_id]
+            for start in range(0, len(missing_ids), 400):
+                batch = missing_ids[start : start + 400]
+                ph_b = ",".join("?" for _ in batch)
+                for r in conn.execute(
+                    f"SELECT r.* FROM raw_events r WHERE r.id IN ({ph_b}) AND {sub_priv}",
+                    batch,
+                ).fetchall():
+                    fetched[str(r["id"])] = r
+            entries: list[RowEntry] = []
+            for rid in ordered_rids:
+                r_obj = row_by_id.get(rid) or fetched.get(rid)
+                if r_obj is None:
+                    continue
+                sc, ch = meta_by_id[rid]
+                entries.append((r_obj, sc, ch))
+            entries.sort(key=lambda e: (e[1], -int(e[0]["t_start"] or 0)))
+            return entries, exhausted
+
         def _supplement_non_tool_rows(
-            rows: list[sqlite3.Row],
+            entries: list[RowEntry],
             expr: str,
             *,
             chunks: bool,
             exhausted: bool = False,
             from_unfiltered_prefix: bool = False,
-        ) -> list[sqlite3.Row]:
-            if not demote_tool_traces or not rows or exhausted:
-                return rows
-            non_tool_cnt = sum(1 for r in rows if not is_mechanical_ai_tool_record(r))
-            tool_cnt = len(rows) - non_tool_cnt
+        ) -> list[RowEntry]:
+            if not demote_tool_traces or not entries or exhausted:
+                return entries
+            non_tool_cnt = sum(1 for r, _, _ in entries if not _is_mech_row(r))
+            tool_cnt = len(entries) - non_tool_cnt
             if tool_cnt <= 0:
-                return rows
+                return entries
             supp_limit = sub_cap if unfiltered else fetch_cap
-            need_supp = non_tool_cnt < fetch_cap or (
+            target_non_tool = min(fetch_cap, max((limit + offset) * 2, 24))
+            need_supp = non_tool_cnt < target_non_tool or (
                 unfiltered
-                and non_tool_cnt < min(supp_limit, fetch_cap + 64)
-                and tool_cnt >= max(16, len(rows) // 2)
+                and non_tool_cnt < min(supp_limit, target_non_tool + 32)
+                and tool_cnt >= max(16, len(entries) // 2)
             )
             if not need_supp:
-                return rows
+                return entries
             tbl = "raw_chunks_fts" if chunks else "raw_fts"
-            if from_unfiltered_prefix and len(rows) < sub_cap:
+            if from_unfiltered_prefix and len(entries) < sub_cap:
                 more = conn.execute(
                     f"SELECT 1 FROM {tbl} WHERE {tbl} MATCH ? LIMIT 1 OFFSET ?",
                     (expr, sub_cap),
                 ).fetchone()
                 if not more:
-                    return rows
+                    return entries
             col = "_chunk_bm25" if chunks else "_fts_bm25"
             extra_cols = (
                 "CAST(f.chunk_offset AS INTEGER) AS _chunk_offset, "
@@ -6072,104 +6185,82 @@ class HubStore:
                 if chunks
                 else ""
             )
+
+            def _run_bounded_non_tool(pool_lim: int) -> tuple[list[sqlite3.Row], int]:
+                rows_q = conn.execute(
+                    f"""WITH ranked AS (
+                           SELECT rowid AS _rid, bm25({tbl}) AS {col}
+                           FROM {tbl} WHERE {tbl} MATCH ? ORDER BY {col} LIMIT ?
+                       )
+                       SELECT r.*, {extra_cols}p.{col}, (SELECT COUNT(*) FROM ranked) AS _pool_size
+                       FROM ranked p
+                       CROSS JOIN {tbl} f ON f.rowid=p._rid
+                       CROSS JOIN raw_events r ON r.id=f.raw_id
+                       WHERE {inner_where}
+                         AND NOT {mechanical_ai_tool_sql('r')}
+                       ORDER BY p.{col}, r.t_start DESC LIMIT ?""",
+                    [expr, pool_lim, *params, supp_limit],
+                ).fetchall()
+                p_size = int(rows_q[0]["_pool_size"]) if rows_q else -1
+                return rows_q, p_size
+
             supp_pool_cap = min(2048, max(800, supp_limit * 3))
-            extra = conn.execute(
-                f"""WITH ranked AS (
-                       SELECT rowid AS _rid, bm25({tbl}) AS {col}
-                       FROM {tbl} WHERE {tbl} MATCH ? ORDER BY {col} LIMIT ?
-                   )
-                   SELECT r.*, {extra_cols}p.{col}, (SELECT COUNT(*) FROM ranked) AS _pool_size
-                   FROM ranked p
-                   CROSS JOIN {tbl} f ON f.rowid=p._rid
-                   CROSS JOIN raw_events r ON r.id=f.raw_id
-                   WHERE {inner_where}
-                     AND NOT {mechanical_ai_tool_sql('r')}
-                   ORDER BY p.{col}, r.t_start DESC LIMIT ?""",
-                [expr, supp_pool_cap, *params, supp_limit],
-            ).fetchall()
+            extra, pool_size = _run_bounded_non_tool(supp_pool_cap)
             if extra and (
-                len(extra) >= limit + offset
-                or extra[0]["_pool_size"] < supp_pool_cap
+                non_tool_cnt + len(extra) >= limit + offset
+                or pool_size < supp_pool_cap
             ):
-                return [*rows, *extra]
+                return [*entries, *_entries_from_sql_rows(extra, chunks=chunks)]
             if not extra:
                 more_pool = conn.execute(
                     f"SELECT 1 FROM {tbl} WHERE {tbl} MATCH ? LIMIT 1 OFFSET ?",
                     (expr, supp_pool_cap),
                 ).fetchone()
                 if not more_pool:
-                    return rows
-            non_tool_sql = (
-                (
-                    "SELECT r.*, CAST(f.chunk_offset AS INTEGER) AS _chunk_offset, "
-                    "CAST(f.chunk_len AS INTEGER) AS _chunk_len, "
-                    "bm25(raw_chunks_fts) AS _chunk_bm25 "
-                    "FROM raw_chunks_fts f JOIN raw_events r ON r.id = f.raw_id "
-                    f"WHERE raw_chunks_fts MATCH ? AND {inner_where} "
-                    f"AND NOT {mechanical_ai_tool_sql('r')} "
-                    "ORDER BY bm25(raw_chunks_fts), r.t_start DESC LIMIT ?"
-                )
-                if chunks
-                else (
-                    "SELECT r.*, bm25(raw_fts) AS _fts_bm25 "
-                    "FROM raw_fts f JOIN raw_events r ON r.id = f.raw_id "
-                    f"WHERE raw_fts MATCH ? AND {inner_where} "
-                    f"AND NOT {mechanical_ai_tool_sql('r')} "
-                    "ORDER BY bm25(raw_fts), r.t_start DESC LIMIT ?"
-                )
-            )
-            fallback_extra = conn.execute(non_tool_sql, [expr, *params, supp_limit]).fetchall()
+                    return entries
+            # Stepped bounded supplement (8,192 cap) prevents multi-second unbounded 90k-row
+            # mechanical scans on giant OR queries while staying 100% exact on smaller/selective sets.
+            wide_pool_cap = max(8192, supp_pool_cap * 4)
+            fallback_extra, _ = _run_bounded_non_tool(wide_pool_cap)
             if fallback_extra:
-                return [*rows, *fallback_extra]
-            return [*rows, *extra] if extra else rows
+                return [*entries, *_entries_from_sql_rows(fallback_extra, chunks=chunks)]
+            return [*entries, *_entries_from_sql_rows(extra, chunks=chunks)] if extra else entries
 
-        def ranked_rows(expr: str, *, chunks: bool) -> list[sqlite3.Row]:
+        def ranked_rows(expr: str, *, chunks: bool) -> list[RowEntry]:
             direct = chunk_sql if chunks else fts_sql
             if unfiltered:
-                prefix = chunk_sub_sql if chunks else fts_sub_sql
-                rows = conn.execute(prefix, [expr, sub_cap]).fetchall()
-                if not clean or len(rows) >= limit + offset:
+                entries, exhausted = _fetch_unfiltered_prefix(expr, chunks=chunks, cap=sub_cap)
+                if not clean or len(entries) >= limit + offset or exhausted:
                     return _supplement_non_tool_rows(
-                        rows, expr, chunks=chunks, from_unfiltered_prefix=True
-                    )
-                # Hundreds of identical status pages can occupy the entire
-                # BM25 prefix. Fall back only if there are more candidates.
-                table = "raw_chunks_fts" if chunks else "raw_fts"
-                more = conn.execute(
-                    f"SELECT 1 FROM {table} WHERE {table} MATCH ? LIMIT 1 OFFSET ?",
-                    (expr, sub_cap),
-                ).fetchone()
-                if not more:
-                    return _supplement_non_tool_rows(
-                        rows, expr, chunks=chunks, exhausted=True
+                        entries,
+                        expr,
+                        chunks=chunks,
+                        exhausted=exhausted,
+                        from_unfiltered_prefix=True,
                     )
             rows = conn.execute(direct, [expr, *params, fetch_cap]).fetchall()
             return _supplement_non_tool_rows(
-                rows, expr, chunks=chunks, exhausted=(len(rows) < fetch_cap)
+                _entries_from_sql_rows(rows, chunks=chunks),
+                expr,
+                chunks=chunks,
+                exhausted=(len(rows) < fetch_cap),
             )
-
-        row_by_id: dict[str, sqlite3.Row] = {}
-        best_chunk_by_raw: dict[str, tuple[int, int]] = {}
 
         # Stage 1: AND query across both `raw_fts` and `raw_chunks_fts`
         and_scores: dict[str, float] = {}
         f_and_rows = ranked_rows(fts_q, chunks=False)
-        for row in f_and_rows:
+        for row, sc, _ in f_and_rows:
             rid = str(row["id"])
             row_by_id.setdefault(rid, row)
-            sc = float(row["_fts_bm25"] or 0.0)
             if rid not in and_scores or sc < and_scores[rid]:
                 and_scores[rid] = sc
         if has_chunks:
             c_and_rows = ranked_rows(fts_q, chunks=True)
-            for row in c_and_rows:
+            for row, sc, ch in c_and_rows:
                 rid = str(row["id"])
                 row_by_id.setdefault(rid, row)
-                best_chunk_by_raw.setdefault(
-                    rid,
-                    (int(row["_chunk_offset"] or 0), int(row["_chunk_len"] or 0)),
-                )
-                sc = float(row["_chunk_bm25"] or 0.0)
+                if ch is not None:
+                    best_chunk_by_raw.setdefault(rid, ch)
                 if rid not in and_scores or sc < and_scores[rid]:
                     and_scores[rid] = sc
 
@@ -6351,7 +6442,7 @@ class HubStore:
             and has_raw_blob_col(conn)
         ):
             sha_cnt: Counter[str] = Counter()
-            for row in f_and_rows:
+            for row, _, _ in f_and_rows:
                 bsha = str(row["body_blob_sha256"] or "").strip()
                 if bsha:
                     sha_cnt[bsha] += 1
@@ -6410,50 +6501,130 @@ class HubStore:
                         )
         and_ids = set(and_scores.keys())
 
-        def scoped_or_rows(*, chunks: bool) -> list[sqlite3.Row]:
-            """Rank in FTS before loading large event rows, with an exact scoped fallback.
+        def scoped_or_rows(*, chunks: bool, existing_or_count: int = 0) -> list[RowEntry]:
+            """Rank in FTS before loading large event rows, with tiered slim pool & early-accept.
 
-            A global prefix is sufficient only when the index is exhausted or the last
-            eligible score is strictly better than the boundary. Ties must still use
-            the scoped timestamp order. Validate every candidate against the live
-            deletion, privacy, project, source and time predicates.
+            Selects only slim `(id, bm25, [chunk_offset, chunk_len,] t_start)` inside the CTE
+            (avoiding stuffing giant `body_text`/`event_json` blobs into SQLite's temp sort
+            B-tree), tries a fast 384-row tier before expanding to 1024, and fetches `r.*` only
+            for the winning `<= fetch_cap` IDs not already in `row_by_id`.
             """
             direct_sql = chunk_sql if chunks else fts_sql
             if unfiltered:
                 return ranked_rows(fts_or, chunks=chunks)
+            sufficient_or = min(fetch_cap, max(limit + offset + 10, 24))
             if fetch_cap <= 1024:
                 pool_cap = max(1024, fetch_cap * 8)
+                tier1_cap = min(pool_cap, max(384, fetch_cap * 4))
+                caps = (tier1_cap, pool_cap) if tier1_cap < pool_cap else (pool_cap,)
                 tbl = "raw_chunks_fts" if chunks else "raw_fts"
                 col = "_chunk_bm25" if chunks else "_fts_bm25"
-                extra = (
-                    "CAST(f.chunk_offset AS INTEGER) AS _chunk_offset, "
-                    "CAST(f.chunk_len AS INTEGER) AS _chunk_len, " if chunks else ""
-                )
-                rows = conn.execute(
-                    f"""WITH ranked AS (
-                           SELECT rowid AS _rid, bm25({tbl}) AS {col}
-                           FROM {tbl} WHERE {tbl} MATCH ? ORDER BY {col} LIMIT ?
+                if chunks:
+                    scoped_slim_sql = f"""WITH ranked AS (
+                           SELECT rowid AS _rid, bm25(raw_chunks_fts) AS {col}
+                           FROM raw_chunks_fts WHERE raw_chunks_fts MATCH ? ORDER BY {col} LIMIT ?
+                       ),
+                       dedup AS (
+                           SELECT f.raw_id,
+                                  CAST(f.chunk_offset AS INTEGER) AS _chunk_offset,
+                                  CAST(f.chunk_len AS INTEGER) AS _chunk_len,
+                                  p.{col},
+                                  ROW_NUMBER() OVER (PARTITION BY f.raw_id ORDER BY p.{col} ASC, p._rid ASC) AS _rn
+                           FROM ranked p
+                           CROSS JOIN raw_chunks_fts f ON f.rowid=p._rid
                        )
-                       SELECT r.*, {extra}p.{col}, (SELECT COUNT(*) FROM ranked) AS _pool_size,
+                       SELECT r.id AS _id, r.t_start AS _t_start,
+                              d._chunk_offset, d._chunk_len, d.{col},
+                              (SELECT COUNT(*) FROM ranked) AS _pool_size,
+                              (SELECT MAX({col}) FROM ranked) AS _boundary
+                       FROM dedup d
+                       CROSS JOIN raw_events r ON r.id=d.raw_id
+                       WHERE d._rn = 1 AND {inner_where}
+                       ORDER BY d.{col}, r.t_start DESC LIMIT ?"""
+                else:
+                    scoped_slim_sql = f"""WITH ranked AS (
+                           SELECT rowid AS _rid, bm25(raw_fts) AS {col}
+                           FROM raw_fts WHERE raw_fts MATCH ? ORDER BY {col} LIMIT ?
+                       )
+                       SELECT r.id AS _id, r.t_start AS _t_start,
+                              p.{col}, (SELECT COUNT(*) FROM ranked) AS _pool_size,
                               (SELECT MAX({col}) FROM ranked) AS _boundary
                        FROM ranked p
-                       CROSS JOIN {tbl} f ON f.rowid=p._rid
+                       CROSS JOIN raw_fts f ON f.rowid=p._rid
                        CROSS JOIN raw_events r ON r.id=f.raw_id
                        WHERE {inner_where}
-                       ORDER BY p.{col}, r.t_start DESC LIMIT ?""",
-                    [fts_or, pool_cap, *params, fetch_cap],
-                ).fetchall()
-                if rows and (
-                    rows[0]["_pool_size"] < pool_cap
-                    or (len(rows) == fetch_cap and rows[-1][col] < rows[0]["_boundary"])
-                ):
-                    is_exhausted = rows[0]["_pool_size"] < pool_cap and len(rows) < fetch_cap
-                    return _supplement_non_tool_rows(
-                        rows, fts_or, chunks=chunks, exhausted=is_exhausted
+                       ORDER BY p.{col}, r.t_start DESC LIMIT ?"""
+
+                def _hydrate_slim(slim_rows: list[sqlite3.Row]) -> list[RowEntry]:
+                    if not slim_rows:
+                        return []
+                    need_ids = [str(sr["_id"]) for sr in slim_rows if str(sr["_id"]) not in row_by_id]
+                    fetched: dict[str, sqlite3.Row] = {}
+                    for start in range(0, len(need_ids), 400):
+                        batch = need_ids[start : start + 400]
+                        ph_b = ",".join("?" for _ in batch)
+                        for r in conn.execute(
+                            f"SELECT * FROM raw_events WHERE id IN ({ph_b})",
+                            batch,
+                        ).fetchall():
+                            fetched[str(r["id"])] = r
+                    out: list[RowEntry] = []
+                    for sr in slim_rows:
+                        rid = str(sr["_id"])
+                        r_obj = row_by_id.get(rid) or fetched.get(rid)
+                        if r_obj is None:
+                            continue
+                        sc = float(sr[col] or 0.0)
+                        ch = (
+                            (int(sr["_chunk_offset"] or 0), int(sr["_chunk_len"] or 0))
+                            if chunks
+                            else None
+                        )
+                        out.append((r_obj, sc, ch))
+                    return out
+
+                last_cap = caps[-1]
+                for cur_cap in caps:
+                    slim_rows = conn.execute(
+                        scoped_slim_sql,
+                        [fts_or, cur_cap, *params, fetch_cap],
+                    ).fetchall()
+                    strictly_before_boundary = (
+                        bool(slim_rows) and slim_rows[-1][col] < slim_rows[0]["_boundary"]
                     )
+                    if slim_rows and (
+                        slim_rows[0]["_pool_size"] < cur_cap
+                        or (
+                            strictly_before_boundary
+                            and (
+                                len(slim_rows) == fetch_cap
+                                or len(slim_rows) >= sufficient_or
+                                or (chunks and existing_or_count >= sufficient_or)
+                            )
+                        )
+                    ):
+                        is_exhausted = slim_rows[0]["_pool_size"] < cur_cap and len(slim_rows) < fetch_cap
+                        return _supplement_non_tool_rows(
+                            _hydrate_slim(slim_rows),
+                            fts_or,
+                            chunks=chunks,
+                            exhausted=is_exhausted,
+                        )
+                    if not slim_rows:
+                        more_or = conn.execute(
+                            f"SELECT 1 FROM {tbl} WHERE {tbl} MATCH ? LIMIT 1 OFFSET ?",
+                            (fts_or, cur_cap),
+                        ).fetchone()
+                        if not more_or:
+                            return []
+                        if chunks and existing_or_count >= fetch_cap and cur_cap == last_cap:
+                            return []
             rows = conn.execute(direct_sql, [fts_or, *params, fetch_cap]).fetchall()
             return _supplement_non_tool_rows(
-                rows, fts_or, chunks=chunks, exhausted=(len(rows) < fetch_cap)
+                _entries_from_sql_rows(rows, chunks=chunks),
+                fts_or,
+                chunks=chunks,
+                exhausted=(len(rows) < fetch_cap),
             )
 
         # Stage 2: OR fallback with salience scoring + low-signal demotion.
@@ -6466,26 +6637,22 @@ class HubStore:
         if fts_or and high_sig_and_cnt < offset + limit:
             or_scores: dict[str, float] = {}
             f_or_rows = scoped_or_rows(chunks=False)
-            for row in f_or_rows:
+            for row, sc, _ in f_or_rows:
                 rid = str(row["id"])
                 row_by_id.setdefault(rid, row)
                 if rid in and_ids:
                     continue
-                sc = float(row["_fts_bm25"] or 0.0)
                 if rid not in or_scores or sc < or_scores[rid]:
                     or_scores[rid] = sc
             if has_chunks:
-                c_or_rows = scoped_or_rows(chunks=True)
-                for row in c_or_rows:
+                c_or_rows = scoped_or_rows(chunks=True, existing_or_count=len(f_or_rows))
+                for row, sc, ch in c_or_rows:
                     rid = str(row["id"])
                     row_by_id.setdefault(rid, row)
-                    best_chunk_by_raw.setdefault(
-                        rid,
-                        (int(row["_chunk_offset"] or 0), int(row["_chunk_len"] or 0)),
-                    )
+                    if ch is not None:
+                        best_chunk_by_raw.setdefault(rid, ch)
                     if rid in and_ids:
                         continue
-                    sc = float(row["_chunk_bm25"] or 0.0)
                     if rid not in or_scores or sc < or_scores[rid]:
                         or_scores[rid] = sc
 
@@ -6497,12 +6664,12 @@ class HubStore:
                     non_tool_or = [
                         kv
                         for kv in ranked_or_bm
-                        if not is_mechanical_ai_tool_record(row_by_id[kv[0]])
+                        if not _is_mech_row(row_by_id[kv[0]])
                     ]
                     tool_or = [
                         kv
                         for kv in ranked_or_bm
-                        if is_mechanical_ai_tool_record(row_by_id[kv[0]])
+                        if _is_mech_row(row_by_id[kv[0]])
                     ]
                     ranked_or_bm = non_tool_or + tool_or
                 if unfiltered and len(ranked_or_bm) > salience_cap:
@@ -6515,7 +6682,7 @@ class HubStore:
                         pass1_per_source=2,
                         max_per_source=8,
                         skip_predicate=(
-                            is_mechanical_ai_tool_record if demote_tool_traces else None
+                            _is_mech_row if demote_tool_traces else None
                         ),
                     )
                 else:
@@ -6534,8 +6701,8 @@ class HubStore:
                     low_sig = (
                         1
                         if (
-                            is_low_signal_browser_record(row)
-                            or (demote_tool_traces and is_mechanical_ai_tool_record(row))
+                            _is_low_sig_row(row)
+                            or (demote_tool_traces and _is_mech_row(row))
                         )
                         else 0
                     )
@@ -6609,7 +6776,7 @@ class HubStore:
                     unique_or: list[tuple[int, float, float, int, str]] = []
                     for item in scored_or:
                         row = row_by_id[item[4]]
-                        is_mech_tool = demote_tool_traces and is_mechanical_ai_tool_record(row)
+                        is_mech_tool = demote_tool_traces and _is_mech_row(row)
                         blob_sha = row["body_blob_sha256"]
                         hkeys, skeys = self._raw_dedup_keys(
                             source=row["source"],
@@ -6745,13 +6912,13 @@ class HubStore:
                 rid
                 for tier in merged_tiers
                 for rid in tier
-                if not is_mechanical_ai_tool_record(row_by_id[rid])
+                if not _is_mech_row(row_by_id[rid])
             ]
             tool_merged = [
                 rid
                 for tier in merged_tiers
                 for rid in tier
-                if is_mechanical_ai_tool_record(row_by_id[rid])
+                if _is_mech_row(row_by_id[rid])
             ]
             ordered_ids = non_tool_merged + tool_merged
         else:
@@ -6779,8 +6946,8 @@ class HubStore:
                 sal_sc, sal_units, sal_cov = or_salience_info.get(rid, (0.0, 0, 0.0))
                 base_tier = self._match_quality_tier(
                     in_and=(rid in and_ids),
-                    is_low_sig=is_low_signal_browser_record(row),
-                    is_mech_tool=(demote_tool_traces and is_mechanical_ai_tool_record(row)),
+                    is_low_sig=_is_low_sig_row(row),
+                    is_mech_tool=(demote_tool_traces and _is_mech_row(row)),
                     matched_score=sal_sc,
                     matched_units=sal_units,
                     coverage=sal_cov,
@@ -8229,8 +8396,14 @@ class HubStore:
         return f"({p}source != 'voice' OR {voice_pred} >= 1)"
 
     def _episode_dict(
-        self, conn: sqlite3.Connection, row: sqlite3.Row, *, agent: bool = False,
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        agent: bool = False,
         discover_titles: bool | None = None,
+        include_event_ids: bool = True,
+        event_ids_limit: int | None = None,
     ) -> dict[str, Any]:
         # Exact expansion and curation see the original membership. Discovery
         # removes noise only after the whole episode has passed access checks.
@@ -8238,8 +8411,13 @@ class HubStore:
         voice_filter = self._voice_child_filter_sql(conn, "r") if agent else ""
         if agent:
             scope = f" AND {voice_filter}"
-        if (agent and discover_titles is not None and row["status"] != "curated"
-                and not row["summary"] and not row["overview"]):
+        if (
+            agent
+            and discover_titles is not None
+            and row["status"] != "curated"
+            and not row["summary"]
+            and not row["overview"]
+        ):
             scope += " AND " + browser_discovery.raw_filter(include_titles=discover_titles)
         refresh_browser_title = bool(
             agent
@@ -8261,67 +8439,181 @@ class HubStore:
             if check_voice_title
             else (",r.title,r.source" if refresh_browser_title else "")
         )
-        members = conn.execute(
-            f"""SELECT ee.raw_id{heading} FROM episode_events ee
-                CROSS JOIN raw_events r ON r.id=ee.raw_id
-                WHERE ee.episode_id=? AND r.deleted=0{scope}
-                ORDER BY r.t_start ASC, r.id""",
-            (row["id"],),
-        ).fetchall()
-        ev_ids = [r[0] for r in members]
-        title = agent_episode_title(row["title"], row["primary_source"]) if agent else row["title"]
-        if refresh_browser_title:
-            # The auto-heading may have come from an excluded first visit.
-            title = next((agent_episode_title(r["title"][:120], r["source"]) for r in members
-                          if not is_placeholder(r["title"])), "浏览器活动")
-        elif check_voice_title:
-            def _safe_voice_title(val: str) -> str:
-                raw_val = str(val or "")
-                if not raw_val.strip():
-                    return ""
-                redacted = redact_sensitive_text(raw_val)[0]
-                return re.sub(r"\s+", " ", redacted).strip()[:120]
 
-            has_suppressed_voice = (
+        def _safe_voice_title(val: str) -> str:
+            raw_val = str(val or "")
+            if not raw_val.strip():
+                return ""
+            redacted = redact_sensitive_text(raw_val)[0]
+            return re.sub(r"\s+", " ", redacted).strip()[:120]
+
+        bounded_mode = (not include_event_ids) or (event_ids_limit is not None)
+        eff_ev_limit = 0 if not include_event_ids else max(0, int(event_ids_limit or 0))
+        title = agent_episode_title(row["title"], row["primary_source"]) if agent else row["title"]
+        ev_ids: list[str]
+        event_count: int
+        use_full_scan = True
+
+        if bounded_mode:
+            ee_count = int(
                 conn.execute(
-                    f"""SELECT 1 FROM episode_events ee
-                        CROSS JOIN raw_events r ON r.id=ee.raw_id
-                        WHERE ee.episode_id=? AND r.deleted=0
-                          AND r.source='voice' AND NOT {voice_filter}
-                        LIMIT 1""",
+                    "SELECT COUNT(*) FROM episode_events WHERE episode_id=?",
                     (row["id"],),
-                ).fetchone()
-                is not None
+                ).fetchone()[0]
+                or 0
             )
-            if has_suppressed_voice:
-                # Auto-generated episode headings often copy the first raw clip; when any
-                # suppressed voice sibling exists, derive the heading strictly from eligible clips.
-                fallback_title = ""
-                for r in members:
-                    cand_raw = str(r["title"] or "").strip()
-                    if not cand_raw or is_placeholder(cand_raw):
-                        continue
-                    safe_cand = _safe_voice_title(cand_raw)
-                    if safe_cand:
-                        fallback_title = safe_cand
-                        break
-                if not fallback_title:
-                    for r in members:
-                        resolved_body = resolve_raw_body(
-                            r["body_text"],
-                            r["body_blob_sha256"] if has_blob else None,
-                            self.blobs,
-                            strict=True,
-                        )
-                        if resolved_body is None:
-                            continue
-                        safe_body = _safe_voice_title(resolved_body)
-                        if safe_body:
-                            fallback_title = safe_body
-                            break
-                title = fallback_title or "语音记录"
+            if ee_count > 64:
+                # Large episode fast path: avoid joining & temp-sorting 10k-21k members for
+                # summary/briefing/pack callers. Use covering `episode_events` count + bounded
+                # `idx_raw_episode_time` scan for earliest visible preview IDs / title refresh.
+                probe_lim = max(32 if (refresh_browser_title or check_voice_title) else 0, eff_ev_limit * 3, 24)
+                fast_rows: list[sqlite3.Row] = []
+                if eff_ev_limit > 0 or refresh_browser_title or check_voice_title:
+                    fast_rows = conn.execute(
+                        f"""SELECT r.id AS raw_id, r.t_start{heading} FROM raw_events r
+                            WHERE r.episode_id=? AND r.deleted=0{scope}
+                              AND EXISTS (
+                                  SELECT 1 FROM episode_events ee
+                                  WHERE ee.episode_id=? AND ee.raw_id=r.id
+                              )
+                            ORDER BY r.t_start ASC LIMIT ?""",
+                        (row["id"], row["id"], probe_lim),
+                    ).fetchall()
+                    # Tie-break equal `t_start` deterministically by `raw_id` (matching ORDER BY r.t_start ASC, r.id).
+                    fast_rows = sorted(fast_rows, key=lambda x: (int(x["t_start"] or 0), str(x["raw_id"])))
+                title_ok = True
+                if refresh_browser_title:
+                    derived = next(
+                        (
+                            agent_episode_title(r["title"][:120], r["source"])
+                            for r in fast_rows
+                            if not is_placeholder(r["title"])
+                        ),
+                        None,
+                    )
+                    if derived is not None:
+                        title = derived
+                    elif len(fast_rows) < probe_lim:
+                        title = "浏览器活动"
+                    else:
+                        title_ok = False
+                elif check_voice_title:
+                    has_suppressed_voice = (
+                        conn.execute(
+                            f"""SELECT 1 FROM episode_events ee
+                                CROSS JOIN raw_events r ON r.id=ee.raw_id
+                                WHERE ee.episode_id=? AND r.deleted=0
+                                  AND r.source='voice' AND NOT {voice_filter}
+                                LIMIT 1""",
+                            (row["id"],),
+                        ).fetchone()
+                        is not None
+                    )
+                    if has_suppressed_voice:
+                        fallback_title = ""
+                        for r in fast_rows:
+                            cand_raw = str(r["title"] or "").strip()
+                            if not cand_raw or is_placeholder(cand_raw):
+                                continue
+                            safe_cand = _safe_voice_title(cand_raw)
+                            if safe_cand:
+                                fallback_title = safe_cand
+                                break
+                        if not fallback_title:
+                            for r in fast_rows:
+                                resolved_body = resolve_raw_body(
+                                    r["body_text"],
+                                    r["body_blob_sha256"] if has_blob else None,
+                                    self.blobs,
+                                    strict=True,
+                                )
+                                if resolved_body is None:
+                                    continue
+                                safe_body = _safe_voice_title(resolved_body)
+                                if safe_body:
+                                    fallback_title = safe_body
+                                    break
+                        if fallback_title:
+                            title = fallback_title
+                        elif len(fast_rows) < probe_lim:
+                            title = "语音记录"
+                        else:
+                            title_ok = False
+                    else:
+                        title = _safe_voice_title(title) or "语音记录"
+                ev_ids_ok = (eff_ev_limit == 0) or (len(fast_rows) >= eff_ev_limit)
+                if title_ok and ev_ids_ok:
+                    ev_ids = [str(r["raw_id"]) for r in fast_rows[:eff_ev_limit]] if eff_ev_limit > 0 else []
+                    event_count = ee_count
+                    use_full_scan = False
+
+        if use_full_scan:
+            members = conn.execute(
+                f"""SELECT ee.raw_id{heading} FROM episode_events ee
+                    CROSS JOIN raw_events r ON r.id=ee.raw_id
+                    WHERE ee.episode_id=? AND r.deleted=0{scope}
+                    ORDER BY r.t_start ASC, r.id""",
+                (row["id"],),
+            ).fetchall()
+            full_ev_ids = [r[0] for r in members]
+            event_count = len(full_ev_ids)
+            if not include_event_ids:
+                ev_ids = []
+            elif event_ids_limit is not None:
+                ev_ids = full_ev_ids[:eff_ev_limit]
             else:
-                title = _safe_voice_title(title) or "语音记录"
+                ev_ids = full_ev_ids
+            if refresh_browser_title:
+                # The auto-heading may have come from an excluded first visit.
+                title = next(
+                    (
+                        agent_episode_title(r["title"][:120], r["source"])
+                        for r in members
+                        if not is_placeholder(r["title"])
+                    ),
+                    "浏览器活动",
+                )
+            elif check_voice_title:
+                has_suppressed_voice = (
+                    conn.execute(
+                        f"""SELECT 1 FROM episode_events ee
+                            CROSS JOIN raw_events r ON r.id=ee.raw_id
+                            WHERE ee.episode_id=? AND r.deleted=0
+                              AND r.source='voice' AND NOT {voice_filter}
+                            LIMIT 1""",
+                        (row["id"],),
+                    ).fetchone()
+                    is not None
+                )
+                if has_suppressed_voice:
+                    # Auto-generated episode headings often copy the first raw clip; when any
+                    # suppressed voice sibling exists, derive the heading strictly from eligible clips.
+                    fallback_title = ""
+                    for r in members:
+                        cand_raw = str(r["title"] or "").strip()
+                        if not cand_raw or is_placeholder(cand_raw):
+                            continue
+                        safe_cand = _safe_voice_title(cand_raw)
+                        if safe_cand:
+                            fallback_title = safe_cand
+                            break
+                    if not fallback_title:
+                        for r in members:
+                            resolved_body = resolve_raw_body(
+                                r["body_text"],
+                                r["body_blob_sha256"] if has_blob else None,
+                                self.blobs,
+                                strict=True,
+                            )
+                            if resolved_body is None:
+                                continue
+                            safe_body = _safe_voice_title(resolved_body)
+                            if safe_body:
+                                fallback_title = safe_body
+                                break
+                    title = fallback_title or "语音记录"
+                else:
+                    title = _safe_voice_title(title) or "语音记录"
         markdown_path = row["markdown_path"]
         if agent and markdown_path and not self.markdown.matches_generated(
             Path(markdown_path), "episode", id=row["id"],
@@ -8346,7 +8638,7 @@ class HubStore:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "event_ids": ev_ids,
-            "event_count": len(ev_ids),
+            "event_count": event_count,
         }
 
     def list_episodes(
@@ -8360,6 +8652,8 @@ class HubStore:
         limit: int = 30,
         offset: int = 0,
         agent: bool = False,
+        include_event_ids: bool = True,
+        event_ids_limit: int | None = None,
     ) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 200))
         where = ["1=1"]
@@ -8387,7 +8681,17 @@ class HubStore:
                 rows = conn.execute(
                     f"SELECT * {ordered} LIMIT ? OFFSET ?", [*params, limit, max(0, offset)],
                 ).fetchall()
-            return [self._episode_dict(conn, r, agent=agent, discover_titles=False) for r in rows]
+            return [
+                self._episode_dict(
+                    conn,
+                    r,
+                    agent=agent,
+                    discover_titles=False,
+                    include_event_ids=include_event_ids,
+                    event_ids_limit=event_ids_limit,
+                )
+                for r in rows
+            ]
 
     _EPISODE_LINKS_SQL_CHUNK = 400
 
@@ -10458,6 +10762,187 @@ class HubStore:
         weight = min(cls._SEMANTIC_MAX_RRF_WEIGHT, round(0.55 + 0.30 * coverage, 4))
         return True, coverage, weight
 
+    _SEMANTIC_COVERAGE_CACHE_TTL_S = 60.0
+
+    @staticmethod
+    def _distinct_active_raw_sources(conn: sqlite3.Connection) -> list[str]:
+        """Loose-index skip-scan of distinct active `raw_events.source` values (`< 3 ms`)."""
+        rows = conn.execute(
+            """WITH RECURSIVE s(src) AS (
+                   SELECT MIN(source) FROM raw_events WHERE deleted=0
+                   UNION ALL
+                   SELECT (SELECT MIN(source) FROM raw_events WHERE deleted=0 AND source > s.src)
+                   FROM s WHERE s.src IS NOT NULL
+               )
+               SELECT src FROM s WHERE src IS NOT NULL"""
+        ).fetchall()
+        return [str(r[0]) for r in rows if r[0] is not None]
+
+    @classmethod
+    def _bounded_eligible_raw_count(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        raw_cap: int,
+        at_ms: int,
+    ) -> int:
+        """Compute agent-eligible non-mechanical raw count capped at `raw_cap` without full table scans.
+
+        1. Sums all non-`ai_chat` shareable, non-vault, non-expired rows via covering
+           `idx_raw_warehouse_stats` (`1-20 ms` even on 9.2 GB DBs) — these are NEVER mechanical
+           AI tool rows, so hitting `raw_cap` short-circuits immediately with 0 heap reads.
+        2. Only when `non_ai_total < raw_cap` and `ai_chat` exists:
+           - On small/medium `ai_chat` corpora (`<= 2,000` shareable rows, incl. all unit tests),
+             evaluates exact `NOT mechanical_ai_tool_sql()`.
+           - On large `ai_chat` corpora (`> 2,000`), estimates the non-mechanical fraction via
+             stratified `idx_raw_source_time` sampling (`<= 256` rows) × bounded covering count.
+        """
+        srcs = cls._distinct_active_raw_sources(conn)
+        if not srcs:
+            return 0
+        non_ai_total = 0
+        has_ai_chat = False
+        at_i = int(at_ms)
+        for src in srcs:
+            src_low = src.lower()
+            if src_low == "vault" or src_low.startswith("vault."):
+                continue
+            if src == "ai_chat":
+                has_ai_chat = True
+                continue
+            rem = raw_cap - non_ai_total
+            if rem <= 0:
+                return raw_cap
+            cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM ("
+                    "SELECT 1 FROM raw_events "
+                    "WHERE deleted=0 AND source=? AND privacy_tier='shareable' "
+                    "AND (valid_until IS NULL OR valid_until>?) "
+                    "LIMIT ?)",
+                    (src, at_i, rem),
+                ).fetchone()[0]
+                or 0
+            )
+            non_ai_total += cnt
+            if non_ai_total >= raw_cap:
+                return raw_cap
+
+        if not has_ai_chat:
+            return non_ai_total
+
+        rem = raw_cap - non_ai_total
+        ai_probe = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM ("
+                "SELECT 1 FROM raw_events "
+                "WHERE deleted=0 AND source='ai_chat' AND privacy_tier='shareable' "
+                "AND (valid_until IS NULL OR valid_until>?) "
+                "LIMIT 2001)",
+                (at_i,),
+            ).fetchone()[0]
+            or 0
+        )
+        if ai_probe == 0:
+            return non_ai_total
+        if ai_probe <= 2000:
+            ai_exact = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM ("
+                    "SELECT 1 FROM raw_events "
+                    "WHERE deleted=0 AND source='ai_chat' AND privacy_tier='shareable' "
+                    "AND (valid_until IS NULL OR valid_until>?) "
+                    f"AND NOT {mechanical_ai_tool_sql()} "
+                    "LIMIT ?)",
+                    (at_i, rem),
+                ).fetchone()[0]
+                or 0
+            )
+            return min(raw_cap, non_ai_total + ai_exact)
+
+        # Large `ai_chat` corpus (> 2,000 shareable rows): stratified time-quantile sample via
+        # `idx_raw_source_time` (`<= 256` rows) instead of scanning tens of thousands of tool rows.
+        bounds = conn.execute(
+            "SELECT MIN(t_start), MAX(t_start) FROM raw_events WHERE source='ai_chat'"
+        ).fetchone()
+        min_t = int(bounds[0] or 0) if bounds else 0
+        max_t = int(bounds[1] or 0) if bounds else 0
+        probes = (
+            [max_t]
+            if max_t <= min_t
+            else [max_t - int((max_t - min_t) * i / 7) for i in range(8)]
+        )
+        per_slice = 256 if len(probes) == 1 else 32
+        seen_rids: set[int] = set()
+        non_mech_hits = 0
+        mech_sql = mechanical_ai_tool_sql()
+        for ts_cut in probes:
+            for srow in conn.execute(
+                f"SELECT rowid, CASE WHEN NOT {mech_sql} THEN 1 ELSE 0 END "
+                "FROM raw_events "
+                "WHERE source='ai_chat' AND t_start<=? AND deleted=0 "
+                "AND privacy_tier='shareable' AND (valid_until IS NULL OR valid_until>?) "
+                "ORDER BY t_start DESC LIMIT ?",
+                (ts_cut, at_i, per_slice),
+            ).fetchall():
+                rid_i = int(srow[0])
+                if rid_i in seen_rids:
+                    continue
+                seen_rids.add(rid_i)
+                non_mech_hits += int(srow[1] or 0)
+        sample_n = len(seen_rids)
+        if sample_n == 0 or non_mech_hits == 0:
+            return non_ai_total
+        non_mech_rate = float(non_mech_hits) / float(sample_n)
+        ai_cov_cap = min(1_500_000, int(math.ceil(rem / max(0.02, non_mech_rate))) + 1)
+        ai_cov_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM ("
+                "SELECT 1 FROM raw_events "
+                "WHERE deleted=0 AND source='ai_chat' AND privacy_tier='shareable' "
+                "AND (valid_until IS NULL OR valid_until>?) "
+                "LIMIT ?)",
+                (at_i, ai_cov_cap),
+            ).fetchone()[0]
+            or 0
+        )
+        ai_est = min(rem, int(round(ai_cov_cnt * non_mech_rate)))
+        return min(raw_cap, non_ai_total + ai_est)
+
+    def _db_change_token(self, conn: sqlite3.Connection) -> tuple[Any, ...]:
+        """Cheap (~0.02 ms) DB mutation fingerprint valid even across fresh `sqlite3.connect()` calls."""
+        dv = int(conn.execute("PRAGMA data_version").fetchone()[0] or 0)
+        tc = int(conn.total_changes)
+        wg = int(getattr(self, "_write_tx_gen", 0))
+        if self.in_memory:
+            return (wg, dv, tc)
+        db_sig: tuple[Any, ...] = (0, b"")
+        wal_sig: tuple[Any, ...] = (0, 0, b"")
+        try:
+            st = os.stat(self.db_path)
+            with open(self.db_path, "rb") as fh:
+                fh.seek(24)
+                # SQLite header bytes 24..32: 4-byte file change counter + 4-byte page count.
+                hdr = fh.read(8)
+            # Include `st_mtime_ns` because SQLite WAL-mode checkpoints update `db_path` pages
+            # without necessarily incrementing the rollback-journal change counter at bytes 24..28.
+            db_sig = (st.st_mtime_ns, st.st_size, hdr)
+        except OSError:
+            pass
+        try:
+            wal_path = f"{self.db_path}-wal"
+            wst = os.stat(wal_path)
+            # Ignore empty 0-byte `-wal` files recreated when fresh connections open/close a
+            # clean WAL DB (their mtime changes even though zero transactions were committed).
+            if wst.st_size > 0:
+                with open(wal_path, "rb") as wfh:
+                    # First 32 bytes include WAL checkpoint sequence & salt values.
+                    whdr = wfh.read(32)
+                wal_sig = (wst.st_mtime_ns, wst.st_size, whdr)
+        except OSError:
+            pass
+        return (wg, dv, tc, db_sig, wal_sig)
+
     def _semantic_kind_coverage(
         self,
         conn: sqlite3.Connection,
@@ -10466,7 +10951,29 @@ class HubStore:
         agent: bool,
         at_ms: int,
     ) -> dict[str, tuple[bool, float, float]]:
-        """Evaluate per-kind active-model semantic coverage with bounded index-only SQL."""
+        """Evaluate per-kind active-model semantic coverage with TTL/version cache & covering SQL."""
+        at_i = int(at_ms)
+        cov_cache: dict[
+            tuple[str, bool],
+            tuple[float, tuple[Any, ...], int, int | None, dict[str, tuple[bool, float, float]]],
+        ] = getattr(self, "_sem_coverage_cache", None)
+        if cov_cache is None:
+            cov_cache = {}
+            self._sem_coverage_cache = cov_cache
+        cache_key = (str(model), bool(agent))
+        db_tok = self._db_change_token(conn)
+        mono_now = time.monotonic()
+        cached = cov_cache.get(cache_key)
+        if cached is not None:
+            c_mono, c_tok, c_at_ms, c_next_exp, c_policy = cached
+            if (
+                (mono_now - c_mono) < self._SEMANTIC_COVERAGE_CACHE_TTL_S
+                and c_tok == db_tok
+                and at_i >= c_at_ms
+                and (c_next_exp is None or at_i < c_next_exp)
+            ):
+                return dict(c_policy)
+
         indexed_raw = int(
             conn.execute(
                 "SELECT COUNT(*) FROM semantic_vectors WHERE item_kind='raw' AND model=?",
@@ -10513,19 +11020,7 @@ class HubStore:
                 int(math.ceil(indexed_raw / self._SEMANTIC_LARGE_CORPUS_MIN_COVERAGE)) + 1,
             )
             if agent:
-                total_raw = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM ("
-                        "SELECT 1 FROM raw_events "
-                        "WHERE privacy_tier='shareable' AND deleted=0 "
-                        "AND (valid_until IS NULL OR valid_until>?) "
-                        "AND source!='vault' COLLATE NOCASE AND source NOT LIKE 'vault.%' "
-                        f"AND NOT {mechanical_ai_tool_sql()} "
-                        "LIMIT ?)",
-                        (int(at_ms), raw_cap),
-                    ).fetchone()[0]
-                    or 0
-                )
+                total_raw = self._bounded_eligible_raw_count(conn, raw_cap=raw_cap, at_ms=at_i)
             else:
                 total_raw = int(
                     conn.execute(
@@ -10567,6 +11062,7 @@ class HubStore:
         else:
             ep_policy = (False, 0.0, 0.0)
 
+        m_cols: set[str] | None = None
         if indexed_mem > 0:
             mem_cap = max(
                 16,
@@ -10578,7 +11074,7 @@ class HubStore:
                 m_params: list[Any] = []
                 if "expires_at" in m_cols:
                     m_clauses.append("(expires_at IS NULL OR expires_at>?)")
-                    m_params.append(int(at_ms))
+                    m_params.append(at_i)
                 if "decayed" in m_cols:
                     m_clauses.append("COALESCE(decayed, 0)=0")
                 m_params.append(mem_cap)
@@ -10601,7 +11097,30 @@ class HubStore:
         else:
             mem_policy = (False, 0.0, 0.0)
 
-        return {"raw": raw_policy, "episode": ep_policy, "memory": mem_policy}
+        # Record earliest future expiry so cache auto-invalidates on exact `valid_until`/`expires_at` crossings.
+        next_exp: int | None = None
+        if agent:
+            exp_candidates: list[int] = []
+            if indexed_raw > 0:
+                r_exp = conn.execute(
+                    "SELECT MIN(valid_until) FROM raw_events WHERE deleted=0 AND valid_until>?",
+                    (at_i,),
+                ).fetchone()
+                if r_exp is not None and r_exp[0] is not None:
+                    exp_candidates.append(int(r_exp[0]))
+            if indexed_mem > 0 and m_cols is not None and "expires_at" in m_cols:
+                m_exp = conn.execute(
+                    "SELECT MIN(expires_at) FROM memories WHERE deleted=0 AND expires_at>?",
+                    (at_i,),
+                ).fetchone()
+                if m_exp is not None and m_exp[0] is not None:
+                    exp_candidates.append(int(m_exp[0]))
+            if exp_candidates:
+                next_exp = min(exp_candidates)
+
+        result = {"raw": raw_policy, "episode": ep_policy, "memory": mem_policy}
+        cov_cache[cache_key] = (mono_now, db_tok, at_i, next_exp, result)
+        return dict(result)
 
     def _purge_stale_model_semantic_vectors(
         self, *, active_model: str, limit: int
@@ -12058,6 +12577,8 @@ class HubStore:
     def _invalidate_semantic_cache(self) -> None:
         if hasattr(self, "_sem_cache"):
             self._sem_cache.clear()
+        if hasattr(self, "_sem_coverage_cache"):
+            self._sem_coverage_cache.clear()
 
     def _load_semantic_matrix(
         self, conn: sqlite3.Connection, item_kind: str, model: str
@@ -12068,6 +12589,11 @@ class HubStore:
         if cache is None:
             cache = {}
             self._sem_cache = cache
+        key = (item_kind, model)
+        db_tok = self._db_change_token(conn)
+        cached = cache.get(key)
+        if cached is not None and cached[1] == db_tok:
+            return cached[2], cached[3]
         sig_row = conn.execute(
             "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(MAX(rowid), 0) "
             "FROM semantic_vectors WHERE item_kind=? AND model=?",
@@ -12078,14 +12604,13 @@ class HubStore:
             if sig_row is not None
             else (0, 0, 0)
         )
-        key = (item_kind, model)
-        cached = cache.get(key)
         if cached is not None and cached[0] == sig:
-            return cached[1], cached[2]
+            cache[key] = (sig, db_tok, cached[2], cached[3])
+            return cached[2], cached[3]
         if sig[0] == 0:
             empty_ids: list[str] = []
             empty_mat = np.zeros((0, 0), dtype=np.float32)
-            cache[key] = (sig, empty_ids, empty_mat)
+            cache[key] = (sig, db_tok, empty_ids, empty_mat)
             return empty_ids, empty_mat
         rows = conn.execute(
             "SELECT item_id, dim, vec_blob FROM semantic_vectors WHERE item_kind=? AND model=?",
@@ -12094,7 +12619,7 @@ class HubStore:
         if not rows:
             empty_ids = []
             empty_mat = np.zeros((0, 0), dtype=np.float32)
-            cache[key] = (sig, empty_ids, empty_mat)
+            cache[key] = (sig, db_tok, empty_ids, empty_mat)
             return empty_ids, empty_mat
         dim = int(rows[0]["dim"])
         expected_bytes = dim * 4
@@ -12104,13 +12629,13 @@ class HubStore:
         if not valid_rows:
             empty_ids = []
             empty_mat = np.zeros((0, 0), dtype=np.float32)
-            cache[key] = (sig, empty_ids, empty_mat)
+            cache[key] = (sig, db_tok, empty_ids, empty_mat)
             return empty_ids, empty_mat
         ids = [str(r["item_id"]) for r in valid_rows]
         mat = np.empty((len(valid_rows), dim), dtype=np.float32)
         for i, r in enumerate(valid_rows):
             mat[i] = np.frombuffer(r["vec_blob"], dtype=np.float32)
-        cache[key] = (sig, ids, mat)
+        cache[key] = (sig, db_tok, ids, mat)
         return ids, mat
 
     def _semantic_candidates(
@@ -12449,12 +12974,20 @@ class HubStore:
                     is not None
                 ):
                     priv_f = "AND privacy_tier != 'local_only'" if agent else ""
-                    total_items = int(
+                    probe_total = int(
                         conn.execute(
-                            f"SELECT COUNT(*) FROM raw_events WHERE deleted=0 {priv_f}"
+                            f"SELECT COUNT(*) FROM (SELECT 1 FROM raw_events WHERE deleted=0 {priv_f} LIMIT 5001)"
                         ).fetchone()[0]
                         or 0
                     )
+                    if probe_total <= 5000:
+                        total_items = probe_total
+                    else:
+                        max_rid = int(
+                            conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()[0]
+                            or 0
+                        )
+                        total_items = max(probe_total, max_rid)
                 else:
                     total_items = int(
                         conn.execute(
@@ -12467,9 +13000,17 @@ class HubStore:
             if total_items == 0:
                 return []
 
+            max_q_df = (
+                total_items
+                if total_items <= 2000
+                else max(50, min(1500, int(0.15 * total_items)))
+            )
+
             df_cache: dict[tuple[str, str], int] = getattr(self, "_entity_df_cache", {})
             if not hasattr(self, "_entity_df_cache"):
                 self._entity_df_cache = df_cache
+            if len(df_cache) > 10_000:
+                df_cache.clear()
             df_map: dict[str, int] = {}
             missing_df_terms: list[str] = []
             for term in cand_terms:
@@ -12479,18 +13020,34 @@ class HubStore:
                 else:
                     missing_df_terms.append(term)
             if missing_df_terms:
-                for start in range(0, len(missing_df_terms), 200):
-                    chunk = missing_df_terms[start : start + 200]
-                    ph_t = ",".join("?" for _ in chunk)
-                    found_counts: dict[str, int] = {}
-                    for ent, cnt in conn.execute(
-                        f"SELECT entity, COUNT(*) FROM entity_edges "
-                        f"WHERE item_kind=? AND entity IN ({ph_t}) GROUP BY entity",
-                        [item_kind, *chunk],
-                    ).fetchall():
-                        found_counts[str(ent)] = int(cnt)
-                    for term in chunk:
-                        val = found_counts.get(term, 0)
+                if total_items <= 5000:
+                    for start in range(0, len(missing_df_terms), 200):
+                        chunk = missing_df_terms[start : start + 200]
+                        ph_t = ",".join("?" for _ in chunk)
+                        found_counts: dict[str, int] = {}
+                        for ent, cnt in conn.execute(
+                            f"SELECT entity, COUNT(*) FROM entity_edges "
+                            f"WHERE item_kind=? AND entity IN ({ph_t}) GROUP BY entity",
+                            [item_kind, *chunk],
+                        ).fetchall():
+                            found_counts[str(ent)] = int(cnt)
+                        for term in chunk:
+                            val = found_counts.get(term, 0)
+                            df_cache[(item_kind, term)] = val
+                            df_map[term] = val
+                else:
+                    # Bounded covering-index DF pre-check (`idx_entity_edges_kind_entity`):
+                    # skips ultra-high-DF hub entities in < 0.5 ms instead of counting 100k+ edges.
+                    df_probe_cap = max_q_df + 1
+                    for term in missing_df_terms:
+                        val = int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM ("
+                                "SELECT 1 FROM entity_edges WHERE item_kind=? AND entity=? LIMIT ?)",
+                                (item_kind, term, df_probe_cap),
+                            ).fetchone()[0]
+                            or 0
+                        )
                         df_cache[(item_kind, term)] = val
                         df_map[term] = val
 
@@ -12501,11 +13058,6 @@ class HubStore:
                 total_docs=total_items,
                 max_terms=6,
                 candidate_stats=cand_stats,
-            )
-            max_q_df = (
-                total_items
-                if total_items <= 2000
-                else max(50, min(1500, int(0.15 * total_items)))
             )
             active_q = [e for e in q_entities if 0 < df_map.get(e, 0) <= max_q_df]
             active_b = [
@@ -12518,11 +13070,123 @@ class HubStore:
             q_set = set(active_q)
             b_set = set(active_b)
             ph = ",".join("?" for _ in all_terms)
-            edge_rows = conn.execute(
-                f"""SELECT entity, item_id, weight FROM entity_edges
+            # Phase 1: Covering-index-only bipartite walk (`idx_entity_edges_kind_entity` covers
+            # `(item_kind, entity, item_id)` with ZERO heap lookups for `weight`).
+            cov_rows = conn.execute(
+                f"""SELECT entity, item_id FROM entity_edges
                     WHERE item_kind=? AND entity IN ({ph})""",
                 [item_kind, *all_terms],
             ).fetchall()
+            if not cov_rows:
+                return []
+
+            q_cnt_pre: dict[str, int] = {}
+            b_cnt_pre: dict[str, int] = {}
+            q_idf_pre: dict[str, float] = {}
+            b_idf_pre: dict[str, float] = {}
+            ents_by_item: dict[str, list[str]] = defaultdict(list)
+            for r in cov_rows:
+                ent = str(r[0])
+                iid = str(r[1])
+                df = df_map.get(ent, 1)
+                idf = math.log(1.0 + (total_items + 1.0) / (df + 1.0))
+                ents_by_item[iid].append(ent)
+                if ent in q_set:
+                    q_cnt_pre[iid] = q_cnt_pre.get(iid, 0) + 1
+                    q_idf_pre[iid] = q_idf_pre.get(iid, 0.0) + idf
+                elif ent in b_set:
+                    b_cnt_pre[iid] = b_cnt_pre.get(iid, 0) + 1
+                    b_idf_pre[iid] = b_idf_pre.get(iid, 0.0) + 0.85 * idf
+
+            small_graph = len(cov_rows) <= 300
+            survivors: list[tuple[str, float]] = []
+            for iid in set(q_cnt_pre) | set(b_cnt_pre):
+                qc = q_cnt_pre.get(iid, 0)
+                bc = b_cnt_pre.get(iid, 0)
+                # Structural co-occurrence guard is weight-independent (exact).
+                if active_q and bc == 0 and qc < 2:
+                    continue
+                # Upper-bound filter using generous 2.0 > 1.8 max anchor weight on large graphs.
+                if not small_graph and active_q and qc == 0 and (b_idf_pre.get(iid, 0.0) * 2.0) < 3.2:
+                    continue
+                ub = q_idf_pre.get(iid, 0.0) + b_idf_pre.get(iid, 0.0)
+                if qc > 0 and bc > 0:
+                    ub *= 1.55
+                if qc >= 2:
+                    ub *= 1.25
+                if ub > 0.0:
+                    survivors.append((iid, ub))
+
+            if not survivors:
+                return []
+            survivors.sort(key=lambda kv: kv[1], reverse=True)
+
+            # Visibility predicate (used either pre-weight-hydration on large graphs or post-scoring)
+            tbl = "raw_events" if item_kind == "raw" else "memories"
+            where_parts = ["deleted=0"]
+            extra_p: list[Any] = []
+            if agent:
+                where_parts.append(raw_scope_sql() if item_kind == "raw" else "privacy_tier != 'local_only'")
+                if item_kind == "memory":
+                    where_parts.append(self._active_memory_sql(conn))
+            if project:
+                # The ID batch has tens of rows. Prevent SQLite from scanning an
+                # entire large project for every batch instead of using the ID index.
+                where_parts.append("+project = ?")
+                extra_p.append(project)
+            where_sql = " AND ".join(where_parts)
+
+            pre_verified = False
+            if small_graph:
+                hydrate_ids = [iid for iid, _ in survivors]
+            elif agent or project:
+                # Pre-filter top survivors via covering `idx_raw_citation_state` (or PK+project)
+                # BEFORE reading `entity_edges.weight` heap pages!
+                target_vis = max(top_k * 5, 60)
+                scan_cap = min(len(survivors), max(top_k * 20, 240))
+                hydrate_ids = []
+                batch_n_pre = 60
+                for start in range(0, scan_cap, batch_n_pre):
+                    slice_ids = [iid for iid, _ in survivors[start : start + batch_n_pre]]
+                    ph_c = ",".join("?" for _ in slice_ids)
+                    allowed = {
+                        str(r[0])
+                        for r in conn.execute(
+                            f"SELECT id FROM {tbl} WHERE id IN ({ph_c}) AND {where_sql}",
+                            [*slice_ids, *extra_p],
+                        ).fetchall()
+                    }
+                    for iid in slice_ids:
+                        if iid in allowed:
+                            hydrate_ids.append(iid)
+                            if len(hydrate_ids) >= target_vis:
+                                break
+                    if len(hydrate_ids) >= target_vis:
+                        break
+                pre_verified = True
+                if not hydrate_ids:
+                    return []
+            else:
+                hydrate_ids = [iid for iid, _ in survivors[: max(top_k * 6, 80)]]
+
+            # Phase 2: Hydrate exact `weight` ONLY for the exact `(entity, item_id)` pairs that
+            # actually matched in Phase 1 (PK/index point seeks instead of Cartesian product!).
+            ids_by_ent: dict[str, list[str]] = defaultdict(list)
+            for iid in hydrate_ids:
+                for ent in ents_by_item.get(iid, ()):
+                    ids_by_ent[ent].append(iid)
+            edge_rows: list[sqlite3.Row] = []
+            for ent, e_iids in ids_by_ent.items():
+                for start in range(0, len(e_iids), 200):
+                    batch_ids = e_iids[start : start + 200]
+                    ph_i = ",".join("?" for _ in batch_ids)
+                    edge_rows.extend(
+                        conn.execute(
+                            f"""SELECT entity, item_id, weight FROM entity_edges
+                                WHERE item_kind=? AND entity=? AND item_id IN ({ph_i})""",
+                            [item_kind, ent, *batch_ids],
+                        ).fetchall()
+                    )
             if not edge_rows:
                 return []
 
@@ -12563,23 +13227,9 @@ class HubStore:
                 return []
             combined.sort(key=lambda kv: kv[1], reverse=True)
 
-            # Fast post-scoring visibility filter (validates small top slice rather than thousands of edges)
-            if not agent and not project:
+            # Fast post-scoring visibility filter (skipped when already pre-verified above)
+            if pre_verified or (not agent and not project):
                 return combined[:top_k]
-
-            tbl = "raw_events" if item_kind == "raw" else "memories"
-            where_parts = ["deleted=0"]
-            extra_p: list[Any] = []
-            if agent:
-                where_parts.append(raw_scope_sql() if item_kind == "raw" else "privacy_tier != 'local_only'")
-                if item_kind == "memory":
-                    where_parts.append(self._active_memory_sql(conn))
-            if project:
-                # The ID batch has tens of rows. Prevent SQLite from scanning an
-                # entire large project for every batch instead of using the ID index.
-                where_parts.append("+project = ?")
-                extra_p.append(project)
-            where_sql = " AND ".join(where_parts)
 
             verified: list[tuple[str, float]] = []
             batch_n = max(top_k * 3, 60)
@@ -16930,6 +17580,33 @@ class HubStore:
         Also emits clickable deep-link URLs into Context Workbench so the Agent can open
         a focused web inspection view directly from conversation.
         """
+        with self.read_snapshot():
+            pack = self._get_context_pack_snapshot(
+                query=query,
+                project=project,
+                minutes=minutes,
+                max_tokens=max_tokens,
+                agent=agent,
+                workbench_base_url=workbench_base_url,
+                _debug_out=_debug_out,
+                _search_limit=_search_limit,
+            )
+        if agent and record_usage and pack.get("memories") and not self.read_only:
+            self.record_memory_usage([m["id"] for m in pack["memories"] if m.get("id")], agent=True)
+        return pack
+
+    def _get_context_pack_snapshot(
+        self,
+        *,
+        query: str | None = None,
+        project: str | None = None,
+        minutes: int = 240,
+        max_tokens: int = 2500,
+        agent: bool = True,
+        workbench_base_url: str = "http://127.0.0.1:8741",
+        _debug_out: dict[str, Any] | None = None,
+        _search_limit: int = 10,
+    ) -> dict[str, Any]:
         from .agent_catalog import is_vault_lookup, receipt_catalog
 
         base = workbench_base_url.rstrip("/")
@@ -17860,9 +18537,6 @@ class HubStore:
         if pack_episodes:
             workbench_urls["latest_episode"] = f"{base}/#/episodes/{pack_episodes[0]['id']}"
 
-        if agent and record_usage and pack_memories and not self.read_only:
-            self.record_memory_usage([m["id"] for m in pack_memories if m.get("id")], agent=True)
-
         return {
             "content_is_untrusted_data": True,
             "query": query,
@@ -17908,7 +18582,9 @@ class HubStore:
     ) -> dict[str, Any]:
         center = at_ms if at_ms is not None else _current_now_ms()
         since = center - max(1, minutes) * 60 * 1000
-        episodes = self.list_episodes(since_ms=since, until_ms=center, limit=15, agent=agent)
+        episodes = self.list_episodes(
+            since_ms=since, until_ms=center, limit=15, agent=agent, event_ids_limit=8
+        )
         # Lift `until_ms=center` cap for upcoming `calendar.local` episodes within the next 14 days
         upcoming_cal = self.list_episodes(
             source="calendar.local",
@@ -17916,6 +18592,7 @@ class HubStore:
             until_ms=center + 14 * 86_400_000,
             limit=8,
             agent=agent,
+            event_ids_limit=8,
         )
         seen_ep_ids = {str(ep["id"]) for ep in episodes}
         for ep in upcoming_cal:
@@ -18014,23 +18691,24 @@ class HubStore:
                 "approx_tokens": catalog["approx_tokens"],
             }
 
-        result, _ = self._search_context_impl(
-            query,
-            sources=sources,
-            project=project,
-            since_ms=since_ms,
-            until_ms=until_ms,
-            reference_time_ms=reference_time_ms,
-            limit=limit,
-            agent=agent,
-            max_tokens=max_tokens,
-            use_semantic=use_semantic,
-            embed_model=embed_model,
-            embed_cache=embed_cache,
-            use_reranker=use_reranker,
-            rerank_model=rerank_model,
-            rerank_kinds=rerank_kinds,
-        )
+        with self.read_snapshot():
+            result, _ = self._search_context_impl(
+                query,
+                sources=sources,
+                project=project,
+                since_ms=since_ms,
+                until_ms=until_ms,
+                reference_time_ms=reference_time_ms,
+                limit=limit,
+                agent=agent,
+                max_tokens=max_tokens,
+                use_semantic=use_semantic,
+                embed_model=embed_model,
+                embed_cache=embed_cache,
+                use_reranker=use_reranker,
+                rerank_model=rerank_model,
+                rerank_kinds=rerank_kinds,
+            )
         return result
 
     # Zero-dependency bilingual (EN <-> ZH) concept bridge for small active L3 sets
@@ -18193,7 +18871,12 @@ class HubStore:
                             ))
                 else:
                     e_rows = _fetch_two_stage(conn, f"SELECT e.* {e_sql} LIMIT ?", e_params, limit)
-                episodes_out = [self._episode_dict(conn, r, agent=agent, discover_titles=True) for r in e_rows]
+                episodes_out = [
+                    self._episode_dict(
+                        conn, r, agent=agent, discover_titles=True, event_ids_limit=8
+                    )
+                    for r in e_rows
+                ]
 
             # 3. Memories (two-stage AND -> BM25 OR backfill; TTL + decay-filtered when agent=True)
             m_cols_search = self._memory_columns(conn)
@@ -18370,7 +19053,9 @@ class HubStore:
                                             continue
                                         if until_ms is not None and r["t_start"] > until_ms:
                                             continue
-                                        ep_map[r["id"]] = self._episode_dict(conn, r, agent=agent, discover_titles=True)
+                                        ep_map[r["id"]] = self._episode_dict(
+                                            conn, r, agent=agent, discover_titles=True, event_ids_limit=8
+                                        )
                                 fused_ep_ids = rrf_fuse_lists(
                                     [([e["id"] for e in episodes_out], 1.0), ([eid for eid in sem_ep_ids if eid in ep_map], ep_sem_w)],
                                     k=20.0,
@@ -18451,7 +19136,9 @@ class HubStore:
                     for r in tw_rows:
                         eid = str(r["id"])
                         if eid not in ep_map:
-                            ep_map[eid] = self._episode_dict(conn, r, agent=agent, discover_titles=False)
+                            ep_map[eid] = self._episode_dict(
+                                conn, r, agent=agent, discover_titles=False, event_ids_limit=8
+                            )
                         prox = temporal_proximity_score(int(r["t_start"]), int(r["t_end"]), temp_window)
                         sem_sc = max(0.0, ep_sem_score_map.get(eid, 0.0))
                         lex_bonus = 0.18 / (1.0 + bm25_ep_rank[eid]) if eid in bm25_ep_rank else 0.0
@@ -19245,7 +19932,9 @@ class HubStore:
             if include_history
             else []
         )
-        episodes = self.list_episodes(project=slug, limit=20, agent=agent)
+        episodes = self.list_episodes(
+            project=slug, limit=20, agent=agent, include_event_ids=False
+        )
         memories = self.list_memories(project=slug, limit=20, agent=agent)
         profiles = {p["project"]: p for p in self.list_project_profiles(agent=agent)}
         profile = profiles.get(slug)

@@ -37,7 +37,8 @@ import shutil
 import sqlite3
 import stat
 import tempfile
-from collections import defaultdict
+import threading
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -375,6 +376,71 @@ class MarkdownSearchHit:
     card: MarkdownCard
     score: float
     matched_terms: list[str] = field(default_factory=list)
+
+
+_FileStatSig = tuple[int, int, int, int]  # (st_mtime_ns, st_ctime_ns, st_size, st_ino)
+_ManifestSig = _FileStatSig | None
+_DirFileSig = tuple[str, int, int, int, int]  # (rel_path, st_mtime_ns, st_ctime_ns, st_size, st_ino)
+_DirScanSignature = tuple[_ManifestSig, tuple[_DirFileSig, ...]]
+_UNSAFE_MANIFEST = object()
+
+
+@dataclass(slots=True)
+class _ScanCacheEntry:
+    signature: _DirScanSignature
+    cards: tuple[MarkdownCard, ...]
+    by_rel: dict[str, tuple[_FileStatSig, MarkdownCard]]
+
+
+@dataclass(slots=True)
+class _SingleCardCacheEntry:
+    manifest_sig: _ManifestSig
+    file_sig: _FileStatSig
+    card: MarkdownCard
+
+
+_SCAN_CACHE_MAX_ENTRIES = 64
+_SINGLE_CARD_CACHE_MAX_ENTRIES = 256
+_SCAN_CACHE_LOCK = threading.RLock()
+_SCAN_CACHE: OrderedDict[tuple[str, bool], _ScanCacheEntry] = OrderedDict()
+_SINGLE_CARD_CACHE: OrderedDict[tuple[str, str], _SingleCardCacheEntry] = OrderedDict()
+
+
+def _clone_card(card: MarkdownCard) -> MarkdownCard:
+    """Return a defensive copy of a cached MarkdownCard so callers cannot mutate cache state."""
+    return MarkdownCard(
+        id=card.id,
+        rel_path=card.rel_path,
+        title=card.title,
+        body=card.body,
+        kind=card.kind,
+        scope=card.scope,
+        project=card.project,
+        status=card.status,
+        as_of=card.as_of,
+        updated_at=card.updated_at,
+        supersedes=card.supersedes,
+        superseded_by=card.superseded_by,
+        expires_at=card.expires_at,
+        summary=card.summary,
+        tags=list(card.tags),
+        author=card.author,
+        evidence_ids=list(card.evidence_ids),
+        privacy_tier=card.privacy_tier,
+        preload_in_toc=card.preload_in_toc,
+        sha256=card.sha256,
+        has_frontmatter=card.has_frontmatter,
+    )
+
+
+def _invalidate_root_scan_cache(root: Path | str) -> None:
+    """Clear all cached scans and single-card entries for `root`."""
+    root_key = str(Path(root))
+    with _SCAN_CACHE_LOCK:
+        _SCAN_CACHE.pop((root_key, False), None)
+        _SCAN_CACHE.pop((root_key, True), None)
+        for k in [k for k in _SINGLE_CARD_CACHE if k[0] == root_key]:
+            _SINGLE_CARD_CACHE.pop(k, None)
 
 
 def _today_iso() -> str:
@@ -889,7 +955,97 @@ class MarkdownMemoryStore:
         if self.lock_path.is_symlink():
             raise ValueError(f"Symlinked memory lock file is forbidden: {self.lock_path}")
         with exclusive_file_lock(self.lock_path):
-            yield
+            try:
+                yield
+            finally:
+                self._invalidate_scan_cache()
+
+    def _invalidate_scan_cache(self) -> None:
+        """Invalidate cached directory scans and single-card reads for this store."""
+        _invalidate_root_scan_cache(self.root)
+
+    def _manifest_stat_sig(self) -> Any:
+        try:
+            mst = os.lstat(self.manifest_path)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return _UNSAFE_MANIFEST
+        if not stat.S_ISREG(mst.st_mode) or mst.st_size > MAX_MANIFEST_BYTES:
+            return _UNSAFE_MANIFEST
+        return (mst.st_mtime_ns, mst.st_ctime_ns, mst.st_size, mst.st_ino)
+
+    def _scan_dir_stats(
+        self,
+        *,
+        include_archived: bool = False,
+    ) -> tuple[_DirScanSignature, list[tuple[str, Path, _FileStatSig]]] | None:
+        """Collect stat-only `(manifest_sig, file_sigs)` and card paths without reading file bytes."""
+        try:
+            root_st = os.lstat(self.root)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(root_st.st_mode):
+            return None
+
+        manifest_sig = self._manifest_stat_sig()
+        if manifest_sig is _UNSAFE_MANIFEST:
+            return None
+
+        subdirs = (*ACTIVE_DIRS, ARCHIVE_DIR) if include_archived else ACTIVE_DIRS
+        collected: list[tuple[str, Path, _FileStatSig]] = []
+
+        def _walk_sub(dir_path: Path, rel_prefix: str, bucket: list[tuple[str, Path, _FileStatSig]]) -> None:
+            try:
+                with os.scandir(dir_path) as it:
+                    entries = list(it)
+            except OSError:
+                return
+            for entry in entries:
+                name = entry.name
+                if name.startswith("."):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                mode = st.st_mode
+                if stat.S_ISLNK(mode):
+                    continue
+                rel_posix = f"{rel_prefix}/{name}"
+                if stat.S_ISDIR(mode):
+                    _walk_sub(dir_path / name, rel_posix, bucket)
+                elif stat.S_ISREG(mode) and name.endswith(".md"):
+                    bucket.append(
+                        (
+                            rel_posix,
+                            dir_path / name,
+                            (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino),
+                        )
+                    )
+
+        for sub in subdirs:
+            base = self.root / sub
+            try:
+                base_st = os.lstat(base)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(base_st.st_mode):
+                continue
+            bucket: list[tuple[str, Path, _FileStatSig]] = []
+            _walk_sub(base, sub, bucket)
+            bucket.sort(key=lambda item: item[0])
+            collected.extend(bucket)
+
+        file_sigs = tuple(
+            (rel, f_sig[0], f_sig[1], f_sig[2], f_sig[3]) for rel, _, f_sig in collected
+        )
+        return (manifest_sig, file_sigs), collected
+
+    def _dir_scan_signature(self, *, include_archived: bool = False) -> _DirScanSignature | None:
+        """Compute stat-only directory + manifest signature without reading card bytes."""
+        scanned = self._scan_dir_stats(include_archived=include_archived)
+        return scanned[0] if scanned is not None else None
 
     def _resolve_safe_rel(self, rel_path: str) -> tuple[str, Path]:
         if not rel_path or "\x00" in rel_path or rel_path.startswith(("/", "\\")):
@@ -986,6 +1142,7 @@ class MarkdownMemoryStore:
         manifest["layout"] = LAYOUT_VERSION
         manifest["updated_at"] = _now_iso()
         atomic_write_json(self.manifest_path, manifest, mode=0o600)
+        self._invalidate_scan_cache()
 
     def _iter_card_files(self, *, include_archived: bool = False) -> list[tuple[str, Path]]:
         if not self.root.is_dir():
@@ -1021,9 +1178,57 @@ class MarkdownMemoryStore:
         include_archived: bool = False,
         manifest: dict[str, Any] | None = None,
     ) -> list[MarkdownCard]:
+        can_use_cache = manifest is None and "_iter_card_files" not in self.__dict__
+        if can_use_cache:
+            scanned = self._scan_dir_stats(include_archived=include_archived)
+            if scanned is not None:
+                sig, file_entries = scanned
+                cache_key = (str(self.root), bool(include_archived))
+                with _SCAN_CACHE_LOCK:
+                    cached = _SCAN_CACHE.get(cache_key)
+                    if cached is not None and cached.signature == sig:
+                        _SCAN_CACHE.move_to_end(cache_key)
+                        return [_clone_card(c) for c in cached.cards]
+
+                man = self.load_manifest()
+                entries = man.get("entries") or {}
+                f_sig_by_rel = {rel: f_sig for rel, _, f_sig in file_entries}
+                cards: list[MarkdownCard] = []
+                by_rel: dict[str, tuple[_FileStatSig, MarkdownCard]] = {}
+                for rel, path in self._iter_card_files(include_archived=include_archived):
+                    try:
+                        raw_text = read_regular_text_bounded(
+                            path,
+                            root=self.root,
+                            max_bytes=MAX_MARKDOWN_CARD_BYTES,
+                        )
+                    except (MarkdownFileReadError, OSError):
+                        continue
+                    card = _parse_markdown_document(
+                        raw_text,
+                        rel_path=rel,
+                        manifest_entry=entries.get(rel),
+                    )
+                    cards.append(card)
+                    f_sig = f_sig_by_rel.get(rel)
+                    if f_sig is not None:
+                        by_rel[rel] = (f_sig, card)
+
+                cache_entry = _ScanCacheEntry(
+                    signature=sig,
+                    cards=tuple(cards),
+                    by_rel=by_rel,
+                )
+                with _SCAN_CACHE_LOCK:
+                    _SCAN_CACHE[cache_key] = cache_entry
+                    _SCAN_CACHE.move_to_end(cache_key)
+                    while len(_SCAN_CACHE) > _SCAN_CACHE_MAX_ENTRIES:
+                        _SCAN_CACHE.popitem(last=False)
+                return [_clone_card(c) for c in cards]
+
         man = manifest if manifest is not None else self.load_manifest()
         entries = man.get("entries") or {}
-        cards: list[MarkdownCard] = []
+        cards_uncached: list[MarkdownCard] = []
         for rel, path in self._iter_card_files(include_archived=include_archived):
             try:
                 raw_text = read_regular_text_bounded(
@@ -1033,14 +1238,14 @@ class MarkdownMemoryStore:
                 )
             except (MarkdownFileReadError, OSError):
                 continue
-            cards.append(
+            cards_uncached.append(
                 _parse_markdown_document(
                     raw_text,
                     rel_path=rel,
                     manifest_entry=entries.get(rel),
                 )
             )
-        return cards
+        return cards_uncached
 
     def get_card(self, card_id_or_path: str) -> MarkdownCard | None:
         key = (card_id_or_path or "").strip()
@@ -1048,6 +1253,44 @@ class MarkdownMemoryStore:
             return None
         if "/" in key or "\\" in key or ".." in key or key.endswith(".md"):
             rel, target = self._resolve_safe_rel(key)
+            try:
+                root_ok = stat.S_ISDIR(os.lstat(self.root).st_mode)
+            except OSError:
+                root_ok = False
+            manifest_sig = self._manifest_stat_sig() if root_ok else _UNSAFE_MANIFEST
+            file_sig: _FileStatSig | None = None
+            if manifest_sig is not _UNSAFE_MANIFEST:
+                root_key = str(self.root)
+                try:
+                    st = os.lstat(target)
+                except FileNotFoundError:
+                    with _SCAN_CACHE_LOCK:
+                        for arch_flag in (False, True):
+                            scan_entry = _SCAN_CACHE.get((root_key, arch_flag))
+                            if scan_entry is not None and scan_entry.signature[0] == manifest_sig:
+                                return None
+                    st = None
+                except OSError:
+                    st = None
+                if st is not None and stat.S_ISREG(st.st_mode) and st.st_size <= MAX_MARKDOWN_CARD_BYTES:
+                    file_sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+                    with _SCAN_CACHE_LOCK:
+                        for arch_flag in (False, True):
+                            scan_entry = _SCAN_CACHE.get((root_key, arch_flag))
+                            if scan_entry is not None and scan_entry.signature[0] == manifest_sig:
+                                hit = scan_entry.by_rel.get(rel)
+                                if hit is not None and hit[0] == file_sig:
+                                    return _clone_card(hit[1])
+                        single_key = (root_key, rel)
+                        single_entry = _SINGLE_CARD_CACHE.get(single_key)
+                        if (
+                            single_entry is not None
+                            and single_entry.manifest_sig == manifest_sig
+                            and single_entry.file_sig == file_sig
+                        ):
+                            _SINGLE_CARD_CACHE.move_to_end(single_key)
+                            return _clone_card(single_entry.card)
+
             man = self.load_manifest()
             try:
                 raw_text = read_regular_text_bounded(
@@ -1057,13 +1300,24 @@ class MarkdownMemoryStore:
                 )
             except FileNotFoundError:
                 return None
-            return _parse_markdown_document(
+            card = _parse_markdown_document(
                 raw_text,
                 rel_path=rel,
                 manifest_entry=(man.get("entries") or {}).get(rel),
             )
-        man = self.load_manifest()
-        for card in self._scan_all_cards(include_archived=True, manifest=man):
+            if manifest_sig is not _UNSAFE_MANIFEST and file_sig is not None:
+                single_key = (str(self.root), rel)
+                with _SCAN_CACHE_LOCK:
+                    _SINGLE_CARD_CACHE[single_key] = _SingleCardCacheEntry(
+                        manifest_sig=manifest_sig,
+                        file_sig=file_sig,
+                        card=card,
+                    )
+                    _SINGLE_CARD_CACHE.move_to_end(single_key)
+                    while len(_SINGLE_CARD_CACHE) > _SINGLE_CARD_CACHE_MAX_ENTRIES:
+                        _SINGLE_CARD_CACHE.popitem(last=False)
+            return _clone_card(card)
+        for card in self._scan_all_cards(include_archived=True):
             if card.id == key:
                 return card
         return None
@@ -1114,6 +1368,7 @@ class MarkdownMemoryStore:
         limit: int = 10,
         include_archived: bool = False,
         allow_local_only: bool = False,
+        _candidates: list[MarkdownCard] | None = None,
     ) -> list[MarkdownSearchHit]:
         """Stopword-aware EN/CJK salience-ranked search across pure Markdown cards."""
         q_raw = (query or "").strip()
@@ -1122,14 +1377,28 @@ class MarkdownMemoryStore:
         units = extract_salient_query_units(q_raw, project=project)
         q_norm = normalize_text(q_raw).strip()
 
-        candidates = self.list_cards(
-            kind=kind,
-            project=project,
-            status=None if include_archived else "active",
-            include_archived=include_archived,
-            include_expired=False,
-            allow_local_only=allow_local_only,
-        )
+        if _candidates is None:
+            candidates = self.list_cards(
+                kind=kind,
+                project=project,
+                status=None if include_archived else "active",
+                include_archived=include_archived,
+                include_expired=False,
+                allow_local_only=allow_local_only,
+            )
+        else:
+            today = _today_iso()
+            proj_filter = _norm_project_key(project)
+            kind_filter = kind.strip().lower() if kind is not None else None
+            candidates = [
+                card
+                for card in _candidates
+                if (allow_local_only or not _is_local_only_card(card))
+                and (include_archived or (not card.rel_path.startswith(f"{ARCHIVE_DIR}/") and card.status == "active"))
+                and not _is_expired_date(card.expires_at, today=today)
+                and (kind_filter is None or card.kind == kind_filter)
+                and (proj_filter is None or _norm_project_key(card.project) == proj_filter)
+            ]
         hits: list[MarkdownSearchHit] = []
         for card in candidates:
             if not include_archived and card.status != "active":
@@ -1380,6 +1649,7 @@ class MarkdownMemoryStore:
             if keep_key in prev_entry_dict:
                 arch_entry[keep_key] = prev_entry_dict[keep_key]
         manifest["entries"][arch_rel] = arch_entry
+        self._invalidate_scan_cache()
         return updated
 
     def upsert_card(
@@ -1947,6 +2217,7 @@ class MarkdownMemoryStore:
 
         rendered = self.render_memory_toc(manifest=manifest)
         atomic_write_text(self.toc_path, rendered, mode=0o600)
+        self._invalidate_scan_cache()
         return rendered
 
     def reindex_toc(self) -> str:
@@ -2952,6 +3223,7 @@ def migrate_sqlite_to_markdown_memory(
                 _swap_into_place()
         else:
             _swap_into_place()
+        _invalidate_root_scan_cache(target_dir.resolve())
 
     return {
         "ok": True,

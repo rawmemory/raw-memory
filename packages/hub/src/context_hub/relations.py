@@ -36,15 +36,18 @@ from .entity_registry import (
     normalize_platform,
 )
 from .evidence_visibility import (
+    blob_store_for_conn,
     episode_scope_sql,
     evidence_sql,
     has_raw_blob_col,
     hide_withheld_successors,
+    is_voice_recall_eligible,
     ordinary_source,
     raw_scope_sql,
     safe_text,
     withheld_project_refs,
 )
+from .meeting_context import compute_time_overlap, is_meeting_candidate_row
 from .models import new_ulid, now_ms
 from .tokenizer import _WORD_RUN, _en_stem, extract_salient_query_units, normalize_text
 from .tool_signal import is_mechanical_ai_tool_record
@@ -263,6 +266,8 @@ def needs_document_scope(anchor: str) -> bool:
 
 
 _TRACKER_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]{1,9}-\d{1,6}$")
+_VOICE_TRACKER_KEY_RE = re.compile(r"\b([A-Z]{2,8}-\d{1,6})\b")
+_VOICE_PR_REF_RE = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+)\b")
 _ISO_DATE_OR_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?$")
 _TEXT_FIXES_RE = re.compile(
     r"\b(?:fix|fixes|fixed|close|closes|closed|resolve|resolves|resolved)\s+"
@@ -994,6 +999,22 @@ def extract_event_relations(
         elif res.status == "scoped" and res.scoped_key:
             resolved_people_by_role.append((role, res.scoped_key))
 
+    source_low = str(event.get("source") or "").strip().casefold()
+    kind_low = str(event.get("kind") or "").strip().casefold()
+    is_voice_event = source_low == "voice" or kind_low == "transcript_segment"
+
+    body_for_probe = (
+        full_body
+        if isinstance(full_body, str) and full_body
+        else str(content.get("text") or content.get("summary") or "")
+    )
+    text_probe = "\n".join(
+        [
+            str(content.get("title") or ""),
+            body_for_probe[:4000],
+        ]
+    )
+
     # --- 3. Work-Item dimension ---
     work_items: list[str] = []
     seen_wk: set[str] = set()
@@ -1021,6 +1042,25 @@ def extract_event_relations(
     for anc in anchor_list:
         if anc.startswith(("work_item:", "issue:", "pr:")):
             _add_work_item(anc)
+
+    # Voice transcripts/titles mentioning genuine tracker keys (e.g. REC-319) or repo#PR refs
+    # without requiring causal verbs — strictly gated by Wave 3T's tech-acronym blocklist!
+    if is_voice_event and text_probe.strip():
+        voice_wk_added = 0
+        for m in _VOICE_TRACKER_KEY_RE.finditer(text_probe):
+            cand_key = m.group(1)
+            if not is_valid_issue_tracker_key(cand_key):
+                continue
+            if _add_work_item(cand_key):
+                voice_wk_added += 1
+                if voice_wk_added >= 10:
+                    break
+        if voice_wk_added < 10:
+            for m in _VOICE_PR_REF_RE.finditer(text_probe):
+                if _add_work_item(m.group(1)):
+                    voice_wk_added += 1
+                    if voice_wk_added >= 10:
+                        break
 
     stage = infer_work_item_stage(event)
     due_at = _extract_due_at(ctx)
@@ -1068,33 +1108,61 @@ def extract_event_relations(
                 _add_edge("person", "person", p_key, "participated_in", "work_item", wk, 0.9, {"role": role})
 
     # Secondary structural anchors (thread / meeting / calendar_event / doc)
+    meeting_keys: list[str] = []
+    seen_meetings: set[str] = set()
+    doc_keys: list[str] = []
+    seen_docs: set[str] = set()
+
+    def _add_meeting(raw_mk: str) -> None:
+        clean = raw_mk.strip()
+        if clean and clean not in seen_meetings:
+            seen_meetings.add(clean)
+            meeting_keys.append(clean)
+            _add_entity("meeting", clean, "linked", 1.0, "resolved")
+
+    def _add_doc(raw_doc_val: str) -> None:
+        doc_val = raw_doc_val.strip()
+        if not doc_val:
+            return
+        if re.fullmatch(r"[a-z][a-z0-9_-]*:[^/:]+", doc_val, re.I):
+            prov, rest = doc_val.split(":", 1)
+            norm_doc = f"doc:{prov.lower()}:{rest}"
+        else:
+            norm_doc = f"doc:{doc_val.replace(chr(92), '/').strip('/').casefold()}"
+        if not needs_document_scope(norm_doc):
+            doc_key = norm_doc
+        elif eff_project_str:
+            doc_key = f"project:{eff_project_str}/{norm_doc}"
+        else:
+            return
+        if doc_key not in seen_docs:
+            seen_docs.add(doc_key)
+            doc_keys.append(doc_key)
+            _add_entity("doc", doc_key, "linked", 1.0, "resolved")
+
     for anc in anchor_list:
         if anc.startswith("thread:"):
             _add_entity("thread", anc, "linked", 1.0, "resolved")
         elif anc.startswith(("meeting:", "calendar_event:")):
-            _add_entity("meeting", anc, "linked", 1.0, "resolved")
+            _add_meeting(anc)
         elif anc.startswith("doc:"):
-            doc_val = anc[len("doc:") :].strip()
-            if not doc_val:
-                continue
-            if re.fullmatch(r"[a-z][a-z0-9_-]*:[^/:]+", doc_val, re.I):
-                prov, rest = doc_val.split(":", 1)
-                norm_doc = f"doc:{prov.lower()}:{rest}"
-            else:
-                norm_doc = f"doc:{doc_val.replace(chr(92), '/').strip('/').casefold()}"
-            if not needs_document_scope(norm_doc):
-                _add_entity("doc", norm_doc, "linked", 1.0, "resolved")
-            elif eff_project_str:
-                _add_entity("doc", f"project:{eff_project_str}/{norm_doc}", "linked", 1.0, "resolved")
+            _add_doc(anc[len("doc:") :])
+
+    if is_voice_event:
+        for doc_field in ("doc_path", "source_document", "file_path"):
+            for raw_d in _as_str_list(ctx.get(doc_field)):
+                cleaned_d = raw_d.removeprefix("doc:").removeprefix("path:").strip()
+                if cleaned_d:
+                    _add_doc(cleaned_d)
 
     raw_cal_id = str(ctx.get("calendar_event_id") or "").strip()
     if raw_cal_id:
         cal_key = raw_cal_id if raw_cal_id.startswith("calendar_event:") else f"calendar_event:{raw_cal_id[:120]}"
-        _add_entity("meeting", cal_key, "linked", 1.0, "resolved")
+        _add_meeting(cal_key)
     raw_meet_id = str(ctx.get("meeting_id") or "").strip()
     if raw_meet_id:
         meet_key = raw_meet_id if raw_meet_id.startswith("meeting:") else f"meeting:{raw_meet_id[:120]}"
-        _add_entity("meeting", meet_key, "linked", 1.0, "resolved")
+        _add_meeting(meet_key)
 
     # --- 4. Temporal dimension (supersession / rescheduling / cancellation / amendment) ---
     temp_meta_base: dict[str, Any] = {}
@@ -1138,17 +1206,6 @@ def extract_event_relations(
             _add_edge("execution", "raw", ev_id, rel, dk, did, conf, lmeta)
 
     # Deterministic causal references from text (e.g. "Fixes COB-42", "Implements acme/repo#12")
-    body_for_probe = (
-        full_body
-        if isinstance(full_body, str) and full_body
-        else str(content.get("text") or content.get("summary") or "")
-    )
-    text_probe = "\n".join(
-        [
-            str(content.get("title") or ""),
-            body_for_probe[:4000],
-        ]
-    )
     for m in _TEXT_FIXES_RE.finditer(text_probe):
         ref = m.group(1) or m.group(2)
         wk = _add_work_item(ref)
@@ -1171,9 +1228,6 @@ def extract_event_relations(
     checkpoint = str(ctx.get("checkpoint") or ctx.get("stopped_at") or "").strip()[:240]
     next_step = str(ctx.get("next_step") or "").strip()[:240]
     provider = str(ctx.get("provider") or "").strip().lower()
-    source_low = str(event.get("source") or "").strip().casefold()
-    kind_low = str(event.get("kind") or "").strip().casefold()
-    is_voice_event = source_low == "voice" or kind_low == "transcript_segment"
     raw_sess = ctx.get("agent_session_id")
     if not raw_sess and (
         source_low == "ai_chat"
@@ -1190,15 +1244,18 @@ def extract_event_relations(
                 session_key = normalize_session_key(anc)
                 break
 
-    # Voice recording session grouping (canonical `recording_group_id` / `session_id` without fake execution edges)
+    # Voice recording session grouping & deterministic cross-channel edges
+    # (strictly in `project`/`person` dimensions — zero fake `execution` or `temporal` edges)
     if is_voice_event:
         raw_voice_group = str(ctx.get("recording_group_id") or "").strip()
         raw_voice_sess = str(ctx.get("session_id") or "").strip()
         voice_rec_id = raw_voice_group or raw_voice_sess
+        voice_session_key: str | None = None
+        voice_meta: dict[str, Any] = {"channel": "voice"}
         if voice_rec_id:
-            voice_session_key = normalize_session_key(voice_rec_id, "voice")
-            if voice_session_key and voice_session_key != session_key:
-                voice_meta: dict[str, Any] = {"channel": "voice"}
+            cand_vsk = normalize_session_key(voice_rec_id, "voice")
+            if cand_vsk and cand_vsk != session_key:
+                voice_session_key = cand_vsk
                 if raw_voice_group:
                     voice_meta["recording_group_id"] = raw_voice_group[:120]
                 if raw_voice_sess and raw_voice_sess != raw_voice_group:
@@ -1210,6 +1267,95 @@ def extract_event_relations(
                 if cap_mode:
                     voice_meta["capture_mode"] = cap_mode[:48]
                 _add_entity("session", voice_session_key, "recording", 1.0, "resolved", voice_meta)
+
+        voice_proj_inferred = bool(ctx.get("project_inferred"))
+        voice_proj_conf = 0.8 if voice_proj_inferred else 1.0
+        voice_proj_meta: dict[str, Any] = {"channel": "voice"}
+        if voice_proj_inferred:
+            voice_proj_meta["inferred"] = True
+
+        if eff_project_str:
+            _add_edge(
+                "project",
+                "raw",
+                ev_id,
+                "belongs_to_project",
+                "project",
+                f"project:{eff_project_str}",
+                voice_proj_conf,
+                voice_proj_meta,
+            )
+            if voice_session_key:
+                _add_edge(
+                    "project",
+                    "session",
+                    voice_session_key,
+                    "belongs_to_project",
+                    "project",
+                    f"project:{eff_project_str}",
+                    voice_proj_conf,
+                    voice_proj_meta,
+                )
+
+        for mk in meeting_keys:
+            _add_edge("project", "raw", ev_id, "during_meeting", "meeting", mk, 0.95, {"channel": "voice"})
+            if voice_session_key:
+                _add_edge(
+                    "project", "session", voice_session_key, "during_meeting", "meeting", mk, 0.95, {"channel": "voice"}
+                )
+            if eff_project_str:
+                _add_edge(
+                    "project",
+                    "meeting",
+                    mk,
+                    "belongs_to_project",
+                    "project",
+                    f"project:{eff_project_str}",
+                    voice_proj_conf,
+                    voice_proj_meta,
+                )
+            for role, p_key in resolved_people_by_role:
+                _add_edge(
+                    "person",
+                    "person",
+                    p_key,
+                    "participated_in",
+                    "meeting",
+                    mk,
+                    0.9,
+                    {"role": role, "channel": "voice"},
+                )
+
+        if voice_session_key:
+            for role, p_key in resolved_people_by_role:
+                _add_edge(
+                    "person",
+                    "person",
+                    p_key,
+                    "participated_in",
+                    "session",
+                    voice_session_key,
+                    0.9,
+                    {"role": role, "channel": "voice"},
+                )
+
+        for dk in doc_keys:
+            _add_edge("project", "raw", ev_id, "mentions_doc", "doc", dk, 0.9, {"channel": "voice"})
+
+        has_voice_cross_signal = bool(
+            eff_project_str or meeting_keys or work_items or doc_keys or resolved_people_by_role
+        )
+        if voice_session_key and has_voice_cross_signal:
+            _add_edge(
+                "project",
+                "raw",
+                ev_id,
+                "in_session",
+                "session",
+                voice_session_key,
+                1.0,
+                voice_meta,
+            )
 
     exec_meta: dict[str, Any] = {}
     if provider:
@@ -1360,6 +1506,178 @@ def purge_relations_for_raw(conn: sqlite3.Connection, raw_ids: list[str]) -> Non
         )
 
 
+def _derive_voice_context_edges(
+    conn: sqlite3.Connection,
+    event: dict[str, Any],
+    *,
+    raw_id: str,
+    eff_project_str: str | None,
+) -> list[tuple[str, str, str, str, str, str, str, str | None, int, float, str]]:
+    """Deterministically link an eligible voice segment to overlapping meetings & tight co-occurring activity.
+
+    Emits strictly `raw -> raw` edges (`during_meeting`, `co_occurred_with`) tracked via
+    `relation_raw_refs` — never copies foreign `calendar_event_id`/`meeting_id` onto the voice
+    event's own entities/edges so downgrade, deletion, and expiry cascade cleanly with zero leaks.
+    100% derivable from visible L0 `raw_events` (zero `local_only`, deleted, Vault, expired,
+    observation-only, or mechanical tool_trace targets; never emits `execution` or `temporal` edges).
+    """
+    t_start = int(event.get("t_start") or 0)
+    if t_start <= 0:
+        return []
+    t_end = max(t_start, int(event.get("t_end") or t_start))
+    now = now_ms()
+    extra_edges: list[tuple[str, str, str, str, str, str, str, str | None, int, float, str]] = []
+    seen_edg: set[tuple[str, str, str, str, str, str]] = set()
+
+    def _emit_edg(
+        dim: str,
+        sk: str,
+        sid: str,
+        rel_name: str,
+        dk: str,
+        did: str,
+        conf: float,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        k = (dim, sk, sid, rel_name, dk, did)
+        if not sid or not did or (sk == dk and sid == did) or k in seen_edg:
+            return
+        seen_edg.add(k)
+        extra_edges.append(
+            (
+                new_ulid("rel_"),
+                dim,
+                sk,
+                sid,
+                rel_name,
+                dk,
+                did,
+                raw_id,
+                eff_project_str,
+                t_start,
+                float(conf),
+                json.dumps(meta or {}, ensure_ascii=False, separators=(",", ":")),
+            )
+        )
+
+    # 1. Overlapping visible calendar/meeting events (±5 min) via idx_raw_meeting_time
+    #    Strictly honors `meeting_context.is_meeting_candidate_row` (excludes reminders,
+    #    all-day banners, cancelled events, and declined/removed RSVPs) and `compute_time_overlap`.
+    cal_scope = history_scope_sql("r", now, meeting=True)
+    cal_rows = conn.execute(
+        f"""SELECT r.id, r.source, r.kind, r.project, r.t_start, r.t_end, r.event_json
+            FROM raw_events r
+            WHERE r.deleted = 0
+              AND ((r.source >= 'calendar.' AND r.source < 'calendar/')
+                   OR (r.source >= 'meetings.' AND r.source < 'meetings/'))
+              AND r.t_start <= ?
+              AND COALESCE(r.t_end, r.t_start + 3600000) >= ?
+              AND r.id != ?
+              AND {cal_scope}
+            ORDER BY r.t_start DESC
+            LIMIT 16""",
+        (t_end + 300_000, t_start - 300_000, raw_id),
+    ).fetchall()
+    matched_meetings = 0
+    for cr in cal_rows:
+        cal_id = str(cr["id"])
+        cal_src = str(cr["source"] or "")
+        cal_kind = str(cr["kind"] or "")
+        try:
+            cal_ev = json.loads(cr["event_json"] or "{}")
+        except (TypeError, ValueError):
+            cal_ev = {}
+        cal_ctx = cal_ev.get("context") if isinstance(cal_ev, dict) and isinstance(cal_ev.get("context"), dict) else {}
+        cal_start = int(cr["t_start"] or 0)
+        cal_end = int(cr["t_end"] or 0)
+        if not is_meeting_candidate_row(cal_src, cal_kind, cal_ctx, cal_start, cal_end):
+            continue
+        ov = compute_time_overlap(
+            t_start,
+            t_end,
+            cal_start,
+            cal_end,
+            is_structured_meeting=cal_src.casefold().startswith("meetings."),
+        )
+        if ov is None:
+            continue
+        _emit_edg(
+            "project",
+            "raw",
+            raw_id,
+            "during_meeting",
+            "raw",
+            cal_id,
+            float(ov.get("confidence") or 0.92),
+            {"channel": "voice", "target_source": cal_src},
+        )
+        matched_meetings += 1
+        if matched_meetings >= 3:
+            break
+
+    # 2. Tight contemporaneous visible non-voice activity (±2 min) via idx_raw_active_time_source
+    nbr_scope = history_scope_sql("r", now, meeting=False)
+    nbr_rows = conn.execute(
+        f"""SELECT r.id, r.source, r.kind, r.project, r.curation_tier, r.t_start, r.body_text, r.event_json
+            FROM raw_events r
+            WHERE r.deleted = 0
+              AND r.t_start BETWEEN ? AND ?
+              AND r.id != ?
+              AND r.source != 'voice'
+              AND NOT ((r.source >= 'calendar.' AND r.source < 'calendar/')
+                       OR (r.source >= 'meetings.' AND r.source < 'meetings/'))
+              AND {nbr_scope}
+            ORDER BY r.t_start DESC
+            LIMIT 60""",
+        (t_start - 120_000, t_end + 120_000, raw_id),
+    ).fetchall()
+    ranked_nbrs: list[tuple[int, int, str, str]] = []
+    for nr in nbr_rows:
+        nsrc = str(nr["source"] or "")
+        nkind = str(nr["kind"] or "")
+        if not nsrc or not ordinary_source(nsrc) or browser_ingest.observation_only(nsrc, nkind):
+            continue
+        if is_mechanical_ai_tool_record(nr):
+            continue
+        nproj = str(nr["project"] or "").strip().casefold() or None
+        same_proj = bool(eff_project_str and nproj and nproj == eff_project_str)
+        if eff_project_str and nproj and not same_proj:
+            try:
+                nev = json.loads(nr["event_json"] or "{}")
+                nctx = nev.get("context") if isinstance(nev, dict) and isinstance(nev.get("context"), dict) else {}
+            except (TypeError, ValueError):
+                nctx = {}
+            if not nctx.get("project_inferred"):
+                continue
+        nt = int(nr["t_start"] or 0)
+        delta_ms = abs(nt - t_start)
+        ranked_nbrs.append((0 if same_proj else 1, delta_ms, str(nr["id"]), nsrc))
+
+    ranked_nbrs.sort(key=lambda item: (item[0], item[1], item[2]))
+    used_sources: set[str] = set()
+    picked = 0
+    for proj_rank, delta_ms, nbr_id, nbr_src in ranked_nbrs:
+        if nbr_src in used_sources:
+            continue
+        used_sources.add(nbr_src)
+        conf = 0.85 if proj_rank == 0 else 0.75
+        _emit_edg(
+            "project",
+            "raw",
+            raw_id,
+            "co_occurred_with",
+            "raw",
+            nbr_id,
+            conf,
+            {"channel": "voice", "target_source": nbr_src, "delta_ms": delta_ms},
+        )
+        picked += 1
+        if picked >= 3:
+            break
+
+    return extra_edges
+
+
 def sync_relations_for_raw(
     conn: sqlite3.Connection,
     event: dict[str, Any],
@@ -1407,6 +1725,22 @@ def sync_relations_for_raw(
     ):
         return 0, 0
 
+    is_voice = source.casefold() == "voice"
+    if is_voice:
+        content_dict = event.get("content") if isinstance(event.get("content"), dict) else {}
+        voice_body = (
+            full_body
+            if full_body is not None
+            else str(content_dict.get("text") or content_dict.get("summary") or "")
+        )
+        voice_row_check = {
+            "event_json": json.dumps(event, ensure_ascii=False),
+            "body_text": voice_body,
+            "privacy_tier": privacy_tier,
+        }
+        if not is_voice_recall_eligible(voice_row_check, blobs=blob_store_for_conn(conn)):
+            return 0, 0
+
     entity_rows, edge_rows = extract_event_relations(
         event,
         registry,
@@ -1414,6 +1748,23 @@ def sync_relations_for_raw(
         anchors=anchors,
         full_body=full_body,
     )
+    if is_voice:
+        ctx_v = event.get("context") if isinstance(event.get("context"), dict) else {}
+        eff_p = project if (project is not None and str(project).strip()) else (event.get("project") or ctx_v.get("project"))
+        eff_p_str = str(eff_p).strip().lower() if eff_p else None
+        v_edges = _derive_voice_context_edges(
+            conn,
+            event,
+            raw_id=raw_id,
+            eff_project_str=eff_p_str,
+        )
+        if v_edges:
+            seen_gk = {(r[1], r[2], r[3], r[4], r[5], r[6]) for r in edge_rows}
+            for vg in v_edges:
+                if (vg[1], vg[2], vg[3], vg[4], vg[5], vg[6]) not in seen_gk:
+                    seen_gk.add((vg[1], vg[2], vg[3], vg[4], vg[5], vg[6]))
+                    edge_rows.append(vg)
+
     if entity_rows:
         conn.executemany(
             """INSERT OR REPLACE INTO relation_entities
@@ -2642,6 +2993,206 @@ def _normalize_anchor_query(anchor: str) -> str:
     return raw
 
 
+_SUPERHUB_PROBE_THRESHOLD = 1500
+
+
+def _probe_relation_entity_ids(
+    conn: sqlite3.Connection,
+    entity_types: tuple[str, ...],
+    entity_key: str,
+    threshold: int = _SUPERHUB_PROBE_THRESHOLD,
+) -> tuple[set[str] | None, bool]:
+    """Probe covering `idx_rel_entities_lookup` to distinguish exact narrow sets from super-hubs."""
+    ids: set[str] = set()
+    for et in entity_types:
+        rem = threshold - len(ids)
+        if rem <= 0:
+            return None, True
+        rows = conn.execute(
+            """SELECT event_id
+               FROM relation_entities
+               WHERE entity_type = ? AND entity_key = ?
+               LIMIT ?""",
+            (et, entity_key, rem + 1),
+        ).fetchall()
+        if len(rows) > rem:
+            return None, True
+        ids.update(str(r[0]) for r in rows)
+    return ids, False
+
+
+def _probe_event_anchor_ids(
+    conn: sqlite3.Connection,
+    anchor_keys: list[str] | tuple[str, ...],
+    threshold: int = _SUPERHUB_PROBE_THRESHOLD,
+) -> tuple[set[str] | None, bool]:
+    """Probe `idx_anchors_anchor` to distinguish exact narrow anchor sets from super-hubs."""
+    ids: set[str] = set()
+    for ak in anchor_keys:
+        rem = threshold - len(ids)
+        if rem <= 0:
+            return None, True
+        rows = conn.execute(
+            """SELECT event_id
+               FROM event_anchors
+               WHERE anchor = ?
+               LIMIT ?""",
+            (ak, rem + 1),
+        ).fetchall()
+        if len(rows) > rem:
+            return None, True
+        ids.update(str(r[0]) for r in rows)
+    return ids, False
+
+
+def _superhub_spec_exists_clause(spec: dict[str, Any]) -> tuple[str, list[Any]]:
+    """Build an indexed SQL `EXISTS (...)` predicate for a super-hub filter branch."""
+    or_parts: list[str] = []
+    params: list[Any] = []
+    for etypes, ekey in spec.get("entities") or ():
+        for et in etypes:
+            or_parts.append(
+                "EXISTS (SELECT 1 FROM relation_entities re "
+                "WHERE re.entity_type = ? AND re.entity_key = ? AND re.event_id = r.id)"
+            )
+            params.extend((et, ekey))
+    for ak in spec.get("anchors") or ():
+        or_parts.append(
+            "EXISTS (SELECT 1 FROM event_anchors ea "
+            "WHERE ea.anchor = ? AND ea.event_id = r.id)"
+        )
+        params.append(ak)
+    if not or_parts:
+        return "0", []
+    if len(or_parts) == 1:
+        return or_parts[0], params
+    return "(" + " OR ".join(or_parts) + ")", params
+
+
+def _fetch_superhub_branch_candidates(
+    conn: sqlite3.Connection,
+    spec: dict[str, Any],
+    *,
+    vis_sql: str,
+    other_specs: list[dict[str, Any]],
+    limit_rows: int,
+) -> list[tuple[str, int, str]]:
+    """Fetch bounded `(event_id, t_start, source)` candidates for a super-hub branch without full hydration."""
+    extra_clauses: list[str] = []
+    extra_params: list[Any] = []
+    for osp in other_specs:
+        cl, cp = _superhub_spec_exists_clause(osp)
+        extra_clauses.append(f"AND {cl}")
+        extra_params.extend(cp)
+    extra_sql = (" " + " ".join(extra_clauses)) if extra_clauses else ""
+
+    if spec.get("use_time_index"):
+        self_cl, self_params = _superhub_spec_exists_clause(spec)
+        rows = conn.execute(
+            f"""SELECT r.id, r.t_start, r.source
+                FROM raw_events r
+                WHERE {vis_sql}
+                  AND {self_cl}{extra_sql}
+                ORDER BY r.t_start DESC
+                LIMIT ?""",
+            (*self_params, *extra_params, limit_rows),
+        ).fetchall()
+        return [(str(r[0]), int(r[1] or 0), str(r[2] or "")) for r in rows]
+
+    collected: dict[str, tuple[int, str]] = {}
+    for etypes, ekey in spec.get("entities") or ():
+        for et in etypes:
+            for r in conn.execute(
+                f"""SELECT re.event_id, r.t_start, r.source
+                    FROM relation_entities re
+                    CROSS JOIN raw_events r ON r.id = re.event_id
+                    WHERE re.entity_type = ?
+                      AND re.entity_key = ?
+                      AND {vis_sql}{extra_sql}
+                    ORDER BY re.event_id DESC
+                    LIMIT ?""",
+                (et, ekey, *extra_params, limit_rows),
+            ).fetchall():
+                eid = str(r[0])
+                if eid not in collected:
+                    collected[eid] = (int(r[1] or 0), str(r[2] or ""))
+    for ak in spec.get("anchors") or ():
+        for r in conn.execute(
+            f"""SELECT ea.event_id, r.t_start, r.source
+                FROM event_anchors ea
+                CROSS JOIN raw_events r ON r.id = ea.event_id
+                WHERE ea.anchor = ?
+                  AND {vis_sql}{extra_sql}
+                ORDER BY ea.rowid DESC
+                LIMIT ?""",
+            (ak, *extra_params, limit_rows),
+        ).fetchall():
+            eid = str(r[0])
+            if eid not in collected:
+                collected[eid] = (int(r[1] or 0), str(r[2] or ""))
+    return [(eid, ts, src) for eid, (ts, src) in collected.items()]
+
+
+def _select_bounded_candidate_ids(
+    candidates: list[tuple[str, int, str]],
+    *,
+    hydrate_cap: int,
+    eff_limit: int,
+    ensure_diversity: bool = False,
+) -> set[str]:
+    """Select newest candidate IDs up to `hydrate_cap`, preserving multi-source diversity on self super-hub."""
+    if not candidates:
+        return set()
+    ordered = sorted(candidates, key=lambda x: (x[1], x[0]), reverse=True)
+    if len(ordered) <= eff_limit:
+        return {eid for eid, _, _ in ordered}
+
+    if ensure_diversity:
+        top_eff = ordered[:eff_limit]
+        top_sources = {src for _, _, src in top_eff if src}
+        if len(top_sources) == 1:
+            dom_src = next(iter(top_sources))
+            other_by_src: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
+            for item in ordered[eff_limit:]:
+                if item[2] and item[2] != dom_src:
+                    other_by_src[item[2]].append(item)
+            if other_by_src:
+                reserve = min(max(1, eff_limit // 5), sum(len(v) for v in other_by_src.values()))
+                diverse_picks: list[tuple[str, int, str]] = []
+                src_names = sorted(
+                    other_by_src.keys(),
+                    key=lambda s: other_by_src[s][0][1],
+                    reverse=True,
+                )
+                idx = 0
+                while len(diverse_picks) < reserve:
+                    progressed = False
+                    for sname in src_names:
+                        bucket = other_by_src[sname]
+                        if idx < len(bucket):
+                            diverse_picks.append(bucket[idx])
+                            progressed = True
+                            if len(diverse_picks) >= reserve:
+                                break
+                    if not progressed:
+                        break
+                    idx += 1
+                kept_primary = top_eff[: max(1, eff_limit - len(diverse_picks))]
+                selected = [*kept_primary, *diverse_picks]
+                # If hydrate_cap > eff_limit (e.g. strict Python filters active), include small overflow headroom
+                if hydrate_cap > eff_limit:
+                    seen = {eid for eid, _, _ in selected}
+                    for item in ordered:
+                        if item[0] not in seen:
+                            selected.append(item)
+                            seen.add(item[0])
+                            if len(selected) >= hydrate_cap:
+                                break
+                return {eid for eid, _, _ in selected}
+
+    return {eid for eid, _, _ in ordered[:hydrate_cap]}
+
+
 def query_cross_channel_relations(
     store: HubStore,
     *,
@@ -2778,163 +3329,176 @@ def query_cross_channel_relations(
                 verify_blobs=verify_blobs,
             )
 
-        filter_sets: list[set[str]] = []
+        branch_limit = max(eff_limit * 10, 400)
+        needs_post_sql_filter = bool(
+            agent and (verify_blobs or exclude_needs_review or strict_proj)
+        )
+        hydrate_cap = max(eff_limit * 2, 100) if needs_post_sql_filter else eff_limit
+
+        exact_sets: list[set[str]] = []
+        superhub_specs: list[dict[str, Any]] = []
+        impossible_filter = False
 
         # Guard against explicit filters that fail normalization/resolution falling back to global!
         if project is not None and str(project).strip() and not resolved_project:
-            filter_sets.append(set())
+            impossible_filter = True
         if person is not None and str(person).strip() and not person_key:
-            filter_sets.append(set())
+            impossible_filter = True
         if work_item is not None and str(work_item).strip() and not resolved_work_item:
-            filter_sets.append(set())
+            impossible_filter = True
         if session is not None and str(session).strip() and not resolved_session:
-            filter_sets.append(set())
+            impossible_filter = True
         if anchor is not None and str(anchor).strip() and not resolved_anchor:
-            filter_sets.append(set())
+            impossible_filter = True
 
-        # 2. Person filter
-        if person_key:
-            p_ids = {
-                str(r[0])
-                for r in conn.execute(
-                    f"""SELECT DISTINCT re.event_id
-                        FROM relation_entities re
-                        JOIN raw_events r ON r.id = re.event_id
-                        WHERE re.entity_type = 'person'
-                          AND re.entity_key = ?
-                          AND {vis_sql}""",
-                    (person_key,),
-                ).fetchall()
-            }
-            filter_sets.append(p_ids)
+        def _register_union_branch(
+            *,
+            entity_lookups: list[tuple[tuple[str, ...], str]],
+            anchor_lookups: list[str],
+            use_time_index: bool = False,
+            is_self_person: bool = False,
+        ) -> None:
+            nonlocal impossible_filter
+            if impossible_filter:
+                return
+            combined: set[str] = set()
+            is_super = False
+            for etypes, ekey in entity_lookups:
+                if not etypes or not ekey:
+                    continue
+                probed, hit_super = _probe_relation_entity_ids(conn, etypes, ekey)
+                if hit_super or probed is None:
+                    is_super = True
+                    break
+                combined.update(probed)
+            if not is_super and anchor_lookups:
+                probed_a, hit_super_a = _probe_event_anchor_ids(conn, anchor_lookups)
+                if hit_super_a or probed_a is None:
+                    is_super = True
+                else:
+                    combined.update(probed_a)
+            if is_super:
+                superhub_specs.append(
+                    {
+                        "entities": [(et, ek) for et, ek in entity_lookups if et and ek],
+                        "anchors": [ak for ak in anchor_lookups if ak],
+                        "use_time_index": use_time_index,
+                        "is_self_person": is_self_person,
+                    }
+                )
+            elif not combined:
+                impossible_filter = True
+            else:
+                exact_sets.append(combined)
+
+        # 2. Person filter (bounded super-hub aware; never hydrates 73k+ person:self IDs)
+        if person_key and not impossible_filter:
+            is_self = person_key == "person:self"
+            _register_union_branch(
+                entity_lookups=[(("person",), person_key)],
+                anchor_lookups=[],
+                use_time_index=is_self,
+                is_self_person=is_self,
+            )
 
         # 3. Work-item filter
-        if resolved_work_item:
-            wk_ids = {
-                str(r[0])
-                for r in conn.execute(
-                    f"""SELECT DISTINCT re.event_id
-                        FROM relation_entities re
-                        JOIN raw_events r ON r.id = re.event_id
-                        WHERE re.entity_type = 'work_item'
-                          AND re.entity_key = ?
-                          AND {vis_sql}""",
-                    (resolved_work_item,),
-                ).fetchall()
-            }
-            # Also match raw anchor equivalents (e.g. issue:COB-42 or pr:acme/repo#1)
-            raw_equiv_anchors = {resolved_work_item}
+        if resolved_work_item and not impossible_filter:
+            raw_equiv_anchors = [resolved_work_item]
             inner_wk = resolved_work_item.removeprefix("work_item:")
             if _TRACKER_KEY_RE.fullmatch(inner_wk):
-                raw_equiv_anchors.add(f"issue:{inner_wk.upper()}")
+                raw_equiv_anchors.append(f"issue:{inner_wk.upper()}")
             elif inner_wk.startswith(("pr:", "issue:", "release:")):
-                raw_equiv_anchors.add(inner_wk)
-            for anc_k in raw_equiv_anchors:
-                for (eid,) in conn.execute(
-                    f"""SELECT DISTINCT ea.event_id
-                        FROM event_anchors ea
-                        JOIN raw_events r ON r.id = ea.event_id
-                        WHERE ea.anchor = ? AND {vis_sql}""",
-                    (anc_k,),
-                ).fetchall():
-                    wk_ids.add(str(eid))
-            filter_sets.append(wk_ids)
+                raw_equiv_anchors.append(inner_wk)
+            _register_union_branch(
+                entity_lookups=[(("work_item",), resolved_work_item)],
+                anchor_lookups=list(dict.fromkeys(raw_equiv_anchors)),
+            )
 
         # 4. Session filter
-        if resolved_session:
-            s_ids = {
-                str(r[0])
-                for r in conn.execute(
-                    f"""SELECT DISTINCT re.event_id
-                        FROM relation_entities re
-                        JOIN raw_events r ON r.id = re.event_id
-                        WHERE re.entity_type = 'session'
-                          AND re.entity_key = ?
-                          AND {vis_sql}""",
-                    (resolved_session,),
-                ).fetchall()
-            }
-            filter_sets.append(s_ids)
+        if resolved_session and not impossible_filter:
+            _register_union_branch(
+                entity_lookups=[(("session",), resolved_session)],
+                anchor_lookups=[],
+            )
 
         # 5. Anchor filter (PR / Issue / Commit / Release / Thread / Meeting / Session / Doc / URL / Repo / Path)
-        if resolved_anchor:
-            a_ids = {
-                str(r[0])
-                for r in conn.execute(
-                    f"""SELECT DISTINCT ea.event_id
-                        FROM event_anchors ea
-                        JOIN raw_events r ON r.id = ea.event_id
-                        WHERE ea.anchor = ? AND {vis_sql}""",
-                    (resolved_anchor,),
-                ).fetchall()
-            }
-            # Also check relation_entities by indexed (entity_type, entity_key) prefix
+        if resolved_anchor and not impossible_filter:
+            ent_lookups: list[tuple[tuple[str, ...], str]] = []
             re_types = _infer_relation_entity_types_for_anchor(resolved_anchor)
             if re_types:
-                et_ph = ",".join("?" for _ in re_types)
-                for (eid,) in conn.execute(
-                    f"""SELECT DISTINCT re.event_id
-                        FROM relation_entities re
-                        JOIN raw_events r ON r.id = re.event_id
-                        WHERE re.entity_type IN ({et_ph})
-                          AND re.entity_key = ?
-                          AND {vis_sql}""",
-                    (*re_types, resolved_anchor),
-                ).fetchall():
-                    a_ids.add(str(eid))
+                ent_lookups.append((re_types, resolved_anchor))
             if resolved_anchor.startswith("doc:") and resolved_project:
-                scoped_doc = f"project:{resolved_project}/{resolved_anchor}"
-                for (eid,) in conn.execute(
-                    f"""SELECT DISTINCT re.event_id
-                        FROM relation_entities re
-                        JOIN raw_events r ON r.id = re.event_id
-                        WHERE re.entity_type = 'doc'
-                          AND re.entity_key = ?
-                          AND {vis_sql}""",
-                    (scoped_doc,),
-                ).fetchall():
-                    a_ids.add(str(eid))
+                ent_lookups.append((("doc",), f"project:{resolved_project}/{resolved_anchor}"))
             if resolved_anchor.startswith(("issue:", "pr:")):
                 wk_eq = normalize_work_item_key(resolved_anchor)
                 if wk_eq:
-                    for (eid,) in conn.execute(
-                        f"""SELECT DISTINCT re.event_id
-                            FROM relation_entities re
-                            JOIN raw_events r ON r.id = re.event_id
-                            WHERE re.entity_type = 'work_item' AND re.entity_key = ? AND {vis_sql}""",
-                        (wk_eq,),
-                    ).fetchall():
-                        a_ids.add(str(eid))
-            filter_sets.append(a_ids)
+                    ent_lookups.append((("work_item",), wk_eq))
+            _register_union_branch(
+                entity_lookups=ent_lookups,
+                anchor_lookups=[resolved_anchor],
+            )
 
-        # 6. Item ID filter (ev_..., ep_..., dec_..., mem_...)
+        # 6. Item ID filter (ev_..., ep_..., dec_..., mem_...) — bounded for super-episodes & neighbor fanout
         seed_decision_ids: set[str] = set()
-        if item_id:
+        if item_id and not impossible_filter:
             seed_ids: set[str] = set()
             if item_id.startswith("ep_"):
                 ep_share = "AND e.privacy_tier = 'shareable'" if (agent and shareable_only) else ""
                 ep_gate = f"AND {episode_scope_sql('e', at_ms=now)} {ep_share}" if agent else ""
-                ep_rows = conn.execute(
-                    f"""SELECT ee.raw_id
-                        FROM episodes e
-                        JOIN episode_events ee ON ee.episode_id = e.id
-                        JOIN raw_events r ON r.id = ee.raw_id
-                        WHERE e.id = ? {ep_gate} AND {vis_sql}""",
+                ep_ok = conn.execute(
+                    f"SELECT 1 FROM episodes e WHERE e.id = ? {ep_gate}",
                     (item_id,),
-                ).fetchall()
-                ep_raw_ids = {str(r[0]) for r in ep_rows}
-                if ep_raw_ids and (shareable_only or exclude_needs_review or verify_blobs or strict_proj):
-                    total_ep_raw = {
-                        str(r[0])
-                        for r in conn.execute(
-                            "SELECT raw_id FROM episode_events WHERE episode_id = ?", (item_id,)
+                ).fetchone()
+                if ep_ok is not None:
+                    ep_probe = conn.execute(
+                        "SELECT raw_id FROM episode_events WHERE episode_id = ? LIMIT ?",
+                        (item_id, _SUPERHUB_PROBE_THRESHOLD + 1),
+                    ).fetchall()
+                    if len(ep_probe) <= _SUPERHUB_PROBE_THRESHOLD:
+                        total_ep_raw = {str(r[0]) for r in ep_probe}
+                        ep_rows = conn.execute(
+                            f"""SELECT r.id
+                                FROM json_each(?) AS ids
+                                CROSS JOIN raw_events AS r ON r.id = ids.value
+                                WHERE {vis_sql}
+                                ORDER BY r.t_start DESC, r.id DESC
+                                LIMIT ?""",
+                            (json.dumps(sorted(total_ep_raw)), branch_limit),
                         ).fetchall()
-                    }
-                    ok_ep_raw = set(_fetch_raw(total_ep_raw).keys())
-                    if total_ep_raw and total_ep_raw.issubset(ok_ep_raw):
-                        seed_ids.update(ok_ep_raw)
-                else:
-                    seed_ids.update(ep_raw_ids)
+                        ep_raw_ids = {str(r[0]) for r in ep_rows}
+                        if ep_raw_ids and (shareable_only or exclude_needs_review or verify_blobs or strict_proj):
+                            ok_ep_raw = set(_fetch_raw(total_ep_raw).keys())
+                            if total_ep_raw and total_ep_raw.issubset(ok_ep_raw):
+                                seed_ids.update(ep_raw_ids & ok_ep_raw)
+                        else:
+                            seed_ids.update(ep_raw_ids)
+                    else:
+                        # Super-episode (>= 1500 members): walk covering PK `(episode_id, raw_id)` DESC!
+                        ep_rows = conn.execute(
+                            f"""SELECT ee.raw_id
+                                FROM episode_events ee
+                                CROSS JOIN raw_events r ON r.id = ee.raw_id
+                                WHERE ee.episode_id = ? AND {vis_sql}
+                                ORDER BY ee.raw_id DESC
+                                LIMIT ?""",
+                            (item_id, branch_limit),
+                        ).fetchall()
+                        ep_raw_ids = {str(r[0]) for r in ep_rows}
+                        if ep_raw_ids and (shareable_only or exclude_needs_review or verify_blobs or strict_proj):
+                            bad_ep = conn.execute(
+                                f"""SELECT 1 FROM episode_events ee
+                                    LEFT JOIN raw_events r ON r.id = ee.raw_id
+                                    WHERE ee.episode_id = ?
+                                      AND (r.id IS NULL OR NOT ({vis_sql}))
+                                    LIMIT 1""",
+                                (item_id,),
+                            ).fetchone()
+                            if bad_ep is None:
+                                ok_ep_raw = set(_fetch_raw(ep_raw_ids).keys())
+                                if len(ok_ep_raw) == len(ep_raw_ids):
+                                    seed_ids.update(ok_ep_raw)
+                        else:
+                            seed_ids.update(ep_raw_ids)
             elif item_id.startswith("dec_"):
                 dec_tier_sql = (
                     "d.privacy_tier = 'shareable'"
@@ -3007,71 +3571,208 @@ def query_cross_channel_relations(
                 if _fetch_raw({item_id}):
                     seed_ids.add(item_id)
 
-            # Expand seed_ids to directly connected temporal/causal/work-item neighbors (strictly visible!)
+            # Expand seed_ids to directly connected temporal/causal/work-item/voice neighbors (bounded!)
             if seed_ids:
                 expanded = set(seed_ids)
-                seed_json = json.dumps(sorted(seed_ids))
+                # Cap neighbor-expansion seeds to newest `hydrate_cap` when seed set is large (e.g. super-episode)
+                expand_seeds = seed_ids
+                if len(expand_seeds) > hydrate_cap:
+                    expand_seeds = {
+                        str(r[0])
+                        for r in conn.execute(
+                            f"""SELECT r.id
+                                FROM json_each(?) AS x
+                                CROSS JOIN raw_events AS r ON r.id = x.value
+                                WHERE {vis_sql}
+                                ORDER BY r.t_start DESC, r.id DESC
+                                LIMIT ?""",
+                            (json.dumps(sorted(expand_seeds)), hydrate_cap),
+                        ).fetchall()
+                    }
+                seed_json = json.dumps(sorted(expand_seeds))
                 for er in conn.execute(
-                    f"""SELECT e.src_kind, e.src_id, e.dst_kind, e.dst_id, e.evidence_raw_id
-                        FROM relation_edges e
-                        JOIN raw_events r ON r.id = e.evidence_raw_id
+                    f"""WITH seed_edges AS (
+                            SELECT e.id
+                            FROM json_each(?) AS x
+                            CROSS JOIN relation_edges e ON e.evidence_raw_id = x.value
+                            WHERE (e.src_kind = 'raw' OR e.dst_kind = 'raw')
+                              AND e.relation != 'executed_by'
+                            UNION
+                            SELECT e.id
+                            FROM json_each(?) AS x
+                            CROSS JOIN relation_edges e ON e.src_kind = 'raw' AND e.src_id = x.value
+                            WHERE e.relation != 'executed_by'
+                            UNION
+                            SELECT e.id
+                            FROM json_each(?) AS x
+                            CROSS JOIN relation_edges e ON e.dst_kind = 'raw' AND e.dst_id = x.value
+                            WHERE e.relation != 'executed_by'
+                        )
+                        SELECT e.src_kind, e.src_id, e.dst_kind, e.dst_id, e.evidence_raw_id
+                        FROM seed_edges se
+                        CROSS JOIN relation_edges e ON e.id = se.id
+                        CROSS JOIN raw_events r ON r.id = e.evidence_raw_id
                         WHERE {vis_sql}
-                          AND (e.evidence_raw_id IN (SELECT value FROM json_each(?))
-                               OR (e.src_kind='raw' AND e.src_id IN (SELECT value FROM json_each(?)))
-                               OR (e.dst_kind='raw' AND e.dst_id IN (SELECT value FROM json_each(?))))""",
-                    (seed_json, seed_json, seed_json),
+                        ORDER BY e.t_event DESC, e.id DESC
+                        LIMIT ?""",
+                    (seed_json, seed_json, seed_json, branch_limit),
                 ).fetchall():
                     expanded.add(str(er["evidence_raw_id"]))
                     if er["src_kind"] == "raw":
                         expanded.add(str(er["src_id"]))
                     if er["dst_kind"] == "raw":
                         expanded.add(str(er["dst_id"]))
-                # Also pull sibling events sharing any work_item attached to seed_ids
-                for (eid,) in conn.execute(
-                    f"""SELECT DISTINCT re2.event_id
-                        FROM relation_entities re1
-                        JOIN relation_entities re2
-                          ON re2.entity_type = re1.entity_type AND re2.entity_key = re1.entity_key
-                        JOIN raw_events r ON r.id = re2.event_id
-                        WHERE re1.event_id IN (SELECT value FROM json_each(?))
-                          AND re1.entity_type = 'work_item'
-                          AND {vis_sql}""",
-                    (seed_json,),
-                ).fetchall():
-                    expanded.add(str(eid))
-                seed_ids = set(_fetch_raw(expanded).keys())
-            filter_sets.append(seed_ids)
-
-        # 1. Project filter (avoid pre-truncation when narrower filters are already present!)
-        if resolved_project:
-            if filter_sets:
-                narrowed = set.intersection(*filter_sets)
-                if narrowed:
-                    proj_ids = {
-                        str(r[0])
-                        for r in conn.execute(
-                            f"""SELECT r.id FROM json_each(?) x
-                                CROSS JOIN raw_events r ON r.id = x.value
-                                WHERE r.project = ? AND {vis_sql}""",
-                            (json.dumps(sorted(narrowed)), resolved_project),
-                        ).fetchall()
-                    }
-                else:
-                    proj_ids = set()
-                filter_sets = [proj_ids]
-            else:
-                proj_ids = {
+                # Also pull sibling events sharing any work_item attached to seed_ids (indexed & bounded!)
+                seed_wks = [
                     str(r[0])
                     for r in conn.execute(
-                        f"""SELECT r.id FROM raw_events r
-                            WHERE r.project = ? AND {vis_sql}
-                            ORDER BY r.t_start DESC LIMIT ?""",
-                        (resolved_project, eff_limit * 4),
+                        """SELECT DISTINCT re1.entity_key
+                           FROM json_each(?) AS x
+                           CROSS JOIN relation_entities re1 ON re1.event_id = x.value
+                           WHERE re1.entity_type = 'work_item'
+                           LIMIT 20""",
+                        (seed_json,),
                     ).fetchall()
-                }
-                filter_sets.append(proj_ids)
+                ]
+                per_wk_cap = max(eff_limit * 2, 50)
+                for wk_k in seed_wks:
+                    probed_wk, is_wk_super = _probe_relation_entity_ids(conn, ("work_item",), wk_k)
+                    if not is_wk_super and probed_wk is not None:
+                        if len(probed_wk) <= per_wk_cap:
+                            expanded.update(probed_wk)
+                        else:
+                            for (eid,) in conn.execute(
+                                f"""SELECT r.id
+                                    FROM json_each(?) AS ids
+                                    CROSS JOIN raw_events r ON r.id = ids.value
+                                    WHERE {vis_sql}
+                                    ORDER BY r.t_start DESC, r.id DESC
+                                    LIMIT ?""",
+                                (json.dumps(sorted(probed_wk)), per_wk_cap),
+                            ).fetchall():
+                                expanded.add(str(eid))
+                    else:
+                        for (eid,) in conn.execute(
+                            f"""SELECT re2.event_id
+                                FROM relation_entities re2
+                                CROSS JOIN raw_events r ON r.id = re2.event_id
+                                WHERE re2.entity_type = 'work_item'
+                                  AND re2.entity_key = ?
+                                  AND {vis_sql}
+                                ORDER BY re2.event_id DESC
+                                LIMIT ?""",
+                            (wk_k, per_wk_cap),
+                        ).fetchall():
+                            expanded.add(str(eid))
+                if len(expanded) > branch_limit:
+                    bounded_exp = {
+                        str(r[0])
+                        for r in conn.execute(
+                            f"""SELECT r.id
+                                FROM json_each(?) AS ids
+                                CROSS JOIN raw_events AS r ON r.id = ids.value
+                                WHERE {vis_sql}
+                                ORDER BY r.t_start DESC, r.id DESC
+                                LIMIT ?""",
+                            (json.dumps(sorted(expanded)), branch_limit),
+                        ).fetchall()
+                    }
+                    expanded = bounded_exp | (seed_ids if len(seed_ids) <= eff_limit else set())
+                seed_ids = expanded
+            if not seed_ids:
+                impossible_filter = True
+            else:
+                exact_sets.append(seed_ids)
 
-        if not filter_sets:
+        # Resolve final bounded `matched_ids` BEFORE calling `_fetch_raw`!
+        has_any_filter = bool(
+            impossible_filter or exact_sets or superhub_specs or resolved_project
+        )
+        matched_ids: set[str] = set()
+        if impossible_filter:
+            matched_ids = set()
+        elif exact_sets:
+            # Case A: At least one narrow exact set -> intersect exact sets first, then apply
+            # optional `resolved_project` & any super-hub EXISTS predicates with bounded recency cap!
+            narrowed = set.intersection(*exact_sets)
+            if narrowed:
+                extra_where: list[str] = []
+                extra_params: list[Any] = []
+                if resolved_project:
+                    extra_where.append("AND r.project = ?")
+                    extra_params.append(resolved_project)
+                for sp in superhub_specs:
+                    cl, cp = _superhub_spec_exists_clause(sp)
+                    extra_where.append(f"AND {cl}")
+                    extra_params.extend(cp)
+                extra_sql = (" " + " ".join(extra_where)) if extra_where else ""
+                rows_exact = conn.execute(
+                    f"""SELECT r.id
+                        FROM json_each(?) AS ids
+                        CROSS JOIN raw_events AS r ON r.id = ids.value
+                        WHERE {vis_sql}{extra_sql}
+                        ORDER BY r.t_start DESC, r.id DESC
+                        LIMIT ?""",
+                    (json.dumps(sorted(narrowed)), *extra_params, hydrate_cap),
+                ).fetchall()
+                matched_ids = {str(r[0]) for r in rows_exact}
+        elif resolved_project:
+            # Case B: `resolved_project` (optionally combined with super-hubs like person='self') ->
+            # drive from `idx_raw_project_time` (ZERO missed historical project rows, ~2 ms!).
+            extra_where_p: list[str] = []
+            extra_params_p: list[Any] = []
+            for sp in superhub_specs:
+                cl, cp = _superhub_spec_exists_clause(sp)
+                extra_where_p.append(f"AND {cl}")
+                extra_params_p.extend(cp)
+            extra_sql_p = (" " + " ".join(extra_where_p)) if extra_where_p else ""
+            proj_fetch_limit = max(eff_limit * 4, hydrate_cap)
+            rows_proj = conn.execute(
+                f"""SELECT r.id, r.t_start, r.source
+                    FROM raw_events r
+                    WHERE r.project = ? AND {vis_sql}{extra_sql_p}
+                    ORDER BY r.t_start DESC
+                    LIMIT ?""",
+                (resolved_project, *extra_params_p, proj_fetch_limit),
+            ).fetchall()
+            matched_ids = _select_bounded_candidate_ids(
+                [(str(r[0]), int(r[1] or 0), str(r[2] or "")) for r in rows_proj],
+                hydrate_cap=hydrate_cap,
+                eff_limit=eff_limit,
+                ensure_diversity=False,
+            )
+        elif superhub_specs:
+            # Case C: Super-hub filter(s) ONLY (e.g. `person="self"`, huge session/person/anchor).
+            # Prefer a non-`person:self` super-hub as driver when combined; otherwise drive `person:self`
+            # via `idx_raw_active_time_source` with a bounded window & multi-source diversity safeguard.
+            driver_idx = 0
+            if len(superhub_specs) > 1:
+                for idx_s, sp in enumerate(superhub_specs):
+                    if not sp.get("is_self_person"):
+                        driver_idx = idx_s
+                        break
+            driver = superhub_specs[driver_idx]
+            others = [sp for i, sp in enumerate(superhub_specs) if i != driver_idx]
+            only_self_hub = len(superhub_specs) == 1 and bool(driver.get("is_self_person"))
+            cand_window = (
+                min(max(eff_limit * 5, 250), 600)
+                if only_self_hub
+                else branch_limit
+            )
+            cands = _fetch_superhub_branch_candidates(
+                conn,
+                driver,
+                vis_sql=vis_sql,
+                other_specs=others,
+                limit_rows=cand_window,
+            )
+            matched_ids = _select_bounded_candidate_ids(
+                cands,
+                hydrate_cap=hydrate_cap,
+                eff_limit=eff_limit,
+                ensure_diversity=only_self_hub,
+            )
+        elif not has_any_filter:
             # Default: most recent visible events carrying derived cross-channel relations
             matched_ids = {
                 str(r[0])
@@ -3081,11 +3782,9 @@ def query_cross_channel_relations(
                         JOIN raw_events r ON r.id = re.event_id
                         WHERE {vis_sql}
                         ORDER BY r.t_start DESC LIMIT ?""",
-                    (eff_limit,),
+                    (hydrate_cap,),
                 ).fetchall()
             }
-        else:
-            matched_ids = set.intersection(*filter_sets) if filter_sets else set()
 
         # In owner-only mode (`agent=False`), also include matching non-deleted local_only rows
         # on-the-fly so owner inspection stays complete while keeping derived tables 100% private-free.
@@ -3190,18 +3889,42 @@ def query_cross_channel_relations(
         if visible_ids or scoped_work_items:
             wk_json = json.dumps(sorted(scoped_work_items))
             edge_rows = conn.execute(
-                f"""SELECT e.dimension, e.src_kind, e.src_id, e.relation,
+                f"""WITH cand_edges AS (
+                        SELECT e.id
+                        FROM json_each(?) AS x
+                        CROSS JOIN relation_edges e ON e.evidence_raw_id = x.value
+                        WHERE (+e.dimension IN ('causal', 'temporal')
+                               OR (+e.dimension = 'execution' AND e.relation = 'handed_off_to'))
+                        UNION
+                        SELECT e.id
+                        FROM json_each(?) AS x
+                        CROSS JOIN relation_edges e
+                          ON e.src_kind = 'raw' AND e.src_id = x.value AND e.dimension IN ('causal', 'temporal')
+                        UNION
+                        SELECT e.id
+                        FROM json_each(?) AS x
+                        CROSS JOIN relation_edges e
+                          ON e.dst_kind = 'raw' AND e.dst_id = x.value AND e.dimension IN ('causal', 'temporal')
+                        UNION
+                        SELECT e.id
+                        FROM json_each(?) AS x
+                        CROSS JOIN relation_edges e
+                          ON e.src_kind = 'work_item' AND e.src_id = x.value AND e.dimension IN ('causal', 'temporal')
+                        UNION
+                        SELECT e.id
+                        FROM json_each(?) AS x
+                        CROSS JOIN relation_edges e
+                          ON e.dst_kind = 'work_item' AND e.dst_id = x.value AND e.dimension IN ('causal', 'temporal')
+                    )
+                    SELECT e.dimension, e.src_kind, e.src_id, e.relation,
                            e.dst_kind, e.dst_id, e.evidence_raw_id,
                            e.project, e.t_event, e.confidence, e.metadata_json
-                    FROM relation_edges e
-                    JOIN raw_events r ON r.id = e.evidence_raw_id
+                    FROM cand_edges ce
+                    CROSS JOIN relation_edges e ON e.id = ce.id
+                    CROSS JOIN raw_events r ON r.id = e.evidence_raw_id
                     WHERE {vis_sql}
-                      AND (e.evidence_raw_id IN (SELECT value FROM json_each(?))
-                           OR (e.src_kind='raw' AND e.src_id IN (SELECT value FROM json_each(?)))
-                           OR (e.dst_kind='raw' AND e.dst_id IN (SELECT value FROM json_each(?)))
-                           OR (e.src_kind='work_item' AND e.src_id IN (SELECT value FROM json_each(?)))
-                           OR (e.dst_kind='work_item' AND e.dst_id IN (SELECT value FROM json_each(?))))
-                    ORDER BY e.t_event ASC, e.id ASC""",
+                    ORDER BY e.t_event ASC, e.id ASC
+                    LIMIT 500""",
                 (vis_ids_json, vis_ids_json, vis_ids_json, wk_json, wk_json),
             ).fetchall()
             # Collect all referenced raw endpoints + evidence_raw_id to verify visibility & blobs in one batch!
