@@ -15,12 +15,15 @@ Design goals:
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import getpass
 import hashlib
 import importlib.metadata
 import json
 import os
 import re
+import stat
 import threading
 import time
 import traceback
@@ -30,10 +33,27 @@ from typing import Any
 
 from .atomic_io import read_json_dict_safe
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+
 DEFAULT_LOG_FILENAME = "ai_diagnostics.jsonl"
 DIAGNOSTICS_CONFIG_FILENAME = "diagnostics_config.json"
 TELEMETRY_COUNTERS_FILENAME = "telemetry_daily_counters.json"
 DEFAULT_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB active file + 1 rotated backup
+DEFAULT_MAX_READ_TAIL_BYTES = 512 * 1024  # 512 KiB bounded tail read window
+DEFAULT_MAX_CRASH_REPORT_BYTES = 512 * 1024  # 512 KiB pre-decode cap for macOS .ips reports
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    total = 0
+    while total < len(view):
+        written = os.write(fd, view[total:])
+        if written <= 0:
+            raise OSError(errno.EIO, "Short write on diagnostics log")
+        total += written
 
 _MCP_COUNTER_LOCK = threading.Lock()
 
@@ -485,17 +505,26 @@ def collect_recent_macos_crash_reports(
         return []
     cutoff_s = time.time() - max(1.0, float(max_age_hours)) * 3600.0
     candidates: list[tuple[float, Path]] = []
+    read_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
         for p in reports_dir.iterdir():
-            if not p.is_file() or p.suffix.lower() != ".ips":
+            if p.suffix.lower() != ".ips":
                 continue
             low = p.name.lower()
             if not (low.startswith("rawmemory") or low.startswith("raw memory")):
                 continue
             try:
-                mtime = p.stat().st_mtime
+                lst = p.lstat()
             except OSError:
                 continue
+            if not stat.S_ISREG(lst.st_mode):
+                continue
+            mtime = lst.st_mtime
             if mtime >= cutoff_s:
                 candidates.append((mtime, p))
     except OSError:
@@ -504,10 +533,21 @@ def collect_recent_macos_crash_reports(
     candidates.sort(key=lambda pair: pair[0], reverse=True)
     summaries: list[dict[str, Any]] = []
     for _, path in candidates[: max(1, int(max_reports))]:
+        fd = -1
         try:
-            raw = path.read_text(encoding="utf-8", errors="replace")[:512 * 1024]
+            fd = os.open(path, read_flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            with os.fdopen(fd, "rb") as fp:
+                fd = -1
+                raw_bytes = fp.read(DEFAULT_MAX_CRASH_REPORT_BYTES)
         except OSError:
             continue
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        raw = raw_bytes.decode("utf-8", errors="replace")
         lines = raw.splitlines()
         if not lines:
             continue
@@ -608,13 +648,52 @@ class DiagnosticsLogger:
         self._verbose_cache = (now_mono, enabled)
         return enabled
 
-    def _rotate_if_needed(self) -> None:
+    def _rotate_locked(self, fd: int, *, next_write_bytes: int = 0) -> bool:
+        """Rotate `self.log_path` -> `.1` while holding `self._lock` and cross-process `flock(fd)`."""
+        cur_size = os.fstat(fd).st_size
+        if cur_size <= 0:
+            return False
+        if cur_size < self.max_bytes and (next_write_bytes <= 0 or (cur_size + next_write_bytes) <= self.max_bytes):
+            return False
+        backup = self.log_path.with_name(self.log_path.name + ".1")
         try:
-            if self.log_path.is_file() and self.log_path.stat().st_size >= self.max_bytes:
-                backup = self.log_path.with_name(self.log_path.name + ".1")
-                os.replace(self.log_path, backup)
+            bst = backup.lstat()
+        except FileNotFoundError:
+            bst = None
+        if bst is not None and not stat.S_ISREG(bst.st_mode):
+            raise OSError(errno.EINVAL, "Diagnostics log backup target is not a regular file")
+        os.replace(self.log_path, backup)
+        return True
+
+    def _rotate_if_needed(self) -> None:
+        flags = (
+            os.O_WRONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        fd = -1
+        locked = False
+        try:
+            fd = os.open(self.log_path, flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+            path_st = self.log_path.lstat()
+            if not stat.S_ISREG(path_st.st_mode) or not os.path.samestat(st, path_st):
+                return
+            self._rotate_locked(fd)
         except OSError:
             pass
+        finally:
+            if locked and fcntl is not None and fd >= 0:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            if fd >= 0:
+                os.close(fd)
 
     def emit(
         self,
@@ -685,16 +764,50 @@ class DiagnosticsLogger:
                 if cleaned_frames:
                     record["frames"] = cleaned_frames
 
-        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        encoded = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         try:
             with self._lock:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                self._rotate_if_needed()
-                fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                try:
-                    os.write(fd, line.encode("utf-8"))
-                finally:
-                    os.close(fd)
+                for _attempt in range(8):
+                    fd = os.open(self.log_path, flags, 0o600)
+                    locked = False
+                    try:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode):
+                            raise OSError(errno.EINVAL, "Diagnostics log target is not a regular file")
+                        if fcntl is not None:
+                            fcntl.flock(fd, fcntl.LOCK_EX)
+                            locked = True
+                        try:
+                            path_st = self.log_path.lstat()
+                        except FileNotFoundError:
+                            continue
+                        if not stat.S_ISREG(path_st.st_mode):
+                            raise OSError(errno.EINVAL, "Diagnostics log target is not a regular file")
+                        if not os.path.samestat(st, path_st):
+                            continue
+                        if hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) != 0o600:
+                            with contextlib.suppress(OSError):
+                                os.fchmod(fd, 0o600)
+                        if self._rotate_locked(fd, next_write_bytes=len(encoded)):
+                            continue
+                        _write_all_fd(fd, encoded)
+                        break
+                    finally:
+                        if locked and fcntl is not None:
+                            with contextlib.suppress(OSError):
+                                fcntl.flock(fd, fcntl.LOCK_UN)
+                        os.close(fd)
+                else:
+                    return None
         except OSError:
             return None
         return record
@@ -752,24 +865,49 @@ def read_recent_diagnostics(
     limit: int = 80,
     severity: str | None = None,
     component: str | None = None,
+    max_tail_bytes: int = DEFAULT_MAX_READ_TAIL_BYTES,
 ) -> list[dict[str, Any]]:
-    """Read recent scrubbed JSONL diagnostic events (newest first)."""
+    """Read recent scrubbed JSONL diagnostic events via bounded tail-seek (newest first)."""
     path = diagnostics_log_path(data_dir)
-    if not path.is_file():
-        return []
     cutoff_ms = (
         int(time.time() * 1000) - max(1, int(since_minutes)) * 60_000
         if since_minutes is not None and since_minutes > 0
         else 0
     )
     cap = max(1, min(500, int(limit)))
+    tail_cap = max(1, int(max_tail_bytes))
     sev_filter = (severity or "").strip().lower()
     comp_filter = (component or "").strip().lower()
 
+    read_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
     try:
-        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        fd = os.open(path, read_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return []
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            truncated = False
+            if st.st_size > tail_cap:
+                fh.seek(st.st_size - tail_cap)
+                truncated = True
+            raw = fh.read(tail_cap)
     except OSError:
         return []
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if truncated:
+        nl = raw.find(b"\n")
+        raw = raw[nl + 1 :] if nl != -1 else b""
+    raw_lines = raw.decode("utf-8", errors="replace").splitlines()
 
     out: list[dict[str, Any]] = []
     for raw in reversed(raw_lines):

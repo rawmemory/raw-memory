@@ -24,10 +24,12 @@ import hashlib
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from .atomic_io import read_regular_bytes_bounded
 from .models import MemoryCurationIn, MemoryKind, Privacy, Provenance, RawEventIn, now_ms
 from .privacy import detect_outbound_sensitive, redact_sensitive_text
 from .store import HubStore
@@ -35,6 +37,7 @@ from .store import HubStore
 MemoryTier = Literal["long_term", "project", "rules"]
 
 _MAX_FILE_BYTES = 512 * 1024  # 512 KiB safety cap per memory file
+_MAX_READ_BYTES = 4 * 1024 * 1024  # 4 MiB hard cap on bounded O_NOFOLLOW reads
 _MAX_ENTRIES_PER_SOURCE = 60
 _MAX_TOTAL_SOURCES = 200
 _MIN_BODY_CHARS = 12
@@ -238,10 +241,10 @@ def _is_safe_memory_file(
     return True, real
 
 
-def _read_text_utf8(path: Path) -> str | None:
+def _read_text_utf8(path: Path, *, max_bytes: int = _MAX_READ_BYTES) -> str | None:
     try:
-        raw = path.read_bytes()
-    except OSError:
+        raw, _st = read_regular_bytes_bounded(path, max_bytes=max_bytes)
+    except (OSError, ValueError):
         return None
     if b"\x00" in raw[:4096]:
         return None
@@ -619,12 +622,14 @@ def _build_source(
     real_key = real.as_posix()
     if real_key in seen_realpaths:
         return None
-    content = _read_text_utf8(real)
+    content = _read_text_utf8(real, max_bytes=_MAX_FILE_BYTES)
     if content is None:
         return None
     try:
-        st = real.stat()
+        st = real.lstat()
     except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
         return None
     updated_at_ms = int(st.st_mtime * 1000)
     entries = _parse_markdown_entries(
@@ -728,7 +733,7 @@ def _scan_antigravity_knowledge(
             meta_path, allowed_roots=allowed_roots, hub_root=hub_root
         )
         if ok_meta and real_meta is not None:
-            raw_meta = _read_text_utf8(real_meta)
+            raw_meta = _read_text_utf8(real_meta, max_bytes=_MAX_FILE_BYTES)
             if raw_meta:
                 try:
                     parsed = json.loads(raw_meta)

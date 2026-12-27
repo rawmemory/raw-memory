@@ -17,7 +17,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from .atomic_io import read_regular_bytes_bounded
 from .entity_registry import EntityRegistry
+
+_MAX_GIT_POINTER_BYTES = 8 * 1024  # 8 KiB hard cap for `.git` worktree pointer files
 
 _GENERIC_DIRS = {
     "",
@@ -208,8 +211,9 @@ def _is_ignored_system_path(text: str) -> bool:
 def _resolve_worktree_parent_repo(git_file: Path) -> str | None:
     """If `.git` is a git worktree pointer file, return the main repository directory name."""
     try:
-        first_line = git_file.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
-    except (OSError, IndexError):
+        raw, _st = read_regular_bytes_bounded(git_file, max_bytes=_MAX_GIT_POINTER_BYTES)
+        first_line = raw.decode("utf-8", errors="ignore").splitlines()[0].strip()
+    except (OSError, ValueError, IndexError):
         return None
     if not first_line.lower().startswith("gitdir:"):
         return None
@@ -276,7 +280,7 @@ def project_from_path(raw_path: str | None) -> str | None:
                 if _is_user_home_dir(curr):
                     break
                 dot_git = curr / ".git"
-                if dot_git.is_file():
+                if not dot_git.is_symlink() and dot_git.is_file():
                     wt_parent = _resolve_worktree_parent_repo(dot_git)
                     if wt_parent:
                         return wt_parent

@@ -11,11 +11,15 @@ Design goals:
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import math
 import os
 import re
 import sqlite3
+import stat
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -264,25 +268,91 @@ def rerank_candidates(
     return paired
 
 
+DEFAULT_EMBED_CACHE_RAM_MAX_ENTRIES = 4096
+
+
+def _guard_and_chmod_sqlite_file(path: Path, *, create: bool) -> None:
+    """Refuse symlink/non-regular SQLite files and enforce private `0o600` mode."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    if create:
+        flags = os.O_RDWR | os.O_CREAT | o_nofollow | o_nonblock | o_cloexec
+        fd = os.open(path, flags, 0o600)
+    else:
+        try:
+            lst = path.lstat()
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(lst.st_mode):
+            raise OSError(errno.ELOOP, f"Refusing symlinked embed cache sidecar: {path}")
+        if not stat.S_ISREG(lst.st_mode):
+            raise OSError(errno.EINVAL, f"Refusing non-regular embed cache sidecar: {path}")
+        flags = os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Refusing non-regular embed cache file: {path}")
+        if hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) != 0o600:
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
 class PersistentEmbedCache:
     """Content-addressed SQLite cache (`(model, text_hash) -> float32 bytes`) for fast re-runs."""
 
-    def __init__(self, cache_path: Path):
+    def __init__(self, cache_path: Path, *, max_ram_entries: int = DEFAULT_EMBED_CACHE_RAM_MAX_ENTRIES):
         self.cache_path = Path(cache_path).expanduser()
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.cache_path), timeout=20, isolation_level=None)
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute(
-            """CREATE TABLE IF NOT EXISTS embed_cache (
-                   model TEXT NOT NULL,
-                   text_hash TEXT NOT NULL,
-                   dim INTEGER NOT NULL,
-                   vec_blob BLOB NOT NULL,
-                   PRIMARY KEY(model, text_hash)
-               )"""
-        )
-        self._ram: dict[tuple[str, str], bytes] = {}
+        self._max_ram_entries = max(1, int(max_ram_entries))
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._conn: sqlite3.Connection | None = self._open_conn()
+        self._ram: OrderedDict[tuple[str, str], bytes] = OrderedDict()
         self._dim: dict[str, int] = {}
+
+    def _open_conn(self) -> sqlite3.Connection:
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _guard_and_chmod_sqlite_file(self.cache_path, create=True)
+        wal_path = Path(f"{self.cache_path}-wal")
+        shm_path = Path(f"{self.cache_path}-shm")
+        _guard_and_chmod_sqlite_file(wal_path, create=False)
+        _guard_and_chmod_sqlite_file(shm_path, create=False)
+
+        conn = sqlite3.connect(str(self.cache_path), timeout=20, isolation_level=None)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS embed_cache (
+                       model TEXT NOT NULL,
+                       text_hash TEXT NOT NULL,
+                       dim INTEGER NOT NULL,
+                       vec_blob BLOB NOT NULL,
+                       PRIMARY KEY(model, text_hash)
+                   )"""
+            )
+            _guard_and_chmod_sqlite_file(wal_path, create=False)
+            _guard_and_chmod_sqlite_file(shm_path, create=False)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _ram_get(self, key: tuple[str, str]) -> bytes | None:
+        blob = self._ram.get(key)
+        if blob is not None:
+            self._ram.move_to_end(key)
+        return blob
+
+    def _ram_put(self, key: tuple[str, str], blob: bytes) -> None:
+        self._ram[key] = blob
+        self._ram.move_to_end(key)
+        while len(self._ram) > self._max_ram_entries:
+            self._ram.popitem(last=False)
 
     def close(self) -> None:
         if getattr(self, "_conn", None) is not None:
@@ -309,7 +379,7 @@ class PersistentEmbedCache:
 
         need_db: list[str] = []
         for th in uniq_hashes:
-            cached = self._ram.get((model_name, th))
+            cached = self._ram_get((model_name, th))
             if cached is not None:
                 found[th] = cached
             else:
@@ -317,7 +387,7 @@ class PersistentEmbedCache:
 
         conn = self._conn
         if conn is None:
-            conn = sqlite3.connect(str(self.cache_path), timeout=20, isolation_level=None)
+            conn = self._open_conn()
             self._conn = conn
 
         if need_db:
@@ -329,7 +399,7 @@ class PersistentEmbedCache:
                     [model_name, *chunk],
                 ).fetchall():
                     found[th] = blob
-                    self._ram[(model_name, th)] = blob
+                    self._ram_put((model_name, th), blob)
                     dim = int(d)
                     self._dim[model_name] = dim
 
@@ -353,16 +423,22 @@ class PersistentEmbedCache:
                     arr = arr / norm
                 blob = arr.tobytes()
                 found[th] = blob
-                self._ram[(model_name, th)] = blob
                 dim = int(arr.shape[0])
                 self._dim[model_name] = dim
                 to_insert.append((model_name, th, dim, blob))
             conn.execute("BEGIN IMMEDIATE")
-            conn.executemany(
-                "INSERT OR IGNORE INTO embed_cache(model, text_hash, dim, vec_blob) VALUES (?, ?, ?, ?)",
-                to_insert,
-            )
-            conn.commit()
+            try:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO embed_cache(model, text_hash, dim, vec_blob) VALUES (?, ?, ?, ?)",
+                    to_insert,
+                )
+                conn.commit()
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.rollback()
+                raise
+            for _, th, _, blob in to_insert:
+                self._ram_put((model_name, th), blob)
 
         mat = np.empty((len(texts), dim), dtype=np.float32)
         for i, th in enumerate(hashes):
