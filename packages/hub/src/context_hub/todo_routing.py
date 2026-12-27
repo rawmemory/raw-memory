@@ -18,6 +18,8 @@ from .todo_inventory import InventoryScope
 from .todo_model import Board
 
 NEW = "@new"
+_WATERMARK_MAX_CHANGE_SCAN = 4_000
+_WATERMARK_MAX_RAW_LOOKUPS = 500
 
 
 def watermark(
@@ -30,14 +32,17 @@ def watermark(
     high = inventory_watermark(conn, board, project, baseline=baseline)
     # A correction may arrive in a linked source thread after it changes
     # project. The project change feed alone cannot invalidate that preview.
+    # Unary `+` on `r.device_id` / `r.t_start` preserves exact SQLite type/NULL
+    # semantics while steering the planner onto `idx_raw_source_session` instead
+    # of scanning all post-`e.t_start` rows on `idx_raw_device_interval`.
     ids = [internal_id(conn, handle) for handle in evidence]
     if ids and conn.execute(
         """SELECT 1 FROM json_each(?) i CROSS JOIN raw_events e ON e.id=i.value
            CROSS JOIN raw_events r ON r.source='ai_chat'
              AND json_extract(r.event_json,'$.context.session_id')=json_extract(e.event_json,'$.context.session_id')
-             AND r.connector=e.connector AND r.device_id IS e.device_id
+             AND r.connector=e.connector AND +r.device_id IS e.device_id
            WHERE e.source='ai_chat' AND e.project=? AND r.project IS NOT e.project
-             AND r.t_start>=e.t_start AND json_extract(e.event_json,'$.context.session_id')!=''
+             AND +r.t_start>=e.t_start AND json_extract(e.event_json,'$.context.session_id')!=''
            LIMIT 1""",
         (json.dumps(ids), project),
     ).fetchone():
@@ -61,19 +66,61 @@ def inventory_watermark(
         raise Unavailable("inventory_incomplete")
     # Unattributed work may also carry a cancellation. Exclude only passive
     # sensors and our own locked dispatch receipts. Ignore no human channel.
+    since_seq = min(previous["seq"], state["seq"])
+    max_seq_row = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM context_changes").fetchone()
+    high_now = int(max_seq_row[0]) if max_seq_row else 0
+    if since_seq >= high_now:
+        return token.high
+
+    # 1. Fail-safe bounded scan cap on total `context_changes` rows: never stall
+    #    for seconds scanning up to 250k historical retention rows.
+    if high_now - since_seq > _WATERMARK_MAX_CHANGE_SCAN and conn.execute(
+        "SELECT 1 FROM context_changes WHERE seq > ? ORDER BY seq DESC LIMIT 1 OFFSET ?",
+        (since_seq, _WATERMARK_MAX_CHANGE_SCAN),
+    ).fetchone():
+        raise Unavailable("new_context")
+
+    # 2. Pure `context_changes`-only check (`c.old_*`, newest first): catches
+    #    updates/deletes without touching the multi-GB `raw_events` heap.
     if conn.execute(
-        """SELECT 1 FROM context_changes c LEFT JOIN raw_events r ON r.id=c.raw_id
-        WHERE c.seq>? AND (
-          (c.old_start>=? AND (? IS NULL OR COALESCE(c.old_project,?)=?) AND
-           c.old_source NOT IN ('browser','window','clipboard','location'))
-          OR (r.t_start>=? AND (? IS NULL OR COALESCE(r.project,?)=?) AND
-             r.source NOT IN ('browser','window','clipboard','location'))
-        ) LIMIT 1""",
-        (
-            min(previous["seq"], state["seq"]),
-            board.since_ms, project, project, project,
-            board.since_ms, project, project, project,
-        ),
+        """SELECT 1 FROM context_changes c
+           WHERE c.seq > ?
+             AND c.old_start >= ?
+             AND (? IS NULL OR COALESCE(c.old_project, ?) = ?)
+             AND c.old_source NOT IN ('browser', 'window', 'clipboard', 'location')
+           ORDER BY c.seq DESC
+           LIMIT 1""",
+        (since_seq, board.since_ms, project, project, project),
+    ).fetchone():
+        raise Unavailable("new_context")
+
+    # 3. Filter passive sensors via covering index `idx_raw_citation_state`
+    #    (`id, deleted, privacy_tier, source, valid_until WHERE deleted=0`)
+    #    before touching `raw_events` heap, and cap non-passive heap lookups.
+    candidate_rows = conn.execute(
+        """SELECT c.raw_id
+           FROM context_changes c
+           LEFT JOIN raw_events r0 ON r0.id = c.raw_id AND r0.deleted = 0
+           WHERE c.seq > ?
+             AND (r0.source IS NULL OR r0.source NOT IN ('browser', 'window', 'clipboard', 'location'))
+           ORDER BY c.seq DESC
+           LIMIT ?""",
+        (since_seq, _WATERMARK_MAX_RAW_LOOKUPS + 1),
+    ).fetchall()
+    if len(candidate_rows) > _WATERMARK_MAX_RAW_LOOKUPS:
+        raise Unavailable("new_context")
+    if not candidate_rows:
+        return token.high
+
+    raw_ids = list(dict.fromkeys(str(row[0]) for row in candidate_rows))
+    if conn.execute(
+        """SELECT 1 FROM json_each(?) i
+           CROSS JOIN raw_events r ON r.id = i.value
+           WHERE r.t_start >= ?
+             AND (? IS NULL OR COALESCE(r.project, ?) = ?)
+             AND r.source NOT IN ('browser', 'window', 'clipboard', 'location')
+           LIMIT 1""",
+        (json.dumps(raw_ids), board.since_ms, project, project, project),
     ).fetchone():
         raise Unavailable("new_context")
     return token.high
