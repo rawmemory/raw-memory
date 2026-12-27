@@ -3,6 +3,255 @@ import CryptoKit
 import Darwin
 import Foundation
 
+@_silgen_name("posix_spawn_file_actions_addchdir_np")
+private func rmPosixSpawnFileActionsAddChdirNP(
+    _ fileActions: UnsafeMutablePointer<posix_spawn_file_actions_t?>,
+    _ path: UnsafePointer<CChar>
+) -> Int32
+
+/// POSIX child process wrapper spawned via `posix_spawn` with `POSIX_SPAWN_SETPGROUP`
+/// (`pgid == childPid != getpgrp()`) so managed daemons (`workbench`, `collectors`) and all
+/// of their grandchildren (such as `cloudflared`) belong to an isolated process group that can
+/// be torn down cleanly via `kill(-pgid, SIGTERM/SIGKILL)` without risking signaling `RawMemoryApp`.
+final class ManagedChildProcess {
+    var executableURL: URL?
+    var currentDirectoryURL: URL?
+    var arguments: [String]?
+    var environment: [String: String]?
+    var standardOutput: FileHandle?
+    var standardError: FileHandle?
+    var terminationHandler: ((ManagedChildProcess) -> Void)?
+
+    private let stateLock = NSLock()
+    private var _pid: pid_t = 0
+    private var _pgid: pid_t = 0
+    private var _isRunning: Bool = false
+    private var _terminationStatus: Int32 = 0
+    private var _terminationReason: Process.TerminationReason = .exit
+    private var exitSource: DispatchSourceProcess?
+    private static let reapQueue = DispatchQueue(label: "app.rawmemory.desktop.child-reap", qos: .utility)
+
+    var processIdentifier: pid_t {
+        stateLock.withLock { _pid }
+    }
+
+    /// Process group ID assigned atomically at spawn (`pgid == pid`), or `0` if not isolated.
+    var processGroupIdentifier: pid_t {
+        stateLock.withLock { _pgid }
+    }
+
+    var isRunning: Bool {
+        pollReapIfExited()
+        return stateLock.withLock { _isRunning }
+    }
+
+    var terminationStatus: Int32 {
+        stateLock.withLock { _terminationStatus }
+    }
+
+    var terminationReason: Process.TerminationReason {
+        stateLock.withLock { _terminationReason }
+    }
+
+    func run() throws {
+        guard let executableURL else {
+            throw POSIXError(.EINVAL)
+        }
+        let alreadyRunning = stateLock.withLock { _isRunning || _pid > 0 }
+        guard !alreadyRunning else {
+            throw POSIXError(.EBUSY)
+        }
+
+        let argvStrings = [executableURL.path] + (arguments ?? [])
+        var cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
+        cArgv.append(nil)
+        defer {
+            for ptr in cArgv {
+                if let ptr { free(ptr) }
+            }
+        }
+
+        let envDict = environment ?? ProcessInfo.processInfo.environment
+        var cEnvp: [UnsafeMutablePointer<CChar>?] = envDict.map { strdup("\($0.key)=\($0.value)") }
+        cEnvp.append(nil)
+        defer {
+            for ptr in cEnvp {
+                if let ptr { free(ptr) }
+            }
+        }
+
+        var fileActions: posix_spawn_file_actions_t?
+        let faInitRC = posix_spawn_file_actions_init(&fileActions)
+        guard faInitRC == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: faInitRC) ?? .ENOMEM)
+        }
+        defer { _ = posix_spawn_file_actions_destroy(&fileActions) }
+
+        let stdinRC = posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        guard stdinRC == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: stdinRC) ?? .EIO)
+        }
+
+        let stdoutRC: Int32
+        if let outFH = standardOutput {
+            stdoutRC = posix_spawn_file_actions_adddup2(&fileActions, outFH.fileDescriptor, STDOUT_FILENO)
+        } else {
+            stdoutRC = posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
+        }
+        guard stdoutRC == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: stdoutRC) ?? .EIO)
+        }
+
+        let stderrRC: Int32
+        if let errFH = standardError {
+            stderrRC = posix_spawn_file_actions_adddup2(&fileActions, errFH.fileDescriptor, STDERR_FILENO)
+        } else {
+            stderrRC = posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+        }
+        guard stderrRC == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: stderrRC) ?? .EIO)
+        }
+
+        if let cwd = currentDirectoryURL {
+            let chdirRC = cwd.path.withCString { rmPosixSpawnFileActionsAddChdirNP(&fileActions, $0) }
+            guard chdirRC == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: chdirRC) ?? .EIO)
+            }
+        }
+
+        var attr: posix_spawnattr_t?
+        let attrInitRC = posix_spawnattr_init(&attr)
+        guard attrInitRC == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: attrInitRC) ?? .ENOMEM)
+        }
+        defer { _ = posix_spawnattr_destroy(&attr) }
+
+        let spawnFlags = Int16(
+            POSIX_SPAWN_SETPGROUP
+                | POSIX_SPAWN_CLOEXEC_DEFAULT
+                | POSIX_SPAWN_SETSIGDEF
+                | POSIX_SPAWN_SETSIGMASK
+        )
+        guard posix_spawnattr_setflags(&attr, spawnFlags) == 0,
+              posix_spawnattr_setpgroup(&attr, 0) == 0
+        else {
+            throw POSIXError(.EINVAL)
+        }
+
+        var sigDef = sigset_t()
+        sigemptyset(&sigDef)
+        sigaddset(&sigDef, SIGTERM)
+        sigaddset(&sigDef, SIGINT)
+        var sigMask = sigset_t()
+        sigemptyset(&sigMask)
+        guard posix_spawnattr_setsigdefault(&attr, &sigDef) == 0,
+              posix_spawnattr_setsigmask(&attr, &sigMask) == 0
+        else {
+            throw POSIXError(.EINVAL)
+        }
+
+        var childPid: pid_t = 0
+        let spawnRC = cArgv.withUnsafeMutableBufferPointer { argvBuf in
+            cEnvp.withUnsafeMutableBufferPointer { envpBuf in
+                posix_spawn(
+                    &childPid,
+                    executableURL.path,
+                    &fileActions,
+                    &attr,
+                    argvBuf.baseAddress,
+                    envpBuf.baseAddress
+                )
+            }
+        }
+        guard spawnRC == 0, childPid > 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: spawnRC) ?? .EIO)
+        }
+
+        let selfPgid = Darwin.getpgrp()
+        let selfPid = Darwin.getpid()
+        let isolatedPgid: pid_t = (childPid > 1 && childPid != selfPgid && childPid != selfPid) ? childPid : 0
+
+        stateLock.withLock {
+            _pid = childPid
+            _pgid = isolatedPgid
+            _isRunning = true
+            let source = DispatchSource.makeProcessSource(
+                identifier: childPid,
+                eventMask: .exit,
+                queue: Self.reapQueue
+            )
+            source.setEventHandler {
+                self.pollReapIfExited()
+            }
+            exitSource = source
+            source.resume()
+        }
+
+        // Catch children that already exited before the DispatchSource armed.
+        pollReapIfExited()
+    }
+
+    func terminate() {
+        let pidToSignal: pid_t? = stateLock.withLock {
+            guard _isRunning, _pid > 1 else { return nil }
+            return _pid
+        }
+        if let pid = pidToSignal {
+            _ = Darwin.kill(pid, SIGTERM)
+        }
+    }
+
+    private func pollReapIfExited() {
+        let handlerToInvoke: ((ManagedChildProcess) -> Void)? = stateLock.withLock {
+            guard _isRunning, _pid > 0 else { return nil }
+            var status: Int32 = 0
+            while true {
+                let res = Darwin.waitpid(_pid, &status, WNOHANG)
+                if res == _pid {
+                    let low7 = status & 0x7f
+                    if low7 == 0x7f {
+                        // Stopped, not terminated
+                        return nil
+                    }
+                    _isRunning = false
+                    if low7 == 0 {
+                        _terminationStatus = (status >> 8) & 0xff
+                        _terminationReason = .exit
+                    } else {
+                        _terminationStatus = low7
+                        _terminationReason = .uncaughtSignal
+                    }
+                    let src = exitSource
+                    exitSource = nil
+                    src?.cancel()
+                    let handler = terminationHandler
+                    terminationHandler = nil
+                    return handler
+                } else if res == 0 {
+                    return nil
+                } else if errno == EINTR {
+                    continue
+                } else if errno == ECHILD {
+                    _isRunning = false
+                    let src = exitSource
+                    exitSource = nil
+                    src?.cancel()
+                    let handler = terminationHandler
+                    terminationHandler = nil
+                    return handler
+                } else {
+                    return nil
+                }
+            }
+        }
+        if let handler = handlerToInvoke {
+            Self.reapQueue.async {
+                handler(self)
+            }
+        }
+    }
+}
+
 struct ChannelCountsSummary {
     var total: Int = 0
     var browser: Int = 0
@@ -193,8 +442,8 @@ final class EngineManager {
     }
     let dataDir: URL
     let port: Int
-    private var workbenchProcess: Process?
-    private var collectorProcess: Process?
+    private var workbenchProcess: ManagedChildProcess?
+    private var collectorProcess: ManagedChildProcess?
     private var collectorIntervalSec: Int = 60
     private var collectorsStartTask: Task<Void, Never>?
     private let processStateLock = NSLock()
@@ -524,7 +773,7 @@ final class EngineManager {
     /// Re-apply collector polling interval when macOS Low Power Mode changes.
     func syncCollectorsPowerMode(lowPowerMode: Bool) async {
         let targetInterval = lowPowerMode ? 180 : 60
-        let existing: Process? = processStateLock.withLock {
+        let existing: ManagedChildProcess? = processStateLock.withLock {
             let owned = (workbenchProcess?.isRunning == true) || _hostMode == "app-owned"
             guard owned,
                   !isShuttingDown,
@@ -566,7 +815,7 @@ final class EngineManager {
 
     /// Restart the app-owned Workbench (e.g. after upgrading the local Python wheel).
     func restartOwnedWorkbench() async -> Bool {
-        let existing: Process? = processStateLock.withLock {
+        let existing: ManagedChildProcess? = processStateLock.withLock {
             workbenchRespawnTask?.cancel()
             workbenchRespawnTask = nil
             let p = workbenchProcess
@@ -1018,7 +1267,7 @@ final class EngineManager {
         processStateLock.withLock { isShuttingDown }
     }
 
-    private func markIntentionalStop(_ proc: Process) {
+    private func markIntentionalStop(_ proc: ManagedChildProcess) {
         let pid = proc.processIdentifier
         guard pid > 0 else { return }
         processStateLock.withLock {
@@ -1042,7 +1291,7 @@ final class EngineManager {
         appendDiagnosticLog(filename, tag: "RawMemoryApp supervisor", message: message)
     }
 
-    private func handleOwnedWorkbenchExit(_ terminated: Process) {
+    private func handleOwnedWorkbenchExit(_ terminated: ManagedChildProcess) {
         let pid = terminated.processIdentifier
         let status = terminated.terminationStatus
         let reasonRaw = terminated.terminationReason.rawValue
@@ -1118,7 +1367,7 @@ final class EngineManager {
         }
     }
 
-    private func handleOwnedCollectorsExit(_ terminated: Process) {
+    private func handleOwnedCollectorsExit(_ terminated: ManagedChildProcess) {
         let pid = terminated.processIdentifier
         let status = terminated.terminationStatus
         let reasonRaw = terminated.terminationReason.rawValue
@@ -1203,7 +1452,7 @@ final class EngineManager {
     }
 
     private func spawnOwnedWorkbench(bin: URL) -> Bool {
-        let proc = Process()
+        let proc = ManagedChildProcess()
         proc.executableURL = bin
         proc.currentDirectoryURL = dataDir
         if Self.isStandalone {
@@ -1271,7 +1520,7 @@ final class EngineManager {
     }
 
     private func spawnOwnedCollectors(bin: URL) -> Bool {
-        let proc = Process()
+        let proc = ManagedChildProcess()
         proc.executableURL = bin
         proc.currentDirectoryURL = dataDir
         let intervalInt = ProcessInfo.processInfo.isLowPowerModeEnabled ? 180 : 60
@@ -1419,7 +1668,7 @@ final class EngineManager {
     private func waitForHealth(
         maxAttempts: Int = EngineManager.defaultHealthWaitMaxAttempts,
         timeoutSeconds: TimeInterval = EngineManager.defaultColdStartHealthTimeoutSec,
-        ownedProcess: Process? = nil
+        ownedProcess: ManagedChildProcess? = nil
     ) async -> Bool {
         let attempts = max(1, maxAttempts)
         let deadline = ProcessInfo.processInfo.systemUptime + max(1.0, timeoutSeconds)
@@ -1443,59 +1692,192 @@ final class EngineManager {
         return false
     }
 
-    private func terminateProcessGracefullyAsync(_ proc: Process) async {
-        guard proc.isRunning else { return }
-        proc.terminate()
-        let deadline = Date().addingTimeInterval(1.5)
-        while proc.isRunning && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 50_000_000)
+    /// Return the isolated child process group ID safe to signal (`kill(-pgid, sig)`), or `nil`
+    /// if signaling the process group could ever target RawMemoryApp (`pgid == getpgrp()`) or an
+    /// invalid/non-child group (`pid <= 1`, `pgid != childPid`).
+    static func safeProcessGroupToSignal(
+        childPid: pid_t,
+        knownPgid: pid_t = 0,
+        livePgid: pid_t? = nil,
+        selfPgid: pid_t = Darwin.getpgrp(),
+        selfPid: pid_t = Darwin.getpid()
+    ) -> pid_t? {
+        guard childPid > 1 else { return nil }
+        let resolvedPgid: pid_t
+        if let live = livePgid {
+            resolvedPgid = live
+        } else {
+            let queried = Darwin.getpgid(childPid)
+            resolvedPgid = queried > 0 ? queried : knownPgid
+        }
+        guard resolvedPgid > 1,
+              resolvedPgid == childPid,
+              resolvedPgid != selfPgid,
+              resolvedPgid != selfPid
+        else {
+            return nil
+        }
+        return resolvedPgid
+    }
+
+    /// Return true if any process in the isolated child process group `pgid` is still alive.
+    static func hasLiveProcessInGroup(
+        _ pgid: pid_t,
+        selfPgid: pid_t = Darwin.getpgrp(),
+        selfPid: pid_t = Darwin.getpid()
+    ) -> Bool {
+        guard pgid > 1, pgid != selfPgid, pgid != selfPid else { return false }
+        if Darwin.kill(-pgid, 0) == 0 {
+            return true
+        }
+        return errno == EPERM
+    }
+
+    @discardableResult
+    static func signalProcessGroupIfSafe(
+        childPid: pid_t,
+        knownPgid: pid_t,
+        signal: Int32,
+        selfPgid: pid_t = Darwin.getpgrp(),
+        selfPid: pid_t = Darwin.getpid()
+    ) -> Bool {
+        guard let pgid = safeProcessGroupToSignal(
+            childPid: childPid,
+            knownPgid: knownPgid,
+            selfPgid: selfPgid,
+            selfPid: selfPid
+        ) else {
+            return false
+        }
+        return Darwin.kill(-pgid, signal) == 0
+    }
+
+    private func terminateProcessGracefullyAsync(_ proc: ManagedChildProcess) async {
+        let pid = proc.processIdentifier
+        let pgid = Self.safeProcessGroupToSignal(
+            childPid: pid,
+            knownPgid: proc.processGroupIdentifier
+        )
+        guard proc.isRunning || (pgid.map { Self.hasLiveProcessInGroup($0) } ?? false) else { return }
+        if let pgid {
+            _ = Darwin.kill(-pgid, SIGTERM)
         }
         if proc.isRunning {
-            kill(proc.processIdentifier, SIGKILL)
+            proc.terminate()
+        }
+        let deadline = Date().addingTimeInterval(1.5)
+        while (proc.isRunning || (pgid.map { Self.hasLiveProcessInGroup($0) } ?? false))
+              && Date() < deadline
+        {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let groupStillAlive = pgid.map { Self.hasLiveProcessInGroup($0) } ?? false
+        if proc.isRunning || groupStillAlive {
+            if let pgid {
+                _ = Darwin.kill(-pgid, SIGKILL)
+            }
+            if proc.isRunning && pid > 0 {
+                kill(pid, SIGKILL)
+            }
             let killDeadline = Date().addingTimeInterval(0.6)
-            while proc.isRunning && Date() < killDeadline {
+            while (proc.isRunning || (pgid.map { Self.hasLiveProcessInGroup($0) } ?? false))
+                  && Date() < killDeadline
+            {
                 try? await Task.sleep(nanoseconds: 50_000_000)
             }
         }
     }
 
-    private func terminateProcessesGracefully(
-        _ procs: [Process],
+    func terminateManagedProcessesForTesting(
+        _ procs: [ManagedChildProcess],
         gracefulTimeout: TimeInterval = 1.5,
         killTimeout: TimeInterval = 0.5
     ) {
-        let running = procs.filter { $0.isRunning }
+        terminateProcessesGracefully(
+            procs,
+            gracefulTimeout: gracefulTimeout,
+            killTimeout: killTimeout
+        )
+    }
+
+    private func terminateProcessesGracefully(
+        _ procs: [ManagedChildProcess],
+        gracefulTimeout: TimeInterval = 1.5,
+        killTimeout: TimeInterval = 0.5
+    ) {
+        let running = procs.filter {
+            $0.isRunning || Self.hasLiveProcessInGroup($0.processGroupIdentifier)
+        }
         guard !running.isEmpty else { return }
-        // Signal SIGTERM upfront to every owned child in parallel so collector and workbench
-        // shut down concurrently within a single bounded wait loop (~1.5s vs 4.2s sequential).
+        let trackedPgids: [(pid: pid_t, pgid: pid_t)] = running.compactMap { proc in
+            let pid = proc.processIdentifier
+            guard let pgid = Self.safeProcessGroupToSignal(
+                childPid: pid,
+                knownPgid: proc.processGroupIdentifier
+            ) else {
+                return nil
+            }
+            return (pid, pgid)
+        }
+        // Signal SIGTERM upfront to every owned child and its isolated process group in parallel
+        // so collector, workbench, and grandchildren (e.g. cloudflared) shut down concurrently
+        // within a single bounded wait loop (~1.5s vs 4.2s sequential).
         for proc in running where proc.isRunning {
+            let pid = proc.processIdentifier
+            _ = Self.signalProcessGroupIfSafe(
+                childPid: pid,
+                knownPgid: proc.processGroupIdentifier,
+                signal: SIGTERM
+            )
             proc.terminate()
         }
+        for entry in trackedPgids where Self.hasLiveProcessInGroup(entry.pgid) {
+            _ = Darwin.kill(-entry.pgid, SIGTERM)
+        }
         let termDeadline = ProcessInfo.processInfo.systemUptime + max(0.1, gracefulTimeout)
-        while running.contains(where: { $0.isRunning }) && ProcessInfo.processInfo.systemUptime < termDeadline {
+        while running.contains(where: { $0.isRunning })
+              || trackedPgids.contains(where: { Self.hasLiveProcessInGroup($0.pgid) })
+        {
+            if ProcessInfo.processInfo.systemUptime >= termDeadline { break }
             Thread.sleep(forTimeInterval: 0.05)
         }
         let survivors = running.filter { $0.isRunning }
-        if !survivors.isEmpty {
+        let survivingPgids = trackedPgids.filter { Self.hasLiveProcessInGroup($0.pgid) }
+        if !survivors.isEmpty || !survivingPgids.isEmpty {
             for proc in survivors {
                 let pid = proc.processIdentifier
                 if pid > 0 && proc.isRunning {
+                    _ = Self.signalProcessGroupIfSafe(
+                        childPid: pid,
+                        knownPgid: proc.processGroupIdentifier,
+                        signal: SIGKILL
+                    )
                     kill(pid, SIGKILL)
                 }
             }
+            for entry in survivingPgids {
+                _ = Self.signalProcessGroupIfSafe(
+                    childPid: entry.pid,
+                    knownPgid: entry.pgid,
+                    signal: SIGKILL
+                )
+            }
             let killDeadline = ProcessInfo.processInfo.systemUptime + max(0.1, killTimeout)
-            while survivors.contains(where: { $0.isRunning }) && ProcessInfo.processInfo.systemUptime < killDeadline {
+            while survivors.contains(where: { $0.isRunning })
+                  || survivingPgids.contains(where: { Self.hasLiveProcessInGroup($0.pgid) })
+            {
+                if ProcessInfo.processInfo.systemUptime >= killDeadline { break }
                 Thread.sleep(forTimeInterval: 0.05)
             }
         }
     }
 
-    private func terminateProcessGracefully(_ proc: Process) {
+    private func terminateProcessGracefully(_ proc: ManagedChildProcess) {
         terminateProcessesGracefully([proc])
     }
 
     func stopOwnedProcesses() {
-        let (owned, timer, observers): ([Process], DispatchSourceTimer?, [NSObjectProtocol]) = processStateLock.withLock {
+        let (owned, timer, observers): ([ManagedChildProcess], DispatchSourceTimer?, [NSObjectProtocol]) = processStateLock.withLock {
             isShuttingDown = true
             let activeTimer = logRotationTimer
             logRotationTimer = nil
@@ -1508,7 +1890,7 @@ final class EngineManager {
             workbenchRespawnTask = nil
             collectorRespawnTask?.cancel()
             collectorRespawnTask = nil
-            var procs: [Process] = []
+            var procs: [ManagedChildProcess] = []
             if let cp = collectorProcess {
                 if cp.processIdentifier > 0 {
                     intentionalStopPids.insert(cp.processIdentifier)

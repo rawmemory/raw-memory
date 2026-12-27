@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -8,6 +9,8 @@ final class CrashAndFeedbackManager {
     static let shared = CrashAndFeedbackManager()
 
     private let lock = NSLock()
+    private let logWriteLock = NSLock()
+    static let maxDiagnosticsLogBytes: UInt64 = 2 * 1024 * 1024
     private var dataDir: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".local/share/context-hub-v2", isDirectory: true)
     private var workbenchPort: Int = 8765
@@ -55,8 +58,6 @@ final class CrashAndFeedbackManager {
         let root = dataDir
         lock.unlock()
 
-        let logsDir = root.appendingPathComponent("logs", isDirectory: true)
-        let logFile = logsDir.appendingPathComponent("ai_diagnostics.jsonl")
         let now = Date()
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -89,19 +90,101 @@ final class CrashAndFeedbackManager {
         line.append("\n")
         guard let bytes = line.data(using: .utf8) else { return }
 
-        do {
-            try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: logFile.path) {
-                let fh = try FileHandle(forWritingTo: logFile)
-                defer { try? fh.close() }
-                try fh.seekToEnd()
-                try fh.write(contentsOf: bytes)
-            } else {
-                try bytes.write(to: logFile, options: .atomic)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logFile.path)
+        logWriteLock.lock()
+        defer { logWriteLock.unlock() }
+        _ = Self.appendDiagnosticsBytes(bytes, in: root, maxBytes: Self.maxDiagnosticsLogBytes)
+    }
+
+    /// Securely append one JSONL record to `<dataDir>/logs/ai_diagnostics.jsonl` with:
+    /// - `logs/` created at `0o700` and verified as a real non-symlink directory (`lstat` `S_IFDIR`),
+    /// - bounded rotation to `ai_diagnostics.jsonl.1` (`0o600`) at `maxBytes` (default 2 MiB),
+    /// - atomic `open(..., O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)` +
+    ///   `fstat` `S_IFREG` verification (zero permission race; refuses symlinks and FIFOs).
+    @discardableResult
+    static func appendDiagnosticsBytes(
+        _ bytes: Data,
+        in root: URL,
+        maxBytes: UInt64 = maxDiagnosticsLogBytes
+    ) -> Bool {
+        let logsDir = root.appendingPathComponent("logs", isDirectory: true)
+        var dirStat = stat()
+        if Darwin.lstat(logsDir.path, &dirStat) == 0 {
+            guard (dirStat.st_mode & S_IFMT) == S_IFDIR else { return false }
+        } else if errno == ENOENT {
+            do {
+                try FileManager.default.createDirectory(
+                    at: logsDir,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            } catch {
+                return false
             }
-        } catch {
-            // Never crash on diagnostic writes.
+            var createdStat = stat()
+            guard Darwin.lstat(logsDir.path, &createdStat) == 0,
+                  (createdStat.st_mode & S_IFMT) == S_IFDIR
+            else {
+                return false
+            }
+            _ = Darwin.chmod(logsDir.path, mode_t(0o700))
+        } else {
+            return false
+        }
+
+        let logFile = logsDir.appendingPathComponent("ai_diagnostics.jsonl")
+        let rotatedFile = logsDir.appendingPathComponent("ai_diagnostics.jsonl.1")
+
+        var existingStat = stat()
+        if Darwin.lstat(logFile.path, &existingStat) == 0 {
+            guard (existingStat.st_mode & S_IFMT) == S_IFREG else { return false }
+            let currentSize = existingStat.st_size > 0 ? UInt64(existingStat.st_size) : 0
+            let incomingSize = UInt64(bytes.count)
+            if maxBytes > 0 && (currentSize >= maxBytes || (currentSize > 0 && currentSize + incomingSize > maxBytes)) {
+                var rotStat = stat()
+                if Darwin.lstat(rotatedFile.path, &rotStat) == 0,
+                   (rotStat.st_mode & S_IFMT) != S_IFREG
+                {
+                    return false
+                }
+                if Darwin.rename(logFile.path, rotatedFile.path) == 0 {
+                    _ = Darwin.chmod(rotatedFile.path, mode_t(0o600))
+                }
+            }
+        } else if errno != ENOENT {
+            return false
+        }
+
+        let fd = Darwin.open(
+            logFile.path,
+            O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK,
+            mode_t(0o600)
+        )
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        var openStat = stat()
+        guard Darwin.fstat(fd, &openStat) == 0,
+              (openStat.st_mode & S_IFMT) == S_IFREG
+        else {
+            return false
+        }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+
+        return bytes.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return bytes.isEmpty }
+            var offset = 0
+            let total = rawBuf.count
+            while offset < total {
+                let n = Darwin.write(fd, base.advanced(by: offset), total - offset)
+                if n > 0 {
+                    offset += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
         }
     }
 

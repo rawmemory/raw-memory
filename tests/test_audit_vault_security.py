@@ -972,8 +972,12 @@ def test_p2_diagnostics_sh_secure_mktemp_nofollow_and_loopback_proxy_bypass(tmp_
             check=True,
             timeout=20,
         )
-        m = re.search(r"(/tmp/rawmemory-diagnostics-\d{8}-\d{6}\.[A-Za-z0-9]+)", res.stdout)
-        assert m is not None, f"Expected randomized mktemp path in stdout: {res.stdout}"
+        expected_tmp = (os.environ.get("TMPDIR") or "/tmp").rstrip("/") or "/tmp"
+        m = re.search(
+            rf"({re.escape(expected_tmp)}/rawmemory-diagnostics-\d{{8}}-\d{{6}}\.[A-Za-z0-9]+)",
+            res.stdout,
+        )
+        assert m is not None, f"Expected randomized mktemp path under {expected_tmp} in stdout: {res.stdout}"
         created_default_path = Path(m.group(1))
         assert created_default_path.is_file()
         assert stat.S_IMODE(created_default_path.stat().st_mode) == 0o600

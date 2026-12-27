@@ -75,9 +75,21 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         Coordinator(state: state, onOpenPermissions: onOpenPermissions)
     }
 
+    static var isDeveloperExtrasEnabled: Bool {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
+
     func makeNSView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
+        #if DEBUG
         cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        #else
+        cfg.preferences.setValue(false, forKey: "developerExtrasEnabled")
+        #endif
         cfg.userContentController.add(context.coordinator, name: "windowDrag")
         cfg.userContentController.add(context.coordinator, name: "nativeAction")
         let webView = WKWebView(frame: .zero, configuration: cfg)
@@ -204,6 +216,24 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
             return cleaned
         }
 
+        static let navigateToTabJS =
+            "if (typeof window.switchTab === 'function') { window.switchTab.apply(null, args); }"
+        static let deliverNativeResultJS =
+            "if (typeof window.__onNativeActionResult === 'function') { window.__onNativeActionResult(payload); }"
+
+        static func routeArguments(for route: String) -> [String] {
+            let parts = route.split(separator: "/", maxSplits: 1).map(String.init)
+            return parts.count == 2 ? [parts[0], parts[1]] : [route]
+        }
+
+        static func sanitizeBridgePayload(_ payload: [String: Any]) -> [String: Any]? {
+            guard JSONSerialization.isValidJSONObject(payload),
+                  let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let normalized = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return nil }
+            return normalized
+        }
+
         @MainActor
         func navigateToTab(_ route: String) {
             guard let webView else {
@@ -215,13 +245,12 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                 return
             }
             queuedRoute = nil
-            let parts = route.split(separator: "/", maxSplits: 1).map(String.init)
-            let args: [String] = parts.count == 2 ? [parts[0], parts[1]] : [route]
-            guard let data = try? JSONSerialization.data(withJSONObject: args),
-                  let arrJson = String(data: data, encoding: .utf8)
-            else { return }
-            webView.evaluateJavaScript(
-                "window.switchTab && window.switchTab.apply(null, \(arrJson));",
+            let args = Self.routeArguments(for: route)
+            webView.callAsyncJavaScript(
+                Self.navigateToTabJS,
+                arguments: ["args": args],
+                in: nil,
+                in: .page,
                 completionHandler: nil
             )
         }
@@ -650,11 +679,13 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         private func deliverNativeResult(_ payload: [String: Any]) {
             guard let webView,
                   isTrustedWorkbenchURL(webView.url),
-                  let data = try? JSONSerialization.data(withJSONObject: payload),
-                  let jsonStr = String(data: data, encoding: .utf8)
+                  let safePayload = Self.sanitizeBridgePayload(payload)
             else { return }
-            webView.evaluateJavaScript(
-                "window.__onNativeActionResult && window.__onNativeActionResult(\(jsonStr));",
+            webView.callAsyncJavaScript(
+                Self.deliverNativeResultJS,
+                arguments: ["payload": safePayload],
+                in: nil,
+                in: .page,
                 completionHandler: nil
             )
         }

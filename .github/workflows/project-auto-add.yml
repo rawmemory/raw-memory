@@ -8,10 +8,15 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: project-auto-add-${{ github.event.issue.number || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
 jobs:
   add-to-project:
     name: Add item to Open Context Project Board
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions: {}
     # 仅在仓库已配置 vars.PROJECT_URL 时执行，避免 Fork/未配置报错
     if: vars.PROJECT_URL != ''

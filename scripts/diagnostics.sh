@@ -43,7 +43,7 @@ Raw Memory Privacy-Scrubbed Diagnostics Exporter
 Options:
   --data-dir <dir>   Raw Memory data dir (default: ~/.local/share/context-hub-v2)
   --port <port>      Workbench localhost port (default: 8765)
-  --out <file>       Output file path (default: /tmp/rawmemory-diagnostics-<ts>.txt)
+  --out <file>       Output file path (default: ${TMPDIR:-/tmp}/rawmemory-diagnostics-<ts>.XXXXXX)
   --no-copy          Do not copy report to macOS clipboard
   --stdout           Also print full report to stdout
 EOF
@@ -67,9 +67,14 @@ else
 fi
 
 if [ -z "$OUT_PATH" ]; then
+  TMP_BASE="${TMPDIR:-/tmp}"
+  TMP_BASE="${TMP_BASE%/}"
+  if [ -z "$TMP_BASE" ]; then
+    TMP_BASE="/tmp"
+  fi
   OLD_UMASK="$(umask)"
   umask 077
-  OUT_PATH="$(mktemp "/tmp/rawmemory-diagnostics-$(date +%Y%m%d-%H%M%S).XXXXXX")"
+  OUT_PATH="$(mktemp "${TMP_BASE}/rawmemory-diagnostics-$(date +%Y%m%d-%H%M%S).XXXXXX")"
   umask "$OLD_UMASK"
 fi
 
@@ -167,13 +172,53 @@ def run_cmd(args, timeout=5.0):
         return 1, "", str(exc)
 
 
-_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+MAX_HTTP_RESPONSE_BYTES = 1024 * 1024  # 1 MiB cap for loopback health/pulse JSON
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise urllib.error.URLError(f"Refused HTTP redirect ({code}) on loopback probe")
+
+
+_LOOPBACK_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirects(),
+)
+
+
+def _read_bounded_http_body(resp, max_bytes: int = MAX_HTTP_RESPONSE_BYTES) -> bytes:
+    content_length = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
+    if content_length is not None:
+        try:
+            if int(content_length) > max_bytes:
+                raise ValueError(f"HTTP response Content-Length exceeded {max_bytes} byte cap")
+        except ValueError as exc:
+            if "exceeded" in str(exc):
+                raise
+    chunks = []
+    total = 0
+    while True:
+        remaining = max_bytes - total
+        chunk = resp.read(min(65536, remaining + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"HTTP response exceeded {max_bytes} byte cap")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def http_json(url: str, timeout=2.5):
     try:
         with _LOOPBACK_OPENER.open(url, timeout=timeout) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+            raw = _read_bounded_http_body(resp, max_bytes=MAX_HTTP_RESPONSE_BYTES)
+            return resp.status, json.loads(raw.decode("utf-8"))
     except Exception as exc:
         return 0, {"error": scrub(str(exc))}
 

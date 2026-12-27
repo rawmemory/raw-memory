@@ -272,14 +272,16 @@ def test_build_app_sh_embeds_and_verifies_entitlements_for_dev_id_and_adhoc() ->
     script = _BUILD_APP_SH.read_text(encoding="utf-8")
     assert 'ENTITLEMENTS_PATH="${APP_SRC_DIR}/RawMemoryApp.entitlements"' in script
     assert 'plutil -lint "${ENTITLEMENTS_PATH}"' in script
+    assert "sign_nested_code_inside_out" in script
     assert (
-        'codesign --force --deep --options runtime --entitlements "${ENTITLEMENTS_PATH}" '
+        'codesign --force --timestamp --options runtime --entitlements "${ENTITLEMENTS_PATH}" '
         '--sign "${IDENTITY}" "${APP_BUNDLE}"' in script
     )
     assert (
-        'codesign --force --deep --entitlements "${ENTITLEMENTS_PATH}" '
+        'codesign --force --entitlements "${ENTITLEMENTS_PATH}" '
         '--sign - "${APP_BUNDLE}"' in script
     )
+    assert "--force --deep" not in script
     assert "com.apple.security.personal-information.calendars" in script
 
 

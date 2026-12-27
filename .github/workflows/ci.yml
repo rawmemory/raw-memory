@@ -9,9 +9,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   python-and-guards:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -62,6 +67,7 @@ jobs:
 
   remote-mcp-edge:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: packages/remote-mcp-edge
@@ -77,6 +83,7 @@ jobs:
 
   macos-app:
     runs-on: macos-15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Build & verify neutral Raw Memory.app (ad-hoc signed)
@@ -91,9 +98,21 @@ jobs:
             echo "ERROR: Personal Authority certificate leaked into ad-hoc bundle" >&2
             exit 1
           fi
+      - name: Run native Swift test suite (Debug & Release)
+        working-directory: native/RawMemoryApp
+        run: |
+          set -euo pipefail
+          HAS_TEST_TARGETS="$(swift package dump-package | python3 -c 'import json, sys; pkg = json.load(sys.stdin); print("1" if any(t.get("type") == "test" for t in pkg.get("targets", [])) else "0")')"
+          if [ "$HAS_TEST_TARGETS" = "1" ]; then
+            swift test
+            swift test -c release
+          else
+            echo "No Swift test target declared in native/RawMemoryApp/Package.swift; skipping swift test"
+          fi
 
   browser-extension:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: extensions/browser
