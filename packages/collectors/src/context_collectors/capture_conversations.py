@@ -11,12 +11,14 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import stat
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple, get_args
 
+from context_hub.atomic_io import read_regular_bytes_bounded
 from context_hub.local_turns import occurrence_id
 from context_hub.models import RawEventIn
 from context_hub.raw_log import native_key
@@ -115,7 +117,10 @@ def _files(collector: AIChatCollector, provider: str, stats: Counter) -> list[Jo
                 stats["read_errors"] += 1
             elif path.is_file() and collector._db_within_since_days(path):
                 st = path.lstat()
-                return [(st.st_mtime_ns, st.st_ino, st.st_size, path)]
+                if not stat.S_ISREG(st.st_mode):
+                    stats["read_errors"] += 1
+                else:
+                    return [(st.st_mtime_ns, st.st_ino, st.st_size, path)]
         except OSError:
             stats["read_errors"] += 1
         return []
@@ -208,7 +213,12 @@ def _batches(root: Path, provider: str, job: Job):
     _, _, size, path = job
     if provider == "gemini_cli":
         # No need to read .project_root for this comparison.
-        yield parsers.parse_gemini_export(json.loads(path.read_bytes())), 0, 0
+        raw_bytes, st = read_regular_bytes_bounded(
+            path, max_bytes=parsers.MAX_JSON_OR_JSONL_BYTES
+        )
+        if st.st_size != size:
+            raise FileNotFoundError
+        yield parsers.parse_gemini_export(json.loads(raw_bytes)), 0, 0
     elif provider in _DATABASES:
         copy_meta: dict[str, object] = {}
 

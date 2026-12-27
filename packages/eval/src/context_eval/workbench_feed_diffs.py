@@ -8,22 +8,21 @@ Vault/Channel routers.
 
 from __future__ import annotations
 
-import contextlib
-import json
-import os
+import errno
+import stat
 import threading
-import uuid
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from context_hub.atomic_io import read_json_dict_safe
+from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.models import now_ms
 from context_hub.store import HubStore, HubStoreError
 
 _REVIEW_STATE_FILENAME = "today_review_state.json"
+_MAX_REVIEW_STATE_BYTES = 1 * 1024 * 1024  # 1 MiB
 _MAX_ACK_IDS = 500
 _REVIEW_STATE_LOCK = threading.Lock()
 
@@ -63,7 +62,7 @@ def _review_state_path(store: HubStore) -> Path:
 
 def _load_review_state(store: HubStore) -> dict[str, Any]:
     path = _review_state_path(store)
-    raw, corrupt = read_json_dict_safe(path)
+    raw, corrupt = read_json_dict_safe(path, max_bytes=_MAX_REVIEW_STATE_BYTES)
     if corrupt or not isinstance(raw, dict):
         return {"acknowledged_through_ms": 0, "acknowledged_ids": []}
     try:
@@ -87,21 +86,16 @@ def _save_review_state(
         "acknowledged_ids": _normalize_ack_ids(acknowledged_ids),
     }
     path = _review_state_path(store)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / f".{_REVIEW_STATE_FILENAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    payload = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
     try:
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        with contextlib.suppress(OSError):
-            os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
-    except Exception:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
+        st = path.lstat()
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, f"Refusing symlinked review state file: {path}")
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Refusing non-regular review state file: {path}")
+    atomic_write_json(path, state, mode=0o600)
     return state
 
 
@@ -167,11 +161,16 @@ def build_feed_diffs_router(store: HubStore) -> APIRouter:
                     new_through = max(prev_through, now_ms())
                 new_ids = _normalize_ack_ids([*prev_ids, *incoming_ids])
 
-            saved = _save_review_state(
-                store,
-                acknowledged_through_ms=new_through,
-                acknowledged_ids=new_ids,
-            )
+            try:
+                saved = _save_review_state(
+                    store,
+                    acknowledged_through_ms=new_through,
+                    acknowledged_ids=new_ids,
+                )
+            except OSError as exc:
+                if exc.errno in {errno.ELOOP, errno.EINVAL}:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                raise
 
         return {
             "ok": True,

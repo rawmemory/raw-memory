@@ -12,6 +12,7 @@ import contextlib
 import datetime
 import os
 import platform
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any, Literal
@@ -22,11 +23,14 @@ from pydantic import BaseModel, Field
 from context_hub.evidence_visibility import has_private_evidence, ordinary_source
 from context_hub.md_memory import (
     ARCHIVE_DIR,
+    MAX_MARKDOWN_CARD_BYTES,
     MEMORY_TOC_MAX_LINES,
     VALID_KINDS,
     MarkdownCard,
     MarkdownConflictError,
+    MarkdownFileReadError,
     MarkdownMemoryStore,
+    read_regular_text_bounded,
 )
 from context_hub.md_memory_bridge import is_markdown_memory_active, memory_root_dir
 from context_hub.privacy import redact_sensitive_text
@@ -100,6 +104,8 @@ def md_memory_dir_signature(root: Path) -> tuple[bool, int, int, int, int, int, 
                 if p.is_symlink():
                     continue
                 st = p.lstat()
+                if not stat.S_ISREG(st.st_mode):
+                    continue
                 cnt += 1
                 m_ns = int(st.st_mtime_ns)
                 if m_ns > max_m:
@@ -269,6 +275,78 @@ def _resolve_evidence_summaries(store: HubStore, evidence_ids: list[str]) -> lis
     return out
 
 
+def _validate_reveal_target(mem_root: Path, target: Path, *, expect_file: bool) -> Path:
+    """Verify `target` and every parent under `mem_root` via lstat (no symlinks, strict containment)."""
+    try:
+        root_st = mem_root.lstat()
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404, detail=f"Memory directory does not exist yet: {mem_root}"
+        ) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid memory directory: {exc}") from exc
+    if stat.S_ISLNK(root_st.st_mode):
+        raise HTTPException(status_code=400, detail=f"Symlinked memory directory is forbidden: {mem_root}")
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise HTTPException(status_code=400, detail=f"Memory path is not a directory: {mem_root}")
+
+    try:
+        resolved_root = mem_root.resolve(strict=True)
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail=f"Memory directory unavailable: {mem_root}") from exc
+
+    try:
+        rel = target.relative_to(mem_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Target escapes memory root") from exc
+
+    cur = mem_root
+    parts = rel.parts
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        try:
+            st = cur.lstat()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"File not found: {rel.as_posix()}") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"Unable to inspect path: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Symlink component forbidden inside memory/: {rel.as_posix()}",
+            )
+        is_leaf = idx == len(parts) - 1
+        if not is_leaf and not stat.S_ISDIR(st.st_mode):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Non-directory parent forbidden inside memory/: {rel.as_posix()}",
+            )
+        if is_leaf:
+            if expect_file and not stat.S_ISREG(st.st_mode):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Non-regular file forbidden inside memory/: {rel.as_posix()}",
+                )
+            if not expect_file and not stat.S_ISDIR(st.st_mode):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Expected directory inside memory/: {rel.as_posix()}",
+                )
+
+    try:
+        resolved_target = target.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"File not found: {rel.as_posix()}") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Unable to resolve target: {exc}") from exc
+
+    if not resolved_target.is_relative_to(resolved_root):
+        raise HTTPException(status_code=400, detail="Resolved path escapes memory root")
+    if str(resolved_target).startswith("-"):
+        raise HTTPException(status_code=400, detail="Unsafe reveal path")
+    return resolved_target
+
+
 def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
     """Create the Pure-Markdown Memory (`plan-d-shallow`) APIRouter."""
     router = APIRouter(tags=["md-memory"])
@@ -328,11 +406,16 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
                 "groups": {"user": [], "projects": [], "decisions": [], "archive": []},
                 "counts": {"active": 0, "archived": 0, "pending_review": 0, "projects": 0},
             }
-        toc_text = (
-            ms.toc_path.read_text(encoding="utf-8", errors="replace")
-            if ms.toc_path.is_file() and not ms.toc_path.is_symlink()
-            else ms.render_memory_toc()
-        )
+        try:
+            toc_text = read_regular_text_bounded(
+                ms.toc_path,
+                root=ms.root,
+                max_bytes=MAX_MARKDOWN_CARD_BYTES,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except (FileNotFoundError, MarkdownFileReadError):
+            toc_text = ms.render_memory_toc()
         try:
             cards = ms.list_cards(include_archived=include_archived, include_expired=True)
         except ValueError as exc:
@@ -460,11 +543,18 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
         if card is None:
             raise HTTPException(status_code=404, detail=f"Markdown card not found: {key}")
         raw_file = ms.root / card.rel_path
-        markdown_raw = (
-            raw_file.read_text(encoding="utf-8", errors="replace")
-            if raw_file.is_file() and not raw_file.is_symlink()
-            else ""
-        )
+        try:
+            markdown_raw = read_regular_text_bounded(
+                raw_file,
+                root=ms.root,
+                max_bytes=MAX_MARKDOWN_CARD_BYTES,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except FileNotFoundError:
+            markdown_raw = ""
+        except MarkdownFileReadError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
             "card": card.to_dict(),
             "markdown_raw": markdown_raw,
@@ -607,36 +697,47 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
     @router.post("/api/v2/md-memory/reveal")
     def md_memory_reveal(body: MdRevealIn) -> dict[str, Any]:
         ms = _store()
-        if not ms.root.is_dir():
-            raise HTTPException(status_code=404, detail=f"Memory directory does not exist yet: {ms.root}")
-        target = ms.root
+        expect_file = False
+        candidate = ms.root
         if body.rel_path:
             rel = body.rel_path.strip()
             if rel == "MEMORY.md":
-                if ms.toc_path.is_symlink() or not ms.toc_path.is_file():
-                    raise HTTPException(status_code=404, detail="MEMORY.md not found")
-                target = ms.toc_path
+                candidate = ms.toc_path
+                expect_file = True
             else:
                 try:
                     _, resolved_file = ms._resolve_safe_rel(rel)
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
-                if not resolved_file.is_file():
-                    raise HTTPException(status_code=404, detail=f"File not found: {rel}")
-                target = resolved_file
+                candidate = resolved_file
+                expect_file = True
+
+        target = _validate_reveal_target(ms.root, candidate, expect_file=expect_file)
 
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             if platform.system() == "Darwin":
                 cmd = (
-                    ["open", "-R", str(target)]
-                    if (body.mode == "finder" and target.is_file())
-                    else ["open", str(target)]
+                    ["open", "-R", "--", str(target)]
+                    if (body.mode == "finder" and expect_file)
+                    else ["open", "--", str(target)]
                 )
                 with contextlib.suppress(OSError):
-                    subprocess.Popen(cmd)  # noqa: S603
+                    subprocess.Popen(  # noqa: S603
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        close_fds=True,
+                    )
             elif platform.system() == "Linux":
                 with contextlib.suppress(OSError):
-                    subprocess.Popen(["xdg-open", str(target if target.is_dir() else target.parent)])  # noqa: S603, S607
+                    subprocess.Popen(  # noqa: S603, S607
+                        ["xdg-open", str(target.parent if expect_file else target)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        close_fds=True,
+                    )
         return {"ok": True, "path": str(target), "mode": body.mode}
 
     return router
