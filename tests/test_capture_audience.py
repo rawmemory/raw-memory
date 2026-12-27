@@ -146,3 +146,39 @@ def test_only_intact_privacy_objects_can_use_the_legacy_delivery_default(tmp_pat
             with external_delivery(), store.read_snapshot() as conn:
                 assert not has_private_evidence(conn, [old])
                 assert has_private_evidence(conn, [bound]), payload
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_wal_pool_keeps_external_reads_out_of_device_workers(tmp_path, read_only):
+    """A warmed device connection must never serve an external FTS query or vice versa."""
+    with closing(HubStore(tmp_path)) as owner:
+        bound = _ingest(owner, "notes", "bound", tier="shareable", device_bound=True)["id"]
+        public = _ingest(owner, "notes", "portable", PUBLIC, tier="shareable")["id"]
+        with closing(HubStore(tmp_path, read_only=read_only)) as reader:
+            def search(conn):
+                rows, _, _ = reader._query_raw_fts_with_chunks(
+                    conn, q="meeting preferences Friday", agent=True, project=PROJECT
+                )
+                return {row["id"] for row in rows}
+
+            with reader.read_snapshot() as local:
+                assert reader._can_parallel_ro(local)
+                assert search(local) == {bound, public}
+
+            with external_delivery():
+                with reader.read_snapshot() as portable:
+                    assert portable is not local
+                    assert not reader._can_parallel_ro(portable)
+                    assert search(portable) == {public}
+                with reader._tx(False) as direct:
+                    assert not reader._can_parallel_ro(direct)
+                    assert search(direct) == {public}
+
+            with reader.read_snapshot() as restored:
+                assert search(restored) == {bound, public}
+
+            owner.update_raw_privacy(public, "local_only")
+            with external_delivery(), reader.read_snapshot() as restricted:
+                assert not search(restricted)
+            with reader.read_snapshot() as fresh:
+                assert search(fresh) == {bound}

@@ -6,10 +6,12 @@ The user's knowledge vault and hand-edited notes are outside this lifecycle.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import sqlite3
+import stat
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -18,10 +20,17 @@ from .atomic_io import atomic_write_json, atomic_write_text
 from .blob_store import BlobStore
 from .curation_safety import evidence_revisions, review_bound_sources
 from .evidence_visibility import has_private_evidence, has_raw_blob_col, resolve_raw_body
+from .md_memory import MarkdownFileReadError, read_regular_bytes_bounded
 from .privacy import detect_outbound_sensitive
-from .wiki_v6 import compute_file_sha256, parse_card_frontmatter, render_memory_md_v6
+from .wiki_v6 import (
+    MAX_WIKI_FILE_BYTES,
+    compute_file_sha256,
+    parse_card_frontmatter,
+    render_memory_md_v6,
+)
 
 _MANIFEST = ".raw-memory-sources.json"
+_MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 _FORMAT = "context_hub.wiki_v6/1"
 GENERATOR = "context_hub.wiki_v6"
 SKILL_MARKER = f"<!-- generated_by: {GENERATOR} -->"
@@ -103,6 +112,14 @@ def publication_check(
             conn.rollback()  # This lock guards a filesystem rename; there are no DB changes.
 
 
+def _is_regular_non_symlink(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
 def _roots(markdown: Path) -> Iterator[Path]:
     if markdown.is_symlink() or not markdown.is_dir():
         return
@@ -112,7 +129,7 @@ def _roots(markdown: Path) -> Iterator[Path]:
         if root.is_symlink() or not root.is_dir():
             continue
         manifest = root / _MANIFEST
-        if not manifest.is_symlink() and manifest.is_file():
+        if _is_regular_non_symlink(manifest):
             yield root
 
 
@@ -121,12 +138,19 @@ def has_projections(markdown: Path) -> bool:
 
 
 def _owned(root: Path, name: str, sha: str | None) -> bool:
+    if not sha:
+        return False
     path = root / name
-    if path.parent.is_symlink() or path.is_symlink() or not sha:
+    try:
+        raw = read_regular_bytes_bounded(path, max_bytes=MAX_WIKI_FILE_BYTES, root=root)
+    except (FileNotFoundError, MarkdownFileReadError, OSError):
         return False
-    if not path.is_file() or compute_file_sha256(path) != sha:
+    if hashlib.sha256(raw).hexdigest() != sha:
         return False
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
     if name.startswith("skills/"):
         return text.rstrip().endswith(SKILL_MARKER)
     meta, _ = parse_card_frontmatter(text)
@@ -148,8 +172,18 @@ def withdraw_projections(markdown: Path, changed: set[str]) -> None:
     for root in _roots(markdown):
         manifest = root / _MANIFEST
         try:
-            catalog = json.loads(manifest.read_text(encoding="utf-8"))
-        except (ValueError, RecursionError):
+            manifest_raw = read_regular_bytes_bounded(
+                manifest, max_bytes=_MAX_MANIFEST_BYTES, root=root
+            )
+            catalog = json.loads(manifest_raw.decode("utf-8"))
+        except (
+            FileNotFoundError,
+            MarkdownFileReadError,
+            OSError,
+            UnicodeDecodeError,
+            ValueError,
+            RecursionError,
+        ):
             logging.getLogger(__name__).warning(
                 "Unreadable Wiki ownership file. Files preserved for manual review."
             )
@@ -176,13 +210,17 @@ def withdraw_projections(markdown: Path, changed: set[str]) -> None:
         for name in sorted(affected):
             if _owned(root, name, entries.pop(name)["sha256"]):
                 (root / name).unlink()
-            elif not (root / name).parent.is_symlink() and (root / name).exists():
+            elif (
+                not (root / name).parent.is_symlink()
+                and not (root / name).is_symlink()
+                and (root / name).exists()
+            ):
                 logging.getLogger(__name__).warning(
                     "Edited Wiki file retained. Check its contents against withdrawn sources."
                 )
         # Leave hand-edited files untouched. They are no longer projected by the Hub.
         index = root / "MEMORY.md"
-        if not index.is_symlink() and index.is_file():
+        if _is_regular_non_symlink(index):
             allowed = {
                 name for name, item in entries.items()
                 if _GENERATED.fullmatch(name) and "/" not in name and _owned(root, name, item["sha256"])
@@ -190,6 +228,15 @@ def withdraw_projections(markdown: Path, changed: set[str]) -> None:
             fresh = render_memory_md_v6(root, include_only=allowed)
             if _owned(root, index.name, catalog.get("index")):
                 atomic_write_text(index, fresh, mode=0o600)
-            if index.read_text(encoding="utf-8") == fresh:
-                catalog["index"] = compute_file_sha256(index)
-        atomic_write_json(manifest, catalog)
+            try:
+                index_raw = read_regular_bytes_bounded(
+                    index, max_bytes=MAX_WIKI_FILE_BYTES, root=root
+                )
+                index_text = index_raw.decode("utf-8")
+            except (FileNotFoundError, MarkdownFileReadError, OSError, UnicodeDecodeError):
+                index_raw = None
+                index_text = None
+            if index_raw is not None and index_text == fresh:
+                catalog["index"] = hashlib.sha256(index_raw).hexdigest()
+        if _is_regular_non_symlink(manifest):
+            atomic_write_json(manifest, catalog)

@@ -3208,6 +3208,53 @@ def _reconcile_rebuild_decisions(
     }
 
 
+_ACTIVE_SOURCES_SKIP_SCAN_SQL = """
+WITH RECURSIVE active_sources(src) AS (
+    SELECT MIN(source) FROM raw_events WHERE deleted = 0
+    UNION ALL
+    SELECT (
+        SELECT MIN(source) FROM raw_events
+        WHERE deleted = 0 AND source > active_sources.src
+    )
+    FROM active_sources
+    WHERE active_sources.src IS NOT NULL
+)
+SELECT src FROM active_sources WHERE src IS NOT NULL
+"""
+
+_SOURCE_HAS_CHAT_EVENT_SQL = """
+SELECT 1 FROM raw_events
+WHERE deleted = 0
+  AND source = ?
+  AND (kind LIKE '%message%' OR kind = 'chat')
+ORDER BY t_start DESC
+LIMIT 1
+"""
+
+
+def _discover_im_chat_sources(conn: sqlite3.Connection) -> list[str]:
+    """Return sorted active IM/chat sources that have at least one chat/message event.
+
+    Uses a covering-index skip-scan (`idx_raw_active_source_*`) to enumerate distinct
+    active `source` values in O(K log N) without heap fetches, filters non-IM channels
+    via `_is_im_chat_source` before touching the heap, and probes only surviving IM
+    candidates via `idx_raw_source_time` (`ORDER BY t_start DESC LIMIT 1`) so recent
+    chat rows match immediately without scanning historical non-message records.
+    """
+    distinct_sources = [row[0] for row in conn.execute(_ACTIVE_SOURCES_SKIP_SCAN_SQL).fetchall()]
+    im_candidates = [
+        raw_src
+        for raw_src in distinct_sources
+        if _is_im_chat_source(str(raw_src or ""))
+    ]
+    matched = [
+        str(raw_src)
+        for raw_src in im_candidates
+        if conn.execute(_SOURCE_HAS_CHAT_EVENT_SQL, (raw_src,)).fetchone() is not None
+    ]
+    return sorted(matched)
+
+
 def triage_chat_conversations(
     store: HubStore,
     *,
@@ -3225,18 +3272,7 @@ def triage_chat_conversations(
       Agent can decide which groups deserve full context ingestion & local memory distillation.
     """
     with store._tx(False) as conn:
-        if source:
-            target_sources = [source.strip()]
-        else:
-            cand_rows = conn.execute(
-                """SELECT DISTINCT source FROM raw_events
-                   WHERE deleted = 0 AND (kind LIKE '%message%' OR kind = 'chat')"""
-            ).fetchall()
-            target_sources = sorted(
-                str(r["source"])
-                for r in cand_rows
-                if _is_im_chat_source(str(r["source"] or ""))
-            )
+        target_sources = [source.strip()] if source else _discover_im_chat_sources(conn)
 
         if not target_sources:
             return {

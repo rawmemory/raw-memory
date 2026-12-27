@@ -27,6 +27,7 @@ import atexit
 import base64
 import collections
 import contextlib
+import errno
 import hashlib
 import hmac
 import html
@@ -39,6 +40,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -58,7 +60,12 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from .agent_catalog import is_vault_lookup
 from .agent_pause import paused as is_agent_paused
-from .atomic_io import atomic_write_json, atomic_write_text, read_json_dict_safe
+from .atomic_io import (
+    atomic_write_json,
+    atomic_write_text,
+    read_json_dict_safe,
+    read_regular_bytes_bounded,
+)
 from .delivery import external_delivery
 from .evidence_visibility import has_private_evidence
 from .knowledge_vault import KnowledgeVaultManager
@@ -462,15 +469,80 @@ def oauth_owner_secret_path(data_dir: Path) -> Path:
     return Path(data_dir).expanduser() / "remote_mcp_owner.token"
 
 
+_MAX_OWNER_SECRET_BYTES = 4096
+
+
+def _atomic_create_owner_secret_file(path: Path, token: str) -> str:
+    """Atomically create a mode-0o600 owner secret file without following or clobbering symlinks."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        if hasattr(os, "fchmod"):
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fd = -1
+            fh.write(token + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        try:
+            os.link(tmp_path, path)
+            return token
+        except FileExistsError:
+            raw, _st = read_regular_bytes_bounded(path, max_bytes=_MAX_OWNER_SECRET_BYTES)
+            existing = raw.decode("ascii", errors="ignore").strip()
+            if len(existing) >= 24:
+                return existing
+            if path.is_symlink():
+                raise OSError(errno.ELOOP, f"Refusing symlink secret file: {path}") from None
+            os.replace(tmp_path, path)
+            return token
+        except OSError as exc:
+            if exc.errno not in {
+                errno.EPERM,
+                errno.EOPNOTSUPP,
+                errno.EXDEV,
+                getattr(errno, "ENOSYS", -1),
+            }:
+                raise
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                os.replace(tmp_path, path)
+                return token
+            raw, _st = read_regular_bytes_bounded(path, max_bytes=_MAX_OWNER_SECRET_BYTES)
+            existing = raw.decode("ascii", errors="ignore").strip()
+            if len(existing) >= 24:
+                return existing
+            os.replace(tmp_path, path)
+            return token
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+
+
 def load_or_create_oauth_owner_secret(data_dir: Path) -> str:
     """Load or atomically create the local owner OAuth consent secret (mode 0o600)."""
     path = oauth_owner_secret_path(data_dir)
     lock = _lock_for_path(path)
     with lock:
-        if path.is_file() and not path.is_symlink():
-            existing = path.read_text(encoding="ascii", errors="ignore").strip()
-            if len(existing) >= 24:
-                return existing
+        try:
+            raw, _st = read_regular_bytes_bounded(path, max_bytes=_MAX_OWNER_SECRET_BYTES)
+        except FileNotFoundError:
+            if path.is_symlink():
+                raise OSError(errno.ELOOP, f"Refusing symlink secret file: {path}") from None
+            token = f"rmow_{secrets.token_urlsafe(32)}"
+            return _atomic_create_owner_secret_file(path, token)
+        existing = raw.decode("ascii", errors="ignore").strip()
+        if len(existing) >= 24:
+            return existing
+        if path.is_symlink():
+            raise OSError(errno.ELOOP, f"Refusing symlink secret file: {path}")
         token = f"rmow_{secrets.token_urlsafe(32)}"
         atomic_write_text(path, token + "\n", mode=0o600)
         return token
@@ -1023,6 +1095,7 @@ def append_remote_audit(
         | os.O_APPEND
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
     )
     lock = _lock_for_path(path)
     with lock:
@@ -1056,8 +1129,8 @@ def append_remote_audit(
                 cur_size = os.fstat(fd).st_size
                 if cur_size > 0 and (cur_size + len(encoded)) > limit_bytes:
                     backup = path.with_name(f"{path.name}.1")
-                    if backup.is_dir():
-                        raise OSError("Audit log rotation target is a directory")
+                    if backup.is_symlink() or backup.is_dir():
+                        raise OSError("Audit log rotation target is a symlink or directory")
                     os.replace(path, backup)
                     new_fd = os.open(path, flags, 0o600)
                     new_locked = False
@@ -1100,7 +1173,12 @@ def read_remote_audit(
     path = audit_file_path(data_dir)
     cap = max(1, min(int(limit), 200))
     tail_cap = max(1024, int(max_tail_bytes))
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     lock = _lock_for_path(path)
     with lock:
         try:

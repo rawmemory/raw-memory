@@ -75,6 +75,83 @@ from .icloud import (
     sibling_assets,
 )
 
+MAX_AUDIO_SIDECAR_JSON_BYTES: int = 16 * 1024 * 1024  # 16 MiB cap for segment metadata JSON
+MAX_AUDIO_TRANSCRIPT_TXT_BYTES: int = 8 * 1024 * 1024  # 8 MiB cap for sibling .txt transcripts
+_AUDIO_SIDECAR_READ_CHUNK_BYTES: int = 256 * 1024
+
+
+def _read_local_sidecar_bytes(path: Path, *, max_bytes: int) -> tuple[bytes, os.stat_result]:
+    """Read a local non-symlink, non-placeholder sidecar with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC and byte cap."""
+    cap = max(1, int(max_bytes))
+    # Pre-check via lstat so macOS SF_DATALESS iCloud stubs are never materialized by os.open().
+    lst = path.stat(follow_symlinks=False)
+    if stat.S_ISLNK(lst.st_mode):
+        raise OSError(errno.ELOOP, f"Refusing symlinked audio sidecar: {path.name}")
+    if not stat.S_ISREG(lst.st_mode):
+        raise OSError(errno.EINVAL, f"Refusing non-regular audio sidecar: {path.name}")
+    if is_placeholder(path, lst):
+        raise OSError(errno.EAGAIN, f"Refusing cloud placeholder audio sidecar: {path.name}")
+    if lst.st_size > cap:
+        raise ValueError(f"Audio sidecar exceeds maximum allowed size ({cap} bytes): {path.name}")
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Refusing non-regular audio sidecar: {path.name}")
+        if is_placeholder(path, st):
+            raise OSError(errno.EAGAIN, f"Refusing cloud placeholder audio sidecar: {path.name}")
+        if st.st_size > cap:
+            raise ValueError(
+                f"Audio sidecar exceeds maximum allowed size ({cap} bytes): {path.name}"
+            )
+        fh = os.fdopen(fd, "rb")
+        fd = -1
+    finally:
+        if fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
+
+    chunks: list[bytes] = []
+    total = 0
+    with fh:
+        while True:
+            remaining = (cap + 1) - total
+            if remaining <= 0:
+                raise ValueError(
+                    f"Audio sidecar exceeds maximum allowed size ({cap} bytes): {path.name}"
+                )
+            chunk = fh.read(min(_AUDIO_SIDECAR_READ_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(
+                    f"Audio sidecar exceeds maximum allowed size ({cap} bytes): {path.name}"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks), st
+
+
+def _read_local_sidecar_text(
+    path: Path, *, max_bytes: int = MAX_AUDIO_TRANSCRIPT_TXT_BYTES
+) -> str:
+    raw, _ = _read_local_sidecar_bytes(path, max_bytes=max_bytes)
+    return raw.decode("utf-8")
+
+
+def _read_local_sidecar_json(
+    path: Path, *, max_bytes: int = MAX_AUDIO_SIDECAR_JSON_BYTES
+) -> Any:
+    raw, _ = _read_local_sidecar_bytes(path, max_bytes=max_bytes)
+    return json.loads(raw.decode("utf-8"))
+
 
 @dataclass
 class AudioPaths:
@@ -350,8 +427,7 @@ def _check_sidecar(
         return True
     if local_file_stat(path):
         try:
-            with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as stream:
-                latest = json.load(stream)
+            latest = _read_local_sidecar_json(path, max_bytes=MAX_AUDIO_SIDECAR_JSON_BYTES)
         except (OSError, ValueError, TypeError):
             return False  # Partial replacement. Keep the retry.
         if isinstance(latest, dict):
@@ -968,13 +1044,19 @@ class AudioCollector:
                 txt_st = local_file_stat(txt_path)
                 has_txt_text = False
                 if txt_st is not None and txt_st.st_size > 0:
-                    with suppress(OSError, UnicodeError):
-                        has_txt_text = bool(txt_path.read_text(encoding="utf-8").strip())
+                    with suppress(OSError, ValueError, UnicodeError):
+                        has_txt_text = bool(
+                            _read_local_sidecar_text(
+                                txt_path, max_bytes=MAX_AUDIO_TRANSCRIPT_TXT_BYTES
+                            ).strip()
+                        )
                 if not self.upgrade_apple_transcripts and has_txt_text:
                     continue
                 try:
-                    doc = json.loads(canonical_meta.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
+                    doc = _read_local_sidecar_json(
+                        canonical_meta, max_bytes=MAX_AUDIO_SIDECAR_JSON_BYTES
+                    )
+                except (OSError, ValueError, UnicodeError):
                     doc = None
                 if isinstance(doc, dict):
                     raw_bc = doc.get("byteCount")
@@ -1343,7 +1425,9 @@ class AudioCollector:
 
         inbox = self.paths.inbox_dir
         inbox_files = (
-            [p for p in inbox.glob("*.json") if p.is_file()] if inbox and inbox.is_dir() else []
+            [p for p in inbox.glob("*.json") if local_file_stat(p) is not None]
+            if inbox and not inbox.is_symlink() and inbox.is_dir()
+            else []
         )
         icloud_info = []
         policy = self._effective_icloud_policy(backup_invalid=False)
@@ -1818,7 +1902,11 @@ class AudioCollector:
                 report.sources_unchanged += 1
                 continue
             try:
-                manifest = json.loads(meta_path.read_text(encoding="utf-8"))
+                manifest = _read_local_sidecar_json(
+                    meta_path, max_bytes=MAX_AUDIO_SIDECAR_JSON_BYTES
+                )
+                if not isinstance(manifest, dict):
+                    raise ValueError("invalid inbox sidecar manifest")
                 rid = str(manifest.get("id") or meta_path.stem)
                 manifest_fname = str(manifest.get("fileName") or "").strip() or None
                 if manifest_fname and manifest_fname != cp_fname:
@@ -2183,9 +2271,9 @@ class AudioCollector:
                     or cursor.get("has_transcript") is False
                 ):
                     try:
-                        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                        with os.fdopen(os.open(meta_path, flags), "rb") as stream:
-                            doc = json.load(stream)
+                        doc = _read_local_sidecar_json(
+                            meta_path, max_bytes=MAX_AUDIO_SIDECAR_JSON_BYTES
+                        )
                         if not isinstance(doc, dict) or not _check_sidecar(meta_path, st, sink, report, "icloud-drive"):
                             continue
                         rid = str(doc.get("id") or "").strip()
@@ -2233,7 +2321,9 @@ class AudioCollector:
                 continue
 
             try:
-                manifest = json.loads(meta_path.read_text(encoding="utf-8"))
+                manifest = _read_local_sidecar_json(
+                    meta_path, max_bytes=MAX_AUDIO_SIDECAR_JSON_BYTES
+                )
                 if (
                     not isinstance(manifest, dict)
                     or not isinstance(manifest.get("id"), str)
@@ -2259,7 +2349,9 @@ class AudioCollector:
                 if not text:
                     txt_path = meta_path.with_suffix(".txt")
                     if ".txt" in assets and local_file_stat(txt_path):
-                        text = txt_path.read_text(encoding="utf-8").strip()
+                        text = _read_local_sidecar_text(
+                            txt_path, max_bytes=MAX_AUDIO_TRANSCRIPT_TXT_BYTES
+                        ).strip()
 
                 if not text:
                     _send_private_window(manifest, sink, report, rid, "record-for-agent/icloud-drive")
