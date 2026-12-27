@@ -268,10 +268,35 @@ def _enqueue(
         store._withdrawal_pending.add(conn)
 
 
-def cleanup_unreferenced_blobs_for_shas(store: HubStore, shas: list[str] | set[str]) -> dict[str, int]:
+_SYNC_BLOB_GC_MAX_UNINDEXED_ROWID = 20_000
+
+
+def _has_body_blob_index(conn: sqlite3.Connection) -> bool:
+    """Return True iff SQLite plans an indexed SEARCH on `body_blob_sha256` (never a full table SCAN)."""
+    rows = conn.execute(
+        "EXPLAIN QUERY PLAN "
+        "SELECT 1 FROM raw_events "
+        "WHERE deleted = 0 AND body_blob_sha256 IS NOT NULL AND body_blob_sha256 != '' "
+        "AND body_blob_sha256 = ? LIMIT 1",
+        ("0" * 64,),
+    ).fetchall()
+    details = [str(r[-1] or "").upper() for r in rows]
+    return any("SEARCH RAW_EVENTS USING" in d and "BODY_BLOB_SHA256" in d for d in details)
+
+
+def cleanup_unreferenced_blobs_for_shas(
+    store: HubStore,
+    shas: list[str] | set[str],
+    *,
+    allow_full_scan: bool = False,
+) -> dict[str, int]:
     """Delete candidate content-addressed blobs strictly AFTER commit iff zero active rows reference them.
 
     Never holds a SQLite write lock during the DB refcount check and refuses symlinks/non-regular files.
+    When `allow_full_scan=False` (default for synchronous `flush_updates()`), fails fast in O(1) on large
+    unindexed DBs (`MAX(rowid) > _SYNC_BLOB_GC_MAX_UNINDEXED_ROWID` without a `body_blob_sha256` index)
+    so withdrawals never stall on a multi-GB full-table scan; periodic `gc_unreferenced_blobs()` reaps
+    any deferred orphans cleanly.
     """
     candidates = sorted(
         {
@@ -281,19 +306,32 @@ def cleanup_unreferenced_blobs_for_shas(store: HubStore, shas: list[str] | set[s
         }
     )
     if not candidates:
-        return {"checked": 0, "still_referenced": 0, "deleted": 0}
+        return {"checked": 0, "still_referenced": 0, "deleted": 0, "deferred_unindexed": 0}
 
     # Skip disk/DB work for SHAs that are not present as regular files on disk.
     present = [sha for sha in candidates if store.blobs.has_blob(sha)]
     if not present:
-        return {"checked": len(candidates), "still_referenced": 0, "deleted": 0}
+        return {"checked": len(candidates), "still_referenced": 0, "deleted": 0, "deferred_unindexed": 0}
 
     still_referenced: set[str] = set()
     with store._tx(False) as conn:
+        if not allow_full_scan and not _has_body_blob_index(conn):
+            max_rowid = int(
+                conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()[0] or 0
+            )
+            if max_rowid > _SYNC_BLOB_GC_MAX_UNINDEXED_ROWID:
+                return {
+                    "checked": len(candidates),
+                    "still_referenced": 0,
+                    "deleted": 0,
+                    "deferred_unindexed": len(present),
+                }
         if len(present) == 1:
             sha = present[0]
             ref = conn.execute(
-                "SELECT 1 FROM raw_events WHERE deleted = 0 AND body_blob_sha256 = ? LIMIT 1",
+                "SELECT 1 FROM raw_events "
+                "WHERE deleted = 0 AND body_blob_sha256 IS NOT NULL AND body_blob_sha256 != '' "
+                "AND body_blob_sha256 = ? LIMIT 1",
                 (sha,),
             ).fetchone()
             if ref is not None:
@@ -304,6 +342,8 @@ def cleanup_unreferenced_blobs_for_shas(store: HubStore, shas: list[str] | set[s
                 for row in conn.execute(
                     """SELECT DISTINCT body_blob_sha256 FROM raw_events
                        WHERE deleted = 0
+                         AND body_blob_sha256 IS NOT NULL
+                         AND body_blob_sha256 != ''
                          AND body_blob_sha256 IN (SELECT value FROM json_each(?))""",
                     (json.dumps(batch),),
                 ).fetchall():
@@ -320,6 +360,7 @@ def cleanup_unreferenced_blobs_for_shas(store: HubStore, shas: list[str] | set[s
         "checked": len(candidates),
         "still_referenced": len(still_referenced),
         "deleted": deleted,
+        "deferred_unindexed": 0,
     }
 
 

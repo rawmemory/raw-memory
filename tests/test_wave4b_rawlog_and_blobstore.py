@@ -45,6 +45,8 @@ import pytest
 import context_hub.blob_store as blob_store_mod
 from context_hub.blob_store import INLINE_BODY_LIMIT, MAX_BLOB_BYTES, BlobStore
 from context_hub.evidence_withdrawal import (
+    _SYNC_BLOB_GC_MAX_UNINDEXED_ROWID,
+    _has_body_blob_index,
     cleanup_unreferenced_blobs_for_shas,
     gc_unreferenced_blobs,
 )
@@ -782,6 +784,7 @@ def test_p1_h4_withdrawal_post_commit_blob_cleanup_shared_refcount_rollback_and_
             "checked": 1,
             "still_referenced": 0,
             "deleted": 0,
+            "deferred_unindexed": 0,
         }
 
         # 6. Crash during flush_updates (tombstone I/O failure) preserves pending blob_gc job
@@ -816,3 +819,88 @@ def test_p1_h4_withdrawal_post_commit_blob_cleanup_shared_refcount_rollback_and_
         assert recovered.blobs.has_blob(rb_sha)
         with recovered._tx(False) as conn:
             assert conn.execute("SELECT COUNT(*) FROM withdrawal_jobs").fetchone()[0] == 0
+
+
+def test_p1_h4_sync_blob_cleanup_defers_on_large_unindexed_db_and_runs_when_indexed(
+    tmp_path: Path,
+) -> None:
+    """Prevent 27s synchronous full-table scans in flush_updates() on large unindexed DBs,
+    while still performing instant O(log N) cleanup once an index covers `body_blob_sha256`.
+    """
+    hub_dir = tmp_path / "hub_large_unindexed"
+    body_unidx = "LARGE_UNINDEXED_WITHDRAW_BODY_" + ("L" * 5000)
+    body_idx = "LARGE_INDEXED_WITHDRAW_BODY_" + ("I" * 5000)
+    body_shared = "LARGE_INDEXED_SHARED_BODY_" + ("H" * 5000)
+
+    with closing(HubStore(hub_dir)) as hub:
+        # Advance raw_events MAX(rowid) past _SYNC_BLOB_GC_MAX_UNINDEXED_ROWID using a single synthetic row.
+        ts = now_ms()
+        high_rowid = _SYNC_BLOB_GC_MAX_UNINDEXED_ROWID + 5000
+        with hub._tx(True) as conn:
+            assert _has_body_blob_index(conn) is False
+            conn.execute(
+                """INSERT INTO raw_events(
+                       rowid, id, source, kind, connector, source_id, t_start, t_end, t_observed,
+                       privacy_tier, title, body_text, body_char_len, deleted, revision, created_at, updated_at
+                   ) VALUES (?, 'ev_high_wm', 'notes.manual', 'note', 'fixture', 'wm-high', ?, ?, ?,
+                             'shareable', 'wm', 'wm', 2, 0, 1, ?, ?)""",
+                (high_rowid, ts, ts, ts, ts, ts),
+            )
+
+        # 1. Without a body_blob_sha256 index on a large DB, delete_raw() MUST fail fast in flush_updates()
+        # without scanning raw_events, while still recording the tombstone & clearing body_blob_sha256 = NULL!
+        hub.ingest_event(_long_raw_event("ev_big_unidx", body_unidx))
+        unidx_sha = hub.get_raw("ev_big_unidx", agent=False)["body_blob_sha256"]
+        assert unidx_sha and hub.blobs.has_blob(unidx_sha)
+
+        hub.delete_raw("ev_big_unidx")
+        # Deferred (not synchronously deleted by full-table scan), yet tombstone & PK NULL clear succeeded!
+        assert hub.blobs.has_blob(unidx_sha)
+        assert "ev_big_unidx" in hub.raw_log.deleted_ids()
+        with hub._tx(False) as conn:
+            row = conn.execute(
+                "SELECT deleted, body_blob_sha256 FROM raw_events WHERE id='ev_big_unidx'"
+            ).fetchone()
+            assert row["deleted"] == 1
+            assert row["body_blob_sha256"] is None
+            assert conn.execute("SELECT COUNT(*) FROM withdrawal_jobs").fetchone()[0] == 0
+
+        # Direct helper reports deferred_unindexed == 1 without scanning.
+        res_def = cleanup_unreferenced_blobs_for_shas(hub, [unidx_sha])
+        assert res_def == {
+            "checked": 1,
+            "still_referenced": 0,
+            "deleted": 0,
+            "deferred_unindexed": 1,
+        }
+
+        # Periodic gc_unreferenced_blobs() reaps the deferred orphan cleanly.
+        gc_res = gc_unreferenced_blobs(hub, min_age_seconds=0.0, dry_run=False)
+        assert gc_res["deleted_files"] == 1
+        assert not hub.blobs.has_blob(unidx_sha)
+
+        # 2. Once a partial covering index on body_blob_sha256 exists, even on the large-rowid DB,
+        # _has_body_blob_index() returns True and withdrawal cleans up unreferenced blobs immediately!
+        with hub._tx(True) as conn:
+            conn.execute(
+                "CREATE INDEX idx_test_active_body_blob_sha "
+                "ON raw_events(body_blob_sha256) "
+                "WHERE deleted = 0 AND body_blob_sha256 IS NOT NULL AND body_blob_sha256 != ''"
+            )
+            assert _has_body_blob_index(conn) is True
+
+        hub.ingest_event(_long_raw_event("ev_big_idx", body_idx))
+        idx_sha = hub.get_raw("ev_big_idx", agent=False)["body_blob_sha256"]
+        assert idx_sha and hub.blobs.has_blob(idx_sha)
+        hub.delete_raw("ev_big_idx")
+        assert not hub.blobs.has_blob(idx_sha)
+
+        # Shared blob under indexed large DB is STILL protected until last active row is deleted!
+        hub.ingest_event(_long_raw_event("ev_big_sh1", body_shared, source_id="big-sh-1"))
+        hub.ingest_event(_long_raw_event("ev_big_sh2", body_shared, source_id="big-sh-2"))
+        sh_sha = hub.get_raw("ev_big_sh1", agent=False)["body_blob_sha256"]
+        assert sh_sha == hub.get_raw("ev_big_sh2", agent=False)["body_blob_sha256"]
+        hub.delete_raw("ev_big_sh1")
+        assert hub.blobs.has_blob(sh_sha)
+        hub.delete_raw("ev_big_sh2")
+        assert not hub.blobs.has_blob(sh_sha)
