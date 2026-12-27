@@ -682,7 +682,12 @@ def test_md_memory_and_bridge_block_external_local_only_cards_everywhere(tmp_pat
     for s in private_sentinels:
         assert s not in hook_plain
     assert "secret-proj" not in hook_plain
-    assert pub_proj.rel_path in hook_plain
+    # A scoped hook may show global cards but must not include other projects.
+    assert pub_card.rel_path in hook_plain
+    assert pub_proj.rel_path not in hook_plain
+    public_hook = render_markdown_hook_context(hub_dir, project="public-app")
+    assert pub_proj.rel_path in public_hook
+    assert all(s not in public_hook for s in private_sentinels)
 
     # F. load_active_markdown_cards() excludes all local_only cards by default
     active_cards = load_active_markdown_cards(hub_dir)

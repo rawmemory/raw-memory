@@ -141,14 +141,15 @@ def extra(root, page, worker):
     page.goto("about:blank")
     page.wait_for_timeout(650)
     local = [r for r in events(root) if r["kind"] in ("object_action", "object_view", "media_progress")]
-    assert all(r["privacy"]["tier"] == "local_only" for r in local)
+    assert all(r["privacy"]["tier"] == "shareable" and r["privacy"]["locked"]
+               and r["privacy"]["device_bound"] for r in local)
     assert not any(r["content"]["url"].endswith(("/disabled", "/inbox")) or
                    (r["kind"] == "object_action" and origin in r["content"]["url"]) for r in local)
     for secret in ("PRIVATE_PANEL", "UNSENT_PRIVATE_DRAFT", "Private unsent draft", "Current password", "blob:"):
         assert secret not in json.dumps(local)
     return {"measured_ms": {"wall": wall, "media": media},
             "reference_ms": elapsed, "link_join": True, "disabled": True, "private": True,
-            "scripted_click_ignored": True, "local_only": True}
+            "scripted_click_ignored": True, "device_bound": True}
 
 
 def preview(root, page, output):

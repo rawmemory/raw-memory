@@ -13,22 +13,51 @@ enum StandaloneSetup {
     private static let setupTimeoutSeconds: TimeInterval = 30.0
     private static let sigkillGraceSeconds: TimeInterval = 2.0
 
+    private static func bindStatus<Address>(_ fd: Int32, _ address: inout Address) -> Int32 {
+        withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<Address>.size)) == 0 ? 0 : errno
+            }
+        }
+    }
+
+    /// A clean HTTP shutdown can leave TIME_WAIT sockets. On Darwin a reusable
+    /// loopback bind alone can also succeed beside a live wildcard listener.
+    /// Require both reservations simultaneously, without listening or connecting.
+    private static func canReserveAfterClose<Address>(
+        _ family: Int32, loopback: inout Address, wildcard: inout Address
+    ) -> Bool {
+        let localFD = socket(family, SOCK_STREAM, 0)
+        guard localFD >= 0 else { return false }
+        defer { close(localFD) }
+        let anyFD = socket(family, SOCK_STREAM, 0)
+        guard anyFD >= 0 else { return false }
+        defer { close(anyFD) }
+        var on: Int32 = 1
+        let size = socklen_t(MemoryLayout<Int32>.size)
+        for fd in [localFD, anyFD] {
+            guard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, size) == 0 else { return false }
+            if family == AF_INET6, setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, size) != 0 {
+                return false
+            }
+        }
+        return bindStatus(localFD, &loopback) == 0 && bindStatus(anyFD, &wildcard) == 0
+    }
+
     private static func canBindIPv4Loopback(port: UInt16) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
-        // Deliberately omit SO_REUSEADDR so binding 127.0.0.1:port fails with EADDRINUSE
-        // when another service is already bound to 0.0.0.0:port or 127.0.0.1:port.
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
         address.sin_addr.s_addr = inet_addr("127.0.0.1")
         address.sin_port = port.bigEndian
-        return withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
-            }
-        }
+        let status = bindStatus(fd, &address)
+        guard status == EADDRINUSE else { return status == 0 }
+        var wildcard = address
+        wildcard.sin_addr.s_addr = INADDR_ANY
+        return canReserveAfterClose(AF_INET, loopback: &address, wildcard: &wildcard)
     }
 
     private static func canBindIPv6Loopback(port: UInt16) -> Bool {
@@ -38,24 +67,22 @@ enum StandaloneSetup {
         }
         defer { close(fd) }
         var v6Only: Int32 = 1
-        _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only, socklen_t(MemoryLayout<Int32>.size))
-        // Deliberately omit SO_REUSEADDR so binding [::1]:port detects [::]:port and [::1]:port conflicts.
+        guard setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only, socklen_t(MemoryLayout<Int32>.size)) == 0
+        else { return false }
         var address = sockaddr_in6()
         address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
         address.sin6_family = sa_family_t(AF_INET6)
         address.sin6_addr = in6addr_loopback
         address.sin6_port = port.bigEndian
-        let rc = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
-            }
-        }
-        if rc == 0 { return true }
-        return errno == EADDRNOTAVAIL
+        let status = bindStatus(fd, &address)
+        guard status == EADDRINUSE else { return status == 0 || status == EADDRNOTAVAIL }
+        var wildcard = address
+        wildcard.sin6_addr = in6addr_any
+        return canReserveAfterClose(AF_INET6, loopback: &address, wildcard: &wildcard)
     }
 
     // Don't attach a trial to a running installation or duplicate its collectors.
-    // Probe both IPv4 127.0.0.1 and IPv6 ::1 locally without SO_REUSEADDR or HTTP requests.
+    // Probe both IPv4 and IPv6 locally, without sending any traffic.
     static func canStartWorkbench(port: Int) -> Bool {
         guard let portNumber = UInt16(exactly: port), portNumber > 0 else { return false }
         return canBindIPv4Loopback(port: portNumber) && canBindIPv6Loopback(port: portNumber)
@@ -197,7 +224,8 @@ enum StandaloneSetup {
 
 extension AppState {
     func verifyStandaloneSample() async -> Bool {
-        guard showWelcome, let python = engine.runtimeBin("python3.12") else { return false }
+        guard showWelcome, !StandaloneSetup.mustMove,
+              let python = engine.runtimeBin("python3.12") else { return false }
         return await StandaloneSetup.run(
             python: python, action: "sample",
             home: FileManager.default.temporaryDirectory, dataDir: FileManager.default.temporaryDirectory
@@ -206,7 +234,9 @@ extension AppState {
 
     func connectStandaloneCodex() async -> StandaloneConnectionResult {
         guard !StandaloneSetup.mustMove else { return .moveApp }
-        guard showWelcome, let python = engine.runtimeBin("python3.12") else { return .failed }
+        refreshStandalonePort()
+        guard showWelcome, !standalonePortBusy,
+              let python = engine.runtimeBin("python3.12") else { return .failed }
         switch await StandaloneSetup.run(
             python: python, action: "connect-codex",
             home: FileManager.default.homeDirectoryForCurrentUser, dataDir: engine.dataDir

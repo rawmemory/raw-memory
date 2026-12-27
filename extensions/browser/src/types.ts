@@ -121,6 +121,8 @@ export interface BrowserRawEvent {
   };
   privacy?: {
     tier?: 'local_only' | 'redacted' | 'shareable';
+    device_bound?: boolean;
+    locked?: boolean;
     pii_tags?: string[];
   };
 }

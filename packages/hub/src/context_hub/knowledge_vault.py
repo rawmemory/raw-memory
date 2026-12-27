@@ -47,12 +47,14 @@ from .curation_safety import untrusted_excerpt
 from .dream_runner import (
     CLI_RUNNER_ORDER,
     HEADLESS_DREAM_SENTINEL,
+    _agy_model_effort,
     _analyze_codex_flag_rejection,
     _default_codex_reasoning_effort,
     _is_model_flag_error,
     _run_subprocess_with_pgkill,
     _safe_effort_token,
     _unwrap_cli_response_text,
+    cli_connected,
     detect_dream_runners,
     is_capture_privacy_paused,
     load_dream_config,
@@ -1482,8 +1484,8 @@ def _build_vault_cli_invocation(
     if runner_kind == "agy":
         argv = [
             executable,
-            "-p",
-            prompt_text,
+            "--no-server",
+            "--disable-slash-commands",
             "--output-format",
             "json",
             "--print-timeout",
@@ -1491,13 +1493,13 @@ def _build_vault_cli_invocation(
         ]
         if mdl:
             argv.extend(["--model", mdl])
-        if eff in {"none", "low", "medium", "high"}:
+        if eff := _agy_model_effort(mdl, eff):
             argv.extend(["--effort", eff])
         if read_only:
             argv.extend(["--sandbox", "--mode", "plan"])
         else:
             argv.extend(["--sandbox", "--mode", "accept-edits"])
-        return argv, None
+        return argv, prompt_text
     if runner_kind == "claude":
         argv = [
             executable,
@@ -1535,7 +1537,7 @@ def _build_vault_cli_invocation(
         argv = [
             executable,
             "-p",
-            prompt_text,
+            "",
             "--output-format",
             "json",
         ]
@@ -1545,7 +1547,7 @@ def _build_vault_cli_invocation(
             argv.extend(["--sandbox", "--approval-mode", "plan"])
         else:
             argv.append("--sandbox")
-        return argv, None
+        return argv, prompt_text
     raise ValueError(f"Unsupported CLI runner: {runner_kind}")
 
 
@@ -2939,6 +2941,8 @@ class KnowledgeVaultManager:
                     effort=v_effort,
                 )
                 t0 = time.monotonic()
+                if not cli_connected(self.root, kind):
+                    break
                 rc, stdout, stderr_txt, timed_out = _run_subprocess_with_pgkill(
                     argv,
                     stdin_text=stdin_txt,
@@ -2978,6 +2982,8 @@ class KnowledgeVaultManager:
                             read_only=read_only,
                             timeout_seconds=timeout_seconds,
                         )
+                    if not cli_connected(self.root, kind):
+                        break
                     rc, stdout, stderr_txt, timed_out = _run_subprocess_with_pgkill(
                         argv_fb,
                         stdin_text=stdin_fb,
@@ -2985,6 +2991,8 @@ class KnowledgeVaultManager:
                         env=_cli_subprocess_env(),
                         timeout_seconds=timeout_seconds,
                     )
+                if not cli_connected(self.root, kind):
+                    break
                 dt_ms = int((time.monotonic() - t0) * 1000)
                 if rc != 0 or timed_out:
                     continue

@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
 import sqlite3
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import urlsplit
 
 from .atomic_io import backup_corrupt_file, read_json_dict_safe
-from .models import RawEventIn
-from .privacy import sanitize_http_url, sanitize_raw_event_urls
+from .cloud_files import local_file_stat, safe_directory
+from .models import Privacy, RawEventIn
+from .privacy import sanitize_browser_source_id, sanitize_http_url, sanitize_raw_event_urls
 
 if TYPE_CHECKING:
     from .store import HubStore
@@ -44,21 +49,23 @@ def observation_only(source: str, kind: str) -> bool:
     return source == "browser" and (kind in _OBSERVATIONS or kind in ("bookmark_change", "bookmark_reconcile"))
 
 
-def load_domain_policy(path: Path | None) -> dict[str, Any]:
-    """Missing means default policy. Damaged or unreadable never means unblocked."""
+def load_domain_policy(path: Path | None, *, read_only: bool = False) -> dict[str, Any]:
+    """Missing means default policy. Read-only checks never back up or open cloud stubs."""
     if path is None:
         return {}
     error = {"config_error": True}
     try:
         path = path.expanduser()
         path.lstat()
+        if read_only and (not safe_directory(path.parent) or local_file_stat(path) is None):
+            return error
         if not path.is_file():
             return error
     except FileNotFoundError:
         return {}
     except OSError:
         return error
-    raw, corrupt = read_json_dict_safe(path)
+    raw, corrupt = read_json_dict_safe(path, backup_invalid=not read_only)
     if corrupt or raw is None:
         return error
     try:
@@ -80,8 +87,14 @@ def load_domain_policy(path: Path | None) -> dict[str, Any]:
                 if key in ("min_dwell_ms", "max_enrich_per_sync"):
                     int(value)
     except (TypeError, ValueError, OverflowError):
-        backup_corrupt_file(path)
+        if not read_only:
+            backup_corrupt_file(path)
         return error
+    # Read older user restrictions as exclusions. Never import their content
+    # under a broader default, including via alternate/markdown source URLs.
+    if raw.get("local_only_domains"):
+        raw["blocked_domains"] = sorted(set(raw.get("blocked_domains", [])) | set(raw["local_only_domains"]))
+        raw.pop("local_only_domains")
     return raw
 
 
@@ -132,6 +145,108 @@ def _is_capture(ev: RawEventIn) -> bool:
     return ev.source == "browser" and ev.provenance.connector == "browser-mv3"
 
 
+def undo_binding(origin: str, token: str | None) -> str | None:
+    """Derive a delete-only receipt. Never store the install secret in evidence or logs."""
+    origin = origin.strip().lower()
+    if not re.fullmatch(r"chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+", origin):
+        return None
+    if not token or not re.fullmatch(r"[a-f0-9]{64}", token):
+        return None
+    return hashlib.sha256(f"browser-undo-v1\0{origin}\0{token}".encode("ascii")).hexdigest()
+
+
+REVERSIBLE_KINDS = ("excerpt", "page_pin", "content_note")
+
+
+def legacy_undo_origin(headers: Mapping[str, str], pairing: Callable[[], dict[str, Any]]) -> str:
+    """Only legacy, unpaired extension builds get a short, process-local undo window."""
+    if "x-rawmemory-revoke-token" in headers or "x-rawmemory-extension-token" in headers:
+        return ""
+    origin = headers.get("origin", "").strip().lower()
+    if not re.fullmatch(r"chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+", origin):
+        return ""
+    state = pairing()
+    if state.get("paired") and origin == str(state.get("extension_origin") or "").strip().lower():
+        return ""
+    return origin
+
+
+class RecentBrowserUndo:
+    """Remember exact inserts until their short undo window closes, never updates or replays."""
+
+    TTL_MS = 900_000
+    MAX_ORIGINS = 16
+    MAX_PER_ORIGIN = 512
+
+    def __init__(self, clock: Callable[[], int]):
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._recent: OrderedDict[str, OrderedDict[str, tuple[int, str]]] = OrderedDict()
+
+    def record(self, origin: str, created: list[tuple[str, str]]) -> None:
+        if not origin or not created:
+            return
+        with self._lock:
+            now = self._clock()
+            for key, bucket in list(self._recent.items()):
+                while bucket:
+                    stamp, _ = next(iter(bucket.values()))
+                    if 0 <= now - stamp < self.TTL_MS:
+                        break
+                    bucket.popitem(last=False)
+                if not bucket:
+                    del self._recent[key]
+            bucket = self._recent.setdefault(origin, OrderedDict())
+            for source_id, raw_id in created:
+                sid = sanitize_browser_source_id(source_id)
+                if sid and raw_id:
+                    bucket[sid] = (now, raw_id)
+                    bucket.move_to_end(sid)
+            while len(bucket) > self.MAX_PER_ORIGIN:
+                bucket.popitem(last=False)
+            self._recent.move_to_end(origin)
+            while len(self._recent) > self.MAX_ORIGINS:
+                self._recent.popitem(last=False)
+
+    def undo(self, store: HubStore, origin: str, source_id: str) -> dict[str, Any] | None:
+        if not origin:
+            return None
+        sid = sanitize_browser_source_id(source_id)
+        with self._lock:
+            entry = self._recent.get(origin, {}).get(sid)
+            if not entry or not 0 <= self._clock() - entry[0] < self.TTL_MS:
+                return None
+        # Check the original, unmodified row in the write transaction. A write
+        # failure leaves the short retry window intact. Never hold a lock across SQL.
+        result = store.undo_recent_browser_capture(source_id, entry[1])
+        with self._lock:
+            bucket = self._recent.get(origin)
+            if bucket and bucket.get(sid) == entry:
+                bucket.pop(sid)
+                if not bucket:
+                    del self._recent[origin]
+        return result
+
+
+def pending_undo_key(binding: str, source_id: str) -> str | None:
+    """Identify one in-flight, versioned action without retaining URLs or a reusable credential."""
+    visit, sep, suffix = source_id.partition("#")
+    if not sep or not visit.startswith("mv3:") or not _TOKEN.fullmatch(visit[4:]):
+        return None
+    if not any(re.fullmatch(_SUFFIX[kind], "#" + suffix, re.ASCII) for kind in REVERSIBLE_KINDS):
+        return None
+    return hashlib.sha256(f"{binding}\0{source_id}".encode("ascii")).hexdigest()
+
+
+def _observation_access(ev: RawEventIn) -> Privacy:
+    # The new companion records the grant at capture, before any offline
+    # queueing. Preserve explicit restrictions and pre-upgrade observations.
+    access = ev.privacy
+    if access.tier == "shareable" and access.device_bound is True and access.locked is True:
+        return access
+    return access.model_copy(update={"tier": "local_only", "locked": True})
+
+
 def _activity(ev: RawEventIn) -> RawEventIn:
     ctx = ev.context
     action = ctx.get("action")
@@ -153,7 +268,7 @@ def _activity(ev: RawEventIn) -> RawEventIn:
     return ev.model_copy(update={
         "content": {"url": url, "url_norm": url, "title": "", "text": ""},
         "provenance": ev.provenance.model_copy(update={"locator": url}),
-        "privacy": ev.privacy.model_copy(update={"tier": "local_only", "locked": True}),
+        "privacy": _observation_access(ev),
     })
 
 
@@ -305,7 +420,7 @@ def _observation(ev: RawEventIn) -> RawEventIn:
     return ev.model_copy(update={
         "content": content,
         "provenance": ev.provenance.model_copy(update={"locator": url}),
-        "privacy": ev.privacy.model_copy(update={"tier": "local_only", "locked": True}),
+        "privacy": _observation_access(ev),
     })
 
 
@@ -388,7 +503,7 @@ def prepare_events(events: list[RawEventIn], store: HubStore, origin: str) -> li
             if policy.get("config_error"):
                 _reject("Browser policy is unavailable", 503)
             hosts = {_http_host(raw.content.get("url")), _http_host(ev.content.get("url_norm"))}
-            for value in (raw.content.get("source_url"), raw.context.get("markdown_source_url"),
+            for value in (raw.content.get("source_url"), raw.context.get("item_url"), raw.context.get("markdown_source_url"),
                           raw.context.get("source_url"), raw.provenance.locator):
                 if value:
                     hosts.add(_http_host(value))
@@ -396,10 +511,6 @@ def prepare_events(events: list[RawEventIn], store: HubStore, origin: str) -> li
                 _reject("Inconsistent browser page URL")
             if any(host_matches_rule(host, rule) for host in hosts for rule in policy.get("blocked_domains", [])):
                 _reject("Browser capture is blocked by domain policy", 403)
-            if any(host_matches_rule(host, rule) for host in hosts for rule in policy.get("local_only_domains", [])):
-                tags = list(dict.fromkeys([*ev.privacy.pii_tags, "user_local_only_domain"]))
-                privacy = ev.privacy.model_copy(update={"tier": "local_only", "locked": True, "pii_tags": tags})
-                ev = ev.model_copy(update={"privacy": privacy})
         ev = validate_capture(ev)
         if _is_capture(ev) and ev.context.get("capture_method") == "mv3":
             binding = (ev.context["page_ref"], ev.content["url"].partition("?")[0])
@@ -484,6 +595,28 @@ def is_older_delivery(old: dict[str, Any], event: dict[str, Any]) -> bool:
         _reject("Immutable browser observation conflict", 409)
     # Pins, excerpts, navigations and interactions are immutable observations.
     return event["kind"] != "page_read" or current["capture_seq"] <= previous["capture_seq"]
+
+
+def restrict_bookmark_observation(conn: sqlite3.Connection, event: dict[str, Any], now: int) -> None:
+    """A URL-free change receipt cannot outlive a restriction on its source."""
+    ctx = event["context"]
+    bookmark = ctx.get("bookmark_ref")
+    profile = ctx.get("profile_ref")
+    if isinstance(bookmark, str) and bookmark and isinstance(profile, str) and profile:
+        parent = conn.execute(
+            """SELECT valid_until FROM raw_events WHERE source='browser' AND kind='bookmark'
+            AND connector=? AND source_id=? AND device_id=? AND deleted=0
+            AND (valid_until IS NULL OR valid_until>?) AND privacy_tier='shareable'
+            AND json_extract(event_json, '$.context.profile_ref')=?
+            AND json_extract(event_json, '$.context.page_ref')=?""",
+            (event["provenance"]["connector"], bookmark, event.get("device_id"), now, profile, ctx.get("page_ref")),
+        ).fetchone()
+        if parent:
+            if parent[0] is not None:
+                current = event.get("valid_until") or ctx.get("valid_until")
+                event["valid_until"] = min(current, parent[0]) if isinstance(current, int) and current > 0 else parent[0]
+            return
+    event["privacy"].update(tier="local_only", locked=True)
 
 
 def inherit_daily_search_policy(

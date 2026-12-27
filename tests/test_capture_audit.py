@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from context_collectors import browser, capture_audit, cli
+from context_collectors import browser, capture_audit, capture_coverage, cli
 from context_collectors.ai_chat import AIChatCollector, AIChatPaths
 from context_collectors.ai_chat.parsers import parse_codex_file
 from context_collectors.capture_audit import compare_capture
@@ -57,7 +57,7 @@ def _tripwire(*args, **kwargs):
 def _jsonl(session: str, at: int) -> str:
     timestamp = datetime.fromtimestamp(at / 1000, UTC).isoformat()
     return "".join(json.dumps(line) + "\n" for line in (
-        {"type": "session_meta", "timestamp": timestamp, "payload": {"id": session}},
+        {"type": "session_meta", "timestamp": timestamp, "payload": {"id": session, "source": "cli"}},
         {"type": "event_msg", "timestamp": timestamp, "payload": {
             "type": "item_completed", "thread_id": session,
             "item": {"id": "m", "type": "UserMessage", "content": [{"type": "text", "text": "Synthetic secret"}]},
@@ -128,6 +128,13 @@ def test_browser_groups_tombstones_unmatched_and_no_fetch(store, history, monkey
     assert result["sources"]["long_unmatched"] == 1
     assert result["sources"]["grouped_visits"] == 1
     assert all(word not in json.dumps(result) for word in ("TestProfile", "Private", "example.org", history.profile_ref))
+    projected = capture_coverage.report(
+        store.data_dir, ["browser"], since_ms=result["since_ms"], through_ms=result["through_ms"], compare=True,
+    )
+    row, = projected["channels"]
+    assert projected["status"] == "review" and row["status"] == "gaps"
+    assert row["by_kind"]["page_visit"] == result["counts"] and row["by_kind"]["search_query"]["eligible"] == 0
+    assert row["indexed_events"]["active"] == 1 and row["nonwithdrawn_compared"] == 3
     assert store.list_collector_checkpoints() == before
 
 
@@ -199,6 +206,84 @@ def test_one_native_visit_can_have_page_and_search_evidence(store, history, monk
     assert {e["content"]["title"] for e in terms} == {"网址关联词：fictional"}
 
 
+@pytest.mark.parametrize("origin_changed", [False, True])
+def test_daily_search_is_a_hint_only_and_modern_repeats_keep_their_own_ids(store, history, origin_changed):
+    day = int(time.time() * 1000) // capture_audit.DAY - 1
+    stamp = (day * capture_audit.DAY + 11_644_473_600_000) * 1000
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.execute("UPDATE visits SET visit_time=?+id*10000000", (stamp,))
+        db.executescript("""
+        CREATE TABLE content_annotations(visit_id INTEGER PRIMARY KEY, search_terms TEXT);
+        INSERT INTO content_annotations VALUES(1,'synthetic phrase'),(2,'synthetic phrase');
+        """)
+    collector = browser.BrowserHistoryCollector(data_dir=store.data_dir)
+    events, _, _ = collector._read_chromium(history, 0, policy=collector._load_policy(), group_visits=False)
+    first, second = [event for event in events if event.kind == "search_query"]
+    first.provenance.source_id = first.provenance.source_id.partition(":v")[0]
+    if origin_changed:
+        first.context["search_source"] = "keyword_search_terms"
+    for event in events:
+        if event is not second:
+            store.ingest_event(event)
+    store.set_collector_checkpoint("browser", history.source_key)
+    result = compare_capture(store.data_dir, "browser")
+    differences = int(origin_changed)
+    assert result["by_kind"]["search_query"] == dict(
+        eligible=2, matched=1 - differences, deleted=0, time_only=differences, unmatched=1,
+    )
+    assert result["gap_hints"]["search_query"] == {
+        "legacy_day_with_page": 1, "changed_search_source": differences, "changed_term_or_route": 0, "unverified": 0,
+    }
+    assert "synthetic phrase" not in json.dumps(result)
+    collector.sync(DirectHubSink(store), HubCheckpointStore(store))
+    keys = {r["provenance"]["source_id"] for r in store.list_raw() if r["kind"] == "search_query"}
+    assert keys == {first.provenance.source_id, second.provenance.source_id}
+    result = compare_capture(store.data_dir, "browser")
+    # Equal term/URL bodies retain the original observation's provenance.
+    # Only the genuinely missing second visit becomes a new receipt.
+    assert result["by_kind"]["search_query"]["matched"] == 2 - differences
+    assert result["gap_hints"]["search_query"]["legacy_day_with_page"] == 0
+    assert result["gap_hints"]["search_query"]["changed_search_source"] == differences
+
+
+def test_later_visit_count_can_make_a_short_hop_eligible_only_in_hindsight(store, history):
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.execute("UPDATE visits SET visit_duration=3000000 WHERE id=3")
+        db.commit()
+    collector = browser.BrowserHistoryCollector(data_dir=store.data_dir)
+    collector.sync(DirectHubSink(store), HubCheckpointStore(store))
+    before = compare_capture(store.data_dir, "browser")
+    assert before["sources"]["filtered_short"] == 1 and before["counts"]["eligible"] == 2
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.execute("UPDATE urls SET visit_count=3 WHERE id=2")
+        db.execute("INSERT INTO visits SELECT 4,2,visit_time+180000000,45000000 FROM visits WHERE id=3")
+        db.commit()
+    collector.sync(DirectHubSink(store), HubCheckpointStore(store))
+    result = compare_capture(store.data_dir, "browser")
+    assert result["counts"] == dict(eligible=4, matched=3, deleted=0, time_only=0, unmatched=1)
+    assert result["gap_hints"]["page_visit"]["possible_short_revisit"] == 1
+
+
+def test_withdrawn_daily_terms_are_not_reintroduced_by_recent_visits(store, history):
+    day = int(time.time() * 1000) // capture_audit.DAY - 1
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.execute("UPDATE visits SET visit_time=?+id*10000000", ((day * capture_audit.DAY + 11_644_473_600_000) * 1000,))
+        db.executescript("""
+        CREATE TABLE keyword_search_terms(url_id INTEGER, term TEXT);
+        INSERT INTO keyword_search_terms VALUES(1,'synthetic');
+        """)
+    collector = browser.BrowserHistoryCollector(data_dir=store.data_dir)
+    events, _, _ = collector._read_chromium(history, 0, policy=collector._load_policy())
+    first = next(event for event in events if event.kind == "search_query")
+    first.provenance.source_id = first.provenance.source_id.partition(":v")[0]
+    store.ingest_event(first)
+    store.delete_raw(store.list_raw()[0]["id"])
+    store.set_collector_checkpoint("browser", history.source_key)
+    result = compare_capture(store.data_dir, "browser")
+    assert result["by_kind"]["search_query"] == dict(eligible=2, matched=0, deleted=2, time_only=0, unmatched=0)
+    assert not any(result["gap_hints"]["search_query"].values())
+
+
 def test_visit_annotation_wins_over_shared_keyword_without_bypassing_prior_policy(store, history):
     with closing(sqlite3.connect(history.db_path)) as db:
         db.executescript("""
@@ -256,6 +341,8 @@ def test_audit_same_visit_and_time_do_not_prove_changed_search_or_route(store, h
     assert result["by_search_source"]["content_annotations"]["time_only"] == 1
     assert result["by_search_source"]["keyword_search_terms"]["matched"] == 1
     assert result["by_kind"]["page_visit"]["time_only"] == 1
+    assert result["gap_hints"]["page_visit"]["changed_route"] == 1
+    assert result["gap_hints"]["search_query"]["changed_term_or_route"] == 1
     assert result["sources"]["fully_matched_visits"] == 1
     assert result["sources"]["any_matched_visits"] == 2
     assert all(value not in json.dumps(result) for value in ("specific", "example.org", "#changed", "shared"))

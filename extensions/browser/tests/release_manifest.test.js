@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { expect, it } from 'vitest';
+import { buildSync } from 'esbuild';
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -42,6 +43,37 @@ it('includes just the reviewed assets and refuses symlinks, including linked ico
     expect(() => releaseManifest(dir)).toThrow(/directories/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('preserves the reviewed store restriction on feed evidence even after the separate assistant opt-in', () => {
+  const profile = { hosts: ['stream.example'], routes: ['/home'], exclude: ['private'] };
+  const build = buildSync({
+    stdin: {
+      contents: `
+        export { readerVisibility } from './src/store/policy';
+        export { observationPrivacy, excerptPrivacy, hasObservationScope } from './src/observation_privacy';
+        export { mayDeliver } from './src/observations';
+        export { DEFAULT_SETTINGS } from './src/types';
+      `, resolveDir: process.cwd(),
+    },
+    define: { __READER_STORE__: 'true', __BROWSER_FEED_PROFILES__: JSON.stringify([profile]) },
+    bundle: true, write: false, format: 'iife', globalName: 'reader', target: 'chrome120',
+  });
+  const reader = new Function(build.outputFiles[0].text + '\nreturn reader;')();
+  const desktop = { tier: 'shareable', device_bound: true, locked: true };
+  expect(reader.hasObservationScope(desktop)).toBe(false);
+  for (const readerShare of [true, false]) {
+    const settings = { ...reader.DEFAULT_SETTINGS, trackFeed: true, readerShare };
+    for (const kind of ['feed_view', 'feed_reaction', 'excerpt']) {
+      const event = { kind, content: { url: 'https://stream.example/home' },
+        privacy: kind === 'excerpt' ? reader.excerptPrivacy('shareable', true) : reader.observationPrivacy() };
+      reader.readerVisibility(event, settings);
+      expect(event.privacy).toEqual({ tier: 'local_only' });
+      expect(reader.mayDeliver(event, settings)).toBe(true);
+      expect(reader.mayDeliver({ ...event, privacy: desktop }, settings)).toBe(false);
+      expect(reader.mayDeliver(event, { ...settings, trackFeed: false })).toBe(false);
+    }
   }
 });
 

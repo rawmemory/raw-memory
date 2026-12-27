@@ -701,13 +701,15 @@ def test_p1_3b_cache_invalidates_on_external_mutations_manifest_edits_and_securi
         "ev_01W4C00000000000000000022",
     ]
     man_path.write_text(json.dumps(man_data), encoding="utf-8")
-    refreshed = ms.list_cards()
-    assert refreshed[0].evidence_ids == [
-        "ev_01W4C00000000000000000021",
-        "ev_01W4C00000000000000000022",
-    ]
+    # A manifest-only change breaks the portable card's evidence binding.
+    # Both cached list and single-card access must invalidate the old receipt.
+    assert ms.list_cards() == []
     got_refreshed = ms.get_card("user/ext_one.md")
-    assert got_refreshed is not None and len(got_refreshed.evidence_ids) == 2
+    assert got_refreshed is not None and got_refreshed.binding_missing
+    assert got_refreshed.to_dict()["evidence_ids"] == []
+    man_data["entries"]["user/ext_one.md"]["evidence_ids"].pop()
+    man_path.write_text(json.dumps(man_data), encoding="utf-8")
+    assert ms.list_cards()[0].evidence_ids == ["ev_01W4C00000000000000000021"]
 
     # 5. External replacement of a cached card with an oversized file skips it safely
     huge = mem_dir / "user" / "ext_one.md"
@@ -829,10 +831,18 @@ def test_p1_3b_all_store_write_methods_and_migration_invalidate_cache(tmp_path: 
         ms_hub = MarkdownMemoryStore(hub_dir / "memory")
         before_ids = {c.id for c in ms_hub.list_cards()}
         assert "mem_w4c_cache_rule" in before_ids
-        migrate_sqlite_to_markdown_memory(store, force=True)
-        # Migrated fresh store has no mem_w4c_cache_rule because it wasn't in SQLite
-        after_ids = {c.id for c in ms_hub.list_cards()}
-        assert "mem_w4c_cache_rule" not in after_ids
+        with pytest.raises(FileExistsError, match="Markdown already owns"):
+            migrate_sqlite_to_markdown_memory(store, force=True)
+        assert {c.id for c in ms_hub.list_cards()} == before_ids
+
+        # Only verified independent exports can be replaced by force.
+        export = tmp_path / "independent-export"
+        migrate_sqlite_to_markdown_memory(store, output_dir=export)
+        ms_export = MarkdownMemoryStore(export)
+        ms_export.upsert_card(card_id="mem_export", title="Export only", body="Extra", kind="fact")
+        assert "mem_export" in {c.id for c in ms_export.list_cards()}
+        migrate_sqlite_to_markdown_memory(store, output_dir=export, force=True)
+        assert "mem_export" not in {c.id for c in ms_export.list_cards()}
     finally:
         store.close()
 

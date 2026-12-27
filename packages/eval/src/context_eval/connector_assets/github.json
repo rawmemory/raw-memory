@@ -1,0 +1,22 @@
+{
+  "author": "BENZEMA216 (Community)",
+  "consumption_mode": "hybrid",
+  "default_privacy": "shareable",
+  "default_ttl_hours": 336,
+  "icon": "code",
+  "id": "rawmemory-connector-github",
+  "license": "MIT",
+  "max_body_chars": 120000,
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "rate_cap_per_sync": 500,
+  "schema_version": 2,
+  "source_namespace": "dev.github",
+  "ui_views": [
+    "raw_stream"
+  ],
+  "version": "0.3.2"
+}

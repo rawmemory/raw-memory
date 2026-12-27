@@ -289,7 +289,7 @@ def test_discard_reader_results_on_pause_wal_change_or_error(archive, monkeypatc
         if interrupt == "wal":
             (root / "open.db-wal").write_bytes(b"changed")
         else:
-            monkeypatch.setattr(capture_audit, "is_privacy_paused", lambda root: True)
+            (hub.data_dir / "privacy_pause.json").write_text('{"paused":true}')
         return result
 
     monkeypatch.setattr(parsers, "parse_opencode_db", after)

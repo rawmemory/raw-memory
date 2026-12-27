@@ -40,6 +40,7 @@ from context_hub.atomic_io import atomic_write_json, ensure_valid_tempdir
 from context_hub.browser_ingest import host_matches_rule as _host_matches_rule
 from context_hub.browser_ingest import load_domain_policy
 from context_hub.browser_quality import preview
+from context_hub.cloud_files import is_placeholder, safe_directory
 from context_hub.models import RawEventIn
 from context_hub.privacy import sanitize_http_url, scrub_inline_urls
 
@@ -188,9 +189,9 @@ def default_browser_config_path(data_dir: Path | None = None) -> Path:
     return root.expanduser() / "browser_config.json"
 
 
-def load_browser_config(path: Path | None) -> dict[str, Any]:
+def load_browser_config(path: Path | None, *, read_only: bool = False) -> dict[str, Any]:
     cfg = {k: list(v) if isinstance(v, list) else v for k, v in _DEFAULT_BROWSER_CONFIG.items()}
-    raw = load_domain_policy(path) if path else {}
+    raw = load_domain_policy(path, read_only=read_only) if path else {}
     if raw.get("config_error"):
         return {**cfg, "config_error": True, "sync_bookmarks": False, "sync_search_queries": False}
     if raw:
@@ -650,7 +651,7 @@ def _snapshot_sqlite_run(
 
     def copy_regular(src: Path, dest: Path, *, remaining_budget: int) -> int:
         before = os.lstat(src)
-        if not stat.S_ISREG(before.st_mode):
+        if not stat.S_ISREG(before.st_mode) or is_placeholder(src, before):
             raise OSError("Non-regular browser database")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(src, flags)
@@ -920,6 +921,19 @@ def _search_event(
     )
 
 
+def _bookmark_stat(path: Path) -> os.stat_result:
+    if not safe_directory(path.parent):
+        raise OSError("Unsafe bookmark directory")
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode) or is_placeholder(path, st):
+        raise OSError("Unavailable bookmark file")
+    return st
+
+
+def _bookmark_signature(st: os.stat_result) -> tuple[int, ...]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 def _parse_chromium_bookmarks(
     bookmarks_path: Path,
     *,
@@ -935,7 +949,14 @@ def _parse_chromium_bookmarks(
     requested: set[str] | None = None,
 ) -> list[RawEventIn]:
     """Parse Chromium `Bookmarks` JSON into high-intent `kind='bookmark'` RawEventIn records."""
-    raw = json.loads(bookmarks_path.read_text(encoding="utf-8"))
+    before = _bookmark_stat(bookmarks_path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(bookmarks_path, flags), "rb") as reader:
+        if _bookmark_signature(os.fstat(reader.fileno())) != _bookmark_signature(before):
+            raise OSError("Bookmark file replaced")
+        raw = json.loads(reader.read().decode("utf-8"))
+        if _bookmark_signature(os.fstat(reader.fileno())) != _bookmark_signature(before):
+            raise OSError("Bookmark file changed")
     roots = raw.get("roots") if isinstance(raw, dict) else None
     if not isinstance(roots, dict) or not roots:
         raise ValueError("Incomplete bookmark roots")
@@ -960,7 +981,7 @@ def _parse_chromium_bookmarks(
             t_ms = _chromium_us_to_unix_ms(added_us)
             time_source = "bookmark_date_added" if t_ms > 0 else "file_mtime"
             if t_ms <= 0:
-                t_ms = int(bookmarks_path.stat().st_mtime * 1000)
+                t_ms = before.st_mtime_ns // 1_000_000
             bm_id = str(node.get("guid") or node.get("id") or "")
             items.append((t_ms, bm_id, title, url, " / ".join(folder_parts), time_source))
         elif ntype in {"folder", None} and isinstance(node.get("children"), list):
@@ -981,9 +1002,13 @@ def _parse_chromium_bookmarks(
     # Keep most recently added bookmarks up to cap
     items.sort(key=lambda x: x[0], reverse=True)
     events: list[RawEventIn] = []
+    seen_ids: set[str] = set()
     for t_ms, bm_id, title, url, folder, time_source in items[:max_bookmarks]:
         url_norm = canonicalize_url(url)
         sid = hashlib.sha256(f"bm:{browser}:{profile}:{bm_id or url_norm}:{url_norm}".encode()).hexdigest()[:24]
+        if sid in seen_ids:
+            raise ValueError("Ambiguous bookmark identity")
+        seen_ids.add(sid)
         if requested is not None and _scoped_id(sid, namespace) not in requested:
             continue
         host = (urlparse(url_norm).hostname or "").casefold()
@@ -1229,6 +1254,13 @@ def _bookmark_digest(*values: Any) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()[:24]
 
 
+def _bookmark_proof(ctx: dict, title: str, tier: str, stamp: int) -> list[str]:
+    return [
+        ctx["page_ref"], _bookmark_digest(ctx["folder"]),
+        _bookmark_digest(title, tier, stamp if ctx["time_source"] == "bookmark_date_added" else None),
+    ]
+
+
 def _bookmark_delta(
     src: BrowserProfileSource, events: list[RawEventIn], before: dict[str, Any] | None, mtime_ns: int,
     *, observed: int, resumed: bool, pending: set[str],
@@ -1243,11 +1275,7 @@ def _bookmark_delta(
     for ev in events:
         key = ev.provenance.source_id
         ctx = ev.context
-        after[key] = [
-            ctx["page_ref"], _bookmark_digest(ctx["folder"]),
-            _bookmark_digest(ev.content["title"], ev.privacy.tier,
-                             ev.t_start if ctx["time_source"] == "bookmark_date_added" else None),
-        ]
+        after[key] = _bookmark_proof(ctx, ev.content["title"], ev.privacy.tier, ev.t_start)
         if before is None or after[key] != before.get(key):
             emitted.append(ev)
     if before is None:
@@ -1290,7 +1318,7 @@ def _bookmark_delta(
                     src.profile_ref, key, mtime_ns, old, new,
                 ),
             },
-            privacy={"tier": "local_only", "locked": True},
+            privacy={"tier": "shareable", "device_bound": True, "locked": True},
         ))
     return emitted, after
 
@@ -1313,12 +1341,14 @@ class BrowserHistoryCollector:
         data_dir: Path | None = None,
         include_bookmarks: bool | None = None,
         include_searches: bool | None = None,
+        read_only_config: bool = False,
     ):
         self._explicit_sources = sources
         self._home = home
         self._data_dir = data_dir
         self._config_path = default_browser_config_path(data_dir)
-        cfg = load_browser_config(self._config_path)
+        self._read_only_config = read_only_config
+        cfg = self._load_policy()
         self._min_dwell_override = min_dwell_ms
         self._include_bookmarks = include_bookmarks
         self._include_searches = include_searches
@@ -1380,7 +1410,7 @@ class BrowserHistoryCollector:
         return used
 
     def _load_policy(self) -> dict[str, Any]:
-        return load_browser_config(self._config_path)
+        return load_browser_config(self._config_path, read_only=self._read_only_config)
 
     def _sources(self) -> list[BrowserProfileSource]:
         cfg = self._load_policy()
@@ -1538,13 +1568,19 @@ class BrowserHistoryCollector:
             if late and meta:
                 if meta.get("reset"):
                     late.pending.clear()
+                    late.annotations.clear()
                     late.retries.clear()
                     late.policy = None
                 else:
                     select = f"{fields} {annotation} AS ann_search_terms {source}"
                     # Consume the previous bounded queue before new empty
                     # rows can evict retries already settled in this snapshot.
-                    rows = late.lookup(conn, select, meta["last_visit_id"]) + rows
+                    now_us = time.time_ns() // 1000 + _CHROMIUM_EPOCH_OFFSET_MS * 1000
+                    rows = late.lookup(
+                        conn, select, meta["last_visit_id"], rows, now_us,
+                        unique_annotations=bool(ann_join and not group_by and has_transition
+                                                and "originator_cache_guid" in visit_cols),
+                    ) + rows
             kw_map: dict[int, str] = {}
             if (self.include_searches and "keyword_search_terms" in tables and rows
                     and {"url_id", "term"} <= {col[1] for col in conn.execute("PRAGMA table_info(keyword_search_terms)")}):
@@ -1582,13 +1618,19 @@ class BrowserHistoryCollector:
             prev, previous = previous, None
             key = str(r["visit_id"])
             retry = late is not None and key in late.retries
+            annotation_only = retry and late is not None and key in late.annotations
             if retry and late and meta:
                 prev = None  # Never coalesce a delayed row with a later navigation.
                 meta["retried"] = True
-                expected = late.pending.pop(key, None)
-                if not expected or not isinstance(r["visit_time"], int) or r["visit_time"] <= since_us:
+                if not isinstance(r["visit_time"], int) or r["visit_time"] <= since_us:
+                    late.pending.pop(key, None)
+                    late.annotations.pop(key, None)
                     continue
-                if late.proof(r, _chromium_us_to_unix_ms(r["visit_time"])) != expected:
+                at = _chromium_us_to_unix_ms(r["visit_time"])
+                if annotation_only:
+                    if not late.annotation_ready(r, at, has_keyword=r["url_id"] in kw_map):
+                        continue
+                elif not (expected := late.pending.pop(key, None)) or not late.matches(r, at, expected):
                     continue
             elif not _record_visit(meta, r, src.engine):
                 continue
@@ -1627,6 +1669,8 @@ class BrowserHistoryCollector:
             elif extract_search_query(url):
                 continue
 
+            if annotation_only:
+                continue  # The page has already been delivered. Never edit or resend it.
             short = 0 < dwell_ms < self.min_dwell_ms and visit_count < 3
             if (late and not search and (not title or short)
                     and _privacy_for_url(url, local_only_domains=local_only_domains)["tier"] == "shareable"):
@@ -1702,6 +1746,8 @@ class BrowserHistoryCollector:
                 },
                 privacy=_privacy_for_url(url, local_only_domains=local_only_domains),
             )
+            if late and not retry and not search and r["url_id"] not in kw_map and ev.privacy.tier == "shareable":
+                late.stage_page(r, t_start)
             previous = None if retry else ev
             events.append(ev)
 
@@ -1980,11 +2026,13 @@ class BrowserHistoryCollector:
                 # Hashes only. Retain scope and roots to reject partial or policy-filtered baselines.
                 checkpoints.put(self.name, bm_key, cursor={**prior, "paused": True})
             return
-        if not src.bookmarks_path.is_file():
-            return
         try:
-            bst = src.bookmarks_path.stat()
-        except OSError:
+            bst = _bookmark_stat(src.bookmarks_path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            report.skipped_errors += 1
+            report.errors.append(f"{src.browser}:{src.profile}:bookmarks: {type(exc).__name__}")
             return
         cursor = (cp or {}).get("cursor") or {}
         signature = _bookmark_digest(policy.get("blocked_domains"), policy.get("local_only_domains"),
@@ -2004,6 +2052,7 @@ class BrowserHistoryCollector:
             and cp.get("inode") == bst.st_ino
             and cp.get("file_size") == bst.st_size
             and cp.get("mtime_ns") == bst.st_mtime_ns
+            and cursor.get("ctime_ns", bst.st_ctime_ns) == bst.st_ctime_ns
         ):
             if not pending:
                 return
@@ -2028,9 +2077,8 @@ class BrowserHistoryCollector:
                 blocked_domains=list(policy.get("blocked_domains") or []),
                 local_only_domains=list(policy.get("local_only_domains") or []),
             )
-            latest = src.bookmarks_path.stat()
-            if ((bst.st_ino, bst.st_size, bst.st_mtime_ns) !=
-                    (latest.st_ino, latest.st_size, latest.st_mtime_ns)):
+            latest = _bookmark_stat(src.bookmarks_path)
+            if _bookmark_signature(bst) != _bookmark_signature(latest):
                 raise ValueError("Bookmark file changed while reading")
         except (OSError, ValueError, RecursionError, TypeError) as exc:
             report.skipped_errors += 1
@@ -2105,7 +2153,7 @@ class BrowserHistoryCollector:
             file_size=bst.st_size,
             mtime_ns=bst.st_mtime_ns,
             cursor={"bookmarks": len(after), "scope": signature, "roots": roots_digest,
-                    "state": after, "pending": pending, "observed_ms": observed},
+                    "state": after, "pending": pending, "observed_ms": observed, "ctime_ns": bst.st_ctime_ns},
         )
 
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> BrowserSyncReport:
@@ -2239,6 +2287,7 @@ class BrowserHistoryCollector:
                     sink, checkpoints, self._config_path, cursor.get("pending_visits"),
                     src.profile_ref, sig["inode"], namespace, generation, policy,
                     self.include_searches, self.min_dwell_ms, self.since_days,
+                    annotations=cursor.get("pending_annotations"),
                 )
 
             while has_more and pages_run < 4:
@@ -2322,7 +2371,7 @@ class BrowserHistoryCollector:
                         report.errors.append("Browser policy changed during sync. Retry required.")
                         break
                     _scope_events(events, namespace + generation)
-                    if late and late.retries:
+                    if late and (late.retries or late.new_pages):
                         aliases = {
                             _scoped_id(sid, namespace + generation): _scoped_id(old, namespace + generation)
                             for sid, old in page_meta.get("retry_aliases", {}).items()
@@ -2383,6 +2432,8 @@ class BrowserHistoryCollector:
                     cursor_payload.update(floor_ms=floor_ms, floor_raw=floor_raw)
                 if late and late.pending:
                     cursor_payload["pending_visits"] = late.pending
+                if late and (annotations := late.bounded_annotations()):
+                    cursor_payload["pending_annotations"] = annotations
                 if cur_raw is not None:
                     cursor_payload["last_visit_raw"] = cur_raw
                 if sig is not None or cursor_payload != cursor:

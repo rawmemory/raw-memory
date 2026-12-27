@@ -21,16 +21,14 @@ final class NativeFocusSensor {
         let title: String
         let document: DocumentMetadata?
         let accessibilityTrusted: Bool
-    }
-
-    private struct QueuedFocusEvent {
-        let seq: UInt64
-        let payload: [String: Any]
+        var containsSecureInput = false
     }
 
     private let engine: EngineManager
     private let isPaused: () -> Bool
     private let onEventsIngested: (Int) -> Void
+    enum SpoolStatus { case blocked, restored, damagedLegacy, invalidPayload }
+    private let onSpoolStatus: (SpoolStatus) -> Void
     private let axQueue = DispatchQueue(label: "app.rawmemory.desktop.focus-ax", qos: .utility)
 
     private var observer: NSObjectProtocol?
@@ -60,13 +58,12 @@ final class NativeFocusSensor {
     /// the same trailing idle stretch twice.
     private var ongoingIdleMs: Int64 = 0
     private var sessionGeneration: UInt64 = 0
-    private var nextQueueSeq: UInt64 = 1
-    private var pendingQueue: [QueuedFocusEvent] = []
+    static let legacySpoolFilename = "focus_pending_queue.json"
+    private let spool: FocusSpool
+    private let spoolQueue = DispatchQueue(label: "app.rawmemory.desktop.focus-spool", qos: .utility)
+    private var pendingQueue: [FocusSpool.Record] = []
+    private var spoolBlocked = false
     private var isDrainingQueue: Bool = false
-
-    private var spoolFileURL: URL {
-        engine.dataDir.appendingPathComponent("logs/focus_pending_queue.json")
-    }
 
     private static let heartbeatIntervalSec: TimeInterval = 15.0
     private static let heartbeatToleranceSec: TimeInterval = 3.0
@@ -93,25 +90,28 @@ final class NativeFocusSensor {
     private static let blockedTitleTokens = [
         "incognito", "inprivate", "private browsing", "无痕", "隐私浏览",
         "password", "密码", "passkey", "私钥", "助记词", "seed phrase",
+        "验证码", "verification code", "sign-in code", "one-time code", "passcode",
     ]
-    // Shift-left single-layer gate (REC-319): match sensitive email/SMS/banking/wallet apps
-    // precisely by bundle ID or exact app name — never via a broad `"chat"` substring that
-    // quarantined everyday AI assistants and desktop collaboration apps into `local_only`.
-    private static let sensitiveWindowBundleIDs: Set<String> = [
+    // Queued titles can outlive the process before Hub-side redaction runs.
+    private static let credentialTitle = #"\b(?:(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|authorization)\s*[:=]|bearer\s+[a-z0-9._-]{12,}|(?:sk-|gh[pousr]_|github_pat_|xox[bp]-|akia)[a-z0-9_-]{12,}|otp\b.{0,16}\d{4,8}\b)"#
+    static let capturePrivacy: [String: Any] = ["tier": "shareable", "locked": true, "device_bound": true]
+
+    // Older builds excluded these apps. Do not start delivering a previously
+    // rejected queue item just because the owner now permits new captures.
+    private static let legacyExcludedBundleIDs: Set<String> = [
         "com.apple.mail",
         "com.microsoft.outlook",
         "com.apple.mobilesms",
-        "com.apple.wallet",
         "com.readdle.smartemail-macos",
         "com.freron.mailmate",
         "com.postbox-inc.postbox",
         "org.mozilla.thunderbird",
     ]
-    private static let sensitiveWindowExactNames: Set<String> = [
-        "mail", "apple mail", "microsoft outlook", "outlook", "messages", "wallet",
+    private static let legacyExcludedAppNames: Set<String> = [
+        "mail", "apple mail", "microsoft outlook", "outlook", "messages",
     ]
     private static let sensitiveWindowTokens = [
-        "banking", "mobilebank", "ledger live", "trezor", "metamask",
+        "bank", "wallet", "银行", "钱包", "ledger live", "trezor", "metamask",
     ]
     private static let ideAppNames: Set<String> = [
         "code", "visual studio code", "cursor", "xcode", "antigravity",
@@ -155,16 +155,20 @@ final class NativeFocusSensor {
     init(
         engine: EngineManager,
         isPaused: @escaping () -> Bool,
-        onEventsIngested: @escaping (Int) -> Void
+        onEventsIngested: @escaping (Int) -> Void,
+        onSpoolStatus: @escaping (SpoolStatus) -> Void = { _ in }
     ) {
         self.engine = engine
         self.isPaused = isPaused
         self.onEventsIngested = onEventsIngested
-        loadSpoolFromDisk()
+        self.onSpoolStatus = onSpoolStatus
+        self.spool = FocusSpool(dataDir: engine.dataDir) {
+            DispatchQueue.main.async { onSpoolStatus(.damagedLegacy) }
+        }
     }
 
     private var isTrackingInactive: Bool {
-        isPaused() || isSystemSleeping || isScreenLocked
+        isPaused() || isSystemSleeping || isScreenLocked || spoolBlocked
     }
 
     private var shouldRunHeartbeatTimer: Bool {
@@ -204,7 +208,8 @@ final class NativeFocusSensor {
         return (idle.isFinite && idle >= 0) ? idle : 0
     }
 
-    private static func isBlockedWindow(appName: String, bundleID: String, windowTitle: String) -> Bool {
+    static func isBlockedWindow(appName: String, bundleID: String, windowTitle: String) -> Bool {
+        if isSensitiveWindowApp(appName: appName, bundleID: bundleID) { return true }
         let exactName = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if blockedExactAppNames.contains(exactName) {
             return true
@@ -215,14 +220,12 @@ final class NativeFocusSensor {
         }
         let titleLow = windowTitle.lowercased()
         return blockedTitleTokens.contains(where: { titleLow.contains($0) })
+            || titleLow.range(of: credentialTitle, options: .regularExpression) != nil
     }
 
     private static func isSensitiveWindowApp(appName: String, bundleID: String) -> Bool {
         let exactName = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let exactBundle = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if sensitiveWindowExactNames.contains(exactName) || sensitiveWindowBundleIDs.contains(exactBundle) {
-            return true
-        }
         let appLow = "\(exactName) \(exactBundle)"
         return sensitiveWindowTokens.contains(where: { appLow.contains($0) })
     }
@@ -455,6 +458,10 @@ final class NativeFocusSensor {
         let pid = app.processIdentifier
         let appName = app.localizedName ?? ""
         let bundleID = app.bundleIdentifier ?? ""
+        if Self.isBlockedWindow(appName: appName, bundleID: bundleID, windowTitle: preloadedMeta?.title ?? "") {
+            resetActiveSessionState()
+            return
+        }
         let trustedNow = preloadedMeta?.accessibilityTrusted ?? AXIsProcessTrusted()
 
         activeAppName = appName
@@ -482,6 +489,11 @@ final class NativeFocusSensor {
             let meta = Self.readFrontWindowMetadataOffMain(pid: pid, appName: appName, bundleID: bundleID)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.sessionGeneration == gen else { return }
+                if Self.isBlockedWindow(appName: appName, bundleID: bundleID, windowTitle: meta.title)
+                    || meta.containsSecureInput {
+                    self.resetActiveSessionState()
+                    return
+                }
                 self.activeAccessibilityTrusted = meta.accessibilityTrusted
                 self.activeWindowTitle = meta.title
                 self.activeDocumentPath = meta.document?.path ?? ""
@@ -507,6 +519,18 @@ final class NativeFocusSensor {
         }
         let appElem = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElem, axMessagingTimeoutSec)
+        // Inspect the focused control's role only. Never request its contents.
+        var controlRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElem, kAXFocusedUIElementAttribute as CFString, &controlRef) == .success,
+           let control = controlRef, CFGetTypeID(control) == AXUIElementGetTypeID() {
+            let element = unsafeBitCast(control, to: AXUIElement.self)
+            AXUIElementSetMessagingTimeout(element, axMessagingTimeoutSec)
+            var subrole: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole) == .success,
+               subrole as? String == kAXSecureTextFieldSubrole {
+                return WindowMetadata(title: "", document: nil, accessibilityTrusted: trusted, containsSecureInput: true)
+            }
+        }
         var winRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
               let win = winRef,
@@ -599,6 +623,14 @@ final class NativeFocusSensor {
 
     private func resetActiveSessionState() {
         sessionGeneration &+= 1
+        activeAppName = ""
+        activeBundleID = ""
+        activePID = 0
+        activeWindowTitle = ""
+        activeDocumentPath = ""
+        activeDocumentName = ""
+        activeDocumentExt = ""
+        activeDocumentProject = ""
         sessionStartMs = 0
         lastTickMs = 0
         lastIdleSec = 0
@@ -718,10 +750,16 @@ final class NativeFocusSensor {
         ) {
             enqueueEvent(evt)
         }
-        saveSpoolToDisk()
+        // Wait for queued writes before teardown, including the final interval.
+        do { try spoolQueue.sync { try spool.flush() } }
+        catch {
+            setSpoolBlocked(true)
+            NSLog("Raw Memory: 窗口采集停止前仍有记录未能存盘，请检查可用空间和目录权限。")
+        }
     }
 
     private func handleHeartbeatTick() {
+        if spoolBlocked || !pendingQueue.isEmpty { drainPendingQueueAsync() }
         if isTrackingInactive {
             resetActiveSessionState()
             return
@@ -789,6 +827,11 @@ final class NativeFocusSensor {
                 let meta = Self.readFrontWindowMetadataOffMain(pid: pid, appName: appName, bundleID: bundleID)
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.sessionGeneration == gen, self.sessionStartMs > 0 else { return }
+                    if Self.isBlockedWindow(appName: appName, bundleID: bundleID, windowTitle: meta.title)
+                        || meta.containsSecureInput {
+                        self.resetActiveSessionState()
+                        return
+                    }
                     self.activeAccessibilityTrusted = meta.accessibilityTrusted
                     let newDocPath = meta.document?.path ?? ""
                     let hadMetadata = !self.activeWindowTitle.isEmpty || !self.activeDocumentPath.isEmpty
@@ -878,7 +921,6 @@ final class NativeFocusSensor {
             return nil
         }
 
-        let isSensitiveApp = Self.isSensitiveWindowApp(appName: activeAppName, bundleID: activeBundleID)
         let dwellSec = (Double(activeDwellMs) / 1000.0 * 10.0).rounded() / 10.0
         let docLabel = activeDocumentName.isEmpty ? activeDocumentPath : activeDocumentName
         let title: String
@@ -938,10 +980,7 @@ final class NativeFocusSensor {
                 "source_id": sourceID,
                 "locator": "window://\(activeBundleID.isEmpty ? activeAppName : activeBundleID)#\(sessionStartMs)",
             ],
-            "privacy": [
-                "tier": isSensitiveApp ? "local_only" : "shareable",
-                "pii_tags": isSensitiveApp ? ["sensitive_app"] : [],
-            ],
+            "privacy": Self.capturePrivacy,
         ]
         if let inferredProject = Self.inferProjectFromWindow(
             appName: activeAppName,
@@ -971,31 +1010,57 @@ final class NativeFocusSensor {
             includeOngoingIdle: includeOngoingIdle
         ) {
             enqueueEvent(evt)
-            saveSpoolToDisk()
-            drainPendingQueueAsync()
         } else if !isPaused() && !pendingQueue.isEmpty {
             drainPendingQueueAsync()
         }
     }
 
     private func enqueueEvent(_ evt: [String: Any]) {
-        let seq = nextQueueSeq
-        nextQueueSeq &+= 1
-        pendingQueue.append(QueuedFocusEvent(seq: seq, payload: evt))
-        if pendingQueue.count > 200 {
-            pendingQueue.removeFirst(pendingQueue.count - 200)
+        spoolQueue.async { [weak self, spool] in
+            do {
+                try spool.append(evt)
+                DispatchQueue.main.async { [weak self] in self?.drainPendingQueueAsync() }
+            } catch FocusSpool.Failure.invalidPayload {
+                DispatchQueue.main.async { [weak self] in self?.onSpoolStatus(.invalidPayload) }
+            } catch {
+                DispatchQueue.main.async { [weak self] in self?.setSpoolBlocked(true) }
+            }
         }
     }
 
+    private func setSpoolBlocked(_ blocked: Bool) {
+        if blocked { resetActiveSessionState() }
+        if blocked || spoolBlocked != blocked { onSpoolStatus(blocked ? .blocked : .restored) }
+        spoolBlocked = blocked
+    }
+
     private func drainPendingQueueAsync() {
-        guard !isDrainingQueue, !pendingQueue.isEmpty else { return }
+        guard isRunning, !isDrainingQueue, spoolBlocked || !isTrackingInactive else { return }
         isDrainingQueue = true
-        let snapshot = pendingQueue
-        guard let maxSentSeq = snapshot.last?.seq else {
+        if !pendingQueue.isEmpty && !spoolBlocked {
+            sendPendingBatch()
+            return
+        }
+        spoolQueue.async { [weak self, spool] in
+            let rows = try? spool.head()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.setSpoolBlocked(rows == nil)
+                self.pendingQueue = rows ?? []
+                self.sendPendingBatch()
+            }
+        }
+    }
+
+    private func sendPendingBatch() {
+        // A legacy engine cannot acknowledge device-bound events. Limit each
+        // delivery attempt without evicting unacknowledged records on disk.
+        let snapshot = pendingQueue.prefix(200)
+        guard isRunning, !isTrackingInactive, let maxSentSeq = snapshot.last?.seq else {
             isDrainingQueue = false
             return
         }
-        let batch = snapshot.map(\.payload)
+        let batch = snapshot.map(\.payload).filter(Self.canReplay)
         let eng = engine
         let onIngested = onEventsIngested
         Task { [weak self] in
@@ -1006,44 +1071,53 @@ final class NativeFocusSensor {
 
     @MainActor
     private func finishDrain(
-        maxSentSeq: UInt64,
+        maxSentSeq: Int64,
         stats: BatchIngestStats,
         onIngested: @escaping @MainActor (Int) -> Void
     ) {
-        isDrainingQueue = false
-        if stats.ok {
-            pendingQueue.removeAll { $0.seq <= maxSentSeq }
-            saveSpoolToDisk()
-            if stats.created > 0 {
-                onIngested(stats.created)
-            }
-            if !pendingQueue.isEmpty && !isPaused() {
-                drainPendingQueueAsync()
-            }
-        }
-    }
-
-    private func loadSpoolFromDisk() {
-        guard FileManager.default.fileExists(atPath: spoolFileURL.path),
-              let data = try? Data(contentsOf: spoolFileURL),
-              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-        else { return }
-        pendingQueue = Array(arr.suffix(200)).map { payload in
-            let seq = nextQueueSeq
-            nextQueueSeq &+= 1
-            return QueuedFocusEvent(seq: seq, payload: payload)
-        }
-    }
-
-    private func saveSpoolToDisk() {
-        let dir = spoolFileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if pendingQueue.isEmpty {
-            try? FileManager.default.removeItem(at: spoolFileURL)
+        guard stats.ok else {
+            isDrainingQueue = false
             return
         }
-        let rawPayloads = pendingQueue.map(\.payload)
-        guard let data = try? JSONSerialization.data(withJSONObject: rawPayloads) else { return }
-        try? data.write(to: spoolFileURL, options: .atomic)
+        if stats.created > 0 { onIngested(stats.created) }
+        saveAcknowledgement(through: maxSentSeq) { [weak self] saved in
+            guard let self else { return }
+            self.isDrainingQueue = false
+            self.setSpoolBlocked(!saved)
+            guard saved else { return }
+            self.pendingQueue.removeAll { $0.seq <= maxSentSeq }
+            self.drainPendingQueueAsync()
+        }
     }
+
+    private func saveAcknowledgement(
+        through maxSentSeq: Int64,
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
+    ) {
+        spoolQueue.async { [spool] in
+            let saved = (try? spool.acknowledge(through: maxSentSeq)) != nil
+            DispatchQueue.main.async { completion(saved) }
+        }
+    }
+
+    // Apply current exclusions before retrying older queued payloads. Never upgrade them.
+    static func canReplay(_ payload: [String: Any]) -> Bool {
+        guard (payload["source"] as? String) == "window",
+              (payload["kind"] as? String) == "window_focus",
+              let privacy = payload["privacy"] as? [String: Any],
+              privacy["tier"] as? String == "shareable",
+              let context = payload["context"] as? [String: Any],
+              let app = context["app_name"] as? String, !app.isEmpty,
+              let bundle = context["app_bundle"] as? String,
+              let title = context["window_title"] as? String else { return false }
+        guard !isBlockedWindow(appName: app, bundleID: bundle, windowTitle: title) else { return false }
+        if privacy["device_bound"] != nil || privacy["locked"] != nil {
+            return EngineHealth.reportsDeviceBoundSupport(privacy["device_bound"])
+                && EngineHealth.reportsDeviceBoundSupport(privacy["locked"])
+        }
+        // Preserve the original audience of previously permitted ordinary events.
+        return !legacyExcludedAppNames.contains(app.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            && !legacyExcludedBundleIDs.contains(bundle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
 }

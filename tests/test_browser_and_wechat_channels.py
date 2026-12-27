@@ -197,11 +197,11 @@ def test_browser_multi_engine_discovery_wal_searches_bookmarks_and_config(tmp_pa
     bm = next(e for e in all_events if e["kind"] == "bookmark")
     assert "AI Research" in bm["context"]["folder"]
 
-    # Blocked domain & AUTO_SUBFRAME dropped; local_only hidden from Agent
+    # Exclude legacy domain restrictions at the same stage as blocked domains.
     urls_owner = {e["content"]["url"] for e in all_events}
     assert not any("blocked.noise.test" in u for u in urls_owner)
     assert not any("ads.tracker.example" in u for u in urls_owner)
-    assert any("internal.secret.test" in u for u in urls_owner)
+    assert not any("internal.secret.test" in u for u in urls_owner)
     assert any("zen-browser.app" in u for u in urls_owner)
 
     agent_urls = {e["content"]["url"] for e in store.list_raw(sources=["browser"], agent=True, limit=50)}
@@ -363,7 +363,7 @@ def test_wechat_issue7_overlapping_exports_rich_fields_and_cross_channel_link(tm
         )
     )
 
-    # First sync WITHOUT allowlist -> all 4 unique messages ingested as local_only (overlap deduped!)
+    # Four unique messages are available on the first authorized sync.
     col = ChatInboxCollector(inbox_dir=inbox)
     rep = run_collector(col, DirectHubSink(store), HubCheckpointStore(store))
     assert rep.status == "ok"
@@ -372,39 +372,39 @@ def test_wechat_issue7_overlapping_exports_rich_fields_and_cross_channel_link(tm
 
     owner_msgs = store.list_raw(sources=["wechat"], agent=False, limit=20)
     assert len(owner_msgs) == 4
-    assert len(store.list_raw(sources=["wechat"], agent=True, limit=20)) == 0  # Strictly local_only!
+    prior_ids = {m["id"] for m in store.list_raw(sources=["wechat"], agent=True, limit=20)}
+    assert prior_ids == {m["id"] for m in owner_msgs}
+    assert all(event["privacy"]["device_bound"] for event in owner_msgs)
     assert any("语音转写" in m["body_text"] and "十点拉齐测试包" in m["body_text"] for m in owner_msgs)
     assert any("回复「政哥: 建议周五做手表端验收」" in m["body_text"] for m in owner_msgs)
     assert all(m["context"]["import_batch_sha256"] and m["context"]["record_index"] >= 1 for m in owner_msgs)
 
-    # Allowlist via Workbench router -> cascades privacy to raw_events AND episodes!
+    # Neither a stale grant nor project assignment may change the set accessible to an Agent.
     app = create_workbench_app(tmp_path / "hub")
     client = TestClient(app)
     r_allow = client.post(
         "/api/channels/chat/allowlist",
         json={"session_id": "888@chatroom", "allow": True, "project": "record-for-agent"},
     )
-    assert r_allow.status_code == 200
-    assert r_allow.json()["updated_messages"] == 4
-
-    # Agent now sees all 4 messages AND the Episode is shareable & mapped to record-for-agent
-    agent_msgs = store.list_raw(sources=["wechat"], agent=True, limit=20)
-    assert len(agent_msgs) == 4
-    agent_eps = store.list_episodes(project="record-for-agent", agent=True)
-    assert any(ep["privacy_tier"] == "shareable" for ep in agent_eps)
+    assert r_allow.status_code == 410
+    r_project = client.post(
+        "/api/channels/chat/project",
+        json={"session_ids": ["888@chatroom"], "source": "wechat", "project": "record-for-agent"},
+    )
+    assert r_project.status_code == 200
+    assert r_project.json()["updated_messages"] == 4
+    assert {m["id"] for m in store.list_raw(sources=["wechat"], agent=True, limit=20)} == prior_ids
+    assert store.list_episodes(project="record-for-agent", agent=False)
 
     # Cross-channel anchor join: browser URL links directly to the WeChat shared-link message!
-    rel = store.related(url="https://github.com/rawmemory/context-instrumentality-project", agent=True)
+    rel = store.related(url="https://github.com/rawmemory/context-instrumentality-project", agent=False)
     assert any(it["source"] == "wechat" for it in rel["items"])
 
-    # Revoking allowlist immediately re-locks BOTH messages and Episode!
-    r_lock = client.post(
-        "/api/channels/chat/allowlist",
-        json={"session_id": "888@chatroom", "allow": False},
-    )
-    assert r_lock.status_code == 200
-    assert len(store.list_raw(sources=["wechat"], agent=True, limit=20)) == 0
-    assert len(store.list_episodes(project="record-for-agent", agent=True)) == 0
+    # Withdrawal remains explicit and removes the messages from Agent retrieval.
+    r_delete = client.delete("/api/channels/chat/session/888@chatroom?source=wechat")
+    assert r_delete.status_code == 200
+    assert r_delete.json()["deleted_messages"] == 4
+    assert not store.list_raw(sources=["wechat"], agent=True, limit=20)
 
 
 def test_wechat_chatlab_paste_html_zip_clipboard_bridge_and_ax(tmp_path: Path) -> None:
@@ -434,7 +434,7 @@ def test_wechat_chatlab_paste_html_zip_clipboard_bridge_and_ax(tmp_path: Path) -
     assert len(cl_events) == 2
     assert cl_events[0].actor == "老王"
     assert cl_events[1].actor == "self"
-    assert all(e.privacy.tier == "local_only" for e in cl_events)
+    assert all(e.privacy.tier == "shareable" and e.privacy.device_bound for e in cl_events)
 
     # 2. WeChat copy-paste & merged-forward text parser
     pasted = (
@@ -488,8 +488,7 @@ def test_wechat_chatlab_paste_html_zip_clipboard_bridge_and_ax(tmp_path: Path) -
     assert bridge_res["clipboard_wechat_scanned"] == 1
     assert bridge_res["threads_matched"] == 1
     assert bridge_res["created"] == 2
-    # Must default to local_only
-    assert len(hub.list_raw(sources=["wechat"], agent=True)) == 0
+    assert len(hub.list_raw(sources=["wechat"], agent=True)) == 2
     assert len(hub.list_raw(sources=["wechat"], agent=False)) == 2
 
 
@@ -542,7 +541,8 @@ def test_workbench_mv3_v2_bridge_and_wechat_endpoints(tmp_path: Path) -> None:
         json={"blocked_domains": ["ads.test"], "local_only_domains": ["hr.test"], "sync_bookmarks": True, "sync_search_queries": True, "min_dwell_ms": 5000},
     )
     assert r_bcfg.status_code == 200
-    assert r_bcfg.json()["config"]["blocked_domains"] == ["ads.test"]
+    assert set(r_bcfg.json()["config"]["blocked_domains"]) == {"ads.test", "hr.test"}
+    assert not r_bcfg.json()["config"].get("local_only_domains")
     r_brec = client.get("/api/channels/browser/recent?limit=10")
     assert r_brec.status_code == 200
     assert len(r_brec.json()["items"]) == 1
@@ -559,7 +559,7 @@ def test_workbench_mv3_v2_bridge_and_wechat_endpoints(tmp_path: Path) -> None:
     assert r_paste.status_code == 200
     sid = r_paste.json()["session_id"]
     assert r_paste.json()["created"] == 2
-    assert r_paste.json()["privacy_tier"] == "local_only"
+    assert "privacy_tier" not in r_paste.json()
 
     r_prev = client.get(f"/api/channels/chat/session/{sid}/messages")
     assert r_prev.status_code == 200
@@ -635,7 +635,7 @@ def test_wechat_native_export_formats_route_b(tmp_path: Path) -> None:
     assert wf_evs[1].content["text"] == "确认零落盘截图"
     assert wf_evs[0].content["text"] not in wf_evs[1].model_dump_json()
     assert "[位置] 中关村软件园" in wf_evs[2].content["text"]
-    assert all(e.privacy.tier == "local_only" for e in wf_evs)
+    assert all(e.privacy.tier == "shareable" and e.privacy.device_bound for e in wf_evs)
 
     # 2. Arkme-JSON (senders[] -> senderID resolution)
     arkme_json = tmp_path / "arkme_schema.json"
@@ -782,7 +782,7 @@ def test_wechat_native_export_formats_route_b(tmp_path: Path) -> None:
     assert delta_evs[0].context["session_id"] == "777@chatroom"
     assert delta_evs[0].context["is_group"] is True
     assert delta_evs[0].content["text"] == "归档增量同步测试消息"
-    assert delta_evs[0].privacy.tier == "local_only"
+    assert delta_evs[0].privacy.tier == "shareable" and delta_evs[0].privacy.device_bound
 
 
 def test_chat_sibling_stem_dedup_focus_periodic_flush_and_launchd_service(tmp_path: Path) -> None:
@@ -859,7 +859,7 @@ def test_chat_sibling_stem_dedup_focus_periodic_flush_and_launchd_service(tmp_pa
     assert [p.name for p in discovered] == ["session_a.jsonl", "session_b.txt"]
     rep = run_collector(col, DirectHubSink(store), HubCheckpointStore(store))
     assert rep.created == 2
-    assert len(store.list_raw(sources=["wechat"], agent=True)) == 0
+    assert len(store.list_raw(sources=["wechat"], agent=True)) == 2
 
     # 2. WindowFocusCollector periodic flush when staying in one window >= max_open_session_ms
     if platform.system() == "Darwin":
@@ -927,7 +927,8 @@ def test_chat_sibling_stem_dedup_focus_periodic_flush_and_launchd_service(tmp_pa
     # 4. Readiness snapshot runs cleanly against temp Hub
     readiness = build_readiness_report(data_dir=tmp_path / "hub", workbench_port=18765)
     assert readiness["hub"]["db_exists"] is True
-    assert readiness["hub"]["by_source"]["wechat"]["local_only"] == 2
+    assert readiness["hub"]["by_source"]["wechat"]["shareable"] == 2
+    assert readiness["hub"]["by_source"]["wechat"]["local_only"] == 0
 
 
 def test_timeline_memory_types_annotation_and_closed_loop_feedback(tmp_path: Path) -> None:
@@ -1041,15 +1042,22 @@ def test_timeline_memory_types_annotation_and_closed_loop_feedback(tmp_path: Pat
     assert ev_id in tl_person["items"][0]["evidence_ids"]
 
     # 3. Inline annotation: reclassify memory, set ephemeral expiry, toggle privacy, update tags & note
+    blocked = client.post(
+        "/api/timeline/memory/annotate",
+        json={"artifact_type": "memory", "target_id": pref_id, "expected_sha256": r_pref.json()["sha256"],
+              "privacy_tier": "local_only"},
+    )
+    assert blocked.status_code == 403
     r_ann = client.post(
         "/api/timeline/memory/annotate",
         json={
             "artifact_type": "memory",
             "target_id": pref_id,
+            "expected_sha256": r_pref.json()["sha256"],
             "kind": "commitment",
             "scope": "ephemeral",
             "expires_in_days": 7,
-            "privacy_tier": "local_only",
+            "privacy_tier": "redacted",
             "tags": ["高优", "验收"],
             "note": "本周优先落实交互细节",
         },
@@ -1059,7 +1067,7 @@ def test_timeline_memory_types_annotation_and_closed_loop_feedback(tmp_path: Pat
     assert len(tl_com["items"]) == 1
     item_com = tl_com["items"][0]
     assert item_com["id"] == pref_id
-    assert item_com["effective_scope"]["privacy_tier"] == "local_only"
+    assert item_com["effective_scope"]["privacy_tier"] == "redacted"
     assert item_com["effective_scope"]["scope_type"] == "ephemeral"
     assert item_com["tags"] == ["高优", "验收"]
     assert item_com["feedback"]["note"] == "本周优先落实交互细节"
@@ -1070,6 +1078,7 @@ def test_timeline_memory_types_annotation_and_closed_loop_feedback(tmp_path: Pat
         json={
             "artifact_type": "decision",
             "target_id": dec_id,
+            "expected_sha256": r_dec.json()["sha256"],
             "body": "采用方案 B 三栏布局，并直接在今日时间流卡片上支持行内标注与反馈。",
             "note": "补充标注反馈闭环",
         },
@@ -1082,7 +1091,8 @@ def test_timeline_memory_types_annotation_and_closed_loop_feedback(tmp_path: Pat
     # 5. Closed-loop feedback: over_extrapolated -> needs_review, noise -> hidden, restore -> active again
     r_over = client.post(
         "/api/timeline/memory/feedback",
-        json={"artifact_type": "memory", "target_id": wf_id, "verdict": "over_extrapolated", "note": "步骤漏了签名校验"},
+        json={"artifact_type": "memory", "target_id": wf_id, "verdict": "over_extrapolated",
+              "expected_sha256": r_wf.json()["sha256"], "note": "步骤漏了签名校验"},
     )
     assert r_over.status_code == 200
     assert r_over.json()["action_applied"] == "quarantined_needs_review"
@@ -1091,14 +1101,16 @@ def test_timeline_memory_types_annotation_and_closed_loop_feedback(tmp_path: Pat
 
     r_ok = client.post(
         "/api/timeline/memory/feedback",
-        json={"artifact_type": "memory", "target_id": wf_id, "verdict": "accurate"},
+        json={"artifact_type": "memory", "target_id": wf_id, "verdict": "accurate",
+              "expected_sha256": r_over.json()["sha256"]},
     )
     assert r_ok.status_code == 200
     assert r_ok.json()["action_applied"] == "verified"
 
     r_noise = client.post(
         "/api/timeline/memory/feedback",
-        json={"artifact_type": "memory", "target_id": wf_id, "verdict": "noise", "note": "测试噪点"},
+        json={"artifact_type": "memory", "target_id": wf_id, "verdict": "noise", "note": "测试噪点",
+              "expected_sha256": r_ok.json()["sha256"]},
     )
     assert r_noise.status_code == 200
     assert r_noise.json()["action_applied"] == "deleted"
@@ -1109,7 +1121,7 @@ def test_timeline_memory_types_annotation_and_closed_loop_feedback(tmp_path: Pat
 
     r_rest = client.post(
         "/api/timeline/memory/restore",
-        json={"artifact_type": "memory", "target_id": wf_id},
+        json={"artifact_type": "memory", "target_id": wf_id, "expected_sha256": r_noise.json()["sha256"]},
     )
     assert r_rest.status_code == 200
     tl_wf_back = client.get("/api/timeline/memory?range=today&kind=workflow").json()
@@ -1305,7 +1317,7 @@ def test_wechat_multisurface_feeds_stitching_privacy_and_chat_isolation(tmp_path
                 "account_name": "AI 深度观察",
             },
             provenance={"connector": "wechat-vision-ocr", "source_id": "wx-art-chunk-2"},
-            privacy={"tier": "shareable"},
+            privacy={"tier": "local_only"},
         )
     )
     # 1 Favorite item
@@ -1345,21 +1357,21 @@ def test_wechat_multisurface_feeds_stitching_privacy_and_chat_isolation(tmp_path
     assert stitched["text"].count("第二段核心观点。") == 1
     assert "第一段引言内容。" in stitched["text"] and "第三段总结与展望。" in stitched["text"]
 
-    # 3. Toggle article privacy across ALL chunks -> local_only, and toggle moment -> shareable
+    # Any protected chunk keeps the whole article restricted. Stale clients cannot change it.
     r_pa = client.post(
         "/api/channels/chat/feed/privacy",
         json={"target_id": art_id, "surface": "articles", "tier": "local_only"},
     )
-    assert r_pa.status_code == 200
-    assert r_pa.json()["updated"] == 2
+    assert r_pa.status_code == 410
+    assert stitched["privacy_tier"] == "local_only"
     assert client.get("/api/channels/chat/feeds").json()["articles"][0]["privacy_tier"] == "local_only"
 
     r_pm = client.post(
         "/api/channels/chat/feed/privacy",
         json={"target_id": mom_id, "surface": "moments", "tier": "shareable"},
     )
-    assert r_pm.status_code == 200
-    assert r_pm.json()["updated"] == 1
+    assert r_pm.status_code == 410
+    assert client.get("/api/channels/chat/feeds").json()["items"][0]["privacy_tier"] == "local_only"
 
     # 4. Delete stitched article removes all chunks cleanly
     r_del = client.delete(f"/api/channels/chat/feed/{art_id}")
@@ -1367,13 +1379,12 @@ def test_wechat_multisurface_feeds_stitching_privacy_and_chat_isolation(tmp_path
     assert r_del.json()["deleted"] == 2
     assert client.get("/api/channels/chat/feeds").json()["counts"]["articles"] == 0
 
-    # 5. Config update persists all 6 new WeChat surface capture flags
+    # Capture switches remain, separate grant settings cannot be posted.
     r_cfg = client.post(
         "/api/channels/chat/config",
         json={
             "capture_moments_enabled": True,
             "capture_articles_enabled": True,
-            "articles_default_shareable": False,
             "capture_favorites_enabled": True,
             "capture_channels_enabled": True,
             "capture_miniprogram_enabled": True,
@@ -1381,7 +1392,7 @@ def test_wechat_multisurface_feeds_stitching_privacy_and_chat_isolation(tmp_path
     )
     assert r_cfg.status_code == 200
     al = r_cfg.json()["allowlist"]
-    assert al["articles_default_shareable"] is False
+    assert client.post("/api/channels/chat/config", json={"articles_default_shareable": True}).status_code == 410
     assert al["capture_channels_enabled"] is True
     assert al["capture_miniprogram_enabled"] is True
 

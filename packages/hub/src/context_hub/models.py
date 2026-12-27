@@ -187,6 +187,8 @@ class Privacy(BaseModel):
     tier: PrivacyTier | None = None
     pii_tags: list[str] = Field(default_factory=list)
     locked: bool | None = None
+    # A local agent connection never confers export or cloud permissions.
+    device_bound: bool | None = None
 
 
 class EventLinkInput(BaseModel):

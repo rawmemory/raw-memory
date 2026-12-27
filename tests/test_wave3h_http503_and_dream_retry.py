@@ -178,9 +178,10 @@ def test_hub_api_sqlite_non_lock_returns_sanitized_500_without_leaking_sql_or_pa
 
 
 def test_autodream_retries_once_with_fresh_brief_on_live_append_race_and_succeeds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, connect_test_agents
 ) -> None:
     store = HubStore(tmp_path / "hub_retry_ok")
+    connect_test_agents(store.data_dir, "antigravity")
     try:
         ev1 = _seed_episode_event(
             store,
@@ -274,9 +275,10 @@ def test_autodream_retries_once_with_fresh_brief_on_live_append_race_and_succeed
 
 
 def test_autodream_two_consecutive_stale_errors_fail_closed_without_infinite_loop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, connect_test_agents
 ) -> None:
     store = HubStore(tmp_path / "hub_retry_fail")
+    connect_test_agents(store.data_dir, "antigravity")
     try:
         ev1 = _seed_episode_event(
             store,
@@ -364,9 +366,10 @@ def test_autodream_two_consecutive_stale_errors_fail_closed_without_infinite_loo
     ],
 )
 def test_autodream_never_retries_on_privacy_pause_policy_change_or_withdrawal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cause: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cause: str, connect_test_agents
 ) -> None:
     store = HubStore(tmp_path / f"hub_no_retry_{cause}")
+    connect_test_agents(store.data_dir, "antigravity")
     try:
         ev1 = _seed_episode_event(
             store,
@@ -448,11 +451,12 @@ def test_autodream_never_retries_on_privacy_pause_policy_change_or_withdrawal(
 
 
 def test_cli_and_hub_api_wire_bounded_stale_retry_for_dream_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], connect_test_agents
 ) -> None:
     # 1. CLI `raw-memory dream run` retries once on transient StaleCurationError and exits 0
     hub_cli = tmp_path / "hub_cli_retry"
     store = HubStore(hub_cli)
+    connect_test_agents(store.data_dir, "antigravity")
     try:
         ev1 = _seed_episode_event(
             store,

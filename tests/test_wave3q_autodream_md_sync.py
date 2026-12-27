@@ -70,7 +70,6 @@ def test_p1_2a_dynamic_focus_text_expiry_and_project_preserved(tmp_path: Path) -
     store = HubStore(hub_dir)
     try:
         ms = MarkdownMemoryStore(hub_dir / "memory")
-        ms.reindex_toc()
         now = now_ms()
         ev_id = _ingest_note(store, 1, text="Ship deterministic release checks for alpha-app.")
 
@@ -106,6 +105,8 @@ def test_p1_2a_dynamic_focus_text_expiry_and_project_preserved(tmp_path: Path) -
                 (json.dumps(items),),
             )
 
+        # Reproduce an existing SQL profile at the time of its first import.
+        ms.reindex_toc()
         written = sync_sqlite_to_markdown_memory(store)
         assert "user/profile.md" in written
 
@@ -215,7 +216,8 @@ def test_p1_2b_migrated_profiles_unlock_lossless_readme_and_preserve_user_edits(
                 ent.pop(key, None)
         ms.manifest_path.write_text(json.dumps(raw_manifest, indent=2), encoding="utf-8")
 
-        # Update both SQLite user_profile (with new active dynamic_focus) and alpha-app project_profile.
+        # Once migrated, profile updates go directly to Markdown and even an
+        # explicit legacy sync below must not replay stale SQL data over them.
         store.upsert_user_profile(
             UserProfileIn(
                 profile_key="self",
@@ -804,7 +806,8 @@ def test_p2_1_archive_locked_sanitizes_reason_and_auto_scrubs_dirty_card_without
     store = HubStore(hub_dir)
     try:
         ms = MarkdownMemoryStore(hub_dir / "memory")
-        ms.reindex_toc()
+        # This fixture exercises a legacy import. Initialize Markdown only after
+        # creating the SQL source records. Fresh Markdown batches never mirror back.
         ev1 = _ingest_note(store, 1, text="Clean evidence for batch archive resilience.")
 
         committed = store.commit_curation_batch(
@@ -819,6 +822,9 @@ def test_p2_1_archive_locked_sanitizes_reason_and_auto_scrubs_dirty_card_without
             sync_md=True,
         )["committed"]
         m_dirty, m_clean, m_ttl = committed["memories"]
+        ms.reindex_toc()
+        sync_sqlite_to_markdown_memory(store)
+        assert len(ms.list_cards()) == 3
 
         # Externally inject synthetic secret token + raw ev_... ID (assembled at runtime) into m_dirty.
         syn_secret = "sk-" + "proj-" + "1234567890abcdefghijklmnop"

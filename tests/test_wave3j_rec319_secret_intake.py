@@ -593,7 +593,8 @@ def test_channels_js_rec319_calendar_and_browser_copy_and_roundtrip_jsdom(tmp_pa
     assert "日程与待办仅保存在本机数据库，默认仅本机私密" not in src
     assert "默认按「仅本机私密」入库" not in src
     assert "<label>仅本机域名" not in src
-    assert "<label>不对 Agent 可见域名" in src
+    assert "<label>不对 Agent 可见域名" not in src
+    assert "<label>排除域名" in src
 
     # JSDOM check: Calendar onboarding & Browser modal copy + `local_only_domains` payload contract
     script = r"""
@@ -687,22 +688,20 @@ const dom = new JSDOM(payload.html, {
   await new Promise((r) => setTimeout(r, 120));
   const brModal = doc.getElementById('whBrowser');
   const brModalText = brModal ? brModal.textContent : '';
-  const localOnlyInput = doc.getElementById('whBrLocalOnly');
-  const initialLocalOnlyVal = localOnlyInput ? localOnlyInput.value : '';
-  if (localOnlyInput) {
-    localOnlyInput.value = 'intranet.example, hr.internal.test';
-    localOnlyInput.dispatchEvent(new w.Event('input', { bubbles: true }));
-  }
+  const blocked = doc.getElementById('whBrBlocked');
+  const initialBlocked = blocked.value;
+  blocked.value += ', hr.internal.test';
+  blocked.dispatchEvent(new w.Event('input', { bubbles: true }));
   doc.querySelector('[data-wh-cfg-action="browser-save"]')?.click();
   await new Promise((r) => setTimeout(r, 120));
 
   console.log(JSON.stringify({
     errs: w.__errs,
     calHasStaleDefaultLocalOnly: calHtml.includes('默认仅本机私密'),
-    calHasTruthfulCopy: calHtml.includes('只读同步本机日程与待办，绝不修改原日程；敏感日程可随时排除或撤回'),
+    calHasTruthfulCopy: calHtml.includes('只读同步日程与待办') && calHtml.includes('手动连接的本机 Agent'),
     brModalHasStaleLabel: brModalText.includes('仅本机域名'),
-    brModalHasClarifiedLabel: brModalText.includes('不对 Agent 可见域名'),
-    initialLocalOnlyVal,
+    brModalHasClarifiedLabel: brModalText.includes('排除域名') && !doc.getElementById('whBrLocalOnly'),
+    initialBlocked,
     postedBrowserConfigs,
   }));
   process.exit(0);
@@ -714,12 +713,11 @@ const dom = new JSDOM(payload.html, {
     assert out["calHasTruthfulCopy"] is True
     assert out["brModalHasStaleLabel"] is False
     assert out["brModalHasClarifiedLabel"] is True
-    assert out["initialLocalOnlyVal"] == "intranet.example"
+    assert out["initialBlocked"] == "ads.example, intranet.example"
     assert len(out["postedBrowserConfigs"]) == 1
-    assert out["postedBrowserConfigs"][0]["local_only_domains"] == [
-        "intranet.example",
-        "hr.internal.test",
-    ]
+    assert out["postedBrowserConfigs"][0]["local_only_domains"] == []
+    expected = {"ads.example", "intranet.example", "hr.internal.test"}
+    assert set(out["postedBrowserConfigs"][0]["blocked_domains"]) == expected
 
     # Backend HTTP round-trip verification for `local_only_domains`
     client = TestClient(create_workbench_app(tmp_path / "wb_br_cfg"))
@@ -738,13 +736,9 @@ const dom = new JSDOM(payload.html, {
         },
     )
     assert r_post.status_code == 200, r_post.text
-    assert r_post.json()["config"]["local_only_domains"] == [
-        "hr.internal.test",
-        "intranet.example",
-    ]
+    assert not r_post.json()["config"].get("local_only_domains")
+    assert set(r_post.json()["config"]["blocked_domains"]) == expected
     r_get2 = client.get("/api/channels/browser/config")
     assert r_get2.status_code == 200
-    assert r_get2.json()["config"]["local_only_domains"] == [
-        "hr.internal.test",
-        "intranet.example",
-    ]
+    assert not r_get2.json()["config"].get("local_only_domains")
+    assert set(r_get2.json()["config"]["blocked_domains"]) == expected

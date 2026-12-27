@@ -325,6 +325,9 @@ export function monitorAiPage() {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes.context_hub_settings_v1) void configure();
   });
+  chrome.runtime.onMessage?.addListener(msg => {
+    if (msg?.type === 'BROWSER_SETTINGS_CHANGED') void configure();
+  });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       stopRouteTimer();

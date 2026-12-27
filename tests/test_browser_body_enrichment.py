@@ -250,7 +250,7 @@ def test_browser_collector_opt_in_enrichment_and_workbench_endpoint(tmp_path: Pa
 
     cfg_resp = client.get("/api/channels/browser/config")
     assert cfg_resp.status_code == 200
-    assert cfg_resp.json()["breakdown"]["history_only_visits"] == 2
+    assert cfg_resp.json()["breakdown"]["history_only_visits"] == 1
     assert cfg_resp.json()["breakdown"]["body_captured_visits"] == 0
 
     ext_origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -269,14 +269,15 @@ def test_browser_collector_opt_in_enrichment_and_workbench_endpoint(tmp_path: Pa
     assert fetched_urls == ["https://docs.example.org/local-first"]
 
     rows = store.list_raw(sources=["browser"], limit=10, agent=False)
-    assert len(rows) == 2
+    assert len(rows) == 1
+    assert "private.example.org" not in str(rows)
     pub_row = next(r for r in rows if r["privacy"]["tier"] == "shareable")
     assert pub_row["context"]["body_enriched"] is True
     assert "full article body extracted safely" in pub_row["body_text"]
 
     cfg_after = client.get("/api/channels/browser/config").json()["breakdown"]
     assert cfg_after["body_captured_visits"] == 1
-    assert cfg_after["history_only_visits"] == 1
+    assert cfg_after["history_only_visits"] == 0
 
     # 4. POST /api/channels/browser/config omitting enrich_public_bodies preserves existing setting
     save_browser_config(cfg_path, {"enrich_public_bodies": True, "max_enrich_per_sync": 9})

@@ -521,16 +521,17 @@ def test_browser_collector_opt_in_markdown_enrichment_privacy_quota_and_coverage
 
     # Check report coverage metrics & to_dict()
     rep_dict = rep.to_dict()
-    assert rep.total_events == 6  # blocked.example.org filtered by _is_noise_url
+    assert rep.total_events == 5  # Both the block list and legacy private domains are exclusions.
     assert rep.markdown_events == 1  # token-query failed validation, over-quota succeeded with native_markdown
     assert rep.extractor_counts == {"native_markdown": 1}
     assert rep_dict["markdown_events"] == 1
-    assert rep_dict["total_events"] == 6
+    assert rep_dict["total_events"] == 5
     assert rep_dict["extractor_counts"] == {"native_markdown": 1}
-    assert rep_dict["markdown_coverage"]["coverage_ratio"] == round(1 / 6, 4)
+    assert rep_dict["markdown_coverage"]["coverage_ratio"] == round(1 / 5, 4)
 
     # Check enriched event carries format="markdown" and extractor="native_markdown"
     rows = store.list_raw(sources=["browser"], limit=20, agent=False)
+    assert "private.example.org" not in str(rows)
     enriched_rows = [r for r in rows if (r.get("context") or {}).get("body_enriched")]
     assert len(enriched_rows) == 1
     assert enriched_rows[0]["content"]["format"] == "markdown"
@@ -586,12 +587,12 @@ def test_browser_collector_opt_in_markdown_enrichment_privacy_quota_and_coverage
     )
 
     doc = col.doctor()
-    assert doc["total_events"] == 8
+    assert doc["total_events"] == 7
     assert doc["markdown_events"] == 2
     assert doc["extractor_counts"] == {"defuddle": 1, "native_markdown": 1}
     assert doc["markdown_coverage"]["markdown_events"] == 2
-    assert doc["markdown_coverage"]["total_events"] == 8
-    assert doc["markdown_coverage"]["coverage_ratio"] == round(2 / 8, 4)
+    assert doc["markdown_coverage"]["total_events"] == 7
+    assert doc["markdown_coverage"]["coverage_ratio"] == round(2 / 7, 4)
 
     # Batch deadline stops enrichment immediately once expired
     expired_events = [

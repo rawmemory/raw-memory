@@ -579,7 +579,9 @@ class _SandboxIngestServer:
 
             def do_GET(self) -> None:  # noqa: N802
                 if self.path.startswith("/api/v2/health"):
-                    self._send_json(200, {"status": "ok", "service": "conformance-sandbox"})
+                    self._send_json(200, {
+                        "status": "ok", "service": "conformance-sandbox", "device_bound_supported": True,
+                    })
                 elif self.path.startswith("/api/channels/chat/sessions/known"):
                     self._send_json(200, {"sessions": [], "count": 0})
                 else:
@@ -1050,6 +1052,7 @@ def verify_plugin_conformance(
                     config_path=cfg_path,
                     state_dir=state_dir,
                     plugin_privacy=manifest.default_privacy,
+                    plugin_device_bound=manifest.default_device_bound,
                     passthrough_keys=manifest.env_passthrough,
                     extra=extra_env,
                 )
@@ -1129,6 +1132,16 @@ def verify_plugin_conformance(
                             )
                         else:
                             _record("privacy_default", True, "All events obey default_privacy=local_only")
+
+                    if manifest.default_device_bound and sandbox.ingested_events:
+                        missing = sum(
+                            (event.get("privacy") or {}).get("device_bound") is not True
+                            for event in sandbox.ingested_events
+                        )
+                        _record(
+                            "device_bound", not missing,
+                            f"{missing} events missing the declared device boundary",
+                        )
 
                     # Verify non-empty signal hygiene & rate/body bounds
                     if p1_ingested:

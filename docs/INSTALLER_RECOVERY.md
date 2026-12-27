@@ -1,5 +1,22 @@
 # Recoverable desktop installation
 
+Use the [verified setup guide](AGENT_INSTALL.md) for a first install. The macOS installer prefers a user-installed uv. When none is available, it downloads an architecture-specific wheel from [PyPI](https://pypi.org/project/uv/0.14.0/#files) over HTTPS and checks its pinned SHA-256 before extraction. It checks the executable separately before first use and each time it reuses the private copy under `runtime/.rawmemory-uv-<version>`. It does not install Homebrew, modify shell configuration or place uv on PATH. A bad digest or a symlink at the private location stops installation. Leave the previous copy intact and verify where it came from.
+
+All online indexes use the same CPython 3.12 wheel hashes from `uv.lock`. A missing wheel or incompatible release must fail rather than build source. For an older tag with different dependencies, use that release's reviewed installer or its trusted offline wheelhouse. Existing locally managed uv and Python installations are prerequisites you choose to trust. In offline mode no bootstrap download is allowed. The installer can reuse its verified private uv on later offline upgrades.
+
+After a runtime dependency change, regenerate the embedded allowlist with `uv run python scripts/sync_installer_requirements.py --write`. Run the same command without `--write` to check both Mac architectures offline. For a uv refresh, verify both official wheel digests and the embedded executables, then update the bootstrap pins in `scripts/install-beta.sh` and `context_hub/upgrade.py` together. After reviewing all installer edits, refresh the Agent guide with `uv run python scripts/check_installer_integrity.py --write-guide-pin`. This command uses only the repository script. It never learns a trusted pin from a download. Run `bash -n scripts/install-beta.sh`, `shellcheck scripts/install-beta.sh`, and `uv run pytest tests/test_installer_recovery.py tests/test_cli_upgrade.py tests/test_agent_install_runbook.py` before release.
+
+Check the guide locally without any flags. Once the website and release files are staged, compare the installer, guide, release metadata and website pin. Use the same check with downloaded response bodies after publishing. A matching set establishes byte identity, not notarization or installation success.
+
+```sh
+uv run python scripts/check_installer_integrity.py \
+  --manifest "$ASSETS/RELEASE_MANIFEST.json" \
+  --installer-copy "$SITE/install-beta.sh" --guide-copy "$SITE/agent-install.md" \
+  --beta-template "$SITE/scripts/beta-page.html.in"
+```
+
+## Rollback and offline checks
+
 The beta installer stages the extension and verifies the desktop bundle before it changes a working Python environment. A downloaded asset must have a matching SHA-256 sidecar. A missing sidecar in an explicitly selected local directory produces a warning. Use only trusted local packages, verify the release digests separately, and include the sidecars. Comparing a file with a hash from the same server cannot authenticate the publisher.
 
 Each replaced path has a temporary sibling on its own volume. The installer preserves an existing runtime, including optional packages, while installing the updated wheel at the final absolute path. It checks all four CLI entry points before publishing links. Failure during activation restores the previous paths in reverse order. The archive, database and personal configuration are outside those slots. Modified Record for Agent skills stay in place. An optional package that fails verification is skipped.

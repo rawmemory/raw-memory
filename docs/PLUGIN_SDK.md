@@ -1,10 +1,10 @@
 # Raw Memory 社区连接器插件协议 v2 使用指南（兼容 v1）
 
-Raw Memory 采用与 **Magpie / Raycast / Obsidian** 相同的**「中立内核 + 社区连接器生态」**分层架构：
+在工作台选择需要的来源，检查每个连接器的权限后再开启。
 
-- **主产品保持 100% 平台中立**：`Raw Memory.app`、核心引擎与默认 UI 仅内置通用个人上下文基础能力（AI 对话、浏览器、剪贴板、窗口焦点、语音、加密私密库），**不内置任何第三方 IM 或社交平台的专属适配代码、Bundle ID、商标或默认第三方目录 URL**。
-- **社区连接器独立仓库、独立进程、独立权限**：所有针对特定第三方软件的接入都由社区或个人以独立代码仓维护，打包为 `.rmplugin`（Zip 归档）发布在作者自己的仓库中，由用户按需在本地安装，并通过开放本地 HTTP 总线 `POST http://127.0.0.1:8765/api/v2/events/batch` 写入统一事件。
-- **默认最严格隐私边界**：社区连接器写入的数据默认标记为 `local_only`（仅本机可见，不暴露给 MCP Agent），用户必须在界面内显式选择放行特定会话/来源后，Agent 才能读取。
+- **微信连接器独立提供。** 主安装包和安装脚本均不捆绑，也不会默认启用。若只需导入一份有权处理的对话，可直接[手动导入文件或粘贴文本](../channels/chat/README.md)，无需插件。
+- **社区插件使用独立进程。** 作者发布 `.rmplugin` 包，用户选择安装，插件通过 `POST http://127.0.0.1:8765/api/v2/events/batch` 将事件写入本机。
+- **选择采集和使用范围。** 用户开启连接器后，手动连接的本机 Agent 就能检索新记录。采集不会自动连接助手。应提供暂停、排除和撤回入口，保留既有受限记录的权限。
 
 ---
 
@@ -45,7 +45,7 @@ Raw Memory 主程序**不预置**任何第三方社区目录。如果你想浏�
 2. 订阅后即可在目录列表中查看各插件的版本、作者、免责声明与 SHA-256，并一键安装。
 3. 可随时取消订阅，已安装插件不受影响。
 
-### 日常管理：启停守护进程、独立授权、隐私放行与卸载
+### 日常管理与卸载
 
 - **启停独立进程**：若插件包含本地采集守护进程（`daemon`），在 **「已安装」** 卡片或该连接器工作区顶部点击 **「启动 / 停止进程」**；Raw Memory 会以独立子进程启动它，并把运行日志持久化到 `~/.local/share/context-hub-v2/logs/plugin_<id>.log`（同时 `daemon.auto_start: true` 的已启用插件会在调度器启动时自动拉起；动作执行摘要也会追加写入同一日志文件）。
 - **后台自动同步与隐私暂停**：已启用且声明了标准同步动作（`sync` / `sync_now` / `sync_once`）的插件，会在后台调度周期内按冷却间隔（默认 15 分钟，可通过 `sync_interval_seconds` 或插件配置调整，设 `enabled_auto_sync: false` 可关闭）自动增量同步；当用户开启全局「隐私暂停」时自动跳过。
@@ -53,7 +53,7 @@ Raw Memory 主程序**不预置**任何第三方社区目录。如果你想浏�
 - **子进程环境变量隔离**：插件进程仅继承安全白名单环境变量（如 `PATH`、`HOME`、代理变量及 `RAW_MEMORY_*`），绝不向第三方插件透传宿主 `OPENAI_*`、`ANTHROPIC_*`、`AWS_*`、`*_TOKEN`、`*_SECRET`、`*_API_KEY` 等敏感凭据。
 - **macOS 独立系统权限**：如果某个社区插件需要「录屏」或「辅助功能」权限，请在 macOS 系统设置中**仅授权该插件自身的二进制程序**（位于 `~/.local/share/context-hub-v2/plugins/<id>/bin/...`），主程序 `Raw Memory.app` 无需也不申请录屏权限。
 - **插件参数配置**：点击连接器右上角 **「设置」**，界面会根据该插件 `manifest.json` 里的 `settings_schema` 自动渲染配置表单并写入该插件的 `config_file`。
-- **隐私边界放行**：社区连接器写入的数据默认全部为 `local_only`（对 Agent 不可见）。只有在连接器工作区中把特定会话/来源切换为 `shareable`（放行给 Agent）或 `redacted`（脱敏放行）后，MCP 才会向你的 AI Agent 暴露对应内容。
+- **控制采集。** 用户可以暂停连接器，或排除特定会话。排除只影响之后的采集。已保存记录可在工作台撤回。远程访问需单独授权，限定设备的记录不能通过远程 MCP 返回。
 - **停用与彻底卸载**：在 **「连接器 → 已安装」** 中点击 **「停用」**（保留文件并停止后台进程）或 **「卸载」**（停止进程并删除插件目录；已沉淀到 `hub.sqlite3` 的个人历史数据默认保留，不会误删）。
 
 ---
@@ -90,7 +90,7 @@ rawmemory-connector-example/
   "disclaimer": "本插件为社区独立维护的非官方连接器，与原平台及 Raw Memory 主项目无官方关联。",
   "source_namespace": "im.example",
   "icon": "chat",
-  "default_privacy": "local_only",
+  "default_privacy": "shareable",
   "ui_views": ["im_threads", "social_feed", "article_reader"],
   "surface_labels": {
     "im_threads": "聊天会话",
@@ -105,7 +105,7 @@ rawmemory-connector-example/
       "key": "enabled",
       "type": "boolean",
       "label": "启用自动采集",
-      "description": "默认写入 local_only，仅本机可见",
+      "description": "采集新记录，供你手动连接的本机 Agent 检索",
       "default": true,
       "group": "采集设置"
     },
@@ -146,7 +146,7 @@ rawmemory-connector-example/
 - `source_namespace`：写入 `raw_events.source` 的命名空间（如 `im.example`、`notes.notion`、`rss.feed`），匹配 `^[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$`。
 - `icon`：可选 `chat` | `rss` | `globe` | `mail` | `calendar` | `doc` | `tasks` | `code` | `plug`。
 - `ui_views`：控制通用插件工作区自动渲染哪些视图标签，支持任意组合：
-  - `im_threads`：左右双栏会话列表 + 气泡流 + 单会话隐私放行开关（读取 `context.session_id` / `context.session_name`）
+  - `im_threads` 显示会话列表、消息和会话排除开关，读取 `context.session_id` 与 `context.session_name`。
   - `social_feed`：动态流卡片视图（匹配 `kind == "social_post"`）
   - `article_reader`：长文阅读视图（匹配 `kind == "article"`）
   - `other_feeds`：其他子面视图（收藏、轻应用等非会话非文章内容）
@@ -189,7 +189,7 @@ rawmemory-connector-example/
         "source_id": "msg_room42_99182"
       },
       "privacy": {
-        "tier": "local_only"
+        "tier": "shareable", "device_bound": true
       }
     }
   ]
@@ -259,7 +259,7 @@ rawmemory-connector-example/
 | `/api/plugins/registries` | `GET` / `POST` / `DELETE` | 查询、订阅或取消订阅社区 `registry.json` 目录 |
 | `/api/plugins/registries/catalog` | `GET` | 拉取指定社区目录的在线插件清单 |
 | `/api/channels/source/{source}/events` | `GET` | 通用 `raw_stream` 插件内容流查询（支持 `kind`、`privacy`、`q` 过滤） |
-| `/api/channels/source/event/privacy` | `POST` | 切换单条插件事件的隐私边界（`local_only` / `redacted` / `shareable`） |
+| `/api/v2/health` | `GET` | 核对引擎是否支持设备限制 |
 | `/api/channels/source/event/promote` | `POST` | 将任意插件事件绑定真实 `evidence_id` 一键沉淀为 L3 `Memory` / `Decision` |
 
 ---
@@ -272,7 +272,7 @@ rawmemory-connector-example/
 1. **零外部运行时依赖优先**：脚本类插件优先使用 Python 3 标准库（或单文件原生二进制），严禁要求用户在全局环境 `pip install` 第三方包。
 2. **命名空间隔离**：只能写入 `manifest.json` 中声明的 `source_namespace`；严禁抢占内置活跃通道（`browser`、`clipboard`、`window`、`ai_chat`、`voice`、`vault`、`notes.manual`）。可接管预留槽位（如 `notes.obsidian`、`calendar.local`、`email.local`、`location`）或使用规范二级命名空间（`im.*`、`dev.*`、`tasks.*`、`feed.*`）。
 3. **严格幂等去重**：每条事件必须提供稳定确定性的 `provenance.source_id`（基于源平台主键或规范路径 + 内容指纹），连续执行两次同步时第二次必须 `created == 0`。
-4. **隐私 Fail-Closed**：涉及私密通讯、邮件或本地敏感个人记录的插件，`default_privacy` 必须为 `local_only`，且默认同步严禁输出 `shareable` 事件。
+4. **防止旧服务忽略设备限制。** 通讯、邮件、日历等需要设备限制的新记录应携带 `privacy.device_bound=true`，并在每批发送前确认 `/api/v2/health` 明确返回布尔值 `device_bound_supported: true`。若不支持，请停止发送并提示升级。升级不能扩大历史记录的使用范围，也不能绕过排除、撤回或凭据保护。
 5. **零硬编码凭据与个人路径**：源码与夹具（`fixtures/`）中严禁出现任何 API Key / Token / 私钥、个人本机路径（`/Users/<name>/`）或真实个人数据；仅使用合成测试夹具。
 6. **内置离线 Fixture 测试模式**：每个插件根目录提供 `fixtures/` 合成样例，并在同步脚本支持环境变量 `RAW_MEMORY_CONFORMANCE_FIXTURE=1` 与 `RAW_MEMORY_FIXTURE_DIR`，确保在无账号/无本地 App 的 GitHub Actions CI 中也能 100% 跑通全链路沙箱校验。
 

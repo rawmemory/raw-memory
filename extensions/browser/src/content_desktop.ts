@@ -10,10 +10,12 @@ if (typeof chrome !== 'undefined' && aiSite(location.href)) {
   let aiStatus: ReturnType<typeof monitorAiPage> | undefined;
   if (chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-      if (msg?.type === 'AI_HISTORY_READ') return false; // Dedicated async listener.
       if (msg?.type === 'APPLY_BLIND_FILL') {
         return handleBlindFillMessage(msg, sender, sendResponse);
       }
+      // Only answer commands owned by this listener. A synchronous catch-all
+      // would preempt the dedicated history and optional manual readers.
+      if (!['GET_PAGE_STATUS', 'CAPTURE_NOW', 'MARK_NOTE', 'CLIP_SELECTION'].includes(msg?.type)) return false;
       // Never downgrade an AI conversation to a generic Note or excerpt.
       if ((msg?.type === 'MARK_NOTE' || msg?.type === 'CLIP_SELECTION') &&
           msg.pageUrl === location.href && !chrome.extension?.inIncognitoContext) {

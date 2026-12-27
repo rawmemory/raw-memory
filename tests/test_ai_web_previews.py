@@ -80,7 +80,8 @@ def test_preview_is_local_replayable_and_withdrawn(client, tmp_path):
     assert result.headers["cache-control"] == "no-store"
     store = HubStore(tmp_path)
     assert images[0]["png"] not in json.dumps(store.get_raw(turn["id"]))
-    assert not store.list_raw(sources=["ai_chat"], agent=True)
+    agent_turn, = store.list_raw(sources=["ai_chat"], agent=True)
+    assert agent_turn["id"] == turn["id"] and images[0]["png"] not in json.dumps(agent_turn)
     data["observed_at"] += 1
     body.pop("images")
     assert client.post(CAPTURE, json=data, headers=HEAD).status_code == 200

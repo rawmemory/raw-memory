@@ -5,7 +5,7 @@ import { bindHistoryPanel } from './history_panel';
 import { feedAllowed, feedProfiles, feedSite } from './feed_recipe';
 import { BROWSER_LABELS, pageRef } from './page_evidence';
 import { extractDomain, isAiDomainBlocked, isDomainBlocked } from './sanitizer';
-import { DEFAULT_SETTINGS, isLocalHubUrl, type ClipPrivacySetting, type ClipSelectionResult, type ExtensionSettings, type PageLiveStatus } from './types';
+import { DEFAULT_SETTINGS, isLocalHubUrl, type ClipSelectionResult, type ExtensionSettings, type PageLiveStatus } from './types';
 
 const el = (id: string) => document.getElementById(id)!;
 const input = (id: string) => el(id) as HTMLInputElement;
@@ -355,7 +355,8 @@ function renderSettings() {
     dwell.add(new Option(settings.minDwellMs / 1000 + ' 秒', value));
   }
   dwell.value = value;
-  select('clipPrivacyTier').value = settings.clipPrivacyTier || 'auto';
+  el('legacyClipLimit').hidden = settings.clipPrivacyTier !== 'local_only';
+  input('allowNewClips').checked = false;
   const endpoint = select('endpoint');
   endpoint.value = settings.hubUrl;
   if (endpoint.selectedIndex < 0) endpoint.value = '';
@@ -404,8 +405,9 @@ async function saveSettings() {
   else if (input('clearToken').checked) patch.ownerToken = '';
   const minDwellMs = Number(select('minDwell').value);
   if (minDwellMs !== settings.minDwellMs) patch.minDwellMs = minDwellMs;
-  const tier = select('clipPrivacyTier').value as ClipPrivacySetting;
-  if (tier !== settings.clipPrivacyTier) patch.clipPrivacyTier = tier;
+  if (settings.clipPrivacyTier === 'local_only' && input('allowNewClips').checked) {
+    patch.clipPrivacyTier = 'auto';
+  }
   const browser = select('browserLabel');
   if (browser.selectedIndex >= 0 && browser.value !== settings.browserLabel) patch.browserLabel = browser.value;
 
@@ -639,6 +641,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const { sourceId, activeHubUrl, clipTabId } = clip;
     const res = await chrome.runtime.sendMessage({ type: 'REVOKE_EVENT', sourceId, activeHubUrl, clipTabId }).catch(() => null);
     if (lastClip !== clip) return;
+    if (res?.error === 'permission_denied' || res?.error === 'forbidden') {
+      clipReceipt();
+      return feedback('未确认撤销，请在工作台核对并删除这条剪藏');
+    }
     if (!res?.ok) return clipReceipt('未能撤销，请重试', clip);
     clipReceipt();
     feedback(res.removedFromSpool && !res.revokedOnHub ? '已从待补传队列移除' : '已撤销剪藏');

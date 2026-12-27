@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import hashlib
+import json
 import math
 import os
 import platform
+import secrets
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from context_hub import aggregate_changes
+from context_hub.atomic_io import exclusive_file_lock
 from context_hub.curation_rules import (
     load_curator_skill,
     reset_curator_skill,
@@ -24,6 +30,7 @@ from context_hub.curation_rules import (
 from context_hub.dream_runner import (
     compute_next_scheduled_run_ms,
     detect_dream_runners,
+    dream_config_path,
     is_capture_privacy_paused,
     load_dream_config,
     run_daily_dream,
@@ -31,7 +38,11 @@ from context_hub.dream_runner import (
 )
 from context_hub.mcp_server import default_data_dir
 from context_hub.md_memory import MarkdownMemoryStore
-from context_hub.md_memory_bridge import is_markdown_memory_active, memory_root_dir
+from context_hub.md_memory_bridge import (
+    _filter_l0_visible_cards,
+    is_markdown_memory_active,
+    memory_root_dir,
+)
 from context_hub.remote_mcp import audit_file_path, read_remote_audit
 from context_hub.store import HubStore, HubStoreError
 
@@ -45,6 +56,8 @@ class DreamOpenAICompatIn(BaseModel):
 
 
 class DreamConfigPatchIn(BaseModel):
+    schedule_action: Literal["enable", "pause", "reschedule"] | None = None
+    schedule_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     enabled: bool | None = None
     runner_mode: str | None = None
     model_tier: str | None = None
@@ -97,13 +110,91 @@ class DreamLifecycleSweepIn(BaseModel):
     max_unused_days: int = Field(default=30, ge=1, le=365)
 
 
+def _desktop_runtime() -> bool:
+    # A damaged bundle must not turn into an external-engine installation.
+    root = Path(sys.prefix)
+    return root.parts[-3:] == ("Contents", "Resources", "runtime") and root.parents[2].suffix == ".app"
+
+
+def _app_schedule(data_dir: Path, cfg: dict[str, Any]) -> tuple[Path | None, str, str]:
+    from context_collectors.service import app_dream_state
+
+    from .desktop_setup import _app_runtime_bin
+
+    runtime = None
+    state = "unavailable"
+    stamp = None
+    try:
+        runtime = _app_runtime_bin()
+        if runtime is not None:
+            state = app_dream_state(data_dir, runtime, cfg)
+        path = dream_config_path(data_dir)
+        if path.exists():
+            info = path.lstat()
+            stamp = (info.st_ino, info.st_mtime_ns)
+    except (ValueError, OSError, RuntimeError):
+        state = "unavailable"
+    revision = json.dumps([str(data_dir), str(runtime), state, cfg, stamp], sort_keys=True)
+    return runtime, state, hashlib.sha256(revision.encode()).hexdigest()
+
+
+def _update_app_dream(data_dir: Path, body: DreamConfigPatchIn, patch: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    from context_collectors.service import DreamScheduleError, update_app_dream_schedule
+
+    action = body.schedule_action
+    try:
+        lock = data_dir / ".dream-settings.lock"
+        if lock.is_symlink() or (lock.exists() and not lock.is_file()):
+            raise HTTPException(409, "请先检查整理设置锁文件。")
+        with exclusive_file_lock(lock):
+            current = load_dream_config(data_dir)
+            runtime, state, revision = _app_schedule(data_dir, current)
+            if (action or body.schedule_revision) and body.schedule_revision != revision:
+                raise HTTPException(409, "整理设置已在其他窗口更改，请刷新后重新确认。")
+            if dream_config_path(data_dir).is_symlink():
+                raise HTTPException(409, "请先检查整理设置文件。")
+            if not action:
+                # Older Workbench forms post the entire config on every save.
+                for key in ("enabled", "schedule_hour", "schedule_minute"):
+                    patch.pop(key, None)
+                return (save_dream_config(data_dir, patch) if patch else current), False
+            if runtime is None or state not in {"off", "configured"}:
+                raise HTTPException(409, "无法确认任务归属，请在原安装版本中管理定时整理。")
+            if (action == "enable") != (state == "off") or body.enabled is not (action != "pause"):
+                raise HTTPException(409, "定时状态已变化，请刷新后重新确认。")
+            if action == "pause":
+                patch.pop("schedule_hour", None)
+                patch.pop("schedule_minute", None)
+            else:
+                candidate = {**current, **patch}
+                if action == "reschedule" and all(
+                    candidate[k] == current[k] for k in ("schedule_hour", "schedule_minute")
+                ):
+                    raise HTTPException(409, "请选择新的定时时间。")
+                if "openai_compat" in patch:
+                    candidate["openai_compat"] = {**current.get("openai_compat", {}), **patch["openai_compat"]}
+                if not detect_dream_runners(data_dir, config=candidate)["has_automated_runner"]:
+                    raise HTTPException(409, "请先手动连接可用于整理的助手，或选择已配置的模型。")
+            return update_app_dream_schedule(data_dir, runtime, current, patch, action), True
+    except DreamScheduleError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(503, "无法保存整理设置，请检查本机文件权限。") from exc
+
+
 def _scheduler_snapshot(data_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     plist_path = Path.home() / "Library" / "LaunchAgents" / "app.rawmemory.dream.plist"
     host_mode = "app-owned" if os.environ.get("RAW_MEMORY_NATIVE_HOST") == "1" else "standalone"
+    app = {}
+    if _desktop_runtime():
+        _, state, revision = _app_schedule(data_dir, cfg)
+        app = {"app_schedule": state, "schedule_revision": revision}
+        cfg = {**cfg, "enabled": state == "configured"}
     return {
+        **app,
         "platform": platform.system(),
         "engine_host_mode": host_mode,
-        "launchagent_installed": plist_path.is_file(),
+        "launchagent_installed": cfg["enabled"] if app else plist_path.is_file(),
         "launchagent_plist": str(plist_path),
         "enabled": bool(cfg.get("enabled", True)),
         "schedule_label": f"{int(cfg.get('schedule_hour', 23)):02d}:{int(cfg.get('schedule_minute', 30)):02d}",
@@ -113,7 +204,7 @@ def _scheduler_snapshot(data_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def _try_sync_launchagent(data_dir: Path, cfg: dict[str, Any]) -> dict[str, Any] | None:
-    if platform.system() != "Darwin":
+    if _desktop_runtime() or platform.system() != "Darwin":
         return None
     # Safety: never mutate the user's live ~/Library/LaunchAgents when running against a temp/test data_dir
     try:
@@ -206,6 +297,7 @@ def compute_today_pulse(
     data_dir: Path | None = None,
     links_total_override: int | None = None,
     md_cards_override: list[tuple[Any, int]] | None = None,
+    _md_deadlines: list[int] | None = None,
     rhythm_override: dict[str, Any] | None = None,
     _rhythm_meta_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -240,16 +332,29 @@ def compute_today_pulse(
     md_recent_feed: list[dict[str, Any]] = []
 
     if md_active and data_dir is not None:
+        ms = MarkdownMemoryStore(memory_root_dir(data_dir))
+        entries = ms.load_manifest()["entries"]
         if md_cards_override is not None:
             card_entries = list(md_cards_override)
         else:
-            ms = MarkdownMemoryStore(memory_root_dir(data_dir))
-            md_cards = ms.list_cards(include_archived=False, include_expired=False)
+            md_cards = ms.list_cards(status="active", include_expired=True)
             card_entries = sorted(
                 ((c, md_card_timestamp_ms(c, ms.root)) for c in md_cards),
                 key=lambda pair: (pair[1], pair[0].id),
                 reverse=True,
             )
+        # Reusing parsed files must never reuse a grant or extend a validity window.
+        if _md_deadlines is not None:
+            _md_deadlines.extend(
+                deadline for c, _ in card_entries for deadline in (c.expires_at_ms, c.valid_at_ms)
+                if deadline and deadline > now_ts_ms
+            )
+        visible = _filter_l0_visible_cards(
+            data_dir, [c for c, _ in card_entries if c.kind not in {"project", "user_profile"}
+                       and c.status == "active" and c.available()], conn=conn,
+        )
+        times = {c.rel_path: ts for c, ts in card_entries}
+        card_entries = [(c, times[c.rel_path]) for c in visible]
         all_ev_ids = sorted({eid for c, _ in card_entries for eid in c.evidence_ids})
         ev_source_by_id: dict[str, str] = {}
         if all_ev_ids and "raw_events" in tables:
@@ -257,9 +362,11 @@ def compute_today_pulse(
                 chunk = all_ev_ids[idx : idx + 400]
                 ph = ",".join("?" for _ in chunk)
                 for er in conn.execute(
-                    f"SELECT id, source FROM raw_events WHERE deleted = 0 AND id IN ({ph})",
+                    f"SELECT id, source, valid_until FROM raw_events WHERE deleted = 0 AND id IN ({ph})",
                     chunk,
                 ).fetchall():
+                    if _md_deadlines is not None and er["valid_until"] is not None:
+                        _md_deadlines.append(int(er["valid_until"]))
                     if er["source"]:
                         ev_source_by_id[str(er["id"])] = str(er["source"]).strip()
 
@@ -279,26 +386,18 @@ def compute_today_pulse(
         decisions_count = len(dec_entries)
         new_this_week = sum(1 for _, ts in mem_entries if ts >= week_ago_ms)
 
-        if "memories" in tables:
-            m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
-            if "usage_count" in m_cols:
-                u_row = conn.execute(
-                    "SELECT COALESCE(SUM(usage_count), 0) AS total_recalls FROM memories WHERE deleted = 0"
-                ).fetchone()
-                if u_row is not None:
-                    total_recalls = int(u_row["total_recalls"] or 0)
-            if "last_used_at" in m_cols:
-                w_row = conn.execute(
-                    "SELECT COUNT(*) FROM memories WHERE deleted = 0 AND last_used_at IS NOT NULL AND last_used_at >= ?",
-                    (week_ago_ms,),
-                ).fetchone()
-                if w_row is not None:
-                    used_this_week = int(w_row[0] or 0)
+        def _version(c: Any) -> dict[str, Any]:
+            entry = entries.get(c.rel_path, {})
+            return {
+                "sha256": c.sha256, "privacy": c.privacy_tier,
+                "revision": entry.get("revision") or entry.get("sqlite_revision") or 1,
+            }
 
         if mem_entries:
             top_c, top_ts = mem_entries[0]
             top_memory = {
                 "id": top_c.id,
+                **_version(top_c),
                 "rel_path": top_c.rel_path,
                 "title": top_c.title,
                 "body": (top_c.body or top_c.summary)[:240],
@@ -315,6 +414,7 @@ def compute_today_pulse(
             md_echoes.append(
                 {
                     "id": c.id,
+                    **_version(c),
                     "rel_path": c.rel_path,
                     "title": c.title,
                     "body": c.body or c.summary,
@@ -341,14 +441,13 @@ def compute_today_pulse(
                     "body": c.body or c.summary,
                     "kind": c.kind,
                     "procedural": c.kind == "workflow",
-                    "privacy": "shareable",
+                    **_version(c),
                     "verified": c.author == "owner",
                     "primary_source": primary_src,
                     "usage_count": 0,
                     "last_used_at": None,
                     "created_at": ts,
                     "updated_at": ts,
-                    "revision": 1,
                     "project": c.project,
                     "evidence_count": ev_cnt,
                     "is_manual_only": is_man,
@@ -367,7 +466,7 @@ def compute_today_pulse(
                     "procedural": c.kind == "workflow",
                     "title": c.title,
                     "body": (c.body or c.summary)[:360],
-                    "privacy": "shareable",
+                    **_version(c),
                     "verified": c.author == "owner",
                     "project": c.project,
                     "primary_source": primary_src,
@@ -375,7 +474,6 @@ def compute_today_pulse(
                     "last_used_at": None,
                     "created_at": ts,
                     "updated_at": ts,
-                    "revision": 1,
                     "evidence_count": ev_cnt,
                     "is_manual_only": False if is_dec else is_man,
                 }
@@ -958,7 +1056,8 @@ def compute_today_pulse(
 
     return {
         "recall": {
-            "total_recalls": total_recalls,
+            # Active Markdown cards do not inherit retired SQL usage counters.
+            "total_recalls": None if md_active and memories_count + decisions_count else total_recalls,
             "used_this_week": used_this_week,
             "used_this_week_memories": used_this_week,
             "new_this_week_memories": new_this_week,
@@ -984,7 +1083,30 @@ def build_dream_router(store: HubStore) -> APIRouter:
     """Expose `/api/v1/dream/*` and `/api/v1/today/pulse` endpoints cleanly decoupled from legacy routes."""
     router = APIRouter()
     run_lock = threading.Lock()
-    state: dict[str, Any] = {"running": False, "last_result": None}
+    state: dict[str, Any] = {"running": False, "last_result": None, "request": None}
+
+    def _manual_progress() -> dict[str, Any]:
+        # One snapshot binds poll results to the click that initiated a run.
+        with run_lock:
+            return {
+                "running_now": bool(state["running"]),
+                "last_manual_result": state["last_result"],
+                "manual_request_id": state["request"],
+            }
+
+    @router.get("/api/v1/dream/manual-progress")
+    def manual_progress() -> dict[str, Any]:
+        """Poll the originating request without re-probing clients or returning model output."""
+        snapshot = _manual_progress()
+        result = snapshot.pop("last_manual_result") or {}
+        run = result.get("run") or {}
+        return {
+            **snapshot,
+            "status": result.get("status"),
+            "memories_added": int(run.get("memories_added") or 0),
+            "decisions_added": int(run.get("decisions_added") or 0),
+        }
+
     pulse_ro: dict[str, Any] = {
         "lock": threading.Lock(),
         "conn": None,
@@ -993,11 +1115,14 @@ def build_dream_router(store: HubStore) -> APIRouter:
         "cache_data": None,
         "md_sig": None,
         "md_cards": None,
+        "md_deadline": None,
         "rhythm_inode": None,
         "rhythm_max_rowid": 0,
         "rhythm_reconciled_at": 0.0,
         "rhythm_meta": None,
         "links_inode": None,
+        "links_revision": None,
+        "links_generation": 0,
         "links_count": None,
         "links_max_rowid": 0,
         "links_reconciled_at": 0.0,
@@ -1016,6 +1141,8 @@ def build_dream_router(store: HubStore) -> APIRouter:
         pulse_ro["rhythm_reconciled_at"] = 0.0
         pulse_ro["rhythm_meta"] = None
         pulse_ro["links_inode"] = None
+        pulse_ro["links_revision"] = None
+        pulse_ro["links_generation"] += 1
         pulse_ro["links_count"] = None
         pulse_ro["links_max_rowid"] = 0
         pulse_ro["links_reconciled_at"] = 0.0
@@ -1027,6 +1154,8 @@ def build_dream_router(store: HubStore) -> APIRouter:
         db_path: Path, expected_inode: tuple[int, int], done_ev: threading.Event | None = None
     ) -> None:
         """Compute exact `SELECT COUNT(*) FROM links` on a dedicated RO connection without holding `pulse_ro["lock"]`."""
+        generation = pulse_ro["links_generation"]
+
         def _worker() -> None:
             try:
                 st_now = db_path.stat()
@@ -1045,6 +1174,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                     bg_conn.execute("PRAGMA cache_size = -16000")
                     bg_conn.execute("BEGIN")
                     try:
+                        snap_revision = aggregate_changes.revision(bg_conn, "links")
                         has_tbl = bg_conn.execute(
                             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='links'"
                         ).fetchone()
@@ -1063,12 +1193,16 @@ def build_dream_router(store: HubStore) -> APIRouter:
                         bg_conn.close()
 
                 with pulse_ro["lock"]:
-                    if pulse_ro["inode"] is None or pulse_ro["inode"] == expected_inode:
+                    if (
+                        pulse_ro["links_generation"] == generation
+                        and pulse_ro["inode"] in (None, expected_inode)
+                    ):
                         changed = (
                             pulse_ro["links_count"] != exact_cnt
                             or int(pulse_ro["links_max_rowid"] or 0) != snap_max_rid
                         )
                         pulse_ro["links_inode"] = expected_inode
+                        pulse_ro["links_revision"] = snap_revision
                         pulse_ro["links_count"] = exact_cnt
                         pulse_ro["links_max_rowid"] = snap_max_rid
                         pulse_ro["links_reconciled_at"] = time.monotonic()
@@ -1079,8 +1213,8 @@ def build_dream_router(store: HubStore) -> APIRouter:
                 pass
             finally:
                 with pulse_ro["lock"]:
-                    pulse_ro["links_refreshing"] = False
                     if pulse_ro.get("links_refresh_ev") is done_ev:
+                        pulse_ro["links_refreshing"] = False
                         pulse_ro["links_refresh_ev"] = None
                 if done_ev is not None:
                     done_ev.set()
@@ -1106,29 +1240,23 @@ def build_dream_router(store: HubStore) -> APIRouter:
             return 0
         mr = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM links").fetchone()
         cur_max_rid = int(mr[0] or 0) if mr is not None else 0
-        if cur_max_rid == 0:
-            pulse_ro["links_inode"] = inode
-            pulse_ro["links_count"] = 0
-            pulse_ro["links_max_rowid"] = 0
-            pulse_ro["links_reconciled_at"] = now_mono
-            return 0
-
-        # Small/medium tables (including all unit tests): exact inline COUNT(*) takes < 2ms.
-        if cur_max_rid <= _LINKS_EXACT_INLINE_THRESHOLD:
-            cr = conn.execute("SELECT COUNT(*) FROM links").fetchone()
-            cnt = int(cr[0] or 0) if cr is not None else 0
-            pulse_ro["links_inode"] = inode
-            pulse_ro["links_count"] = cnt
-            pulse_ro["links_max_rowid"] = cur_max_rid
-            pulse_ro["links_reconciled_at"] = now_mono
-            return cnt
-
+        revision = aggregate_changes.revision(conn, "links")
+        # An older warmup or TTL worker cannot publish over this newer read.
+        pulse_ro["links_generation"] += 1
         prev_cnt = pulse_ro["links_count"]
         prev_max_rid = int(pulse_ro["links_max_rowid"] or 0)
         prev_inode = pulse_ro["links_inode"]
         prev_rec_at = float(pulse_ro["links_reconciled_at"] or 0.0)
 
-        if prev_inode == inode and prev_cnt is not None and cur_max_rid >= prev_max_rid:
+        if (
+            not force_refresh
+            and cur_max_rid > _LINKS_EXACT_INLINE_THRESHOLD
+            and revision is not None
+            and revision == pulse_ro["links_revision"]
+            and prev_inode == inode
+            and prev_cnt is not None
+            and cur_max_rid >= prev_max_rid
+        ):
             delta_span = cur_max_rid - prev_max_rid
             if delta_span <= _LINKS_MAX_DELTA_ROWS:
                 if delta_span > 0:
@@ -1141,17 +1269,18 @@ def build_dream_router(store: HubStore) -> APIRouter:
                     new_cnt = int(prev_cnt)
                 pulse_ro["links_count"] = new_cnt
                 pulse_ro["links_max_rowid"] = cur_max_rid
-                if (force_refresh or (now_mono - prev_rec_at) >= _LINKS_RECONCILE_TTL_SEC) and not pulse_ro["links_refreshing"]:
+                if (now_mono - prev_rec_at) >= _LINKS_RECONCILE_TTL_SEC and not pulse_ro["links_refreshing"]:
                     ev = threading.Event()
                     pulse_ro["links_refreshing"] = True
                     pulse_ro["links_refresh_ev"] = ev
                     _spawn_links_reconcile_bg(db_path, inode, ev)
                 return new_cnt
 
-        # Cold start on huge DB or tail-delete/massive-backfill: exact recount once, then incremental forever after.
+        # Manual refresh, delete, backfill, cold start or legacy read-only archive.
         cr = conn.execute("SELECT COUNT(*) FROM links").fetchone()
         cnt = int(cr[0] or 0) if cr is not None else 0
         pulse_ro["links_inode"] = inode
+        pulse_ro["links_revision"] = revision
         pulse_ro["links_count"] = cnt
         pulse_ro["links_max_rowid"] = cur_max_rid
         pulse_ro["links_reconciled_at"] = now_mono
@@ -1163,6 +1292,8 @@ def build_dream_router(store: HubStore) -> APIRouter:
         now_local: datetime.datetime,
         now_mono: float,
         *,
+        raw_revision: tuple[int, int] | None,
+        meta_out: dict[str, Any],
         force_refresh: bool = False,
     ) -> tuple[dict[str, Any] | None, int]:
         """Try O(delta) append-only rhythm update for today's raw_events; returns (rhythm_override, cur_max_raw_rowid)."""
@@ -1184,10 +1315,12 @@ def build_dream_router(store: HubStore) -> APIRouter:
             force_refresh
             or pulse_ro["rhythm_inode"] != inode
             or not isinstance(meta, dict)
+            or raw_revision is None
+            or raw_revision != meta.get("raw_revision")
             or meta.get("day_key") != day_key
             or meta.get("tz_offset_sec") != tz_off_sec
             or prev_max_rid <= 0
-            or cur_max_rid <= prev_max_rid
+            or cur_max_rid < prev_max_rid
             or (cur_max_rid - prev_max_rid) > _RHYTHM_MAX_DELTA_ROWS
             or (now_mono - prev_rec_at) >= _RHYTHM_RECONCILE_TTL_SEC
         ):
@@ -1233,9 +1366,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
         streak_ending_yesterday = int(meta["streak_ending_yesterday"])
         streak_days = streak_ending_yesterday + (1 if today_count > 0 else 0)
 
-        meta["today_count"] = today_count
-        meta["active_sources_set"] = sources_set
-        pulse_ro["rhythm_max_rowid"] = cur_max_rid
+        meta_out.update(meta, today_count=today_count, active_sources_set=sources_set)
         return (
             {
                 "raw_counts": [*past6, today_count],
@@ -1268,6 +1399,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
     # app-owned desktop installs activate nightly AutoDream scheduling out of the box.
     if (
         platform.system() == "Darwin"
+        and not _desktop_runtime()
         and os.environ.get("RAW_MEMORY_DISABLE_WARMUP") != "1"
         and not os.environ.get("PYTEST_CURRENT_TEST")
     ):
@@ -1293,7 +1425,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
         db_path = store.data_dir / "hub.sqlite3"
         audit_path = audit_file_path(store.data_dir)
         now_local = datetime.datetime.now().astimezone()
-        md_sig = md_memory_dir_signature(store.data_dir)
+        md_sig = (now_local.date(), md_memory_dir_signature(store.data_dir))
         # If startup warmup is currently scanning `links` on a cold DB, coalesce onto its
         # completion outside `pulse_ro["lock"]` so we never run two simultaneous 1.88M-row scans.
         wait_boot_ev: threading.Event | None = None
@@ -1324,6 +1456,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                         saved_links = (
                             (
                                 pulse_ro["links_inode"],
+                                pulse_ro["links_revision"],
                                 pulse_ro["links_count"],
                                 pulse_ro["links_max_rowid"],
                                 pulse_ro["links_reconciled_at"],
@@ -1347,6 +1480,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                         if saved_links is not None:
                             (
                                 pulse_ro["links_inode"],
+                                pulse_ro["links_revision"],
                                 pulse_ro["links_count"],
                                 pulse_ro["links_max_rowid"],
                                 pulse_ro["links_reconciled_at"],
@@ -1357,7 +1491,11 @@ def build_dream_router(store: HubStore) -> APIRouter:
                     dv = int(dv_row[0]) if dv_row is not None else 0
                     day_key = now_local.date().isoformat()
                     cache_key = (inode, dv, day_key, now_local.hour, audit_sig, md_sig)
-                    if not refresh and pulse_ro["cache_key"] == cache_key and pulse_ro["cache_data"] is not None:
+                    deadline = pulse_ro["md_deadline"]
+                    if (
+                        not refresh and pulse_ro["cache_key"] == cache_key and pulse_ro["cache_data"] is not None
+                        and (deadline is None or int(now_local.timestamp() * 1000) < deadline)
+                    ):
                         return pulse_ro["cache_data"]
 
                     # Reuse parsed Markdown memory cards across DB data_version bumps when `.md` files are untouched.
@@ -1367,7 +1505,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                             md_cards_cached = pulse_ro["md_cards"]
                         else:
                             ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
-                            md_cards_raw = ms.list_cards(include_archived=False, include_expired=False)
+                            md_cards_raw = ms.list_cards(status="active", include_expired=True)
                             md_cards_cached = sorted(
                                 ((c, md_card_timestamp_ms(c, ms.root)) for c in md_cards_raw),
                                 key=lambda pair: (pair[1], pair[0].id),
@@ -1395,27 +1533,34 @@ def build_dream_router(store: HubStore) -> APIRouter:
                             now_mono,
                             force_refresh=refresh,
                         )
+                        raw_revision = aggregate_changes.revision(conn, "raw_events")
+                        rhythm_meta_out: dict[str, Any] = {}
                         rhythm_override, cur_max_raw_rid = _try_incremental_rhythm_locked(
                             conn,
                             inode,
                             now_local,
                             now_mono,
+                            raw_revision=raw_revision,
+                            meta_out=rhythm_meta_out,
                             force_refresh=refresh,
                         )
-                        rhythm_meta_out: dict[str, Any] = {}
+                        deadlines: list[int] = []
                         data = compute_today_pulse(
                             conn,
                             now_dt=now_local,
                             data_dir=store.data_dir,
                             links_total_override=links_total_val,
                             md_cards_override=md_cards_cached,
+                            _md_deadlines=deadlines,
                             rhythm_override=rhythm_override,
                             _rhythm_meta_out=rhythm_meta_out if rhythm_override is None else None,
                         )
-                        if rhythm_override is None and rhythm_meta_out:
+                        if rhythm_meta_out:
+                            rhythm_meta_out["raw_revision"] = raw_revision
                             pulse_ro["rhythm_inode"] = inode
                             pulse_ro["rhythm_max_rowid"] = cur_max_raw_rid
-                            pulse_ro["rhythm_reconciled_at"] = now_mono
+                            if rhythm_override is None:
+                                pulse_ro["rhythm_reconciled_at"] = now_mono
                             pulse_ro["rhythm_meta"] = rhythm_meta_out
                     finally:
                         if in_tx:
@@ -1423,6 +1568,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                                 conn.execute("COMMIT")
                     pulse_ro["cache_key"] = (inode, dv_snap, day_key, now_local.hour, audit_sig, md_sig)
                     pulse_ro["cache_data"] = data
+                    pulse_ro["md_deadline"] = min(deadlines, default=None)
                     return data
                 except sqlite3.Error:
                     _close_pulse_ro_locked()
@@ -1438,8 +1584,9 @@ def build_dream_router(store: HubStore) -> APIRouter:
         sticky = str(latest_ok.get("runner_kind") or "") if latest_ok else None
         runners = detect_dream_runners(store.data_dir, config=cfg, preferred_sticky_runner=sticky)
         skill = load_curator_skill(store.data_dir)
+        scheduler = _scheduler_snapshot(store.data_dir, cfg)
         return {
-            "config": cfg,
+            "config": {**cfg, "enabled": scheduler["enabled"]},
             "runners": runners,
             "curator_skill": {
                 "name": skill["name"],
@@ -1449,11 +1596,10 @@ def build_dream_router(store: HubStore) -> APIRouter:
                 "default_goal": skill["default_goal"],
                 "model_policy": skill["model_policy"],
             },
-            "scheduler": _scheduler_snapshot(store.data_dir, cfg),
+            "scheduler": scheduler,
             "latest_run": latest,
             "latest_succeeded_run": latest_ok,
-            "running_now": bool(state["running"]),
-            "last_manual_result": state["last_result"],
+            **_manual_progress(),
         }
 
     @router.get("/api/v1/dream/skill")
@@ -1476,17 +1622,22 @@ def build_dream_router(store: HubStore) -> APIRouter:
 
     @router.post("/api/v1/dream/config")
     def update_dream_config(body: DreamConfigPatchIn) -> dict[str, Any]:
-        patch = body.model_dump(exclude_none=True)
-        cfg = save_dream_config(store.data_dir, patch)
-        synced = _try_sync_launchagent(store.data_dir, cfg)
+        patch = body.model_dump(exclude_none=True, exclude={"schedule_action", "schedule_revision"})
+        if _desktop_runtime():
+            cfg, changed = _update_app_dream(store.data_dir, body, patch)
+            synced = {"loaded": cfg["enabled"], "enabled": cfg["enabled"]} if changed else None
+        else:
+            cfg = save_dream_config(store.data_dir, patch)
+            synced = _try_sync_launchagent(store.data_dir, cfg)
         latest_ok = store.get_latest_dream_run(status="succeeded")
         sticky = str(latest_ok.get("runner_kind") or "") if latest_ok else None
         runners = detect_dream_runners(store.data_dir, config=cfg, preferred_sticky_runner=sticky)
+        scheduler = _scheduler_snapshot(store.data_dir, cfg)
         return {
             "ok": True,
-            "config": cfg,
+            "config": {**cfg, "enabled": scheduler["enabled"]},
             "runners": runners,
-            "scheduler": _scheduler_snapshot(store.data_dir, cfg),
+            "scheduler": scheduler,
             "launchagent_synced": synced,
         }
 
@@ -1501,8 +1652,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
     def get_dream_runs(limit: int = Query(default=15, ge=1, le=50)) -> dict[str, Any]:
         return {
             "runs": store.list_dream_runs(limit=limit),
-            "running_now": bool(state["running"]),
-            "last_manual_result": state["last_result"],
+            **_manual_progress(),
         }
 
     @router.post("/api/v1/dream/run-now")
@@ -1528,7 +1678,9 @@ def build_dream_router(store: HubStore) -> APIRouter:
                     "status": "already_running",
                     "message": "AutoDream 正在整理中，请稍候片刻…",
                 }
+            request_id = secrets.token_urlsafe(16)
             state["running"] = True
+            state["request"] = request_id
             state["last_result"] = None
 
         def _worker() -> None:
@@ -1543,18 +1695,24 @@ def build_dream_router(store: HubStore) -> APIRouter:
                     runner_override=req.runner,
                     goal=req.goal,
                 )
+            except Exception:
+                # Adapter exceptions may include sensitive material.
+                res = {"ok": False, "status": "failed", "message": "整理中断，请检查模型设置和授权范围。"}
+            with run_lock:
                 state["last_result"] = res
-            except Exception as exc:
-                state["last_result"] = {"ok": False, "status": "failed", "message": str(exc)[:300]}
-            finally:
-                with contextlib.suppress(Exception), run_lock:
-                    state["running"] = False
+                state["running"] = False
 
         t = threading.Thread(target=_worker, name="raw-memory-dream-run-now", daemon=True)
-        t.start()
+        try:
+            t.start()
+        except RuntimeError:
+            with run_lock:
+                state["running"] = False
+            raise HTTPException(503, "dream_start_failed") from None
         return {
             "ok": True,
             "accepted": True,
+            "manual_request_id": request_id,
             "status": "running",
             "message": "已启动后台记忆整理，完成后主 Feed 会自动刷新。",
         }

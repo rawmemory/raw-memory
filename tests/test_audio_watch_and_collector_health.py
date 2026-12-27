@@ -664,7 +664,8 @@ def test_native_macos_swift_guards_audio_watch_voice_counts_and_periodic_calenda
     assert 'triggerCollectorSync("audio")' in state_swift
     assert "periodicCalendarSyncInterval" in state_swift
     assert "maybeRunPeriodicCalendarSync()" in state_swift
-    assert 'defaultPrivacyTier: "local_only"' in state_swift
+    assert 'isConnectorEnabled("calendar.local")' in state_swift
+    assert "defaultPrivacyTier" not in state_swift
     assert "promptIfNeeded: false" in state_swift
 
 

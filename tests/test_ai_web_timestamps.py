@@ -104,7 +104,7 @@ def test_delayed_provenance_upgrade_and_conflict_are_replay_safe(tmp_path):
     assert row["context"]["timestamp_status"] == "conflict"
     assert web_proof(row["context"])["web_timestamp_ms"] is None
     assert row["content"]["text"] == "Revised web text"
-    assert not store.list_raw(agent=True)
+    assert len(store.list_raw(agent=True)) == 1 and row["privacy"]["device_bound"]
     store.delete_raw(row["id"])
     store = replay(store, tmp_path)
     assert capture(store, at=SENT, time_source="dom") == {"deleted_skipped": 1}

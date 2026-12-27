@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import plistlib
+import shlex
 import shutil
 import subprocess
 import zipfile
@@ -143,7 +144,7 @@ def _make_exec(path: Path, body: str) -> None:
 
 
 def test_install_beta_intel_mac_registers_persistent_launchagents_and_checks_health(tmp_path: Path) -> None:
-    root = tmp_path / "intel-install"
+    root = tmp_path / "intel install"
     home = root / "home"
     assets = root / "artifacts"
     tools = root / "tools"
@@ -162,6 +163,18 @@ def test_install_beta_intel_mac_registers_persistent_launchagents_and_checks_hea
 
     # Simulate Intel Mac (Darwin x86_64)
     _make_exec(tools / "uname", 'if [ "$1" = "-s" ]; then echo Darwin; else echo x86_64; fi')
+    (root / "health.json").write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "service": "raw-memory-workbench",
+                "engine_host_mode": "standalone",
+                "version": "1.2.3b4",
+                "data_dir": str(home / ".local/share/context-hub-v2"),
+            }
+        ),
+        encoding="utf-8",
+    )
     _make_exec(
         tools / "uv",
         r"""
@@ -197,7 +210,9 @@ case "$*" in
   *pypi.org*) echo 1.5 ;;
   *127.0.0.1:8765/api/v2/health*)
     echo "health_probe $*" >> "$FIXTURE/health_calls.log"
-    echo '{"status":"ok"}'
+    # The port is unused on first install. Only the registered service can answer.
+    grep -q 'service install --port 8765' "$FIXTURE/collector_calls.log" 2>/dev/null || exit 7
+    cat "$FIXTURE/health.json"
     exit 0 ;;
   *) exit 22 ;;
 esac""",
@@ -235,6 +250,9 @@ esac""",
     # Must verify :8765 health with --noproxy '*'
     health_log = (root / "health_calls.log").read_text(encoding="utf-8")
     assert "--noproxy *" in health_log and "127.0.0.1:8765/api/v2/health" in health_log
+    assert len(health_log.splitlines()) == 2
+    assert "Persistent macOS background services are LIVE" in res.stdout + res.stderr
+    assert "http://127.0.0.1:8765/#agents" in (root / "open_calls.log").read_text(encoding="utf-8")
     # Must NOT instruct user to manually start foreground workbench
     assert "Start Workbench via" not in res.stdout
     assert "LaunchAgent" in res.stdout or "后台常驻服务" in res.stdout
@@ -242,6 +260,7 @@ esac""",
     # --no-launch on Intel Mac must skip service install completely (zero system side effects)
     (root / "collector_calls.log").unlink()
     (root / "health_calls.log").unlink()
+    (root / "open_calls.log").unlink()
     res_nolaunch = subprocess.run(
         [
             "bash",
@@ -269,7 +288,17 @@ esac""",
     )
     assert "service install" not in nolaunch_calls
     assert not (root / "health_calls.log").exists()
-    assert "raw-collectors service install --port 8765" in res_nolaunch.stdout
+    assert not (root / "open_calls.log").exists()
+    hint = next(line for line in res_nolaunch.stdout.splitlines() if "service install --port 8765" in line)
+    assert shlex.split(hint.split("：", 1)[1]) == [
+        str(bin_dir / "raw-collectors"),
+        "--data-dir",
+        str(home / ".local/share/context-hub-v2"),
+        "service",
+        "install",
+        "--port",
+        "8765",
+    ]
     assert "后台常驻服务已自动启动" not in res_nolaunch.stdout
 
 

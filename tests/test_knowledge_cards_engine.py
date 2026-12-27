@@ -516,11 +516,13 @@ def test_knowledge_real_data_hygiene_strips_prefixes_blocks_tool_links_and_drops
 def test_knowledge_blocks_automated_schedules_isolates_long_browser_tabs_and_falls_back_cli(
     tmp_path: Path,
     monkeypatch,
+    connect_test_agents,
 ) -> None:
     import context_hub.knowledge_cards as kc_mod
 
     hub_dir = tmp_path / "hub_kc_gate"
     store = HubStore(hub_dir)
+    connect_test_agents(store.data_dir, "claude_code", "antigravity")
     base_ts = now_ms()
 
     # 1. Automated schedule & unattended patrol episodes MUST be rejected automatically
@@ -939,7 +941,7 @@ def test_opt_in_private_allowlist_and_zero_token_substance_filter(tmp_path: Path
     assert all(c["privacy_tier"] != "local_only" for c in opt_in_cands)
 
 
-def test_batched_single_cli_call_and_daily_llm_budget_cap(tmp_path: Path, monkeypatch) -> None:
+def test_batched_single_cli_call_and_daily_llm_budget_cap(tmp_path: Path, monkeypatch, connect_test_agents) -> None:
     import json
     import re
 
@@ -950,6 +952,7 @@ def test_batched_single_cli_call_and_daily_llm_budget_cap(tmp_path: Path, monkey
     kc_mod._LAST_GOOD_RUNNER = None
 
     store = HubStore(tmp_path)
+    connect_test_agents(store.data_dir, "antigravity")
     base = now_ms() - 90 * 60_000
 
     # Candidate 1: Voice cluster (>= 180 chars)
@@ -1182,7 +1185,7 @@ def test_knowledge_api_private_channels_config_and_generate_routes(tmp_path: Pat
     assert r_gen.json()["card"]["primary_source"] == "voice"
 
 
-def test_knowledge_skill_hot_override_card_type_and_ai_tone_cleanup(tmp_path: Path, monkeypatch) -> None:
+def test_knowledge_skill_hot_override_card_type_and_ai_tone_cleanup(tmp_path: Path, monkeypatch, connect_test_agents) -> None:
     import json
 
     import context_hub.knowledge_cards as kc_mod
@@ -1211,6 +1214,7 @@ def test_knowledge_skill_hot_override_card_type_and_ai_tone_cleanup(tmp_path: Pa
     )
 
     store = HubStore(tmp_path)
+    connect_test_agents(store.data_dir, "antigravity")
     base = now_ms() - 90 * 60_000
     ev = store.ingest_event(
         _ev(

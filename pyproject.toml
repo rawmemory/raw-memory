@@ -4,12 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "context-instrumentality"
-version = "0.5.0b9"
+version = "0.5.0b10"
 description = "Raw Memory — Local-first personal raw data & evidence-gated AI agent memory engine (L0-L4, MCP, Agent-as-Curator, multi-channel collectors, Vault for Agent, and Meta Benchmarks)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
+    "backports.zstd>=1.0,<2; python_version < '3.14'",
     "fastapi>=0.115,<1",
     "uvicorn>=0.32,<1",
     "pydantic>=2.10,<3",

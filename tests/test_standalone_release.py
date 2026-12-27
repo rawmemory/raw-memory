@@ -22,6 +22,9 @@ def release(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(SCRIPTS))
     mod = importlib.import_module("release_standalone")
     monkeypatch.setattr(mod, "ROOT", tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("RM_ASC_KEY_ID", raising=False)
+    monkeypatch.delenv("RM_ASC_ISSUER", raising=False)
     monkeypatch.setenv("RM_ORG_CERT_SHA1", FINGERPRINT)
     monkeypatch.setenv("RM_ORG_TEAM_ID", TEAM)
     monkeypatch.setenv("RM_NOTARY_PROFILE", "test-only")
@@ -326,6 +329,7 @@ def test_bundle_must_contain_matching_engine_and_native_version(release, tmp_pat
     release.check_bundle(app, TAG)
     for changes in (
         dict(CFBundleVersion="5008"),
+        dict(CFBundleVersion="5010"),
         dict(CFBundleShortVersionString="0.4.0"),
         dict(RawMemoryEmbeddedEngine=False),
         dict(CFBundleIdentifier="app.rawmemory.desktop.preview"),
@@ -337,6 +341,26 @@ def test_bundle_must_contain_matching_engine_and_native_version(release, tmp_pat
     metadata.write_text("Name: context-instrumentality\nVersion: 0.5.0b8\n")
     with pytest.raises(RuntimeError, match="Stale"):
         release.check_bundle(app, TAG)
+
+
+@pytest.mark.parametrize("bundle,protocol", [
+    ("app.rawmemory.desktop.preview", None),
+    ("app.rawmemory.desktop.standalone", 2),
+    ("app.rawmemory.desktop", 1),
+])
+def test_unknown_native_protocol_never_falls_through_to_gui(release, tmp_path, monkeypatch, bundle, protocol):
+    verifier = importlib.import_module("verify_standalone")
+    app = tmp_path / release.APP
+    (app / "Contents").mkdir(parents=True)
+    info = {"CFBundleIdentifier": bundle, "RawMemoryEmbeddedEngine": True}
+    if protocol is not None:
+        info["RawMemoryInstallationCheck"] = protocol
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+    monkeypatch.setattr(
+        verifier.subprocess, "run", lambda *a, **kw: pytest.fail("An incompatible app must never launch")
+    )
+    with pytest.raises(RuntimeError, match="isolated native"):
+        verifier.check_native(app)
 
 
 def test_receipt_requires_byte_identical_public_asset(release, tmp_path, monkeypatch):
@@ -479,7 +503,9 @@ def test_two_explicit_uploads_preserve_first_image_and_publish_only_final(releas
     calls.clear()
     assert release.main(["verify"]) == 0
     assert any("distribution" in cmd for cmd in calls)
-    assert all(cmd[-1] == final for cmd in calls if "attach" in cmd)
+    # Read the source signature first. Only the verified final receives the distribution check.
+    assert [cmd[-1] for cmd in calls if "attach" in cmd] == [source, final]
+    assert sum("distribution" in cmd for cmd in calls) == 1
     assert release.main(["site-receipt", "--approve-download"]) == 0
     record = json.loads((final.parent / "standalone-release.json").read_text())
     assert record["sha256"] == release.sha256(final)
@@ -547,8 +573,22 @@ def test_final_notary_timeout_resumes_record_without_repack(release, images, mon
     assert sum("submit" in cmd for cmd in calls) == 1
 
 
+@pytest.mark.parametrize("command", [["verify"], ["site-receipt", "--approve-download"]])
+def test_new_process_rechecks_identity_before_executing_or_approving(release, images, command, monkeypatch):
+    source, final, calls = images
+    source.write_text("original outer")
+    final.parent.mkdir()
+    final.write_text("other inner outer")
+    monkeypatch.setattr(release, "check_engine", lambda *args: pytest.fail("unverified application ran"))
+    with pytest.raises(RuntimeError, match="original signed"):
+        release.main(command)
+    assert not any("curl" in cmd[0] or "submit" in cmd for cmd in calls)
+    assert not (final.parent / "standalone-release.json").exists()
+
+
 def test_distribution_failure_blocks_receipt_even_with_both_tickets(release, images, monkeypatch):
     source, final, calls = images
+    source.write_text("original outer")
     final.parent.mkdir()
     final.write_text("original inner outer")
     run = release.run

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import csv
 import ctypes
 import errno
 import hashlib
@@ -22,6 +23,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import zipfile
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -51,6 +53,7 @@ from context_collectors.chat import (
     ChatInboxCollector,
     default_chat_inbox_dir,
     load_chat_allowlist,
+    parse_chat_export_file,
     parse_pasted_chat_text,
     save_chat_allowlist,
 )
@@ -67,7 +70,15 @@ from context_hub.browser_evidence import (
     owner_browser_target,
     owner_visit_details,
 )
-from context_hub.browser_ingest import load_domain_policy, prepare_events, rule_domain
+from context_hub.browser_ingest import (
+    REVERSIBLE_KINDS,
+    RecentBrowserUndo,
+    legacy_undo_origin,
+    load_domain_policy,
+    prepare_events,
+    rule_domain,
+    undo_binding,
+)
 from context_hub.cli import is_agent_injection_paused
 from context_hub.curation_safety import PROPOSAL_SQL
 from context_hub.evidence_visibility import (
@@ -78,26 +89,24 @@ from context_hub.evidence_visibility import (
     register_evidence_policy,
 )
 from context_hub.md_memory import ARCHIVE_DIR, MarkdownMemoryStore
-from context_hub.md_memory_bridge import is_markdown_memory_active, memory_root_dir
+from context_hub.md_memory_bridge import (
+    _filter_l0_visible_cards,
+    is_markdown_memory_active,
+    memory_root_dir,
+)
 from context_hub.models import (
     CurationBatchIn,
     DecisionCurationIn,
     MemoryCurationIn,
     Privacy,
-    PrivacyRuleIn,
     Provenance,
     RawEventIn,
     classify_transcript_verification,
     new_ulid,
     now_ms,
+    strictest_tier,
 )
-from context_hub.privacy import (
-    HARD_SECRET_PII_TAGS,
-    detect_secrets,
-    privacy_is_locked,
-    sanitize_browser_source_id,
-    sanitize_http_url,
-)
+from context_hub.privacy import sanitize_http_url
 from context_hub.store import HubStore, HubStoreError
 from context_hub.tokenizer import index_tokens
 from context_vault import (
@@ -112,6 +121,7 @@ from context_vault import (
     render_preview_bytes,
 )
 
+from . import workbench_owner_memory as owner_memory
 from .agent_connect import (
     get_agents_connect_status,
     install_agent_mcp,
@@ -120,6 +130,9 @@ from .agent_connect import (
     uninstall_agent_mcp,
 )
 from .app_update import check_app_update, dismiss_app_update
+from .bundled_connectors import BUNDLED_SOURCES
+from .bundled_connectors_router import register_bundled_connectors
+from .bundled_scope import ScopeError
 from .plugin_conformance import verify_plugin_conformance
 from .plugin_manager import (
     BUILTIN_OFFICIAL_NAMESPACES,
@@ -130,19 +143,17 @@ from .plugin_manager import (
     is_daemon_only_plugin,
     is_plugin_privacy_paused,
     list_builtin_modules_state,
+    public_plugin_manifest,
     resolve_effective_last_run,
     set_builtin_module_config,
 )
 from .telemetry import maybe_send_daily_telemetry, maybe_send_error_telemetry
 from .workbench_decision_versions import restore_version
-from .workbench_md_memory import (
-    md_card_timestamp_ms,
-    md_memory_dir_signature,
-    mirror_to_markdown_store,
-)
+from .workbench_md_memory import md_card_timestamp_ms, md_memory_dir_signature
 from .workbench_memory_atlas import fetch_derived_artifact_counts
 
 _UPLOAD_ALLOWED_SUFFIXES = (".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm", ".zip")
+_CHAT_IMPORT_BYTES = 50 * 1024 * 1024
 
 
 class SyncChannelIn(BaseModel):
@@ -183,9 +194,11 @@ class ChatUploadIn(BaseModel):
 class ChatPasteIn(BaseModel):
     text: str = Field(..., min_length=1, max_length=2_000_000)
     session_name: str | None = Field(default=None, max_length=160)
+    source_timezone: str | None = Field(default=None, max_length=96)
     project: str | None = Field(default=None, max_length=120)
-    allow_immediately: bool = False
-    tier: str = "shareable"
+    # Stale import pages must not post the retired grant or require a second consent.
+    allow_immediately: bool | None = None
+    tier: str | None = None
 
 
 class ChatConfigIn(BaseModel):
@@ -194,10 +207,12 @@ class ChatConfigIn(BaseModel):
     default_allowed_tier: str = "shareable"
     enable_clipboard_bridge: bool = False
     ambient_ocr_enabled: bool | None = None
+    ocr_capture_all: bool | None = Field(default=None, strict=True)
     ocr_capture_all_local_only: bool | None = None
     ambient_notif_enabled: bool | None = None
     ambient_watch_titles: list[str] | None = None
     ambient_exclude_titles: list[str] | None = None
+    notif_capture_all: bool | None = Field(default=None, strict=True)
     notif_capture_all_local_only: bool | None = None
     capture_moments_enabled: bool | None = None
     capture_articles_enabled: bool | None = None
@@ -207,32 +222,24 @@ class ChatConfigIn(BaseModel):
     capture_miniprogram_enabled: bool | None = None
 
 
-class AIChatSessionPrivacyIn(BaseModel):
-    session_id: str = Field(..., min_length=1, max_length=200)
-    tier: Literal["shareable", "local_only"]
-
-
-class ChatAllowlistUpdateIn(BaseModel):
+class ChatSessionExclusionIn(BaseModel):
+    model_config = {"extra": "forbid"}
     session_id: str = Field(..., min_length=1, max_length=256)
-    allow: bool
-    project: str | None = None
-    clear_project: bool = False
-    tier: Literal["shareable", "redacted", "local_only"] = "shareable"
-    source: str | None = None
+    excluded: bool = Field(strict=True)
+    source: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+class ChatSessionProjectIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    session_ids: list[str] = Field(..., min_length=1, max_length=250)
+    project: str | None = Field(..., max_length=160)
+    source: str = Field(..., min_length=1, max_length=100)
 
 
 class ChatMergeIn(BaseModel):
     source_session_id: str = Field(..., min_length=1)
     target_session_id: str = Field(..., min_length=1)
     display_name: str | None = None
-    source: str | None = None
-
-
-class ChatBatchAllowIn(BaseModel):
-    session_ids: list[str] = Field(..., min_length=1, max_length=250)
-    allow: bool = True
-    tier: Literal["shareable", "redacted", "local_only"] = "shareable"
-    project: str | None = Field(default=None, max_length=160)
     source: str | None = None
 
 
@@ -269,17 +276,6 @@ class ChatDistillItemIn(BaseModel):
 class ChatDistillIn(BaseModel):
     items: list[ChatDistillItemIn] = Field(..., min_length=1, max_length=50)
     mark_episodes_curated: bool = True
-
-
-class FeedPrivacyIn(BaseModel):
-    target_id: str = Field(..., min_length=1, max_length=256)
-    surface: Literal["moments", "articles", "favorites", "channels", "miniprogram"] = "moments"
-    tier: Literal["local_only", "redacted", "shareable"] = "shareable"
-
-
-class SourceEventPrivacyIn(BaseModel):
-    event_id: str = Field(..., min_length=1, max_length=256)
-    tier: Literal["local_only", "redacted", "shareable"] = "shareable"
 
 
 class ClipboardStarIn(BaseModel):
@@ -382,16 +378,13 @@ class PluginUrlInstallIn(BaseModel):
 
 
 class PluginEnableIn(BaseModel):
-    enabled: bool
-
-
-class PluginPrivacyIn(BaseModel):
-    privacy_tier: Literal["shareable", "local_only", "redacted"]
-    apply_existing: bool = True
+    enabled: bool = Field(strict=True)
+    resume_capture: bool = Field(default=False, strict=True)
 
 
 class PluginConfigIn(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
+    clear_secrets: list[str] = Field(default_factory=list, max_length=256)
 
 
 class PluginDirIn(BaseModel):
@@ -515,6 +508,11 @@ def _make_candidate_title(clean_text: str, session_name: str, target_type: str) 
 
 class BatchIngestV2In(BaseModel):
     events: list[RawEventIn]
+
+
+class BrowserRelatedIn(BaseModel):
+    url: str = Field(..., min_length=1, max_length=8192)
+    limit: int = Field(10, ge=1, le=20)
 
 
 class RevokeSourceV2In(BaseModel):
@@ -801,6 +799,7 @@ class TimelineFeedbackIn(BaseModel):
     ]
     note: str = Field(default="", max_length=2000)
     apply_action: bool = True
+    expected_sha256: str | None = Field(default=None, max_length=128)
 
 
 class TimelineAnnotateIn(BaseModel):
@@ -827,6 +826,7 @@ class TimelineAnnotateIn(BaseModel):
     needs_review: bool | None = None
     note: str | None = Field(default=None, max_length=2000)
     expected_revision: int | None = Field(default=None, ge=1)
+    expected_sha256: str | None = Field(default=None, max_length=128)
     append_note: bool = False
 
 
@@ -834,6 +834,7 @@ class TimelineRestoreIn(BaseModel):
     artifact_type: Literal["decision", "memory", "episode"]
     target_id: str = Field(..., min_length=1, max_length=256)
     diff_id: str | None = Field(default=None, max_length=256)
+    expected_sha256: str | None = Field(default=None, max_length=128)
 
 
 class TimelineCreateIn(BaseModel):
@@ -1629,8 +1630,9 @@ def _count_active_markdown_cards(data_dir: Path | None) -> int | None:
         return None
     with contextlib.suppress(ValueError, OSError):
         ms = MarkdownMemoryStore(memory_root_dir(data_dir))
-        return len(ms.list_cards(include_archived=False, include_expired=False))
-    return None
+        cards = _filter_l0_visible_cards(data_dir, ms.list_cards(include_archived=False, include_expired=False))
+        return sum(c.kind not in {"project", "user_profile"} for c in cards)
+    return 0
 
 
 def _warehouse_voice_allowed_sql(conn: sqlite3.Connection) -> str:
@@ -2143,7 +2145,7 @@ def _filter_active_md_cards(all_cards: list[Any], *, today_iso: str) -> list[Any
     for c in all_cards:
         if c.rel_path.startswith(archive_prefix):
             continue
-        if c.status != "active":
+        if c.status != "active" or not c.available(today=today_iso):
             continue
         exp = (c.expires_at or "").strip()
         if exp and len(exp) >= 10 and _ISO_DATE_PREFIX_RE.match(exp[:10]) and exp[:10] < today_iso:
@@ -3381,26 +3383,14 @@ class _DarwinLibProcSampler:
         return pct, rss_mb
 
 
-_VALID_PRIVACY_TIERS = frozenset({"local_only", "redacted", "shareable"})
+def _chat_exclusions(config: dict[str, Any]) -> set[str]:
+    explicit = set(config.get("exclude_sessions") or [])
+    return explicit | {sid for sid, tier in (config.get("session_tiers") or {}).items() if tier == "local_only"}
 
 
-def _raw_row_has_secret_lock(row: Any, *, include_individual: bool = False) -> bool:
-    """Always enforce the credential firewall. Broad source grants also respect per-item limits."""
-    try:
-        payload = json.loads(row["event_json"])
-        privacy = payload.get("privacy") or {}
-        if include_individual and privacy_is_locked(privacy):
-            return True
-        if any(str(t).casefold() in HARD_SECRET_PII_TAGS for t in privacy.get("pii_tags") or []):
-            return True
-    except (TypeError, ValueError, KeyError, AttributeError):
-        return True
-    row_cols = set(row.keys())
-    text_parts = [
-        str(row["title"] or "") if "title" in row_cols else "",
-        str(row["body_text"] or "") if "body_text" in row_cols else "",
-    ]
-    return bool(detect_secrets("\n".join(text_parts)))
+def _retired_access_control() -> None:
+    raise HTTPException(410, "此操作已停用。请刷新工作台，在渠道中排除后续采集或撤回已有记录。")
+
 
 
 def build_channels_and_vault_router(
@@ -3408,6 +3398,7 @@ def build_channels_and_vault_router(
     store: HubStore,
     *,
     plugin_mgr: PluginManager | None = None,
+    allow_collector_probes: bool = True,
     vault_clipboard_backend: Any = None,
     vault_http_transport: Any = None,
     vault_allow_insecure_http_for_test: bool = False,
@@ -3547,6 +3538,16 @@ def build_channels_and_vault_router(
             )
         _mark_extension_seen(origin_hdr)
         return origin_hdr
+
+    def _verify_browser_read(request: Request) -> None:
+        """Keep local UI and native clients separate from paired extension reads."""
+        origin = (request.headers.get("origin") or "").strip().lower()
+        if origin.startswith(_EXT_ORIGIN_PREFIXES):
+            _verify_paired_extension(request)
+        elif (request.headers.get("x-rawmemory-extension-token") or request.headers.get("x-rawmemory-revoke-token")
+              or (not origin and request.headers.get("sec-fetch-mode")
+                  and request.headers.get("sec-fetch-site") != "same-origin")):
+            raise HTTPException(status_code=403, detail="Use the paired browser request")
     broker = VaultApprovalBroker(
         vault,
         clipboard_backend=vault_clipboard_backend,
@@ -3557,6 +3558,7 @@ def build_channels_and_vault_router(
     plugin_mgr = plugin_mgr if plugin_mgr is not None else PluginManager(root)
     inbox_dir = default_chat_inbox_dir(root)
     allowlist_path = inbox_dir / "chat_allowlist.json"
+    chat_config_lock = threading.RLock()
     browser_cfg_path = default_browser_config_path(root)
     # Ensure covering partial indexes exist so pulse / channel inventory / feed queries never full-scan table pages.
     with contextlib.suppress(Exception), store._tx(True) as idx_conn:
@@ -4003,7 +4005,7 @@ def build_channels_and_vault_router(
     def _voice_backfill_snapshot(*, refresh_counts: bool = False) -> dict[str, Any]:
         with voice_backfill_state["lock"]:
             is_running = bool(voice_backfill_state["running"])
-        if refresh_counts and not is_running:
+        if allow_collector_probes and refresh_counts and not is_running:
             with contextlib.suppress(Exception):
                 rec_rem, hist_rem = _scan_voice_icloud_pending_counts()
                 with voice_backfill_state["lock"]:
@@ -4768,6 +4770,19 @@ def build_channels_and_vault_router(
             "ai_chat": lambda: AIChatCollector().doctor(),
         }
 
+        # /channels/status and the warehouse summary are read on first launch.
+        # A "doctor" can sample the foreground window via System Events, open
+        # browser history or inspect recordings. Refresh is not consent.
+        if not allow_collector_probes:
+            return {
+                key: {
+                    "available": False,
+                    "collection_disabled": True,
+                    "note": "本次未开启采集，已跳过来源检查",
+                }
+                for key in tasks
+            }
+
         def _build_snapshot_locked() -> dict[str, Any]:
             return {
                 tk: doctors_cache["latest"].get(
@@ -5062,90 +5077,50 @@ def build_channels_and_vault_router(
         except Exception:
             return 0
 
-    def _apply_session_policy_to_store(
-        session_id: str,
-        new_tier: str,
-        project: str | None,
-        *,
-        source: str | None = None,
-        clear_project: bool = False,
+    def _assign_session_project(
+        conn: sqlite3.Connection, session_ids: list[str], source: str, project: str | None,
     ) -> int:
-        if new_tier not in _VALID_PRIVACY_TIERS:
-            return 0
+        """Change only the project and its lookup anchors. Never rewrite source policy or citations."""
+        if source in _NON_IM_CORE_SOURCES or source.startswith("vault."):
+            raise HTTPException(400, "请选择聊天会话。")
+        rows = conn.execute(
+            """SELECT id, episode_id, source, event_json,
+                      json_extract(event_json, '$.context.session_id') AS sid
+                 FROM raw_events
+                WHERE deleted=0 AND json_extract(event_json, '$.context.session_id')
+                      IN (SELECT value FROM json_each(?))""",
+            (json.dumps(session_ids),),
+        ).fetchall()
+        if {row["sid"] for row in rows if row["source"] == source} != set(session_ids):
+            raise HTTPException(404, "部分会话已不存在，请刷新会话列表。")
+        if any(row["source"] != source for row in rows):
+            # project_map uses bare IDs. A colliding ID must not affect another source.
+            raise HTTPException(409, "多个来源使用相同的会话编号，无法单独修改项目。")
         now = now_ms()
-        updated = 0
-        matched_ids: list[str] = []
-        touched_episodes: set[str] = set()
-        with store._tx(False) as conn:
-            if source:
-                rows = conn.execute(
-                    "SELECT id, episode_id, title, body_text, event_json FROM raw_events WHERE deleted=0 AND source=? AND json_extract(event_json, '$.context.session_id') = ?",
-                    (source, session_id),
-                ).fetchall()
+        for row in rows:
+            payload = json.loads(row["event_json"])
+            if project:
+                payload["project"] = project
             else:
-                rows = conn.execute(
-                    "SELECT id, episode_id, title, body_text, event_json FROM raw_events WHERE deleted=0 AND json_extract(event_json, '$.context.session_id') = ?",
-                    (session_id,),
-                ).fetchall()
-            for r in rows:
-                payload = json.loads(r["event_json"] or "{}")
-                ctx = payload.get("context") or {}
-                if str(ctx.get("session_id") or "") != session_id:
-                    continue
-                if new_tier != "local_only" and _raw_row_has_secret_lock(r):
-                    continue
-                matched_ids.append(str(r["id"]))
-                if r["episode_id"]:
-                    touched_episodes.add(str(r["episode_id"]))
-
-        if not matched_ids:
-            return 0
-
-        # Route through HubStore.update_raw_privacy so raw_chunks_fts, entity_edges,
-        # semantic_vectors, and derived artifact privacy stay 100% consistent.
-        with store.batch_write():
-            for rid in matched_ids:
-                store.update_raw_privacy(rid, new_tier, lock=new_tier != "shareable")  # type: ignore[arg-type]
-                updated += 1
-            if project or clear_project:
-                next_project = project if project else None
-                with store._tx(True) as conn:
-                    for rid in matched_ids:
-                        row = conn.execute(
-                            "SELECT event_json FROM raw_events WHERE id=? AND deleted=0",
-                            (rid,),
-                        ).fetchone()
-                        if row is None:
-                            continue
-                        payload = json.loads(row["event_json"] or "{}")
-                        if next_project:
-                            payload["project"] = next_project
-                        else:
-                            payload.pop("project", None)
-                        conn.execute(
-                            "UPDATE raw_events SET project=?, event_json=?, updated_at=? WHERE id=?",
-                            (
-                                next_project,
-                                json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
-                                now,
-                                rid,
-                            ),
-                        )
-                        conn.execute(
-                            "DELETE FROM event_anchors WHERE event_id=? AND anchor LIKE 'project:%'",
-                            (rid,),
-                        )
-                        if next_project:
-                            conn.execute(
-                                "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
-                                (rid, f"project:{next_project}"),
-                            )
-                    for ep_id in touched_episodes:
-                        conn.execute(
-                            "UPDATE episodes SET project=?, updated_at=? WHERE id=?",
-                            (next_project, now, ep_id),
-                        )
-        return updated
+                payload.pop("project", None)
+            conn.execute(
+                "UPDATE raw_events SET project=?, event_json=?, updated_at=? WHERE id=?",
+                (project, json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")), now, row["id"]),
+            )
+            conn.execute("DELETE FROM event_anchors WHERE event_id=? AND anchor LIKE 'project:%'", (row["id"],))
+            if project:
+                conn.execute(
+                    "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
+                    (row["id"], f"project:{project}"),
+                )
+        for episode in {row["episode_id"] for row in rows if row["episode_id"]}:
+            conn.execute(
+                """UPDATE episodes SET project=?, updated_at=? WHERE id=?
+                   AND NOT EXISTS (SELECT 1 FROM raw_events
+                       WHERE episode_id=? AND deleted=0 AND project IS NOT ?)""",
+                (project, now, episode, episode, project),
+            )
+        return len(rows)
 
     # ---------------- MV3 Browser Extension Direct v2 Bridge (works on :8765 Workbench too!) ----------------
     @router.get("/api/v2/health")
@@ -5161,6 +5136,7 @@ def build_channels_and_vault_router(
             "service": "raw-memory-workbench",
             "data_dir": str(root),
             "engine_host_mode": host_mode,
+            "device_bound_supported": True,
             "pid": os.getpid(),
         }
 
@@ -5485,7 +5461,7 @@ def build_channels_and_vault_router(
                         is_local = tier == "local_only"
                         src_label = core_labels.get(src) or plugin_labels.get(src) or src
                         safe_title = (
-                            "私密记录（已本机隔离）"
+                            "旧版受限记录"
                             if is_local
                             else (raw_title[:56] if raw_title else f"{src_label} 记录")
                         )
@@ -5698,7 +5674,7 @@ def build_channels_and_vault_router(
                 "plugin_rss_mb": 0.0,
                 "processes": [],
             }
-            if platform.system().lower() not in {"darwin", "linux"}:
+            if not allow_collector_probes or platform.system().lower() not in {"darwin", "linux"}:
                 return 0, {}, empty_res
 
             now_t = time.monotonic()
@@ -6317,104 +6293,12 @@ def build_channels_and_vault_router(
 
     install_ai_capture(router, store, _invalidate_event_caches)
 
-    # Bounded, TTL-expiring per-origin ownership ledger for unpaired `--store` browser
-    # extensions (which intentionally strip Vault pairing & `X-RawMemory-Extension-Token`).
-    # Grants strictly self-revoke capability for `browser/browser-mv3` events newly created
-    # by that exact extension Origin via `POST /api/v2/events/batch` within the Undo window.
-    _EXT_SELF_REVOKE_TTL_MS = 900_000
-    _EXT_SELF_REVOKE_MAX_ORIGINS = 16
-    _EXT_SELF_REVOKE_MAX_PER_ORIGIN = 512
-    ext_recent_ingests_lock = threading.Lock()
-    ext_recent_ingests: OrderedDict[str, OrderedDict[str, int]] = OrderedDict()
-
-    def _prune_recent_ext_ingests_locked(now_val: int) -> None:
-        cutoff = now_val - _EXT_SELF_REVOKE_TTL_MS
-        empty_origins: list[str] = []
-        for orig_key, bucket in ext_recent_ingests.items():
-            while bucket:
-                oldest_sid, oldest_ts = next(iter(bucket.items()))
-                if oldest_ts >= cutoff:
-                    break
-                bucket.pop(oldest_sid, None)
-            if not bucket:
-                empty_origins.append(orig_key)
-        for orig_key in empty_origins:
-            ext_recent_ingests.pop(orig_key, None)
-
-    def _record_recent_ext_browser_ingest(
-        origin_hdr: str,
-        created_sids: list[str],
-        updated_sids: list[str],
-    ) -> None:
-        clean_origin = (origin_hdr or "").strip()
-        if not clean_origin or not _EXT_ORIGIN_RE.fullmatch(clean_origin):
-            return
-        if not created_sids and not updated_sids:
-            return
-        orig_key = clean_origin.lower()
-        now_val = now_ms()
-        with ext_recent_ingests_lock:
-            _prune_recent_ext_ingests_locked(now_val)
-            for sid in created_sids:
-                csid = sanitize_browser_source_id(str(sid or "")).strip()
-                if not csid:
-                    continue
-                bucket = ext_recent_ingests.get(orig_key)
-                if bucket is None:
-                    while len(ext_recent_ingests) >= _EXT_SELF_REVOKE_MAX_ORIGINS:
-                        ext_recent_ingests.popitem(last=False)
-                    bucket = OrderedDict()
-                    ext_recent_ingests[orig_key] = bucket
-                bucket[csid] = now_val
-                bucket.move_to_end(csid)
-                while len(bucket) > _EXT_SELF_REVOKE_MAX_PER_ORIGIN:
-                    bucket.popitem(last=False)
-                ext_recent_ingests.move_to_end(orig_key)
-            # Updates refresh TTL ONLY for the origin that already created the source_id
-            # (never transfer or hijack ownership of pre-existing or another origin's events).
-            bucket = ext_recent_ingests.get(orig_key)
-            if bucket is not None:
-                for sid in updated_sids:
-                    csid = sanitize_browser_source_id(str(sid or "")).strip()
-                    if csid and csid in bucket:
-                        bucket[csid] = now_val
-                        bucket.move_to_end(csid)
-                        ext_recent_ingests.move_to_end(orig_key)
-
-    def _can_self_revoke_browser_event(origin_hdr: str, source_id: str) -> bool:
-        clean_origin = (origin_hdr or "").strip()
-        if not clean_origin or not _EXT_ORIGIN_RE.fullmatch(clean_origin):
-            return False
-        csid = sanitize_browser_source_id(str(source_id or "")).strip()
-        if not csid:
-            return False
-        now_val = now_ms()
-        with ext_recent_ingests_lock:
-            _prune_recent_ext_ingests_locked(now_val)
-            bucket = ext_recent_ingests.get(clean_origin.lower())
-            if not bucket:
-                return False
-            ts = bucket.get(csid)
-            return ts is not None and (now_val - ts) <= _EXT_SELF_REVOKE_TTL_MS
-
-    def _consume_recent_ext_browser_ingest(origin_hdr: str, source_id: str) -> None:
-        clean_origin = (origin_hdr or "").strip()
-        if not clean_origin:
-            return
-        csid = sanitize_browser_source_id(str(source_id or "")).strip()
-        if not csid:
-            return
-        orig_key = clean_origin.lower()
-        with ext_recent_ingests_lock:
-            bucket = ext_recent_ingests.get(orig_key)
-            if bucket is not None:
-                bucket.pop(csid, None)
-                if not bucket:
-                    ext_recent_ingests.pop(orig_key, None)
+    recent_browser = RecentBrowserUndo(lambda: now_ms())
 
     @router.post("/api/v2/events/batch", status_code=201)
     def v2_ingest_batch(body: BatchIngestV2In, request: Request) -> dict[str, Any]:
         _note_paired_extension_activity(request)
+        binding = undo_binding(request.headers.get("origin", ""), request.headers.get("x-rawmemory-revoke-token"))
         counts = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
         touched_episodes: set[str] = set()
         mutated_sources: set[str] = set()
@@ -6423,6 +6307,7 @@ def build_channels_and_vault_router(
         im_session_updated_sources: set[str] = set()
         event_ids: list[str] = []
         origin_hdr = request.headers.get("origin", "")
+        legacy_origin = legacy_undo_origin(request.headers, _load_extension_pairing)
         # Validate the whole delivery before opening chunked L0 writes.
         try:
             validated_events = prepare_events(body.events, store, origin_hdr)
@@ -6437,12 +6322,11 @@ def build_channels_and_vault_router(
         try:
             for start in range(0, len(validated_events), chunk_size):
                 chunk = validated_events[start : start + chunk_size]
-                chunk_created_browser_sids: list[str] = []
-                chunk_updated_browser_sids: list[str] = []
+                legacy_created: list[tuple[str, str]] = []
                 with store.batch_write():
                     for sanitized in chunk:
                         try:
-                            res = store.ingest_event(sanitized, write_l0=True, sync_md=False)
+                            res = store.ingest_event(sanitized, write_l0=True, sync_md=False, _browser_undo=binding)
                         except HubStoreError as exc:
                             if exc.status == 410:
                                 counts["deleted_skipped"] += 1
@@ -6455,11 +6339,10 @@ def build_channels_and_vault_router(
                             mutated_sources.add(src_str)
                             if st_key == "updated":
                                 updated_sources.add(src_str)
-                            if src_str == "browser" and sanitized.provenance.connector == "browser-mv3":
-                                if st_key == "created":
-                                    chunk_created_browser_sids.append(sanitized.provenance.source_id)
-                                else:
-                                    chunk_updated_browser_sids.append(sanitized.provenance.source_id)
+                            if (legacy_origin and st_key == "created" and src_str == "browser"
+                                    and sanitized.provenance.connector == "browser-mv3"
+                                    and sanitized.kind in REVERSIBLE_KINDS):
+                                legacy_created.append((sanitized.provenance.source_id, res["event"]["id"]))
                             if src_str not in _NON_IM_CORE_SOURCES:
                                 ev_ctx = sanitized.context if isinstance(sanitized.context, dict) else {}
                                 sid_val = ev_ctx.get("session_id")
@@ -6473,12 +6356,8 @@ def build_channels_and_vault_router(
                         ev_obj = res.get("event")
                         if isinstance(ev_obj, dict) and ev_obj.get("id"):
                             event_ids.append(str(ev_obj["id"]))
-                if chunk_created_browser_sids or chunk_updated_browser_sids:
-                    _record_recent_ext_browser_ingest(
-                        origin_hdr,
-                        chunk_created_browser_sids,
-                        chunk_updated_browser_sids,
-                    )
+                if legacy_created:
+                    recent_browser.record(legacy_origin, legacy_created)
         finally:
             if counts["created"] > 0 or counts["updated"] > 0:
                 _invalidate_event_caches(
@@ -6501,35 +6380,36 @@ def build_channels_and_vault_router(
     def v2_revoke_event_by_source(body: RevokeSourceV2In, request: Request) -> dict[str, Any]:
         origin_hdr = (request.headers.get("origin") or "").strip()
         origin = origin_hdr.lower()
-        used_self_revoke = False
         if origin.startswith(_EXT_ORIGIN_PREFIXES):
             if body.source != "browser" or body.connector != "browser-mv3":
                 raise HTTPException(
                     status_code=403,
                     detail="Browser extension origin may only revoke browser-mv3 events",
                 )
-            has_ext_token_hdr = "x-rawmemory-extension-token" in request.headers
-            pairing = _load_extension_pairing()
-            is_paired_origin = bool(
-                pairing.get("paired")
-                and origin == str(pairing.get("extension_origin") or "").strip().lower()
-            )
-            if (
-                not has_ext_token_hdr
-                and not is_paired_origin
-                and _can_self_revoke_browser_event(origin_hdr, body.source_id)
-            ):
-                used_self_revoke = True
-                _note_browser_contact(request)
-            else:
+            if "x-rawmemory-extension-token" in request.headers:
                 _verify_paired_extension(request)
+            else:
+                binding = undo_binding(origin, request.headers.get("x-rawmemory-revoke-token"))
+                try:
+                    if binding:
+                        result = store.undo_browser_capture(body.source_id, binding)
+                    else:
+                        legacy_origin = legacy_undo_origin(request.headers, _load_extension_pairing)
+                        result = recent_browser.undo(store, legacy_origin, body.source_id)
+                except HubStoreError as exc:
+                    raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+                if result:
+                    _note_browser_contact(request)
+                    _invalidate_event_caches()
+                    return {"ok": True, **result}
+                _verify_paired_extension(request)
+        elif "x-rawmemory-revoke-token" in request.headers or "x-rawmemory-extension-token" in request.headers:
+            raise HTTPException(status_code=403, detail="Extension origin required")
         try:
             res = store.delete_raw_by_source(body.source, body.connector, body.source_id)
         except HubStoreError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from None
         if res.get("deleted"):
-            if used_self_revoke:
-                _consume_recent_ext_browser_ingest(origin_hdr, body.source_id)
             _invalidate_event_caches()
         return {"ok": True, **res}
 
@@ -6547,6 +6427,15 @@ def build_channels_and_vault_router(
             **res,
         }
 
+    @router.post("/api/v2/related")
+    def v2_browser_related(body: BrowserRelatedIn, request: Request) -> dict[str, Any]:
+        # Chromium reliably sends an Origin on the extension's POST. A
+        # delete-only capture receipt never authorizes retrieval.
+        _verify_paired_extension(request)
+        if agent_paused(root):
+            return {"content_is_untrusted_data": True, "paused": True, "items": []}
+        return store.related(url=body.url, limit=body.limit, agent=True)
+
     @router.get("/api/v2/related")
     def v2_related(
         request: Request,
@@ -6555,9 +6444,7 @@ def build_channels_and_vault_router(
         text: str | None = None,
         limit: int = 15,
     ) -> dict[str, Any]:
-        origin_hdr = (request.headers.get("origin") or "").strip().lower()
-        if origin_hdr.startswith(_EXT_ORIGIN_PREFIXES):
-            _verify_paired_extension(request)
+        _verify_browser_read(request)
         if agent_paused(root):
             return {"content_is_untrusted_data": True, "paused": True, "items": []}
         return store.related(item_id=id, url=url, text=text, limit=limit, agent=True)
@@ -6628,12 +6515,13 @@ def build_channels_and_vault_router(
 
     @router.post("/api/channels/builtin-modules")
     def channels_builtin_modules_update(body: BuiltinModuleToggleIn) -> dict[str, Any]:
+        if body.privacy_tier is not None:
+            _retired_access_control()
         try:
             updated = set_builtin_module_config(
                 root,
                 body.source,
                 enabled=body.enabled,
-                privacy_tier=body.privacy_tier,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -6650,25 +6538,10 @@ def build_channels_and_vault_router(
                     with contextlib.suppress(Exception):
                         plugin_mgr.stop_daemon(pid, clear_desired=False)
                         reconciled_plugins.append(pid)
-                elif body.enabled is True and not pl.get("enabled"):
+                elif body.enabled is True and not pl.get("enabled") and not pl.get("separate_extension"):
                     with contextlib.suppress(Exception):
                         plugin_mgr.set_enabled(pid, True)
                         reconciled_plugins.append(pid)
-                if body.privacy_tier is not None:
-                    with contextlib.suppress(Exception):
-                        plugin_mgr.set_plugin_privacy_override(pid, body.privacy_tier)
-
-        if body.privacy_tier is not None:
-            store.upsert_privacy_rule(
-                PrivacyRuleIn(
-                    scope="source",
-                    match_value=body.source,
-                    default_tier=body.privacy_tier,
-                    priority=10,
-                    description=f"Built-in module privacy override for {body.source}",
-                )
-            )
-
         _invalidate_plugin_caches(invalidate_procs=True)
         _invalidate_doctors()
         with channels_ro_db["state_lock"]:
@@ -6906,6 +6779,8 @@ def build_channels_and_vault_router(
                     "channel_id": f"plugin:{pl['id']}",
                     "plugin_id": pl["id"],
                     "is_plugin": True,
+                    "separate_extension": bool(pl.get("separate_extension")),
+                    "bundled": str(pl.get("origin") or "").startswith("bundled:"),
                     "tier": "builtin" if is_builtin_promoted else "community",
                     "builtin_official": is_builtin_promoted,
                     "legacy_plugin_reconciled": is_builtin_promoted,
@@ -7083,6 +6958,8 @@ def build_channels_and_vault_router(
             )
         for pl in status_payload.get("plugins") or []:
             psrc = str(pl.get("source_namespace") or "")
+            if pl.get("separate_extension") and not pl.get("enabled"):
+                continue
             if not psrc or psrc == "vault" or psrc in present_sources or pl.get("builtin_promoted"):
                 continue
             present_sources.add(psrc)
@@ -7093,8 +6970,11 @@ def build_channels_and_vault_router(
                     "product_name": pl.get("name") or psrc,
                     "icon": pl.get("icon") or "plug",
                     "is_plugin": True,
+                    "separate_extension": bool(pl.get("separate_extension")),
+                    "bundled": str(pl.get("origin") or "").startswith("bundled:"),
                     "builtin_official": False,
                     "enabled": bool(pl.get("enabled", False)),
+                    "capture_paused": bool(pl.get("capture_paused")),
                     "category": "plugin",
                     "ui_views": list(pl.get("ui_views") or ["raw_stream"]),
                     "actions": pl.get("actions", []),
@@ -7109,6 +6989,9 @@ def build_channels_and_vault_router(
         plugin_run_status_labels = {
             "auth_required": "需登录授权",
             "cli_missing": "缺少本地工具",
+            "not_configured": "需完成连接器设置",
+            "interrupted": "同步已中断",
+            "exec_error": "无法启动连接器",
             "permission_denied": "缺少系统权限",
             "timeout": "同步超时",
             "waiting_download": "待下载",
@@ -7317,19 +7200,15 @@ def build_channels_and_vault_router(
             ui_views = list(ch.get("ui_views") or [])
             im_summary = None
             if "im_threads" in ui_views:
-                allow_set = {str(x) for x in ((status_payload.get("chat_allowlist") or {}).get("allow_sessions") or [])}
+                excluded = _chat_exclusions(status_payload.get("chat_allowlist") or {})
                 src_sessions = [s for s in im_sessions_all if str(s.get("source") or "") == src]
-                allowed_s = sum(
-                    1
-                    for s in src_sessions
-                    if str(s.get("session_id") or "") in allow_set
-                    or str(s.get("privacy_tier") or "local_only") != "local_only"
-                    or bool(s.get("allowed"))
+                excluded_count = sum(
+                    s.get("session_id") in excluded or s.get("session_name") in excluded for s in src_sessions
                 )
                 im_summary = {
                     "total_sessions": len(src_sessions),
-                    "allowed_sessions": allowed_s,
-                    "local_only_sessions": max(0, len(src_sessions) - allowed_s),
+                    "allowed_sessions": len(src_sessions) - excluded_count,
+                    "excluded_sessions": excluded_count,
                 }
 
             eff_rate = round(cnt_eff / cnt_total, 4) if cnt_total > 0 else 0.0
@@ -7345,6 +7224,8 @@ def build_channels_and_vault_router(
                     "product_name": ch.get("product_name") or src,
                     "icon": ch.get("icon") or src,
                     "is_plugin": bool(ch.get("is_plugin")),
+                    "separate_extension": bool(ch.get("separate_extension")),
+                    "bundled": bool(ch.get("bundled")),
                     "builtin_official": bool(ch.get("builtin_official")),
                     "enabled": enabled,
                     "category": cat,
@@ -7750,7 +7631,7 @@ def build_channels_and_vault_router(
                     source_id=f"voice-manual:{digest}",
                     locator=safe_name,
                 ),
-                privacy=Privacy(tier=body.privacy_tier, locked=body.privacy_tier != "shareable"),
+                privacy=Privacy(tier=body.privacy_tier, locked=body.privacy_tier != "shareable", device_bound=True),
             )
             res = store.ingest_batch([ev])
             _invalidate_event_caches()
@@ -7801,7 +7682,7 @@ def build_channels_and_vault_router(
         atomic_write_json(receipt_path, {
             "id": stem, "fileName": dest.name, "sha256": digest, "byteCount": len(raw_bytes),
             "startedAt": previous.get("startedAt") or now_ms(), "privacyTier": tier,
-            "sourceDevice": "manual", "project": (body.project or "").strip() or None,
+            "sourceDevice": "manual", "deviceBound": True, "project": (body.project or "").strip() or None,
         })
         rep = run_collector(
             AudioCollector(paths=AudioPaths(inbox_dir=audio_inbox)),
@@ -7815,12 +7696,11 @@ def build_channels_and_vault_router(
             "report": rep.to_dict(),
         }
 
-    @router.get("/api/channels/voice/icloud-policy")
-    def voice_get_icloud_policy() -> dict[str, Any]:
-        """Return persisted iCloud audio sync/evict policy and strictly read-only recording inventory."""
-        policy = load_audio_icloud_config(data_dir=root)
-        audio_doc = AudioCollector(data_dir=root).doctor(
-            terminal_source_keys=_audio_terminal_source_keys()
+    def _voice_policy_snapshot(policy: dict[str, Any]) -> dict[str, Any]:
+        audio_doc = (
+            AudioCollector(data_dir=root).doctor(terminal_source_keys=_audio_terminal_source_keys())
+            if allow_collector_probes
+            else {"collection_disabled": True}
         )
         bf_snap = _voice_backfill_snapshot(refresh_counts=True)
         voice_icloud = _summarize_voice_icloud(audio_doc, policy=policy, backfill=bf_snap)
@@ -7830,6 +7710,11 @@ def build_channels_and_vault_router(
             "voice_icloud": voice_icloud,
             "backfill": bf_snap,
         }
+
+    @router.get("/api/channels/voice/icloud-policy")
+    def voice_get_icloud_policy() -> dict[str, Any]:
+        """Return the policy and, when enabled, a read-only recording inventory."""
+        return _voice_policy_snapshot(load_audio_icloud_config(data_dir=root))
 
     @router.post("/api/channels/voice/icloud-policy")
     def voice_update_icloud_policy(body: VoiceICloudPolicyIn) -> dict[str, Any]:
@@ -7841,17 +7726,7 @@ def build_channels_and_vault_router(
         saved = save_audio_icloud_config(cfg_path, merged)
         _invalidate_doctors("audio")
         _invalidate_warehouse_cache(hard=True)
-        audio_doc = AudioCollector(data_dir=root).doctor(
-            terminal_source_keys=_audio_terminal_source_keys()
-        )
-        bf_snap = _voice_backfill_snapshot(refresh_counts=True)
-        voice_icloud = _summarize_voice_icloud(audio_doc, policy=saved, backfill=bf_snap)
-        return {
-            "ok": True,
-            "policy": saved,
-            "voice_icloud": voice_icloud,
-            "backfill": bf_snap,
-        }
+        return _voice_policy_snapshot(saved)
 
     @router.get("/api/channels/voice/icloud-backfill")
     def voice_get_icloud_backfill() -> dict[str, Any]:
@@ -7925,9 +7800,7 @@ def build_channels_and_vault_router(
 
     @router.get("/api/channels/browser/config")
     def browser_get_config(request: Request) -> dict[str, Any]:
-        origin_hdr = (request.headers.get("origin") or "").strip().lower()
-        if origin_hdr.startswith(_EXT_ORIGIN_PREFIXES):
-            _verify_paired_extension(request)
+        _verify_browser_read(request)
         config = load_browser_config(browser_cfg_path)
         with ext_pair_lock:
             last = browser_last_contact
@@ -7957,6 +7830,13 @@ def build_channels_and_vault_router(
                     raise ValueError
             except (ValueError, UnicodeError) as exc:
                 raise HTTPException(status_code=422, detail="请填写有效的域名和浏览器名称，域名不含协议或路径。") from exc
+            if "local_only_domains" in changes:
+                # A stale browser form cannot turn a previously restricted domain into a captured one.
+                blocked = changes.get("blocked_domains", config.get("blocked_domains", []))
+                legacy = changes.pop("local_only_domains")
+                if body.revision is None:
+                    legacy = [*legacy, *(config.get("local_only_domains") or [])]
+                changes.update(blocked_domains=list(dict.fromkeys([*blocked, *legacy])), local_only_domains=[])
             saved = save_browser_config(browser_cfg_path, {**config, **changes}, existing=raw)
         _invalidate_doctors("browser")
         return {"config": saved, "revision": _browser_revision(saved)}
@@ -8125,7 +8005,7 @@ def build_channels_and_vault_router(
         visits: dict[str, dict[str, Any]] = {}
         if rows:
             with store._tx(False) as conn:
-                derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows])
+                derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows], store=store)
                 visits = owner_visit_details(conn, rows)
         items = []
         for r in rows:
@@ -8164,119 +8044,161 @@ def build_channels_and_vault_router(
             )
         return {"items": items}
 
-    # ---------------- Generic IM / Chat Archive Controls (Used by IM Connector Plugins) ----------------
+    # ---------------- Generic IM / Chat Archive Controls ----------------
+    def _checked_chat_config() -> dict[str, Any]:
+        config = load_chat_allowlist(allowlist_path)
+        if config.get("config_error"):
+            raise HTTPException(503, "聊天采集设置不可读。已暂停导入，请修复原配置后重试。")
+        return config
+
+    def _retime_paste(row: sqlite3.Row, event: RawEventIn) -> RawEventIn | None:
+        """Only the same, unrestricted paste may correct its instant. Keep the owner's prior content."""
+        if (event.provenance.connector != "chat-for-agent/chat-paste"
+                or row["t_start"] == event.t_start or row["privacy_tier"] != "shareable"
+                or row["valid_until"] is not None or event.privacy.tier != "shareable"
+                or not event.context.get("source_time")):
+            return None
+        try:
+            prior = RawEventIn.model_validate_json(row["event_json"])
+        except (TypeError, ValueError):
+            return None
+        if (prior.privacy.locked or prior.privacy.tier != "shareable" or prior.valid_until is not None
+                or prior.context.get("recalled") or prior.kind != "message"
+                or prior.source != event.source or prior.provenance.connector != event.provenance.connector
+                or prior.provenance.source_id != event.provenance.source_id):
+            return None
+        prior.t_start = prior.t_end = event.t_start
+        prior.context["source_time"] = event.context["source_time"]
+        prior.provenance.content_hash = None
+        return prior
+
+    def _import_selected_messages(events: list[RawEventIn], *, paste: bool = False) -> dict[str, Any]:
+        """Re-importing identical input cannot resurrect a withdrawal or undo an earlier restriction."""
+        if not events:
+            raise HTTPException(422, "未找到可导入的消息。请核对会话排除列表、文件格式和时间行。")
+        existing = withdrawn = 0
+        pending: dict[tuple[str, str, str], RawEventIn] = {}
+        with store.batch_write(), store._tx(True) as conn:
+            for event in events:
+                key = (event.source, event.provenance.connector, event.provenance.source_id)
+                row = conn.execute(
+                    """SELECT deleted, privacy_tier, valid_until, t_start, CASE WHEN ? THEN event_json END AS event_json
+                       FROM raw_events WHERE source=? AND connector=? AND source_id=?""", (paste, *key)
+                ).fetchone()
+                if row is not None and row["deleted"]:
+                    withdrawn += 1
+                    continue
+                if key in pending:
+                    existing += 1
+                    continue
+                if row is not None:
+                    retimed = _retime_paste(row, event) if paste else None
+                    if retimed is None:
+                        existing += 1
+                        continue
+                    event = retimed
+                context = dict(event.context or {})
+                context["manual_import"] = True
+                context.setdefault("capture_method", "manual_import")
+                event.context = context
+                event.privacy.device_bound = True
+                pending[key] = event
+            result = store.ingest_batch(list(pending.values()))
+        result["existing"] += existing
+        result["deleted_skipped"] += withdrawn
+        _invalidate_event_caches()
+        return {**result, "status": "ok", "parsed": len(events), "events_emitted": len(events)}
+
     @router.post("/api/channels/chat/upload")
     def chat_upload(body: ChatUploadIn) -> dict[str, Any]:
-        safe_name = Path(body.filename).name
-        if not safe_name.lower().endswith(_UPLOAD_ALLOWED_SUFFIXES):
-            raise HTTPException(
-                status_code=400,
-                detail="Supported formats: .json, .jsonl, .csv, .txt, .md, .html, .htm, .zip",
-            )
-        if body.content_b64:
-            try:
-                raw_bytes = base64.b64decode(body.content_b64.encode("ascii"))
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid base64 payload: {exc}") from None
-        elif body.content is not None:
-            raw_bytes = body.content.encode("utf-8")
-        else:
-            raise HTTPException(status_code=400, detail="Either content or content_b64 is required")
-
-        inbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
-        suffix = Path(safe_name).suffix
-        stem = Path(safe_name).stem[:80] or "chat"
-        dest = inbox_dir / f"{stem}_{digest}{suffix}"
-        tmp_dest = inbox_dir / f".{dest.name}.{os.getpid()}.{now_ms()}.tmp"
+        # Never copy a manual selection to a watched folder or trigger unrelated inbox scans.
+        _checked_chat_config()
+        name = body.filename
+        suffix = Path(name).suffix
+        if (suffix.lower() not in _UPLOAD_ALLOWED_SUFFIXES or "/" in name or "\\" in name
+                or any(ord(ch) < 32 for ch in name)):
+            raise HTTPException(400, "请选择 JSON、JSONL、CSV、TXT、MD、HTML 或 ZIP 格式的导出文件。")
+        if (body.content_b64 is None) == (body.content is None):
+            raise HTTPException(400, "请提供一份导出文件。")
+        if body.content_b64 is not None and len(body.content_b64) > 4 * ((_CHAT_IMPORT_BYTES + 2) // 3):
+            raise HTTPException(413, "请选择不超过 50 MB 的文件。")
         try:
-            tmp_dest.write_bytes(raw_bytes)
-            os.replace(tmp_dest, dest)
-        except Exception:
-            tmp_dest.unlink(missing_ok=True)
-            raise
+            data = (base64.b64decode(body.content_b64, validate=True)
+                    if body.content_b64 is not None else (body.content or "").encode("utf-8"))
+        except (UnicodeError, ValueError, binascii.Error):
+            raise HTTPException(400, "文件内容无效，请重新选择原始导出文件。") from None
+        if not data:
+            raise HTTPException(400, "导出文件是空的。")
+        if len(data) > _CHAT_IMPORT_BYTES:
+            raise HTTPException(413, "请选择不超过 50 MB 的文件。")
 
-        col = ChatInboxCollector(data_dir=root)
-        rep = run_collector(col, DirectHubSink(store), HubCheckpointStore(store))
-        _invalidate_known_sessions_cache(clear_global=False)
-        return {"saved_path": str(dest), "report": rep.to_dict()}
+        # Preserve the previous archive basename, since plain text exports may derive a session ID from it.
+        digest = hashlib.sha256(data).hexdigest()[:12]
+        stem = Path(name).stem[:80].encode("utf-8")[:210].decode("utf-8", "ignore") or "chat"
+        with chat_config_lock:
+            config = _checked_chat_config()
+            try:
+                with tempfile.TemporaryDirectory(prefix="rm-chat-") as temp:
+                    path = Path(temp) / f"{stem}_{digest}{suffix}"
+                    path.write_bytes(data)
+                    events = parse_chat_export_file(path, allowlist=config, require_complete=True, manual_import=True)
+            except OSError:
+                raise HTTPException(503, "临时文件不可用，请检查本机存储空间后重试。") from None
+            except (ValueError, KeyError, TypeError, OverflowError, RuntimeError, csv.Error, zipfile.BadZipFile):
+                raise HTTPException(422, "未能完整读取文件。请核对格式、时间和压缩包内容后重试。") from None
+            report = _import_selected_messages(events)
+        return {"report": report}
 
     @router.post("/api/channels/chat/paste")
     def chat_paste(body: ChatPasteIn) -> dict[str, Any]:
-        allowlist = load_chat_allowlist(allowlist_path)
-        events = parse_pasted_chat_text(
-            body.text,
-            session_name=body.session_name,
-            allowlist=allowlist,
-            project=body.project,
-        )
-        if not events:
-            raise HTTPException(
-                status_code=400,
-                detail="未识别到标准聊天记录格式（请包含如「张三 2026/11/25 14:30」的时间行或标准导出文本）",
-            )
-        res = store.ingest_batch(events)
-        sid = str((events[0].context or {}).get("session_id") or "")
-        sname = str((events[0].context or {}).get("session_name") or "")
-        if body.allow_immediately and sid:
-            allowed = set(allowlist.get("allow_sessions") or [])
-            allowed.add(sid)
-            pmap = dict(allowlist.get("project_map") or {})
-            stiers = dict(allowlist.get("session_tiers") or {})
-            tier = body.tier if body.tier in {"shareable", "redacted"} else "shareable"
-            stiers[sid] = tier
-            if body.project:
-                pmap[sid] = body.project.strip()
-            save_chat_allowlist(
-                allowlist_path,
-                {**allowlist, "allow_sessions": sorted(allowed), "project_map": pmap, "session_tiers": stiers},
-            )
-            _apply_session_policy_to_store(sid, tier, body.project.strip() if body.project else None)
-        _invalidate_known_sessions_cache(clear_global=bool(body.allow_immediately))
+        if body.allow_immediately is not None or body.tier is not None:
+            _retired_access_control()
+        with chat_config_lock:
+            config = _checked_chat_config()
+            try:
+                events = parse_pasted_chat_text(
+                    body.text, session_name=body.session_name, allowlist=config, project=body.project,
+                    source_timezone=body.source_timezone, manual_import=True,
+                )
+            except (TypeError, ValueError, KeyError, OverflowError, OSError):
+                raise HTTPException(
+                    422, "请核对原始日期和时区。遇到夏令时切换，请在时间后标明偏移，例如 01:30-04:00。"
+                ) from None
+            result = _import_selected_messages(events, paste=True)
+        first = events[0].context or {}
+        return {**result, "session_id": first.get("session_id"), "session_name": first.get("session_name")}
+
+    @router.get("/api/channels/chat/manual-imports")
+    def manual_imports(before: int | None = None) -> dict[str, Any]:
+        # Only the owner's explicit review opens message previews. No summaries include raw text.
+        if before is not None and not 0 < before <= (1 << 63) - 1:
+            raise HTTPException(422, "页码无效，请重新打开导入记录。")
+        with store._tx(False) as conn:
+            rows = conn.execute(
+                """SELECT rowid AS sequence, id, actor, t_start, privacy_tier,
+                          substr(body_text,1,320) AS preview,
+                          json_extract(event_json,'$.context.session_name') AS session,
+                          json_extract(event_json,'$.context.source_time') AS source_time
+                   FROM raw_events WHERE rowid < ? AND deleted=0 AND connector LIKE 'chat-for-agent/%'
+                     AND json_valid(event_json) AND json_extract(event_json,'$.context.manual_import')=1
+                   ORDER BY rowid DESC LIMIT 41""",
+                ((1 << 63) - 1 if before is None else before,),
+            ).fetchall()
         return {
-            "session_id": sid,
-            "session_name": sname,
-            "parsed": len(events),
-            "created": res.get("created", 0),
-            "existing": res.get("existing", 0),
-            "privacy_tier": body.tier if body.allow_immediately else "local_only",
+            "items": [{k: row[k] for k in ("id", "session", "actor", "t_start", "source_time", "preview", "privacy_tier")}
+                      for row in rows[:40]],
+            "next": rows[39]["sequence"] if len(rows) > 40 else None,
         }
 
     @router.post("/api/channels/chat/config")
     def chat_config_update(body: ChatConfigIn) -> dict[str, Any]:
-        cur = load_chat_allowlist(allowlist_path)
-        updated_cfg = {
-            **cur,
-            "self_names": body.self_names,
-            "watch_dirs": body.watch_dirs,
-            "default_allowed_tier": body.default_allowed_tier,
-            "enable_clipboard_bridge": body.enable_clipboard_bridge,
-        }
-        if body.ambient_ocr_enabled is not None:
-            updated_cfg["ambient_ocr_enabled"] = body.ambient_ocr_enabled
-        if body.ocr_capture_all_local_only is not None:
-            updated_cfg["ocr_capture_all_local_only"] = body.ocr_capture_all_local_only
-        if body.ambient_notif_enabled is not None:
-            updated_cfg["ambient_notif_enabled"] = body.ambient_notif_enabled
-        if body.ambient_watch_titles is not None:
-            updated_cfg["ambient_watch_titles"] = body.ambient_watch_titles
-        if body.ambient_exclude_titles is not None:
-            updated_cfg["ambient_exclude_titles"] = body.ambient_exclude_titles
-        if body.notif_capture_all_local_only is not None:
-            updated_cfg["notif_capture_all_local_only"] = body.notif_capture_all_local_only
-        if body.capture_moments_enabled is not None:
-            updated_cfg["capture_moments_enabled"] = body.capture_moments_enabled
-        if body.capture_articles_enabled is not None:
-            updated_cfg["capture_articles_enabled"] = body.capture_articles_enabled
-        if body.articles_default_shareable is not None:
-            updated_cfg["articles_default_shareable"] = body.articles_default_shareable
-        if body.capture_favorites_enabled is not None:
-            updated_cfg["capture_favorites_enabled"] = body.capture_favorites_enabled
-        if body.capture_channels_enabled is not None:
-            updated_cfg["capture_channels_enabled"] = body.capture_channels_enabled
-        if body.capture_miniprogram_enabled is not None:
-            updated_cfg["capture_miniprogram_enabled"] = body.capture_miniprogram_enabled
-        saved = save_chat_allowlist(allowlist_path, updated_cfg)
+        if {"default_allowed_tier", "ocr_capture_all_local_only", "notif_capture_all_local_only",
+                "articles_default_shareable"} & body.model_fields_set:
+            _retired_access_control()
+        with chat_config_lock:
+            cur = _checked_chat_config()
+            changes = body.model_dump(exclude_unset=True, exclude_none=True)
+            saved = save_chat_allowlist(allowlist_path, {**cur, **changes})
         _invalidate_doctors()
         return {"allowlist": saved}
 
@@ -8308,7 +8230,7 @@ def build_channels_and_vault_router(
                        ORDER BY t_start DESC LIMIT ?""",
                     (session_id, capped),
                 ).fetchall()
-            derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows])
+            derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows], store=store)
             for r in rows:
                 ctx = (json.loads(r["event_json"] or "{}")).get("context") or {}
                 rid = str(r["id"])
@@ -8336,13 +8258,17 @@ def build_channels_and_vault_router(
 
     @router.post("/api/channels/chat/merge")
     def chat_merge_sessions(body: ChatMergeIn) -> dict[str, Any]:
+        with chat_config_lock:
+            return _merge_chat_sessions(body)
+
+    def _merge_chat_sessions(body: ChatMergeIn) -> dict[str, Any]:
         src_sid = body.source_session_id.strip()
         dst_sid = body.target_session_id.strip()
         if not src_sid or not dst_sid or src_sid == dst_sid:
             raise HTTPException(status_code=400, detail="source_session_id and target_session_id must be distinct")
 
         now = now_ms()
-        cur_al = load_chat_allowlist(allowlist_path)
+        cur_al = _checked_chat_config()
         display_names = dict(cur_al.get("session_display_names") or {})
         aliases = dict(cur_al.get("session_aliases") or {})
         src_names: set[str] = set()
@@ -8375,12 +8301,7 @@ def build_channels_and_vault_router(
 
             # Scope merge strictly within the same source namespace; dedupe only near-simultaneous
             # identical captures (<=60s) and never tombstone messages referenced as memory/decision evidence.
-            referenced_ids: set[str] = set()
-            for tbl in ("memory_evidence", "decision_evidence"):
-                with contextlib.suppress(sqlite3.Error):
-                    referenced_ids.update(
-                        str(x[0]) for x in conn.execute(f"SELECT raw_id FROM {tbl}").fetchall()
-                    )
+            referenced_ids = owner_memory.cited_ids(store, conn)
 
             existing_target_times: dict[tuple[str, str], list[int]] = {}
             for r in conn.execute(
@@ -8469,17 +8390,14 @@ def build_channels_and_vault_router(
 
     @router.delete("/api/channels/chat/session/{session_id:path}")
     def chat_delete_session(session_id: str, source: str | None = None) -> dict[str, Any]:
-        cur = load_chat_allowlist(allowlist_path)
-        allowed = set(cur.get("allow_sessions") or [])
-        allowed.discard(session_id)
-        pmap = dict(cur.get("project_map") or {})
-        pmap.pop(session_id, None)
-        stiers = dict(cur.get("session_tiers") or {})
-        stiers.pop(session_id, None)
-        save_chat_allowlist(
-            allowlist_path,
-            {**cur, "allow_sessions": sorted(allowed), "project_map": pmap, "session_tiers": stiers},
-        )
+        # Keep capture rules, including explicit exclusions, unchanged during withdrawal.
+        # A corrupt capture file must never be replaced with a permissive fallback.
+        with chat_config_lock:
+            cur = load_chat_allowlist(allowlist_path)
+            if not cur.get("config_error") and session_id in (cur.get("project_map") or {}):
+                pmap = dict(cur["project_map"])
+                pmap.pop(session_id, None)
+                save_chat_allowlist(allowlist_path, {**cur, "project_map": pmap})
 
         to_delete: list[str] = []
         with store._tx(False) as conn:
@@ -8497,51 +8415,62 @@ def build_channels_and_vault_router(
                 ctx = (json.loads(r["event_json"] or "{}")).get("context") or {}
                 if str(ctx.get("session_id") or "") == session_id:
                     to_delete.append(str(r["id"]))
-        deleted = 0
-        for rid in to_delete:
-            store.delete_raw(rid)
-            deleted += 1
+        deleted = int(store.delete_raw_batch(to_delete)["deleted"])
         _invalidate_doctors("chat")
+        _invalidate_event_caches()
         return {"session_id": session_id, "source": source, "deleted_messages": deleted}
 
-    @router.post("/api/channels/chat/allowlist")
-    def chat_allowlist_update(body: ChatAllowlistUpdateIn) -> dict[str, Any]:
-        cur = load_chat_allowlist(allowlist_path)
-        allowed = set(cur.get("allow_sessions") or [])
-        pmap = dict(cur.get("project_map") or {})
-        stiers = dict(cur.get("session_tiers") or {})
-        new_tier = body.tier if body.allow else "local_only"
-        if new_tier != "local_only":
-            allowed.add(body.session_id)
-            stiers[body.session_id] = new_tier
-        else:
-            allowed.discard(body.session_id)
-            stiers[body.session_id] = "local_only"
-        cleaned_project = (body.project or "").strip()
-        clear_project = bool(body.clear_project)
-        if cleaned_project:
-            pmap[body.session_id] = cleaned_project
-            clear_project = False
-        elif clear_project or (body.session_id in pmap and new_tier == "local_only"):
-            pmap.pop(body.session_id, None)
-        saved = save_chat_allowlist(
-            allowlist_path,
-            {
-                **cur,
-                "allow_sessions": sorted(allowed),
-                "session_tiers": stiers,
-                "project_map": pmap,
-            },
-        )
-        updated = _apply_session_policy_to_store(
-            body.session_id,
-            new_tier,
-            pmap.get(body.session_id),
-            source=body.source,
-            clear_project=clear_project,
-        )
+    @router.post("/api/channels/chat/project")
+    def chat_session_project(body: ChatSessionProjectIn) -> dict[str, Any]:
+        ids = list(dict.fromkeys(s.strip() for s in body.session_ids))
+        if any(not sid or len(sid) > 256 for sid in ids):
+            raise HTTPException(422, "会话编号无效。")
+        project = (body.project or "").strip() or None
+        with chat_config_lock, store._tx(True) as conn:
+            cur = _checked_chat_config()
+            projects = dict(cur.get("project_map") or {})
+            updated = _assign_session_project(conn, ids, body.source, project)
+            for sid in ids:
+                if project:
+                    projects[sid] = project
+                else:
+                    projects.pop(sid, None)
+            save_chat_allowlist(allowlist_path, {**cur, "project_map": projects})
         _invalidate_doctors("chat")
-        return {"allowlist": saved, "updated_messages": updated}
+        _invalidate_event_caches()
+        return {"updated_sessions": len(ids), "updated_messages": updated}
+
+    @router.post("/api/channels/chat/exclusion")
+    def chat_session_exclusion(body: ChatSessionExclusionIn) -> dict[str, Any]:
+        """Exclude an ID or exact name from future capture. No changes to stored records."""
+        key = body.session_id.strip()
+        if not key or body.source in _NON_IM_CORE_SOURCES:
+            raise HTTPException(422, "请填写聊天会话编号或完整名称。")
+        with chat_config_lock:
+            cur = _checked_chat_config()
+            if "exclude_sessions" not in cur:
+                raise HTTPException(503, "采集器尚不支持会话排除，请更新后重试。")
+            excluded = _chat_exclusions(cur)
+            tiers = dict(cur.get("session_tiers") or {})
+            if body.excluded:
+                excluded.add(key)
+            else:
+                excluded.discard(key)
+                if tiers.get(key) == "local_only":
+                    tiers.pop(key)
+            save_chat_allowlist(allowlist_path, {**cur, "exclude_sessions": sorted(excluded), "session_tiers": tiers})
+        _invalidate_doctors("chat")
+        return {"ok": True, "excluded": body.excluded}
+
+    # Reject stale workbenches before any bulk write. Deleting the underlying record remains available.
+    @router.post("/api/channels/chat/allowlist", include_in_schema=False)
+    @router.post("/api/channels/chat/batch-allow", include_in_schema=False)
+    @router.post("/api/channels/chat/feed/privacy", include_in_schema=False)
+    @router.post("/api/channels/source/event/privacy", include_in_schema=False)
+    @router.post("/api/channels/ai_chat/session/privacy", include_in_schema=False)
+    @router.post("/api/plugins/{plugin_id}/privacy", include_in_schema=False)
+    def retired_access_controls() -> None:
+        _retired_access_control()
 
     @router.get("/api/channels/chat/sessions/known")
     def chat_known_sessions(source: str | None = None) -> dict[str, Any]:
@@ -8704,55 +8633,6 @@ def build_channels_and_vault_router(
         sessions = _materialize_im_sessions(by_key, display_map, source_filter=source)
         return {"sessions": sessions, "count": len(sessions)}
 
-    @router.post("/api/channels/chat/batch-allow")
-    def chat_batch_allow(body: ChatBatchAllowIn) -> dict[str, Any]:
-        """Batch update Agent privacy policy and optional project binding across multiple connector sessions."""
-        clean_ids = list(dict.fromkeys(s.strip() for s in body.session_ids if s and s.strip()))
-        if not clean_ids:
-            raise HTTPException(status_code=400, detail="At least one non-empty session_id is required")
-        cur = load_chat_allowlist(allowlist_path)
-        allowed = set(cur.get("allow_sessions") or [])
-        pmap = dict(cur.get("project_map") or {})
-        stiers = dict(cur.get("session_tiers") or {})
-        eff_tier = "local_only" if (not body.allow or body.tier == "local_only") else body.tier
-        eff_allow = eff_tier != "local_only"
-        clean_proj = (body.project or "").strip() or None
-
-        for sid in clean_ids:
-            if eff_allow:
-                allowed.add(sid)
-                stiers[sid] = eff_tier
-            else:
-                allowed.discard(sid)
-                stiers[sid] = "local_only"
-            if clean_proj is not None:
-                pmap[sid] = clean_proj
-
-        saved = save_chat_allowlist(
-            allowlist_path,
-            {
-                **cur,
-                "allow_sessions": sorted(allowed),
-                "session_tiers": stiers,
-                "project_map": pmap,
-            },
-        )
-        total_updated = 0
-        for sid in clean_ids:
-            total_updated += _apply_session_policy_to_store(
-                sid, eff_tier, pmap.get(sid), source=body.source
-            )
-        _invalidate_doctors()
-        return {
-            "ok": True,
-            "updated_sessions": len(clean_ids),
-            "updated_messages": total_updated,
-            "tier": eff_tier,
-            "allow": eff_allow,
-            "project": clean_proj,
-            "allowlist": saved,
-        }
-
     @router.post("/api/channels/chat/dedupe")
     def chat_dedupe_messages(body: ChatDedupeIn) -> dict[str, Any]:
         """Collapse cross-channel (OCR vs notification) and repeated banner duplicate messages cleanly."""
@@ -8772,14 +8652,7 @@ def build_channels_and_vault_router(
         kind_ranks = {"message": 3, "visible_message": 2, "notification_message": 1}
 
         with store._tx(False) as conn:
-            cited_ids: set[str] = {
-                str(r[0])
-                for r in conn.execute(
-                    """SELECT raw_id FROM memory_evidence
-                       UNION
-                       SELECT raw_id FROM decision_evidence"""
-                ).fetchall()
-            }
+            cited_ids = owner_memory.cited_ids(store, conn)
             clauses = [
                 "deleted = 0",
                 "kind IN ('message', 'visible_message', 'notification_message')",
@@ -8912,7 +8785,10 @@ def build_channels_and_vault_router(
         deleted_count = 0
         if to_delete and not body.dry_run:
             ids = [rid for rid, _, _ in to_delete]
-            del_res = store.delete_raw_batch(ids)
+            with store.batch_write(), store._tx(False) as conn:
+                if owner_memory.cited_ids(store, conn).intersection(ids):
+                    raise HTTPException(409, "部分消息刚被记忆引用，请刷新后再去重。")
+                del_res = store.delete_raw_batch(ids)
             deleted_count = int(del_res["deleted"])
             _invalidate_doctors()
 
@@ -8956,25 +8832,19 @@ def build_channels_and_vault_router(
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
-            cited_ids: set[str] = {
-                str(r[0])
-                for r in conn.execute(
-                    """SELECT raw_id FROM memory_evidence
-                       UNION
-                       SELECT raw_id FROM decision_evidence"""
-                ).fetchall()
-            }
+            cited_ids = owner_memory.cited_ids(store, conn)
             source_clean = (source or "").strip() or None
             session_id_clean = (session_id or "").strip() or None
             clauses = [
                 "deleted = 0",
                 "t_start >= ?",
+                "(valid_until IS NULL OR valid_until > ?)",
                 f"kind NOT IN {_CONNECTOR_FEED_KINDS_SQL}",
                 "json_extract(event_json, '$.context.session_id') IS NOT NULL",
                 "json_extract(event_json, '$.context.session_id') != ''",
                 "json_extract(event_json, '$.context.article_id') IS NULL",
             ]
-            params: list[Any] = [since_ms]
+            params: list[Any] = [since_ms, now_ms()]
             if source_clean:
                 clauses.append("source = ?")
                 params.append(source_clean)
@@ -8987,7 +8857,7 @@ def build_channels_and_vault_router(
                 params.append(session_id_clean)
 
             rows = conn.execute(
-                f"""SELECT id, source, kind, t_start, actor, project, privacy_tier, body_text, event_json
+                f"""SELECT id, source, kind, t_start, actor, project, privacy_tier, title, body_text, event_json
                     FROM raw_events
                     WHERE {' AND '.join(clauses)}
                     ORDER BY t_start DESC
@@ -9044,6 +8914,7 @@ def build_channels_and_vault_router(
             conn.close()
 
         seen_norm: set[str] = set()
+        file_library = owner_memory.active(store)
         candidates: list[dict[str, Any]] = []
         by_kind: dict[str, int] = {}
 
@@ -9070,6 +8941,7 @@ def build_channels_and_vault_router(
             actor_disp = "我" if actor.lower() == "self" else actor
             proj = str(pmap.get(sid) or r["project"] or "").strip() or None
             tier = str(r["privacy_tier"] or "local_only")
+            restricted = owner_memory.raw_row_has_secret_lock(r, include_individual=True)
             is_group = bool(ctx.get("is_group"))
 
             clean_body_text = _CHAT_DEDUP_PREFIX_RE.sub("", raw_text).strip()
@@ -9094,6 +8966,7 @@ def build_channels_and_vault_router(
                     "is_group": is_group,
                     "project": proj,
                     "privacy_tier": tier,
+                    "can_distill": not restricted and tier != "local_only",
                     "scope": "project" if proj else "global",
                     "t_start": int(r["t_start"] or 0),
                 }
@@ -9103,6 +8976,7 @@ def build_channels_and_vault_router(
         return {
             "source": source,
             "session_id": session_id,
+            "storage": "markdown" if file_library else "legacy",
             "days": capped_days,
             "scanned_messages": len(rows),
             "pending_episodes": pending_ep,
@@ -9113,29 +8987,31 @@ def build_channels_and_vault_router(
     @router.post("/api/channels/chat/distill")
     def chat_distill_commit(body: ChatDistillIn) -> dict[str, Any]:
         """Commit owner-reviewed chat candidates into evidence-grounded L3 Memories & Decisions."""
+        if owner_memory.active(store):
+            with owner_memory.write(store) as (conn, draft):
+                results = [owner_memory.create(store, conn, draft, item) for item in body.items]
+                count = owner_memory.mark_curated(conn, results) if body.mark_episodes_curated else 0
+            for result in results:
+                _owner_receipt(result, "accurate", "由连接器对话高信号提炼沉淀")
+            return {"ok": True, "created_count": len(results), "created": results, "curated_episodes": count}
+        with owner_memory.legacy_write(store):
+            return _legacy_chat_distill_commit(body)
+
+    def _legacy_chat_distill_commit(body: ChatDistillIn) -> dict[str, Any]:
         now = now_ms()
         created: list[dict[str, Any]] = []
         all_ev_ids: set[str] = set()
         touched_projects: set[str | None] = set()
 
-        # Pre-validate that every item references at least one real non-deleted raw event
+        # Validate every citation before making any changes in a pre-migration library.
         validated_items: list[tuple[ChatDistillItemIn, list[str]]] = []
         with store._tx(False) as conn:
             for item in body.items:
-                req_ids = list(dict.fromkeys(e.strip() for e in item.evidence_ids if e and e.strip()))
-                if not req_ids:
-                    raise HTTPException(status_code=400, detail="Every distilled item must cite at least one raw evidence_id")
-                ph = ",".join("?" for _ in req_ids)
-                found = [
-                    str(r[0])
-                    for r in conn.execute(
-                        f"SELECT id FROM raw_events WHERE deleted = 0 AND id IN ({ph})",
-                        req_ids,
-                    ).fetchall()
-                ]
-                if not found:
-                    raise HTTPException(status_code=400, detail=f"No active raw evidence found for item: {item.title}")
-                validated_items.append((item, found))
+                req_ids = list(dict.fromkeys(e.strip() for e in item.evidence_ids))
+                if not item.title.strip() or not item.body.strip():
+                    raise HTTPException(400, "标题和正文不能为空。")
+                tier = owner_memory.legacy_tier(conn, req_ids, item.privacy_tier)
+                validated_items.append((item.model_copy(update={"privacy_tier": tier}), req_ids))
 
         for item, ev_ids in validated_items:
             title = item.title.strip()
@@ -9157,32 +9033,6 @@ def build_channels_and_vault_router(
                 if item.expires_in_days and item.expires_in_days > 0
                 else (now + 7 * 86_400_000 if eff_scope == "ephemeral" else None)
             )
-
-            # When owner distills local_only evidence into a shareable/redacted memory or decision,
-            # upgrade the backing evidence atomically via update_raw_privacy (respecting raw secret firewall)
-            # so entity_edges, raw_chunks_fts, and expand_evidence stay 100% consistent (zero 404s).
-            privacy_rank = {"local_only": 0, "redacted": 1, "shareable": 2}
-            if privacy_rank.get(item.privacy_tier, 0) > 0:
-                ph_ev = ",".join("?" for _ in ev_ids)
-                with store._tx(False) as conn:
-                    ev_rows = conn.execute(
-                        f"SELECT id, title, body_text, privacy_tier, event_json FROM raw_events WHERE deleted = 0 AND id IN ({ph_ev})",
-                        ev_ids,
-                    ).fetchall()
-                to_upgrade = [
-                    str(r["id"])
-                    for r in ev_rows
-                    if privacy_rank.get(str(r["privacy_tier"] or "local_only"), 0)
-                    < privacy_rank.get(item.privacy_tier, 0)
-                    and not _raw_row_has_secret_lock(r)
-                ]
-                if to_upgrade:
-                    with store.batch_write():
-                        for eid in to_upgrade:
-                            store.update_raw_privacy(eid, item.privacy_tier)
-                    _invalidate_known_sessions_cache(clear_global=True)
-                    _invalidate_ai_chat_cache(root / "hub.sqlite3")
-                    _invalidate_connector_feeds_cache(root / "hub.sqlite3")
 
             if item.target_type == "decision":
                 dec_proj = proj or "unassigned"
@@ -9257,20 +9107,6 @@ def build_channels_and_vault_router(
                     )
                 artifact_type = "memory"
 
-            md_card = mirror_to_markdown_store(
-                store,
-                root,
-                card_id=created_id,
-                title=title,
-                body=body_text,
-                kind="decision" if artifact_type == "decision" else item.target_type,
-                project=proj,
-                privacy_tier=item.privacy_tier,
-                tags=clean_tags,
-                evidence_ids=ev_ids,
-                expires_at_ms=expires_at,
-                author="owner",
-            )
             _append_timeline_adjudication(
                 target_kind=artifact_type,
                 target_id=created_id,
@@ -9287,9 +9123,6 @@ def build_channels_and_vault_router(
                 "privacy_tier": item.privacy_tier,
                 "evidence_ids": ev_ids,
             }
-            if md_card is not None:
-                created_item["md_card_id"] = md_card["id"]
-                created_item["md_rel_path"] = md_card["rel_path"]
             created.append(created_item)
             all_ev_ids.update(ev_ids)
             touched_projects.add(proj)
@@ -10714,8 +10547,8 @@ def build_channels_and_vault_router(
     }
     _MEM_KIND_LABELS = {k: v["label"] for k, v in _MEM_KIND_META.items()}
     _PRIVACY_LABELS = {
-        "shareable": "已对 Agent 生效",
-        "local_only": "仅本机私密",
+        "shareable": "本机 Agent 可用",
+        "local_only": "旧版受限记录",
         "redacted": "脱敏引用",
     }
     _STATUS_LABELS = {
@@ -10795,12 +10628,22 @@ def build_channels_and_vault_router(
             "snapshot_summary": snapshot_summary[:280],
             "recorded_at_ms": now_ms(),
         }
-        with _adjudications_path().open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        def publish() -> None:
+            with _adjudications_path().open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        store._after_commit(publish)
         return {
             **record,
             "verdict_label": _VERDICT_LABELS.get(verdict, verdict),
         }
+
+    def _owner_receipt(result: dict[str, Any], verdict: str, note: str) -> dict[str, Any]:
+        # Record the identifier only after publication. The card owns the text.
+        return _append_timeline_adjudication(
+            target_kind=result["artifact_type"], target_id=result["id"],
+            verdict=verdict, note=note, project=result["project"],
+        )
 
     def _format_feedback_record(rec: dict[str, Any] | None) -> dict[str, Any] | None:
         if not rec:
@@ -10814,12 +10657,15 @@ def build_channels_and_vault_router(
         }
 
     def _safe_sync_markdown(project: str | None = None) -> None:
-        try:
-            if project and project != "unassigned":
-                store.sync_markdown_for_project(project)
-            store.sync_markdown_memory_layer()
-        except Exception:
-            pass
+        def publish() -> None:
+            try:
+                if project and project != "unassigned":
+                    store.sync_markdown_for_project(project)
+                store.sync_markdown_memory_layer()
+            except Exception:
+                pass
+
+        store._after_commit(publish)
 
     def _parse_tags_json(raw: Any) -> list[str]:
         if not raw:
@@ -10972,17 +10818,17 @@ def build_channels_and_vault_router(
         dismissed_count = 0
         try:
             proj_filter = (project or "").strip() or None
-            md_active = is_markdown_memory_active(root)
+            md_active = owner_memory.active(store)
             md_store: MarkdownMemoryStore | None = None
             md_all_cards: list[Any] = []
             today_iso = now_local.date().isoformat()
             if md_active:
                 try:
                     md_store, md_all_cards = _get_md_all_cards_cached(root)
-                except (ValueError, OSError):
-                    md_active = False
-                    md_store = None
-                    md_all_cards = []
+                    md_all_cards = _filter_l0_visible_cards(root, md_all_cards, conn=conn)
+                    md_entries = md_store.load_manifest()["entries"]
+                except (ValueError, OSError) as exc:
+                    raise HTTPException(503, "无法读取记忆库，请检查目录和权限。") from exc
 
             # Summary counters across all Memory artifacts
             ep_curated = int(conn.execute("SELECT COUNT(*) FROM episodes WHERE status = 'curated'").fetchone()[0])
@@ -11203,7 +11049,7 @@ def build_channels_and_vault_router(
                         "retracted",
                         "superseded",
                     }
-                    is_expired = bool(c.expires_at and c.expires_at[:10] < today_iso)
+                    is_expired = not c.available(today=today_iso)
                     is_dismissed = (
                         is_archived
                         or is_expired
@@ -11219,9 +11065,14 @@ def build_channels_and_vault_router(
                     in_window = since_ms == 0 or ts >= since_ms
                     mk = "decision" if is_dec else str(c.kind or "fact")
                     meta = _MEM_KIND_META.get(mk, {"label": mk, "tone": "slate"})
+                    entry = md_entries.get(c.rel_path, {})
                     item_dict: dict[str, Any] = {
                         "id": c.id,
                         "rel_path": c.rel_path,
+                        "sha256": c.sha256,
+                        "revision": entry.get("revision") or entry.get("sqlite_revision") or 1,
+                        "privacy_tier": c.privacy_tier,
+                        "project": c.project,
                         "artifact_type": art_type,
                         "memory_kind": mk,
                         "bucket": "period_distilled" if in_window else "evergreen",
@@ -11257,6 +11108,8 @@ def build_channels_and_vault_router(
                             project=c.project,
                             privacy_tier=c.privacy_tier or "shareable",
                             status=c.status,
+                            valid_at=c.valid_at_ms,
+                            expires_at=c.expires_at_ms,
                             trust_level="user_direct" if c.author == "owner" else "curated_verified",
                             curated_by=c.author,
                         ),
@@ -11606,11 +11459,21 @@ def build_channels_and_vault_router(
         if tier != "local_only" and has_private_evidence(
             conn, ids, allow_dialogue_fact=allow_dialogue_fact
         ):
-            raise HTTPException(403, "原文仅本机可见、已过期或缺失，不能开启 Agent 读取。")
+            raise HTTPException(403, "原文受保护、已过期或缺失，请核对来源后重试。")
 
     @router.post("/api/timeline/memory/feedback")
     def timeline_memory_feedback(payload: TimelineFeedbackIn) -> Any:
         """Record owner feedback on a timeline artifact and immediately apply closed-loop Hub updates."""
+        if payload.artifact_type != "episode" and owner_memory.active(store):
+            changed = owner_memory.feedback(store, payload)
+            return {
+                "ok": True, **changed, "target_id": payload.target_id,
+                "feedback": _owner_receipt(changed, payload.verdict, payload.note),
+            }
+        with contextlib.nullcontext() if payload.artifact_type == "episode" else owner_memory.legacy_write(store):
+            return _legacy_timeline_memory_feedback(payload)
+
+    def _legacy_timeline_memory_feedback(payload: TimelineFeedbackIn) -> dict[str, Any]:
         now = now_ms()
         proj: str | None = None
         snapshot = ""
@@ -11713,9 +11576,14 @@ def build_channels_and_vault_router(
 
         if payload.append_note and not (payload.note and payload.note.strip()):
             raise HTTPException(status_code=400, detail="批注内容不能为空")
+        if owner_memory.active(store):
+            changed = owner_memory.annotate(store, payload)
+            note = (payload.note or "").strip()
+            receipt = _owner_receipt(changed, "annotated", note) if note else None
+            return {"ok": True, **changed, "feedback": receipt}
 
         if payload.artifact_type == "memory":
-            with store._tx(True) as conn:
+            with owner_memory.legacy_write(store) as conn:
                 row = conn.execute("SELECT * FROM memories WHERE id=?", (payload.target_id,)).fetchone()
                 if row is None:
                     raise HTTPException(status_code=404, detail="Memory not found")
@@ -11821,7 +11689,7 @@ def build_channels_and_vault_router(
             _safe_sync_markdown(proj_to_sync)
         else:
             # Recheck sources and apply any supersession under one writer lock.
-            with store.batch_write():
+            with owner_memory.legacy_write(store):
                 with store._tx(False) as conn:
                     old = conn.execute("SELECT * FROM decisions WHERE id=?", (payload.target_id,)).fetchone()
                     if old is None:
@@ -11921,10 +11789,17 @@ def build_channels_and_vault_router(
     @router.post("/api/timeline/memory/restore")
     def timeline_memory_restore(payload: TimelineRestoreIn) -> Any:
         """Restore a retracted decision, soft-deleted memory, or skipped episode back into the timeline."""
+        if payload.artifact_type != "episode" and owner_memory.active(store):
+            restored = owner_memory.restore(store, payload)
+            return {
+                "ok": True, **restored, "target_id": payload.target_id,
+                "feedback": _owner_receipt(restored, "accurate", "已从隐藏列表恢复"),
+            }
         now = now_ms()
         proj: str | None = None
         snapshot = ""
-        with store._tx(True) as conn:
+        write = store._tx(True) if payload.artifact_type == "episode" else owner_memory.legacy_write(store)
+        with write as conn:
             if payload.artifact_type == "decision":
                 row = conn.execute("SELECT * FROM decisions WHERE id=?", (payload.target_id,)).fetchone()
                 if row is None:
@@ -11999,6 +11874,18 @@ def build_channels_and_vault_router(
     @router.post("/api/timeline/memory/create")
     def timeline_memory_create(payload: TimelineCreateIn) -> dict[str, Any]:
         """Promote an Episode into a typed L2 Memory/Decision, or manually capture a new Memory."""
+        if owner_memory.active(store):
+            with owner_memory.write(store) as (conn, draft):
+                saved = owner_memory.create(store, conn, draft, payload)
+            note = payload.note.strip() or ("由今日情景片段沉淀" if payload.source_episode_id else "手动录入")
+            return {
+                "ok": True, **saved, "source_episode_id": payload.source_episode_id,
+                "feedback": _owner_receipt(saved, "accurate", note),
+            }
+        with owner_memory.legacy_write(store):
+            return _legacy_timeline_memory_create(payload)
+
+    def _legacy_timeline_memory_create(payload: TimelineCreateIn) -> dict[str, Any]:
         now = now_ms()
         title = payload.title.strip()
         body = payload.body.strip()
@@ -12019,17 +11906,10 @@ def build_channels_and_vault_router(
 
         # Gather real evidence IDs from source episode, or ingest an L0 manual provenance event
         ev_ids: list[str] = []
-        if payload.source_episode_id:
+        requested = payload.privacy_tier
+        if payload.source_episode_id is not None:
             with store._tx(False) as conn:
-                ev_rows = conn.execute(
-                    """SELECT ee.raw_id
-                       FROM episode_events ee
-                       JOIN raw_events r ON r.id = ee.raw_id
-                       WHERE ee.episode_id = ? AND r.deleted = 0
-                       ORDER BY r.t_start DESC LIMIT 24""",
-                    (payload.source_episode_id,),
-                ).fetchall()
-                ev_ids = [str(r["raw_id"]) for r in ev_rows]
+                ev_ids, _, requested = owner_memory.episode_evidence(conn, payload.source_episode_id, requested)
 
         if not ev_ids:
             raw_in = RawEventIn(
@@ -12048,6 +11928,10 @@ def build_channels_and_vault_router(
             ingested = store.ingest_event(raw_in)
             ev_obj = ingested.get("event") if isinstance(ingested, dict) else {}
             ev_ids = [str(ev_obj["id"])]
+
+        with store._tx(False) as conn:
+            tier = owner_memory.legacy_tier(conn, ev_ids, requested)
+        payload = payload.model_copy(update={"privacy_tier": tier})
 
         if payload.target_type == "decision":
             dec_proj = proj or "unassigned"
@@ -12119,20 +12003,6 @@ def build_channels_and_vault_router(
                     (now, payload.source_episode_id),
                 )
 
-        md_card = mirror_to_markdown_store(
-            store,
-            root,
-            card_id=created_id,
-            title=title,
-            body=body,
-            kind="decision" if artifact_type == "decision" else payload.target_type,
-            project=proj,
-            privacy_tier=payload.privacy_tier,
-            tags=clean_tags,
-            evidence_ids=ev_ids,
-            expires_at_ms=expires_at,
-            author="owner",
-        )
         _safe_sync_markdown(proj)
 
         fb = _append_timeline_adjudication(
@@ -12151,9 +12021,6 @@ def build_channels_and_vault_router(
             "source_episode_id": payload.source_episode_id,
             "feedback": fb,
         }
-        if md_card is not None:
-            res_payload["md_card_id"] = md_card["id"]
-            res_payload["md_rel_path"] = md_card["rel_path"]
         return res_payload
 
     @router.get("/api/command/search")
@@ -12162,7 +12029,7 @@ def build_channels_and_vault_router(
         query = q.strip()
         capped = max(1, min(limit, 40))
         db_path = root / "hub.sqlite3"
-        md_active = is_markdown_memory_active(root)
+        md_active = owner_memory.active(store)
         if not db_path.is_file() and not md_active:
             return {"query": query, "items": []}
 
@@ -12178,7 +12045,7 @@ def build_channels_and_vault_router(
                         key=lambda c: (md_card_timestamp_ms(c, ms.root), c.id),
                         reverse=True,
                     )[:12]
-                for c in md_cards:
+                for c in _filter_l0_visible_cards(root, md_cards):
                     is_dec = c.kind == "decision"
                     out.append(
                         {
@@ -12450,8 +12317,7 @@ def build_channels_and_vault_router(
                 art["last_t_start"] = max(art["last_t_start"], t_start)
                 if url and not art["url"]:
                     art["url"] = url
-                if tier == "shareable":
-                    art["privacy_tier"] = "shareable"
+                art["privacy_tier"] = strictest_tier([art["privacy_tier"], tier])
             else:
                 counts[surf_key] = counts.get(surf_key, 0) + 1
                 feed_items.append(
@@ -12516,27 +12382,6 @@ def build_channels_and_vault_router(
             "articles": stitched_articles[:capped],
             "items": filtered_items,
         }
-
-    @router.post("/api/channels/chat/feed/privacy")
-    def connector_feed_privacy(body: FeedPrivacyIn) -> dict[str, Any]:
-        """Toggle privacy_tier for a stitched article (all chunks) or a single feed/saved item."""
-        with store._tx(False) as conn:
-            target_ids = _resolve_feed_target_ids(conn, body.target_id, surface=body.surface)
-
-        if not target_ids:
-            raise HTTPException(status_code=404, detail="Feed item not found")
-        updated = 0
-        for rid in target_ids:
-            store.update_raw_privacy(rid, body.tier)
-            updated += 1
-        _invalidate_known_sessions_cache(clear_global=True)
-        _invalidate_connector_feeds_cache(root / "hub.sqlite3")
-        _invalidate_inventory_cache(sources=None, has_updates_or_deletes=True)
-        _invalidate_context_health_cache()
-        with channels_ro_db["state_lock"]:
-            channels_ro_db["cache_key"] = None
-            channels_ro_db["inv_key"] = None
-        return {"ok": True, "target_id": body.target_id, "tier": body.tier, "updated": updated}
 
     @router.delete("/api/channels/chat/feed/{target_id}")
     def connector_feed_delete(target_id: str) -> dict[str, Any]:
@@ -12672,6 +12517,13 @@ def build_channels_and_vault_router(
             "dream_status": dream_status,
         }
 
+    register_bundled_connectors(
+        router,
+        plugin_mgr,
+        invalidate_doctors=_invalidate_doctors,
+        invalidate_plugins=_invalidate_plugin_caches,
+    )
+
     # ---------------- Community Connector Plugins API (Install / Manage / Author / Pack / Community Registry) ----------------
     @router.get("/api/plugins")
     def plugins_list(request: Request) -> dict[str, Any]:
@@ -12701,6 +12553,7 @@ def build_channels_and_vault_router(
         )
         return {
             "plugins_dir": str(plugin_mgr.plugins_dir),
+            "bundled_sources": BUNDLED_SOURCES,
             "workbench_url": _resolve_workbench_url(request),
             "ingest_endpoint": f"{_resolve_workbench_url(request)}/api/v2/events/batch",
             "builtin_modules": builtin_modules,
@@ -12741,7 +12594,10 @@ def build_channels_and_vault_router(
 
     @router.post("/api/plugins/validate")
     def plugins_validate(body: PluginDirIn) -> dict[str, Any]:
-        return plugin_mgr.validate_plugin_dir(Path(body.dir_path))
+        result = plugin_mgr.validate_plugin_dir(Path(body.dir_path))
+        if result.get("manifest"):
+            result["manifest"] = public_plugin_manifest(result["manifest"])
+        return result
 
     @router.post("/api/plugins/verify")
     def plugins_verify(body: PluginDirIn) -> dict[str, Any]:
@@ -12749,20 +12605,18 @@ def build_channels_and_vault_router(
         return verify_plugin_conformance(Path(body.dir_path))
 
     # ---------------- Universal Non-IM Connector Raw-Stream Reader APIs ----------------
-    @router.post("/api/channels/source/event/privacy")
-    def source_event_privacy(body: SourceEventPrivacyIn) -> dict[str, Any]:
-        updated = store.update_raw_privacy(body.event_id, body.tier)
-        if not updated:
-            raise HTTPException(status_code=404, detail="Event not found")
-        _invalidate_known_sessions_cache(clear_global=True)
-        _invalidate_ai_chat_cache(root / "hub.sqlite3")
-        _invalidate_connector_feeds_cache(root / "hub.sqlite3")
-        _invalidate_context_health_cache()
-        return {"ok": True, "event_id": body.event_id, "tier": body.tier}
-
     @router.post("/api/channels/source/event/promote")
     def source_event_promote(body: SourceEventPromoteIn) -> dict[str, Any]:
         """Promote any raw connector event (note, calendar meeting, task, PR, email) into L3 Memory/Decision."""
+        if owner_memory.active(store):
+            with owner_memory.write(store) as (conn, draft):
+                saved = owner_memory.create(store, conn, draft, body)
+            _owner_receipt(saved, "accurate", "由连接器记录一键沉淀")
+            return {"ok": True, **saved}
+        with owner_memory.legacy_write(store):
+            return _legacy_source_event_promote(body)
+
+    def _legacy_source_event_promote(body: SourceEventPromoteIn) -> dict[str, Any]:
         now = now_ms()
         with store._tx(False) as conn:
             row = conn.execute(
@@ -12775,24 +12629,8 @@ def build_channels_and_vault_router(
         text = body.body.strip()
         if not title or not text:
             raise HTTPException(status_code=400, detail="Title and body are required")
-        # Never silently escalate a local_only/redacted raw event unless owner explicitly opts in
-        # with `promote_evidence=True` (and even then, never bypass the raw secret firewall).
-        privacy_rank = {"local_only": 0, "redacted": 1, "shareable": 2}
-        raw_tier = str(row["privacy_tier"] or "local_only")
-        req_tier = str(body.privacy_tier or "local_only")
-        if (
-            body.promote_evidence
-            and privacy_rank.get(req_tier, 0) > privacy_rank.get(raw_tier, 0)
-            and not _raw_row_has_secret_lock(row)
-        ):
-            store.update_raw_privacy(body.event_id, req_tier)  # type: ignore[arg-type]
-            raw_tier = req_tier
-            _invalidate_known_sessions_cache(clear_global=True)
-            _invalidate_ai_chat_cache(root / "hub.sqlite3")
-            _invalidate_connector_feeds_cache(root / "hub.sqlite3")
-        effective_tier = (
-            raw_tier if privacy_rank.get(raw_tier, 0) <= privacy_rank.get(req_tier, 0) else req_tier
-        )
+        with store._tx(False) as conn:
+            effective_tier = owner_memory.legacy_tier(conn, [body.event_id], body.privacy_tier)
         proj = (body.project or "").strip() or (str(row["project"]).strip() if row["project"] else None)
         if proj == "unassigned":
             proj = None
@@ -12873,20 +12711,6 @@ def build_channels_and_vault_router(
                 )
             artifact_type = "memory"
 
-        md_card = mirror_to_markdown_store(
-            store,
-            root,
-            card_id=created_id,
-            title=title,
-            body=text,
-            kind="decision" if artifact_type == "decision" else body.target_type,
-            project=proj,
-            privacy_tier=effective_tier,
-            tags=clean_tags,
-            evidence_ids=ev_ids,
-            expires_at_ms=(now + 7 * 86_400_000) if (artifact_type != "decision" and eff_scope == "ephemeral") else None,
-            author="owner",
-        )
         _append_timeline_adjudication(
             target_kind=artifact_type,
             target_id=created_id,
@@ -12903,9 +12727,6 @@ def build_channels_and_vault_router(
             "memory_kind": body.target_type,
             "privacy_tier": effective_tier,
         }
-        if md_card is not None:
-            res_out["md_card_id"] = md_card["id"]
-            res_out["md_rel_path"] = md_card["rel_path"]
         return res_out
 
     @router.delete("/api/channels/source/event/{event_id}")
@@ -13212,7 +13033,7 @@ def build_channels_and_vault_router(
                 win_start = min(max(0, offset), max(0, len(parsed_rows) - 1))
                 sliced_rows = parsed_rows[win_start:win_start + capped]
             derived_map = fetch_derived_artifact_counts(
-                conn, [str(r["id"]) for _, _, r, _, _ in sliced_rows]
+                conn, [str(r["id"]) for _, _, r, _, _ in sliced_rows], store=store
             )
         finally:
             conn.close()
@@ -13288,7 +13109,7 @@ def build_channels_and_vault_router(
         except Exception as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         with store._tx(False) as conn:
-            dc = fetch_derived_artifact_counts(conn, [event_id]).get(event_id)
+            dc = fetch_derived_artifact_counts(conn, [event_id], store=store).get(event_id)
         return {
             "ok": True,
             **page,
@@ -13297,50 +13118,24 @@ def build_channels_and_vault_router(
             "derived_decision_count": dc["derived_decision_count"] if dc else 0,
         }
 
-    @router.post("/api/channels/ai_chat/session/privacy")
-    def ai_chat_session_privacy(body: AIChatSessionPrivacyIn) -> dict[str, Any]:
-        """Toggle privacy tier for all turns in an ai_chat session via HubStore (cascading to derived memories)."""
-        db_path = root / "hub.sqlite3"
-        sess_expr = "COALESCE(NULLIF(json_extract(event_json, '$.context.session_id'), ''), id)"
-        cached_rids: list[int] | None = None
-        if db_path.is_file():
-            idx_data = _get_ai_chat_index(db_path)
-            sess = idx_data["sessions"].get(body.session_id)
-            if sess is not None:
-                cached_rids = list(sess["rowids"])
-        rows: list[sqlite3.Row] = []
-        with store._tx(False) as conn:
-            if cached_rids is not None:
-                for start in range(0, len(cached_rids), 400):
-                    chunk = cached_rids[start : start + 400]
-                    ph = ",".join("?" for _ in chunk)
-                    rows.extend(
-                        conn.execute(
-                            f"SELECT id, project FROM raw_events WHERE rowid IN ({ph}) AND deleted = 0 AND source = 'ai_chat'",
-                            chunk,
-                        ).fetchall()
-                    )
-            else:
-                rows = conn.execute(
-                    f"SELECT id, project FROM raw_events WHERE deleted = 0 AND source = 'ai_chat' AND {sess_expr} = ?",
-                    (body.session_id,),
-                ).fetchall()
-        updated = 0
-        projects: set[str] = set()
-        for r in rows:
-            rid = str(r["id"])
-            try:
-                store.update_raw_privacy(rid, body.tier)
-                updated += 1
-                if r["project"]:
-                    projects.add(str(r["project"]))
-            except Exception:
-                continue
-        _invalidate_ai_chat_cache(db_path)
+    @router.delete("/api/channels/ai_chat/session/{session_id:path}")
+    def ai_chat_delete_session(session_id: str, expected_count: int) -> dict[str, Any]:
+        """Remove only the reviewed conversation, including turns outside the visible page."""
+        with store._tx(True) as conn:
+            ids = [row[0] for row in conn.execute(
+                """SELECT id FROM raw_events WHERE deleted=0 AND source='ai_chat'
+                   AND COALESCE(NULLIF(json_extract(event_json,'$.context.session_id'),''),id)=?""",
+                (session_id,),
+            )]
+            if not ids:
+                raise HTTPException(404, "原对话已不存在，请刷新。")
+            if len(ids) != expected_count:
+                raise HTTPException(409, "对话已更新，请刷新并核对消息数量后再撤回。")
+            result = store._soft_delete_raw_ids_in_tx(conn, ids, now=now_ms())
+        _invalidate_event_caches()
+        _invalidate_ai_chat_cache(root / "hub.sqlite3")
         _invalidate_context_health_cache()
-        for p in projects or {None}:
-            _safe_sync_markdown(p)
-        return {"ok": True, "session_id": body.session_id, "tier": body.tier, "updated": updated}
+        return {"ok": True, "deleted": result["deleted"]}
 
     @router.post("/api/channels/clipboard/star")
     def clipboard_toggle_star(body: ClipboardStarIn) -> dict[str, Any]:
@@ -13734,7 +13529,7 @@ def build_channels_and_vault_router(
                         rows = [focus_row, *rows[: max(0, capped - 1)]]
                     else:
                         rows = [focus_row, *rows]
-            derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows])
+            derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows], store=store)
             visits = {}
             if source == "browser" and privacy == "all":
                 pages = []
@@ -13912,84 +13707,15 @@ def build_channels_and_vault_router(
 
     @router.post("/api/plugins/{plugin_id}/enable")
     def plugins_set_enabled(plugin_id: str, body: PluginEnableIn) -> dict[str, Any]:
+        if body.resume_capture and not body.enabled:
+            raise HTTPException(422, "只有开启采集时才能恢复。")
         try:
-            pl = plugin_mgr.set_enabled(plugin_id, body.enabled)
+            if body.resume_capture:
+                pl = plugin_mgr.set_enabled(plugin_id, True, resume_capture=True)
+            else:
+                pl = plugin_mgr.set_enabled(plugin_id, body.enabled)
             _invalidate_plugin_caches(invalidate_procs=True)
             return {"ok": True, "plugin": pl}
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @router.post("/api/plugins/{plugin_id}/privacy")
-    def plugins_set_privacy(plugin_id: str, body: PluginPrivacyIn) -> dict[str, Any]:
-        """Single-source-of-truth plugin privacy toggle: override state + privacy_rules + optional backfill."""
-        try:
-            pdir = plugin_mgr._plugin_dir(plugin_id)
-            manifest = plugin_mgr._load_manifest(pdir)
-            pl = plugin_mgr.set_plugin_privacy_override(plugin_id, body.privacy_tier)
-            if any(f.key == "default_privacy_tier" for f in manifest.settings_schema):
-                plugin_mgr.save_config(plugin_id, {"default_privacy_tier": body.privacy_tier})
-                pl = plugin_mgr.get_plugin(plugin_id)
-            rule = store.upsert_privacy_rule(
-                PrivacyRuleIn(
-                    scope="source",
-                    match_value=manifest.source_namespace,
-                    default_tier=body.privacy_tier,
-                    priority=10,
-                    description=f"Plugin privacy override for {manifest.id}",
-                )
-            )
-            updated_events = 0
-            if body.apply_existing:
-                with store._tx(False) as conn:
-                    rows = conn.execute(
-                        """SELECT id, title, body_text, privacy_tier, event_json
-                           FROM raw_events
-                           WHERE deleted = 0 AND source = ? AND privacy_tier != ?""",
-                        (manifest.source_namespace, body.privacy_tier),
-                    ).fetchall()
-                target_ids = [
-                    str(r["id"])
-                    for r in rows
-                    if body.privacy_tier == "local_only"
-                    or not _raw_row_has_secret_lock(
-                        r, include_individual=r["privacy_tier"] != "shareable",
-                    )
-                ]
-                if target_ids:
-                    with store.batch_write():
-                        for rid in target_ids:
-                            store.update_raw_privacy(rid, body.privacy_tier)
-                            updated_events += 1
-                    _safe_sync_markdown(None)
-            _invalidate_plugin_caches()
-            _invalidate_known_sessions_cache(clear_global=True)
-            _invalidate_ai_chat_cache(root / "hub.sqlite3")
-            _invalidate_connector_feeds_cache(root / "hub.sqlite3")
-            with channels_ro_db["state_lock"]:
-                channels_ro_db["cache_key"] = None
-                channels_ro_db["inv_key"] = None
-                channels_ro_db["im_by_key_sig"] = None
-            _invalidate_inventory_cache(
-                sources={manifest.source_namespace},
-                updated_sources={manifest.source_namespace},
-                has_updates_or_deletes=True,
-            )
-            _invalidate_pulse_cache(
-                sources={manifest.source_namespace},
-                updated_sources={manifest.source_namespace},
-                has_updates_or_deletes=True,
-            )
-            pl = plugin_mgr.get_plugin(plugin_id)
-            return {
-                "ok": True,
-                "plugin": pl,
-                "rule": rule,
-                "updated_events": updated_events,
-            }
-        except sqlite3.OperationalError:
-            raise
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -14009,39 +13735,34 @@ def build_channels_and_vault_router(
     @router.get("/api/plugins/{plugin_id}/config")
     def plugins_get_config(plugin_id: str) -> dict[str, Any]:
         try:
-            cfg = plugin_mgr.get_config(plugin_id)
+            cfg = plugin_mgr.public_config(plugin_id)
             return {"ok": True, "plugin_id": plugin_id, "config": cfg}
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError:
+            raise HTTPException(404, "未找到此连接器。") from None
+        except Exception:
+            raise HTTPException(400, "无法读取配置，请检查连接器文件。") from None
 
     @router.post("/api/plugins/{plugin_id}/config")
     def plugins_save_config(plugin_id: str, body: PluginConfigIn) -> dict[str, Any]:
+        if {"default_privacy_tier", "default_privacy", "privacy_mode", "privacy_tier", "default_allowed_tier",
+                "local_only_domains", "ocr_capture_all_local_only", "notif_capture_all_local_only",
+                "articles_default_shareable", "allow_sessions", "session_tiers"} & body.config.keys():
+            _retired_access_control()
         try:
-            pdir = plugin_mgr._plugin_dir(plugin_id)
-            manifest = plugin_mgr._load_manifest(pdir)
-            saved = plugin_mgr.save_config(plugin_id, body.config)
-            raw_tier = str((body.config or {}).get("default_privacy_tier") or "").strip().lower()
-            if raw_tier in _VALID_PRIVACY_TIERS:
-                plugin_mgr.set_plugin_privacy_override(plugin_id, raw_tier)  # type: ignore[arg-type]
-                store.upsert_privacy_rule(
-                    PrivacyRuleIn(
-                        scope="source",
-                        match_value=manifest.source_namespace,
-                        default_tier=raw_tier,  # type: ignore[arg-type]
-                        priority=10,
-                        description=f"Plugin config privacy override for {manifest.id}",
-                    )
-                )
+            if body.clear_secrets:
+                saved = plugin_mgr.save_config(plugin_id, body.config, clear_secrets=body.clear_secrets)
+            else:
+                saved = plugin_mgr.save_config(plugin_id, body.config)
             _invalidate_plugin_caches()
             return {"ok": True, "plugin_id": plugin_id, "config": saved}
         except sqlite3.OperationalError:
             raise
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError:
+            raise HTTPException(404, "未找到此连接器。") from None
+        except ScopeError as exc:
+            raise HTTPException(422, detail={"code": "invalid_scope", "field": exc.key}) from exc
+        except Exception:
+            raise HTTPException(400, "配置未保存，请核对输入或先修复本机配置。") from None
 
     @router.post("/api/plugins/{plugin_id}/daemon/start")
     def plugins_daemon_start(plugin_id: str, request: Request) -> dict[str, Any]:
@@ -14049,12 +13770,12 @@ def build_channels_and_vault_router(
             res = plugin_mgr.start_daemon(plugin_id, workbench_url=_resolve_workbench_url(request))
             _invalidate_plugin_caches(invalidate_procs=True)
             return res
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PermissionError:
+            raise HTTPException(403, "请先启用连接器并核对本机权限。") from None
+        except FileNotFoundError:
+            raise HTTPException(404, "找不到后台程序，请检查连接器安装。") from None
+        except Exception:
+            raise HTTPException(400, "启动失败，请检查连接器配置。") from None
 
     @router.post("/api/plugins/{plugin_id}/daemon/stop")
     def plugins_daemon_stop(plugin_id: str) -> dict[str, Any]:
@@ -14103,12 +13824,12 @@ def build_channels_and_vault_router(
                 _invalidate_inventory_cache(sources=None, has_updates_or_deletes=True)
                 _invalidate_pulse_cache(sources=None, has_updates_or_deletes=True)
             return res
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except (FileNotFoundError, KeyError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PermissionError:
+            raise HTTPException(403, "请先启用连接器并核对本机权限。") from None
+        except (FileNotFoundError, KeyError):
+            raise HTTPException(404, "找不到该操作，请检查连接器安装。") from None
+        except Exception:
+            raise HTTPException(400, "执行失败，请检查连接器配置。") from None
 
     router.vault_store = vault  # type: ignore[attr-defined]
     router.vault_broker = broker  # type: ignore[attr-defined]

@@ -502,18 +502,16 @@ def test_ai_chat_sessions_incremental_cache_turns_search_privacy_and_delete(tmp_
     assert turns_body["turns"][0]["role"] == "user"
     assert client.get("/api/channels/ai_chat/session/nonexistent_sid/turns").json()["total_turns"] == 0
 
-    # 5. Session privacy toggle invalidates cache and immediately reflects new state
+    # A stale session-wide grant cannot change the mixed state or cached preview.
     r_priv = client.post(
         "/api/channels/ai_chat/session/privacy",
         json={"session_id": "ai_sess_1", "tier": "shareable"},
         headers={"Origin": "http://127.0.0.1:8765"},
     )
-    assert r_priv.status_code == 200
-    assert r_priv.json()["updated"] == 3
+    assert r_priv.status_code == 410
     by_sid2 = {s["session_id"]: s for s in client.get("/api/channels/ai_chat/sessions").json()["sessions"]}
-    assert by_sid2["ai_sess_1"]["privacy_state"] == "shareable"
-    assert by_sid2["ai_sess_1"]["title"] == "Build a fast incremental session index"
-    assert by_sid2["ai_sess_1"]["preview"] == "UniqueTokenDeltaXYZ verified cleanly"
+    assert by_sid2["ai_sess_1"]["privacy_state"] == "mixed"
+    assert by_sid2["ai_sess_1"] == by_sid1["ai_sess_1"]
 
     # 6. External soft-delete is detected automatically by covering-index probe
     store.delete_raw(ev_s1_0)
@@ -525,7 +523,8 @@ def test_ai_chat_sessions_incremental_cache_turns_search_privacy_and_delete(tmp_
     _add_turn("ai_sess_1", 4, "tool", "Internal tool log", dt=11000, tier="shareable")
     _add_turn("ai_sess_1", 5, "user", "Owner-only draft", dt=12000, tier="local_only")
     rows = client.get("/api/channels/ai_chat/sessions").json()["sessions"]
-    assert rows[0]["privacy_state"] == "mixed" and rows[0]["title"] == "Use covering index probe plus rowid delta"
+    assert rows[0]["privacy_state"] == "mixed"
+    assert rows[0]["title"] == "Earlier backfill"
     assert rows[0]["preview"] == "UniqueTokenDeltaXYZ verified cleanly"
     _invalidate_ai_chat_cache(hub_dir / "hub.sqlite3")
     assert rows == client.get("/api/channels/ai_chat/sessions").json()["sessions"]
@@ -713,7 +712,7 @@ def test_connector_feeds_incremental_cache_handles_append_privacy_and_delete(tmp
     assert d1["counts"]["total"] == 3
     assert d1["articles"][0]["chunk_count"] == 2
     assert "Part two paragraph." in d1["articles"][0]["text"]
-    assert d1["articles"][0]["privacy_tier"] == "shareable"
+    assert d1["articles"][0]["privacy_tier"] == "local_only"
 
     # 3. Privacy flip detected automatically by covering-index probe
     store.update_raw_privacy(ev_m1, "shareable")

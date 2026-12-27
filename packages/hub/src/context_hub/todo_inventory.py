@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
+from . import context_stream
 from .context_changes import digest
 from .context_exchange import around, exchanges
 from .context_stream import RawContext, Scope
@@ -21,7 +22,7 @@ class InventoryScope(Scope):
     """Change the derived inventory independently of all raw reader cursors."""
 
     def signature(self) -> str:
-        return digest(super().signature(), REPLY_VIEW)
+        return digest(super().signature(), REPLY_VIEW, context_stream.AUTHORSHIP_VIEW)
 
 
 def _increment(counts: dict[str, int], key: str) -> None:

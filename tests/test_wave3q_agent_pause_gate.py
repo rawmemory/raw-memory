@@ -792,7 +792,6 @@ def test_dream_status_augments_stale_relative_time_and_duplicates_for_markdown_o
 ) -> None:
     hub_dir = tmp_path / "hub_md_dream_status"
     with closing(HubStore(hub_dir)) as store:
-        _init_markdown_store(hub_dir)
         ev_sql = _seed_event(
             store,
             title="SQLite seed",
@@ -810,7 +809,8 @@ def test_dream_status_augments_stale_relative_time_and_duplicates_for_markdown_o
                 evidence_ids=[ev_sql],
             )
         )
-        # Also mirror the SQLite memory into Markdown with the SAME id -> must NOT self-duplicate!
+        # Import the pre-existing record with the SAME id. It must not self-duplicate.
+        _init_markdown_store(hub_dir)
         ms = MarkdownMemoryStore(memory_root_dir(hub_dir))
         ms.upsert_card(
             card_id=sql_mem["id"],
@@ -942,16 +942,17 @@ def test_dream_status_augments_stale_relative_time_and_duplicates_for_markdown_o
                 )
             )["memory"]["id"]
 
-            # Verify raw SQLite `store.get_dream_status()` is indeed blind to the Markdown-only cards
-            raw_sql_ds = store.get_dream_status(agent=True)
-            assert raw_sql_ds["stale_relative_time_memories"] == []
-            assert raw_sql_ds["duplicate_memory_candidates"] == []
+            # The engine and MCP see the very same file-backed inventory.
+            direct = store.get_dream_status(agent=True)
+            assert set(stale_ids) == {row["id"] for row in direct["stale_relative_time_memories"]}
+            assert direct["duplicate_memory_candidates"]
 
             # Now call MCP `consolidate_memory(action="status")` -> MUST surface all Markdown-only rot/dups!
             st_out = _extract_tool_payload(
                 await mcp.call_tool("consolidate_memory", {"action": "status"})
             )
             ds = st_out["dream_status"]
+            assert ds["duplicate_memory_candidates"] == direct["duplicate_memory_candidates"]
 
             stale_found = {item["id"]: item for item in ds["stale_relative_time_memories"]}
             for sid in stale_ids:

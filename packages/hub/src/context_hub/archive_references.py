@@ -16,6 +16,49 @@ def is_archive(event: dict[str, Any]) -> bool:
     return str((event.get("provenance") or {}).get("connector", "")).startswith("chat-for-agent/")
 
 
+def evidence_source(record: dict[str, Any] | sqlite3.Row) -> str:
+    """Project only tagged imports. Older records and other connectors keep their source."""
+    source = record["source"]
+    try:
+        locator = record["locator"]
+    except (KeyError, IndexError):
+        return source
+    if not str(locator or "").startswith("chat-import://"):
+        return source
+    if isinstance(record, sqlite3.Row):
+        try:
+            record = json.loads(record["event_json"] or "{}")
+        except (ValueError, TypeError, IndexError):
+            return source
+    if not isinstance(record, dict) or not isinstance(record.get("context"), dict) or not isinstance(
+        record.get("provenance"), dict
+    ):
+        return source
+    if (
+        is_archive(record) and record["context"].get("platform_declared") is False
+        and record.get("kind") in {"message", "message_recall"}
+        and record["context"].get("platform") == str(source).removeprefix("im.")
+    ):
+        return "im.chat"
+    return source
+
+
+def agent_record(event: dict[str, Any]) -> dict[str, Any]:
+    """Project a manual import only after native identity and permission checks.
+
+    The owner can still use the original triple to revoke the record. An agent
+    cites the Hub evidence ID, and must not mistake those keys for attribution.
+    """
+    source = evidence_source(event)
+    if source == event["source"]:
+        return event
+    prov = dict(event["provenance"])
+    prov.pop("source_id", None)
+    if prov.get("connector") == f"chat-for-agent/{event['context']['platform']}":
+        prov.pop("connector")
+    return {**event, "source": source, "context": {**event["context"], "platform": "chat"}, "provenance": prov}
+
+
 def _peer(conn: sqlite3.Connection, event: dict[str, Any], target: str) -> sqlite3.Row | None:
     ctx = event.get("context") or {}
     prov = event.get("provenance") or {}

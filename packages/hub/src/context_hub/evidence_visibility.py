@@ -10,6 +10,7 @@ from typing import Any
 
 from .audio_narrative import classify_ambient_media_signal
 from .blob_store import BlobStore
+from .delivery import portable_sql
 from .models import now_ms
 from .privacy import redact_sensitive_text
 from .speaker_review import supported_assessment
@@ -354,6 +355,7 @@ def citation_reason_sql(
     return f"""CASE
         WHEN premise.id IS NULL OR COALESCE(premise.deleted,1)!=0
              OR COALESCE(premise.privacy_tier,'') NOT IN ('shareable','redacted')
+             OR NOT {portable_sql('premise')}
              THEN {int(Withheld.RESTRICTED)}
         WHEN premise.source='vault' COLLATE NOCASE AND premise.kind='vault_receipt'
              AND premise.connector='vault-for-agent' AND premise.privacy_tier='redacted'
@@ -440,8 +442,9 @@ def hide_withheld_successors(conn: sqlite3.Connection, items: list[dict[str, Any
         for row in conn.execute(
             f"""SELECT d.id FROM json_each(?) p CROSS JOIN decisions d
                   WHERE d.id=p.value AND d.privacy_tier IN ('shareable','redacted')
+                  AND d.authority='user_confirmed' AND d.valid_at<=?
                   AND {evidence_sql('decision', 'd')}""",
-            (json.dumps(sorted(pointers)),),
+            (json.dumps(sorted(pointers)), now_ms()),
         )
     }
     hidden = pointers - visible
@@ -488,7 +491,7 @@ def _visible_evidence_ids(
                       CASE WHEN r.source='voice' THEN r.body_text END AS body_text{blob_col_sql}
                FROM json_each(?) AS refs CROSS JOIN raw_events AS r
                WHERE r.id=refs.value AND r.deleted=0
-                 AND r.privacy_tier IN ('shareable','redacted')
+                 AND r.privacy_tier IN ('shareable','redacted') AND {portable_sql('r')}
                  AND r.source!='vault' COLLATE NOCASE AND r.source NOT LIKE 'vault.%'
                  AND (r.valid_until IS NULL OR r.valid_until>?)""",
             (json.dumps(chunk), now_ms()),
@@ -546,18 +549,24 @@ def visible_profiles(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[
 
 
 def withheld_project_refs(
-    conn: sqlite3.Connection, slugs: set[str], *, check_profiles: bool = True
+    conn: sqlite3.Connection, slugs: set[str], *, check_profiles: bool = True,
+    markdown_withheld: set[str] | None = None,
 ) -> set[str]:
     """Hide hierarchy / focus pointers to private-only projects in a bounded batch.
 
     Unknown projects are valid manual settings. Do not turn this into a full scan
     of raw_events on each recall.
+
+    A verified Markdown snapshot, including an empty withheld set, replaces
+    all legacy profile, memory and decision checks. L0 and episodes stay live.
     """
     if not slugs:
         return set()
     names = json.dumps(sorted(slugs))
     hidden: set[str] = set()
-    if check_profiles:
+    if markdown_withheld is not None:
+        hidden = slugs.intersection(markdown_withheld)
+    elif check_profiles:
         profiles = conn.execute(
             "SELECT * FROM project_profiles "
             "WHERE project IN (SELECT value FROM json_each(?))",
@@ -571,12 +580,14 @@ def withheld_project_refs(
     now = now_ms()
     clauses = {
         "raw_events": "deleted=0 AND source!='vault' COLLATE NOCASE AND source NOT LIKE 'vault.%' "
+        f"AND {portable_sql('raw_events')} "
         "AND (valid_until IS NULL OR valid_until>:now) "
         "AND (source!='voice' OR rm_voice_allowed(event_json,body_text,privacy_tier)>=2)",
         "episodes": episode_scope_sql(at_ms=now),
-        "decisions": "status='active' AND " + evidence_sql("decision", at_ms=now),
-        "memories": "needs_review=0 AND " + evidence_sql("memory", at_ms=now),
     }
+    if markdown_withheld is None:
+        clauses["decisions"] = "status='active' AND " + evidence_sql("decision", at_ms=now)
+        clauses["memories"] = "needs_review=0 AND " + evidence_sql("memory", at_ms=now)
     any_seen = " OR ".join(
         f"EXISTS(SELECT 1 FROM {table} WHERE project=p.name)" for table in clauses
     )

@@ -4,17 +4,17 @@ Authoritative map of Raw Memory's subsystems, source-of-truth files, core invari
 
 | Subsystem | Owning Files | Core Contract & Invariants | Verification |
 | --- | --- | --- | --- |
-| **[AI conversation evidence](../../channels/ai-chat/README.md)** | `context_collectors/ai_chat/{collector,parsers,archive,archive_turns,coverage,web_capture,visible_file,local_stores}.py`, `extensions/browser/src/visible-chat/`, `context_eval/workbench_ai_capture.py`, `scripts/benchmark_ai_chat.py` | Recheck incremental file boundaries and reply revisions before advancing checkpoints. Preserve native IDs, explicit time provenance, local-only archive defaults and withdrawals across retries. Strip structured private memory citations before wire deduplication. For reused user steps, `context_hub/local_turns.py` resolves restricted occurrences in the write transaction. Preserve both native-key tombstones, the tighter expiry and existing references through compaction and cold replay. Count original nodes, normalized messages, unverifiable content and partial sequences separately. Owner comparisons never ingest the reference or follow paths in it. The manual desktop edition requires separate preview and save actions. A selected text file cannot prove independent browser capture or authorship. Pause blocks writes. | `uv run pytest tests/test_ai_local_integrity.py tests/test_conversation_fidelity.py tests/test_ai_web_capture.py tests/test_ai_archive_import.py tests/test_ai_archive_coverage.py tests/test_visible_transcript.py tests/test_ai_desktop_stores.py tests/test_ai_chat_benchmark.py` |
+| **[AI conversation evidence](../../channels/ai-chat/README.md)** | `context_collectors/ai_chat/{collector,parsers,archive,archive_turns,coverage,web_capture,visible_file,local_stores}.py`, `extensions/browser/src/visible-chat/`, `context_eval/workbench_ai_capture.py`, `scripts/benchmark_ai_chat.py` | Recheck incremental file boundaries and reply revisions before advancing checkpoints. Preserve native IDs, explicit time provenance, previous audience restrictions and withdrawals across retries. New opt-in chat imports can be read by connected device agents. Preserve uncertain authorship. Strip structured private memory citations before wire deduplication. For reused user steps, `context_hub/local_turns.py` resolves restricted occurrences in the write transaction. Preserve both native-key tombstones, the tighter expiry and existing references through compaction and cold replay. Count original nodes, normalized messages, unverifiable content and partial sequences separately. Owner comparisons never ingest the reference or follow paths in it. The manual desktop edition requires separate preview and save actions. A selected text file cannot prove independent browser capture or authorship. Pause blocks writes. | `uv run pytest tests/test_ai_local_integrity.py tests/test_conversation_fidelity.py tests/test_ai_web_capture.py tests/test_ai_archive_import.py tests/test_ai_archive_coverage.py tests/test_visible_transcript.py tests/test_ai_desktop_stores.py tests/test_ai_chat_benchmark.py` |
 | **[Brief, evidence and coverage](../context-brief.md)** | `context_hub/{context_brief,context_stream,context_exchange,context_commands,conversation_envelopes,live_state,mcp_server,remote_mcp}.py`, `context_collectors/{capture_audit,capture_conversations,capture_receipts,capture_rollouts,capture_voice_history}.py`, `context_eval/workbench_todos.py` | Read through a single snapshot, enforce live scope, version and pause on expansion. Read schedules and decisions separately from unconfirmed owner statements. Return bounded citations and require confirmation for action. Cloud briefs require a read grant and shareable evidence. Keep source comparisons separate from visible inventory. | `uv run pytest tests/test_context_brief.py tests/test_context_stream.py tests/test_context_guards.py tests/test_capture_audit.py tests/test_capture_receipts.py tests/test_work_inventory_trial.py` |
-| **[Browser evidence](../browser-context.md)** | `context_collectors/{browser,browser_settle,capture_audit}.py`, `extensions/browser/src/{page_evidence,content_note,reading,feed,feed_*,object_*,observations,navigation}.ts`, `context_hub/browser_ingest.py`, `context_hub/browser_evidence.py`, `context_hub/browser_context.py`, `context_hub/browser_quality.py`, `context_hub/browser_discovery.py` | Derive owner-only browser objects, observed states and paginated evidence history. Hide placeholder visits from default retrieval and preserve explicit evidence access. Separate profile, visit, article snapshot, private progress, scoped feed exposure, opt-in semantic objects and media progress, observed control changes, explicit local Note marks and native bookmark diffs. Resolve related evidence only by scoped identifiers. | `uv run pytest tests/test_browser*.py`, `python3 scripts/smoke_browser_context.py`, `python3 scripts/bench_browser_attention.py --full` with a reviewed profile, `python3 scripts/smoke_browser_feed.py`, `python3 scripts/smoke_browser_feed_profiles.py` and `python3 scripts/smoke_browser_note.py` with the offline profiles, `python3 scripts/bench_browser_objects.py --output /tmp/objects.json`, `uv run python scripts/bench_browser_context_quality.py` |
+| **[Browser evidence](../browser-context.md)** | `context_collectors/{browser,browser_settle,capture_audit}.py`, `extensions/browser/src/{page_evidence,content_note,reading,feed,feed_*,object_*,observations,navigation}.ts`, `context_hub/browser_ingest.py`, `context_hub/browser_evidence.py`, `context_hub/browser_context.py`, `context_hub/browser_quality.py`, `context_hub/browser_discovery.py` | Derive owner-only browser objects, observed states and paginated evidence history. Hide placeholder visits from default retrieval and preserve explicit evidence access. Separate profile, visit, article snapshot, reading progress, scoped feed exposure, opt-in semantic objects and media progress, observed control changes, explicit Note marks and native bookmark diffs. Manually connected local agents can retrieve eligible new device-bound evidence. Keep aggregates and private statistics in Workbench. Preserve exclusions, prior restrictions, queued permissions and the store edition’s separate consent. Resolve related evidence only by scoped identifiers. | `uv run pytest tests/test_browser*.py`, `python3 scripts/smoke_browser_context.py`, `python3 scripts/bench_browser_attention.py --full` with a reviewed profile, `python3 scripts/smoke_browser_feed.py`, `python3 scripts/smoke_browser_feed_profiles.py` and `python3 scripts/smoke_browser_note.py` with the offline profiles, `python3 scripts/bench_browser_objects.py --output /tmp/objects.json`, `uv run python scripts/bench_browser_context_quality.py` |
 | **L0–L3 Storage, FTS & Retrieval** | `packages/hub/src/context_hub/store.py`<br>`packages/hub/src/context_hub/blob_store.py`<br>`packages/hub/src/context_hub/graph.py`<br>`packages/hub/src/context_hub/semantic.py`<br>`packages/hub/src/context_hub/models.py`<br>`packages/hub/src/context_hub/tokenizer.py`<br>`packages/hub/src/context_hub/cli.py`<br>`packages/hub/src/context_hub/atomic_io.py` | Immutable `L0` raw archive, L0.5 blob tiering + `raw_chunks_fts` offset-indexed chunk FTS5, incremental `entity_edges` 2-hop bipartite graph + opt-in local ONNX `semantic_vectors` (all with `local_only` / delete cascade sync), query-centered snippets with drill-down `offset`, SQLite WAL + CJK/EN hybrid BM25 + RRF (FTS-first top-K pre-filter + query-entity phrase coordination), fair Zone-1/Zone-2 token budget reservation, bi-temporal decisions (`supersede`/`retract`), strict `evidence_ids` provenance, atomic config I/O (`fsync` + `os.replace`). | `uv run pytest tests/test_hub*.py tests/test_raw_chunks_fts_and_snippets.py tests/test_incremental_graph_and_semantic_sync.py tests/test_retrieval_budget_and_tokenizer.py tests/test_engineering_guards.py` |
 | **[Cross-Channel Relations Governance](cross-channel-relations.md)** | `packages/hub/src/context_hub/entity_registry.py`<br>`packages/hub/src/context_hub/relations.py`<br>`packages/hub/src/context_hub/project_resolver.py`<br>`packages/hub/src/context_hub/anchors.py`<br>`packages/hub/src/context_hub/graph.py`<br>`packages/hub/src/context_hub/store.py`<br>`packages/hub/src/context_hub/mcp_server.py`<br>`packages/hub/src/context_hub/cli.py` | Derivable, L0-rebuildable 6-relation governance layer (Person Identity, Project Mapping, Work-Item Linkage, Temporal Supersession & Validity, Causal Provenance, Execution Linkage). Fail-closed `entity_registry.json` (smoothly compatible with `project_aliases.json`), conservative anti-overmerge person resolution (`confirm`/`split`/`do_not_merge`), strict `ProjectResolver.resolve_scope()` filter integrity, double-gated `evidence_visibility` privacy barrier (write-time exclusion + live read-time checks), and neutral `anchors`/`links`/`context` contract for 01–08 collectors. | `uv run pytest tests/test_cross_channel_relations.py tests/test_memory_scope_integrity.py tests/test_derivative_visibility.py tests/test_incremental_graph_and_semantic_sync.py tests/test_hub_v2_api_mcp.py tests/test_engineering_guards.py` |
-| **MCP Server & Agent Connect** | `packages/hub/src/context_hub/mcp_server.py`<br>`packages/vault/src/context_vault/mcp_server.py`<br>`packages/hub/src/context_hub/markdown_sync.py`<br>`packages/eval/src/context_eval/agent_connect.py` | Agents only read `shareable`/`redacted` items (`local_only` strictly blocked). 4-layer reliability stack: 7-tool `--profile compact` MCP (5 JIT memory tools + `vault_read` T1 zero-prompt + `vault_request` T2/T3 approval broker), Prompt-Cache-stable `<=200`-line `MEMORY.md` hot TOC via `raw-memory hook-context` (`SessionStart` hooks), static Always-On rules, v2.2 AutoDream skills, and surgical atomic config edits preserving existing user keys/hooks. | `uv run pytest tests/test_claude_memory_reliability.py tests/test_hub_v2_api_mcp.py tests/test_vault_tiered_consumption.py` |
+| **MCP Server & Agent Connect** | `packages/hub/src/context_hub/mcp_server.py`<br>`packages/vault/src/context_vault/mcp_server.py`<br>`packages/hub/src/context_hub/markdown_sync.py`<br>`packages/eval/src/context_eval/agent_connect.py` | A local client must be connected manually before integration. It can read eligible `shareable` and `redacted` records. Existing restrictions, exclusions and withdrawals stay in effect. `context_hub/delivery.py` narrows remote reads to portable evidence including every citation of a derivative. 4-layer reliability stack: 7-tool `--profile compact` MCP (5 JIT memory tools + `vault_read` T1 zero-prompt + `vault_request` T2/T3 approval broker), Prompt-Cache-stable `<=200`-line `MEMORY.md` hot TOC via `raw-memory hook-context` (`SessionStart` hooks), static Always-On rules, v2.2 AutoDream skills, and surgical atomic config edits preserving existing user keys/hooks. | `uv run pytest tests/test_claude_memory_reliability.py tests/test_hub_v2_api_mcp.py tests/test_vault_tiered_consumption.py` |
 | **Core Collectors (Browser / Focus / Clip / AI Chat / Audio)** | `packages/collectors/src/context_collectors/`<br>`extensions/browser/` | Lock-free WAL snapshots of local browser DBs; no-echo AI session stripping; zero-dependency macOS focus capture; fail-closed config readers. | `uv run pytest tests/test_browser*.py` & `cd extensions/browser && npm test` |
 | **Connector Plugin Protocol v1** | `packages/eval/src/context_eval/plugin_manager.py`<br>`docs/PLUGIN_SDK.md`<br>`docs/community-registry-template.json` | 100% platform-neutral core. External `.rmplugin` / Git / Registry plugins run in isolated OS processes and push exclusively via `POST /api/v2/events/batch`. Zip-Slip rejected on install. | `uv run pytest tests/test_connector_plugins.py tests/test_engineering_guards.py` |
 | **Workbench API, Security & Modular UI** | `packages/eval/src/context_eval/workbench.py`<br>`packages/eval/src/context_eval/workbench_channels_vault.py`<br>`packages/eval/src/context_eval/workbench_feed_diffs.py`<br>`packages/eval/src/context_eval/workbench_dream.py`<br>`packages/eval/src/context_eval/workbench_knowledge.py`<br>`packages/eval/src/context_eval/security.py`<br>`packages/eval/src/context_eval/workbench_assets/*` | Loopback-only `LocalhostSecurityMiddleware` (blocks DNS rebinding, `Origin: null`, cross-origin `/api/*`). Static modular CSS/JS checked by `node --check` + JSDOM smoke. Static routes registered above dynamic routes. Calendar-day Main Feed bucketing (`period_distilled` / `evergreen` / `pending_signal`), Opt-out periodic Dream diff cards, `/api/v1/dream/*` scheduled AutoDream control surface, and Three-Pillar (`关于我` / `知识` / `活跃项目`) navigation. | `make test-ui` & `uv run pytest tests/test_engineering_guards.py tests/test_daily_autodream.py tests/test_feed_diffs_and_decay.py tests/test_knowledge_cards_ui.py` |
 | **Human-Facing Knowledge Cards & Search Back (`REC-207`–`209`)** | `packages/hub/src/context_hub/knowledge_cards.py`<br>`packages/eval/src/context_eval/workbench_knowledge.py`<br>`packages/eval/src/context_eval/workbench_assets/knowledge_diagram.js`<br>`packages/eval/src/context_eval/workbench_assets/knowledge.js` | Isolated `knowledge_cards.sqlite3` (WAL + FTS5) + independent `knowledge/YYYY/MM/*.md` archive with `wiki_v6` `base_sha256` Obsidian conflict guard & optional Git auto-commit; 20m idle + nightly + manual all-context closing detection (`ai_chat`, `voice`, `browser`, `clipboard`, connectors); persisted checkbox state (`accepted`/`dismissed`/`pending`) with strict zero-noise exclusion from archived Markdown/FTS/links; bounded O(1) 3-view pure-SVG diagrams (Bézier Mind Tree, Causal Infographic, 1-Hop Strong/Weak Ego Evolution) with local 2x PNG/SVG export and opt-in AI Memory promotion bridge. | `uv run pytest tests/test_knowledge_cards_engine.py tests/test_knowledge_cards_ui.py` |
-| **Scheduled Headless AutoDream Engine** | `packages/hub/src/context_hub/dream_runner.py`<br>`packages/hub/src/context_hub/voice_fast_path.py`<br>`packages/hub/src/context_hub/wiki_v6.py`<br>`packages/collectors/src/context_collectors/service.py` | Zero bundled paid LLM keys: pluggable local Agent CLI sandboxes (`claude`, `codex`, `gemini`, `agy`) + optional user-configured local/OpenAI-compatible endpoint (env-var key ref only), deterministic Stage-1 redacted daily brief + low-signal episode auto-triage, deterministic Phase-5 memory lifecycle sweep (TTL expiry, forgetting-curve decay, conflict detection, strict multi-day/multi-evidence Procedural Memory promotion with fail-closed `local_only` boundary), anti-echo sentinel, atomic PID lock, `dream_runs` audit ledger, macOS `StartCalendarInterval` (`app.rawmemory.dream`) wake catch-up, **Dual-Track Curation** (high-frequency isolated `voice_fast_path` via `raw-memory dream voice-fast` + non-blocking `raw-collectors watch` trigger on 10m post-speech idle / 30m max-wait, plus scheduled Slow-Track 15m active-session idle guard & 30m `stale_inventory` auto-retry). | `uv run pytest tests/test_daily_autodream.py tests/test_voice_fast_path_and_dream_resilience.py tests/test_phase5_lifecycle_and_procedural.py tests/test_wiki_v6_pipeline.py` |
+| **Scheduled Headless AutoDream Engine** | `packages/hub/src/context_hub/dream_runner.py`<br>`packages/hub/src/context_hub/voice_fast_path.py`<br>`packages/hub/src/context_hub/wiki_v6.py`<br>`packages/collectors/src/context_collectors/service.py` | Auto selection requires a manually connected CLI (`claude`, `codex`, `gemini`, `agy`) or a configured loopback model. Recheck connections before sending and publishing. Explicit external endpoints exclude device-bound context and use additive history. The engine ships without provider keys and uses environment references for API tokens. It supports a deterministic Stage-1 redacted daily brief + low-signal episode auto-triage, deterministic Phase-5 memory lifecycle sweep (TTL expiry, forgetting-curve decay, conflict detection, strict multi-day/multi-evidence Procedural Memory promotion with fail-closed `local_only` boundary), anti-echo sentinel, atomic PID lock, `dream_runs` audit ledger, macOS `StartCalendarInterval` (`app.rawmemory.dream`) wake catch-up, **Dual-Track Curation** (high-frequency isolated `voice_fast_path` via `raw-memory dream voice-fast` + non-blocking `raw-collectors watch` trigger on 10m post-speech idle / 30m max-wait, plus scheduled Slow-Track 15m active-session idle guard & 30m `stale_inventory` auto-retry). | `uv run pytest tests/test_daily_autodream.py tests/test_voice_fast_path_and_dream_resilience.py tests/test_phase5_lifecycle_and_procedural.py tests/test_wiki_v6_pipeline.py` |
 | **Encrypted Vault for Agent** | `packages/vault/src/context_vault/`<br>`native/RawMemoryApp/Sources/RawMemoryApp/VaultApprovalManager.swift` | Per-record AES-256-GCM encryption in isolated SQLite vault; 3-tier local consumption (`agent_readable` T1 projection, `approval_required` T2 owner-authenticated single-use release, `blind_only` T3 hard-blocked from plaintext — consumed strictly via redacted `blind_exec`, `blind_copy` concealed clipboard with TTL auto-clear, `blind_http` strict `allowed_hosts` HTTPS proxy with optional multipart attachment upload, or origin-bound single-use `blind_grant` / MV3 pull); encrypted document/ID image attachments (`JPEG`/`PNG`/`WebP`/`HEIC`/`PDF`, strict magic-bytes validation, 20 MiB cap, semantic slots, atomic `0o600` `.enc` writes, never `agent_readable`, owner-approved `scoped_file` `0o700`/`0o400` TTL delivery with copy-only watermarking & immediate wipe on lock/startup); native macOS Touch ID (`touchIDAuthenticationAllowableReuseDuration = 0`, non-synchronizable Keychain) & concealed clipboard copy (`ConcealedType` / `TransientType`). | `uv run pytest tests/test_new_channels_and_vault.py tests/test_vault_tiered_consumption.py tests/test_vault_delivery_and_http_proxy.py tests/test_vault_attachments_e2e.py` |
 | **Native macOS Desktop Shell (`Raw Memory.app`)** | `native/RawMemoryApp/Sources/RawMemoryApp/`<br>`native/RawMemoryApp/scripts/build_app.sh` | Neutral menu-bar shell (`LSUIElement`), 0ms event-driven focus sensor, dual-layer AppKit drag (`TitlebarDragNSView` + `windowDrag` JS bridge), explicit Edit menu & `⌘R` reload, clean ad-hoc signing (`SIGN_IDENTITY="-"`) for public releases. | `make app` |
 | **Meta Eval & Benchmarks** | `packages/eval/src/context_eval/fidelity.py`<br>`packages/eval/src/context_eval/frozen_bench.py`<br>`packages/eval/src/context_eval/standard_benchmarks.py` | Reproducible LoCoMo / LongMemEval / RFC-0003 benchmarks and Claim-to-Evidence fidelity checks. (Legacy `/daily-review` and `shadow_compare.py` retired in `REC-307`.) | `uv run pytest tests/test_standard_benchmarks_and_workbench.py` |
@@ -127,6 +127,26 @@ audit and owner trial. Its temporary cursor is valid only for the current run.
 
 Verify with `uv run pytest tests/test_context_stream.py tests/test_context_audit.py tests/test_raw_rebuild.py tests/test_hub_v2_api_mcp.py`.
 
+### Standalone macOS first launch (REC-301)
+
+The [native installer contract](../../native/RawMemoryApp/README.md) separates
+the embedded engine, the ad hoc preview and the regular external-engine app.
+In standalone mode, check the mounted volume and both loopback address families
+before setup. An existing service stays untouched. Only a healthy live child
+with matching PID, service, host mode and data directory may serve the WebView,
+collectors or approval watcher. Revoke access when the child exits.
+
+The welcome sample is disposable. Only explicit opt-in enables collectors
+and the desktop `--enable-collector-probes` flag for the current run.
+Channel status, forced refresh, the warehouse and voice inventory must skip
+source diagnostics without that flag. A window doctor can invoke System Events.
+Passive native status requests must also avoid permission probes.
+
+Run `uv run pytest tests/test_desktop_setup.py tests/test_standalone_release.py tests/test_r2_audit_native_release.py`
+and the relocated DMG check documented above. The native installation check
+requires a fresh private HOME and a kernel-assigned loopback port. It never
+launches the normal GUI or accesses the user's Keychain.
+
 ### Local session host (REC-310)
 
 The neutral `context_hub/session_host.py` protocol accepts only server-resolved
@@ -138,6 +158,8 @@ outcome can be reconciled against a matching dispatch marker and exact prompt
 digest, never retried automatically. The collector suppresses the entire marked
 turn, including across incremental tails, to prevent reimporting a derived task.
 Verify with `uv run pytest tests/test_codex_resume.py tests/test_ai_chat*.py`.
+Use `uv run --frozen python scripts/smoke_codex_continuation.py` to check
+the installed CLI against a local scripted provider with disposable threads.
 
 ### Work inventory (REC-313, REC-314)
 
@@ -195,6 +217,22 @@ No extra collection, model call or automated handoff is involved.
 
 Verify with `uv run pytest tests/test_todo_board.py tests/test_context_stream.py tests/test_hub_v2_api_mcp.py tests/test_context_reviews.py tests/test_todo_reply_intent.py`.
 
+### Workbench summary caches
+
+`aggregate_changes.py` installs two integer revisions in the normal Hub
+schema migration. The existing startup probe checks the table, row and
+triggers. Subsequent opens of a current database require no write lock.
+Only edits or deletes affecting cached counts or row ordering advance a
+revision. Routine appends add no counter writes. No raw content is copied.
+
+Agent visibility, source counts, onboarding and Today read these revisions
+in the same read-only snapshot as their rowid deltas. A missing trigger,
+older archive or revision change requires an exact query. Manual refresh
+recounts links immediately. A slower background result cannot replace a
+newer read. Active Markdown card caches also expire at local midnight.
+Unavailable onboarding evidence returns 503 and cannot establish first use.
+Verify with `uv run pytest tests/test_wave3r*.py tests/test_today_pulse_api.py`.
+
 ### Workbench review and continuation (REC-315, REC-316, REC-317)
 
 `workbench_todos.py` owns the loopback, same-origin routes under
@@ -212,11 +250,13 @@ evidence where available. A match does not establish full coverage.
 Preserve the old high-water timestamp across resets. An inode change
 alone does not prove native IDs have been reused. The default lookback
 applies at bootstrap. Explicit cutoffs also apply on subsequent passes.
-The direct local sink can retry up to 32 undelivered Chromium observations
-for two minutes, with unchanged policy and native identity. Check for prior
-delivery and withdrawals in the same write transaction as ingest.
-See `tests/test_browser_history_integrity.py`, `tests/test_browser_history_late.py`
-and `tests/test_capture_audit.py`.
+The direct local sink checks up to 32 Chromium candidates within two minutes.
+Undelivered visits take priority. Only a newly created, ungrouped page can
+authorize its own missing visit-level annotation. Recheck the exact receipt,
+device, policy revisions, prior delivery and withdrawals in the ingest
+transaction. Never replay the page or replace a recorded term.
+See `tests/test_browser_history_integrity.py`, `tests/test_browser_history_late.py`,
+`tests/test_browser_late_annotations.py` and `tests/test_capture_audit.py`.
 
 Owner-only POST routes under `/api/todos/sources` keep queries and pins out
 of request URLs. `search` scans current authorized originals independently
@@ -234,6 +274,15 @@ most one 30-day comparison per Workbench at a time. The owner UI and
 Only aggregates are returned. Neither route performs a migration or repairs
 an index. Recheck ledger stability after the last stream page too. A moving
 archive or an expiry during the scan requires a retry.
+
+`scripts/diagnose_archive_gaps.py` uses `context_hub/archive_repair.py` for a
+separate, owner-only full-history dry run. Keep repair off the HTTP and MCP
+surfaces. Bind explicit confirmation to the database, range, policy and
+eligible records. Recheck withdrawal ledgers, rules and source ownership
+under the SQLite writer lock. Restoration must never migrate a database,
+create blobs, attach episodes, rebind citations or update existing rows.
+See [archive recovery](../context-workbench.md#inspect-archive-gaps-before-an-owner-approved-repair).
+Run `uv run pytest tests/test_archive_repair.py tests/test_storage_integrity.py`.
 
 `POST /api/todos/sources/compare` is an explicit, same-origin owner action on
 the configured local data root. Share the audit lock and call the CLI's
@@ -297,6 +346,15 @@ these before launching prevents stale requests. A durable reservation
 precedes delivery. An ambiguous outcome needs reconciliation or explicit
 owner resolution. No startup, scan, timeout or retry starts a new dispatch.
 
+The Workbench list, detail and target responses expose `dispatch_paused`.
+Agent or capture pause revokes previews and blocks native session access
+with `agent_paused`. Immediately before stdin, the CLI guard rechecks
+the reservation, evidence, cursor and expiry. It also checks for a pause or
+owner takeover while the child is silent and before reading its final trace.
+After transmission, an interrupted request stays unknown until reconciled
+or explicitly resolved by the owner. Previously verified receipts retain
+their normal owner review path.
+
 `todo_receipts.py` keeps returned text under a locked, local-only L0
 receipt. Recheck every premise and the output hash before rendering it.
 Old receipts cannot reopen a task. The CLI adapter checks both the JSON
@@ -304,7 +362,7 @@ event stream and the persisted matching turn. Acceptance, a delivered
 artifact, and owner approval are separate outcomes.
 
 See [the local trial and audit guide](../context-workbench.md). Verify with
-`uv run pytest tests/test_codex_resume.py tests/test_todo_dispatch.py tests/test_todo_board.py tests/test_work_inventory_trial.py`.
+`uv run pytest tests/test_codex_resume.py tests/test_todo_dispatch.py tests/test_todo_board.py tests/test_work_inventory_trial.py tests/test_poster_handoff.py`.
 
 ### Local retrieval benchmarks
 
@@ -420,6 +478,14 @@ Verify with `uv run pytest tests/test_voice_dream_pipeline.py tests/test_audio_n
 
 ### Collector delivery and source withdrawals
 
+Use [the selected-channel audit](capture-coverage.md) for a read-only, closed-window
+inventory and opt-in upstream comparisons. Run `uv run pytest tests/test_capture_coverage.py`
+to verify counts, status codes, privacy controls and refusal to repair or bootstrap a Hub.
+The calendar selector counts `calendar.local` only. An additional calendar namespace
+needs an explicit, reviewed exception matching the bundle catalog and uses a plugin slot.
+Workbench coverage labels only source and connector pairs already visible in scope.
+Keep labels aligned with the catalog and verify both views in `tests/test_owner_capture.py`.
+
 - `context_collectors/clipcontext.py` validates snapshot shape and checks the entire manifest,
   declared counts, unique IDs and chunk digests before delivery. A missing or inconsistent
   chunk leaves the previous checkpoint intact. A later scan can retry the same manifest.
@@ -507,6 +573,21 @@ Verify with `uv run pytest tests/test_context_flow_integrity.py tests/test_daily
 
 ### Project recall and memory corrections
 
+- `overview_query.py` recognizes named progress questions using headings in already
+  visible search results, including meeting titles and mentions in Chinese prose.
+  An exact name can support a progress request even when the record does not repeat
+  "status". A question about a specific topic still needs supporting evidence.
+  Explicit dates and exclusions stay on the normal search path.
+- If a short unspaced question like `松溪工坊近况` returns no results, `store.py`
+  retries the literal name under the same project, visibility and budget. It shares
+  the resolved name and requested channels with `mcp_server.py` for that request
+  so recent episodes and live events do not bring back a similarly named project
+  after withdrawal.
+- For a named project, look past a leading issue key such as `EXH-17:` or
+  `[EXH-17]`. `relations.py` checks visible headings before reserving recall
+  space for free-text matches. A work item cannot borrow a neighbouring
+  project's latest state through a shared key. Explicit issue lookups,
+  projected briefs and untargeted recent activity retain their own scope.
 - `project_resolver.py` preserves explicit filters. A project miss cannot substitute global
   recent activity. Session indexes, portable briefs and local and remote context packs
   filter dynamic focus by project. Global preferences remain available.
@@ -517,7 +598,7 @@ Verify with `uv run pytest tests/test_context_flow_integrity.py tests/test_daily
   project inherits the previous scope. The original expiry is preserved. An unresolvable
   project on a new write fails before recording a global quote.
 
-Verify with `uv run pytest tests/test_memory_scope_integrity.py tests/test_scoped_evidence_retrieval.py tests/test_retrieval_budget_and_tokenizer.py tests/test_remote_mcp_and_connect_hub.py`.
+Verify with `uv run pytest tests/test_project_overview_recall.py tests/test_memory_scope_integrity.py tests/test_scoped_evidence_retrieval.py tests/test_retrieval_budget_and_tokenizer.py tests/test_remote_mcp_and_connect_hub.py`.
 
 For graph and recall visibility, `evidence_visibility.py` checks the original citation list on
 each read. The partial `idx_raw_citation_state` index stores only current source metadata.
@@ -578,6 +659,15 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
 
 ### Clip-to-Vault API key interception & T3 intake (REC-262)
 
+- For new multi-channel events (REC-319), `context_hub/intake_boundary.py` replaces
+  recognized credentials with typed placeholders before deriving anchors, blobs,
+  SQLite indexes and the L0 log. Only live authored content can offer up to five
+  distinct API keys to the in-memory broker. No hook, a hidden source or an offline
+  collector retains the redacted context without queuing secrets. A replay never
+  proposes a key. Existing historical archives are not rewritten by this change.
+  Coverage lives in `tests/test_intake_boundary.py` and
+  `tests/test_wave3j_rec319_secret_intake.py`.
+
 - `context_hub/privacy.py` (`API_KEY_PATTERNS`, `extract_high_confidence_api_keys`) and
   `context_collectors/clipcontext.py` intercept high-confidence API keys (`sk-`, `sk-proj-`,
   `sk-ant-`, `ghp_`, `github_pat_`, `AKIA`, `AIza`, `lin_api_`, `sbp_`, Stripe `sk_live_`/`rk_live_`,
@@ -626,11 +716,18 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   (with or without frontmatter) are discovered intact by `list_cards`/`search`/`reindex_toc` without
   overwriting content; programmatic updates support `expected_sha256` optimistic concurrency (`409`
   `MarkdownConflictError`).
-- `migrate_sqlite_to_markdown_memory` reads `hub.sqlite3` read-only, excludes all `local_only`,
-  deleted, expired, and evidence-withdrawn items, deduplicates cross-project identical decisions,
-  builds in a private staging directory, enforces strict `lint(l0_db_path=...)`, and backs up any
-  existing non-empty `memory/` directory before `--force` replacement.
-- Verify with `uv run pytest tests/test_md_memory_core.py tests/test_engineering_guards.py`.
+- The Workbench and `raw-memory migrate-markdown-first` preserve individual card IDs and
+  expiry times during cutover. They read legacy rows without modifying them, exclude restricted,
+  deleted, expired and withdrawn evidence, lint a private stage, then recheck the snapshot under a
+  writer lock before publishing. Use `--dry-run --aggregate-only` to preview.
+- Before cutover, a separate export can fold related project cards and deduplicate identical
+  decisions. Only that independent export accepts `--force`, with a same-volume backup.
+  After cutover the retired database cannot be imported again, including into a separate export.
+- `.raw-memory-markdown-v1` beside the library records ownership. Keep it with the library when
+  moving or backing up the Hub. If storage disappears, restore the original `memory/` directory
+  and manifest. A writable restart can recognize an interrupted, unpublished stage by its
+  original directory identity and linked claim. It never replays an already published migration.
+- Verify with `uv run pytest tests/test_md_memory_core.py tests/test_markdown_remigration_safety.py tests/test_markdown_owner_unavailable.py tests/test_markdown_withdraw_offline.py`.
 
 ### Markdown-First Consumer Rewiring (`REC-306`)
 
@@ -644,7 +741,14 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
     and CLI (`raw-memory recall`, `raw-memory remember`) read/write `<data_dir>/memory/` directly
     while archiving verbatim `source_quote` to immutable L0 and enforcing `has_private_evidence`.
   - `HubStore.update_raw_privacy(..., "local_only")`, `delete_raw`, and `delete_raw_batch` automatically
-    propagate `withdraw_evidence()` into `<data_dir>/memory/` in real time.
+    propagate `withdraw_evidence()` into `<data_dir>/memory/`. When files are offline, the
+    durable withdrawal ticket and a content-free `.raw-memory-withdrawing-v1` flag keep cached
+    summaries out of hooks and readers. Reconnecting the Workbench or reopening a writable Hub
+    completes pending work before the library becomes available again. SessionStart never writes.
+- The Atlas and channel badges use active, unambiguous cards and their eligible direct evidence.
+  They omit inferred edges, adjacent turns and audio that needs full transcript verification.
+  During an outage the editor keeps its draft in the open window and checks file identity and
+  version before offering to resume. The user can copy an unsaved draft before closing.
 - `context_eval/workbench_md_memory.py` exposes `/api/v2/md-memory/*` (`status`, `index`, `cards`,
   `card` GET/PUT/DELETE, `cards` POST, `card/archive`, `reindex`, `reveal`) and `memory_atlas.js`
   provides the `Markdown` lens for browsing/editing `.md` files with `expected_sha256` `409` guards

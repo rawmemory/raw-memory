@@ -357,23 +357,24 @@ def test_aggregate_only_receipt_persistence_and_55db5ed_withdrawn_keys(
     assert "c14-sample" not in res.text
     assert "Vermilion" not in res.text
 
-    # Stored turns are local_only + locked, hidden from agent reads, visible to owner
+    # The extension receives aggregate counts. Agent reads stay on this device.
     thread = BASE + "session/web~chatgpt~c14-sample/turns"
     turns = client.get(thread).json()["turns"]
     assert len(turns) == 2
     assert [t["body_text"] for t in turns] == ["What is the kite color?", "Vermilion."]
-    assert all(t["privacy_tier"] == "local_only" for t in turns)
+    assert all(t["privacy_tier"] == "shareable" for t in turns)
 
     store = HubStore(tmp_path)
     try:
-        assert not store.list_raw(agent=True)
+        assert {r["id"] for r in store.list_raw(agent=True)} == {t["id"] for t in turns}
         owner_rows = store.list_raw(agent=False)
         assert len(owner_rows) == 2
-        assert all(row["privacy"]["tier"] == "local_only" and row["privacy"]["locked"] for row in owner_rows)
+        assert all(row["privacy"]["tier"] == "shareable" and row["privacy"]["device_bound"] for row in owner_rows)
 
         # Withdraw first turn -> must record 55db5ed withdrawal tombstones in ai_withdrawn_keys
         withdrawn_id = turns[0]["id"]
         store.delete_raw(withdrawn_id)
+        assert [r["id"] for r in store.list_raw(agent=True)] == [turns[1]["id"]]
         with store._tx(False) as db:
             tombstone_count = db.execute("SELECT COUNT(*) FROM ai_withdrawn_keys").fetchone()[0]
         assert tombstone_count >= 1

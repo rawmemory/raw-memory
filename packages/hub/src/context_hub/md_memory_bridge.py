@@ -5,7 +5,7 @@ Connects all Raw Memory consumers (`hook-context`, CLI `recall`/`remember`/`expa
 queue) directly to `<data_dir>/memory/` (`plan-d-shallow`) as the single source of truth.
 
 Design guarantees:
-- Zero SQLite open on `hook-context` when `<data_dir>/memory/MEMORY.md` is present (< 1ms).
+- File-only hook reads for uncited notes. Cited cards require current, read-only source checks.
 - Strict outbound redaction (`redact_sensitive_text` / `redact_agent_payload`) on every
   agent-facing read and write response, even for externally edited plain-Markdown files.
 - Strict L0 provenance, privacy, and voice-review enforcement on `remember`: pre-validates
@@ -25,10 +25,11 @@ import re
 import sqlite3
 from collections import defaultdict
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
-from .curation_safety import review_bound_sources
 from .evidence_visibility import (
     _visible_evidence_ids,
     citation_reason_sql,
@@ -39,7 +40,6 @@ from .evidence_visibility import (
     register_evidence_policy,
 )
 from .md_memory import (
-    ACTIVE_DIRS,
     ARCHIVE_DIR,
     INACTIVE_STATUSES,
     MEMORY_TOC_MAX_LINES,
@@ -51,7 +51,6 @@ from .md_memory import (
     _dedupe_norm,
     _extract_markdown_section_bullets,
     _format_bullet_body,
-    _is_expired_date,
     _is_local_only_card,
     _load_user_profile_from_conn,
     _manifest_entry_for_card,
@@ -67,41 +66,24 @@ from .md_memory import (
     _sanitize_migrated_text,
     _sha256_text,
     _today_iso,
+    manifest_evidence_matches,
+    toc_rows_digest,
+)
+from .memory_layout import (
+    is_markdown_memory_active,
+    markdown_memory_unavailable,
+    markdown_withdrawal_pending,
+    memory_root_dir,
 )
 from .models import RawEventIn, now_ms
+from .overview_query import Overview, parse_overview, project_heading
 from .privacy import detect_outbound_sensitive, redact_agent_payload, redact_sensitive_text
 from .project_resolver import normalize_project_slug
 from .speaker_review import spoken_notes, unconfirmed_words
 from .tokenizer import _WORD_RUN, _en_stem, extract_salient_query_units, normalize_text
-from .voice_calendar import date_conflicts
+from .voice_calendar import MemoryDateClaim, date_conflicts
 
 logger = logging.getLogger(__name__)
-
-
-def memory_root_dir(data_dir: Path | str) -> Path:
-    return Path(data_dir).expanduser() / "memory"
-
-
-def is_markdown_memory_active(data_dir: Path | str) -> bool:
-    """Return True iff `<data_dir>/memory/` is a real (non-symlink) initialized plan-d-shallow store."""
-    mem_dir = memory_root_dir(data_dir)
-    if mem_dir.is_symlink() or not mem_dir.is_dir():
-        return False
-    toc = mem_dir / "MEMORY.md"
-    if toc.is_file() and not toc.is_symlink():
-        return True
-    manifest = mem_dir / ".raw-memory-manifest.json"
-    if manifest.is_file() and not manifest.is_symlink():
-        return True
-    for sub in ACTIVE_DIRS:
-        sub_dir = mem_dir / sub
-        if (
-            sub_dir.is_dir()
-            and not sub_dir.is_symlink()
-            and any(p.is_file() and not p.is_symlink() for p in sub_dir.rglob("*.md"))
-        ):
-            return True
-    return False
 
 
 def _infer_md_project_from_cwd(ms: MarkdownMemoryStore, cwd: Path | str | None) -> str | None:
@@ -172,6 +154,48 @@ def _truncate_hook_markdown(
     return "\n".join(kept).rstrip() + "\n"
 
 
+def _generated_index_stale(ms: MarkdownMemoryStore, text: str) -> bool:
+    """Check linked files and current evidence without walking the whole library."""
+    if not ms.toc_path.is_file() or f'as_of: "{_today_iso()}"' not in text[:200]:
+        return True
+    stamp = ms.toc_path.stat().st_mtime_ns
+    if ms.manifest_path.is_file() and ms.manifest_path.stat().st_mtime_ns > stamp:
+        return True
+    manifest = ms.load_manifest()
+    if manifest.get("toc_rows_sha256") != toc_rows_digest(text):
+        return True
+    entries = manifest["entries"]
+    cited_ids: set[str] = set()
+    for rel in re.findall(r"^- \[[^\]]*\]\((.+?\.md)\) — ", text, flags=re.M):
+        rel = unquote(rel)
+        _, path = ms._resolve_safe_rel(rel)
+        if not path.is_file() or path.stat().st_mtime_ns > stamp:
+            return True
+        info = entries.get(rel)
+        if not isinstance(info, dict) or info.get("privacy_tier", "shareable") not in ("shareable", "redacted"):
+            return True
+        # The generated index is a navigation aid, never a receipt for source
+        # access. A cited summary can outlive its source or travel without it.
+        if not manifest_evidence_matches(info):
+            return True
+        if info.get("status") != "active" or not info.get("preload_in_toc", True):
+            return True
+        # A restored file can have an older mtime than a different local
+        # manifest at the same path. Do not reuse a receipt for other bytes.
+        if info.get("sha256") != hashlib.sha256(path.read_bytes()).hexdigest():
+            return True
+        cited_ids.update(info["evidence_ids"])
+        if "next_expiry_ms" not in info:
+            # Older generated indexes did not track in-day deadlines for native cards.
+            # Re-render in memory until the owner's next normal reindex updates the receipt.
+            return True
+        for field in ("next_expiry_ms", "sqlite_expires_at_ms"):
+            expires = info.get(field)
+            if expires is not None and (type(expires) is not int or expires <= now_ms()):
+                return True
+    return bool(cited_ids and cited_ids != _current_citations(ms.root.parent, cited_ids, timeout=0.25))
+
+
 def render_markdown_hook_context(
     data_dir: Path | str,
     *,
@@ -182,19 +206,17 @@ def render_markdown_hook_context(
     auto_project: bool = False,
     max_tokens: int | None = None,
 ) -> str:
-    """Zero-SQLite SessionStart hook renderer reading `<data_dir>/memory/MEMORY.md` directly."""
+    """Serve an index with currently visible references, checking only cited sources."""
     mem_dir = memory_root_dir(data_dir)
-    if not is_markdown_memory_active(data_dir):
+    if (not is_markdown_memory_active(data_dir) or markdown_memory_unavailable(data_dir)
+            or markdown_withdrawal_pending(data_dir)):
         return ""
     try:
         ms = MarkdownMemoryStore(mem_dir)
         toc_path = ms.toc_path
         if toc_path.is_symlink():
             return ""
-        if toc_path.is_file():
-            toc_text = toc_path.read_text(encoding="utf-8", errors="replace")
-        else:
-            toc_text = ms.render_memory_toc(max_lines=min(MEMORY_TOC_MAX_LINES, max_lines))
+        toc_text = toc_path.read_text(encoding="utf-8", errors="replace") if toc_path.is_file() else None
     except (ValueError, OSError):
         return ""
 
@@ -203,12 +225,23 @@ def render_markdown_hook_context(
         target_cwd = Path(cwd) if cwd is not None else Path.cwd()
         eff_project = _infer_md_project_from_cwd(ms, target_cwd)
 
+    # Use the same visible set for the index and project block. Never rewrite
+    # the owner's files on SessionStart. Plain owner-authored indexes still work.
+    visible: list[MarkdownCard] = []
+    try:
+        rebuild = toc_text is None or (
+            "type: memory_index" in toc_text[:200] and (bool(eff_project) or _generated_index_stale(ms, toc_text))
+        )
+        if rebuild or eff_project:
+            visible = _filter_l0_visible_cards(data_dir, ms.list_cards(), timeout=0.25)
+        if rebuild:
+            toc_text = ms.render_memory_toc(project=eff_project, max_lines=max_lines, cards=visible)
+    except (ValueError, OSError):
+        return ""
+
     proj_block_lines: list[str] = []
     if eff_project:
-        try:
-            proj_cards = ms.list_cards(project=eff_project, kind="project")
-        except (ValueError, OSError):
-            proj_cards = []
+        proj_cards = [c for c in visible if c.kind == "project" and c.project and c.for_project(eff_project)]
         if proj_cards:
             readme = proj_cards[0]
             rel_hint = f"memory/{readme.rel_path}"
@@ -221,7 +254,7 @@ def render_markdown_hook_context(
                 proj_block_lines.append(f"- Summary: {readme.summary}")
 
     eff_lines = max(10, int(max_lines))
-    toc_lines = toc_text.rstrip().splitlines()
+    toc_lines = (toc_text or "").rstrip().splitlines()
     if proj_block_lines:
         reserve = len(proj_block_lines)
         base_cap = max(6, eff_lines - reserve)
@@ -231,6 +264,8 @@ def render_markdown_hook_context(
 
     # Always redact outbound text so accidental external secret edits never enter agent prompts.
     safe_text, _ = redact_sensitive_text(combined)
+    if markdown_withdrawal_pending(data_dir) or markdown_memory_unavailable(data_dir):
+        return ""
     return _truncate_hook_markdown(
         safe_text,
         max_lines=eff_lines,
@@ -601,50 +636,50 @@ def _card_to_recall_dict(
     return item
 
 
+def _current_citations(
+    data_dir: Path | str,
+    cited_ids: set[str],
+    *,
+    conn: sqlite3.Connection | None = None,
+    timeout: float = 5,
+) -> set[str]:
+    """Check only the requested references. Never create or migrate a missing library."""
+    if not cited_ids:
+        return set()
+    if conn is not None:
+        try:
+            return _visible_evidence_ids(conn, cited_ids)
+        except sqlite3.Error:
+            return set()
+    db_path = Path(data_dir).expanduser() / "hub.sqlite3"
+    if db_path.is_symlink() or not db_path.is_file():
+        # A restore containing only Markdown cannot establish cited evidence.
+        # Independent owner notes remain portable with no database at all.
+        return set()
+    try:
+        with closing(
+            sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)
+        ) as ro_conn:
+            ro_conn.row_factory = sqlite3.Row
+            ro_conn.execute("PRAGMA query_only=ON")
+            register_evidence_policy(ro_conn)
+            return _visible_evidence_ids(ro_conn, cited_ids)
+    except (sqlite3.Error, OSError, ValueError):
+        return set()
+
+
 def _filter_l0_visible_cards(
     data_dir: Path | str,
     cards: list[MarkdownCard],
     *,
     conn: sqlite3.Connection | None = None,
+    timeout: float = 5,
 ) -> list[MarkdownCard]:
-    """Drop cards whose cited L0 `evidence_ids` are passively expired, restricted, deleted, or ineligible."""
-    if not cards:
-        return cards
-    cited_ids = {eid for c in cards for eid in (c.evidence_ids or ()) if eid}
-    if not cited_ids:
-        return cards
-    if conn is not None:
-        try:
-            visible_ids = _visible_evidence_ids(conn, cited_ids)
-        except sqlite3.Error:
-            return [c for c in cards if not c.evidence_ids]
-        return [
-            c
-            for c in cards
-            if not c.evidence_ids or set(c.evidence_ids).issubset(visible_ids)
-        ]
-    db_path = Path(data_dir).expanduser() / "hub.sqlite3"
-    if db_path.is_symlink():
-        # Fail closed: symlinked DB cannot validate citations.
-        return [c for c in cards if not c.evidence_ids]
-    if not db_path.is_file():
-        return cards
-    try:
-        with closing(
-            sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
-        ) as ro_conn:
-            ro_conn.row_factory = sqlite3.Row
-            ro_conn.execute("PRAGMA query_only=ON")
-            register_evidence_policy(ro_conn)
-            visible_ids = _visible_evidence_ids(ro_conn, cited_ids)
-    except (sqlite3.Error, OSError, ValueError):
-        # Fail closed on cited cards when L0 DB exists but cannot be read.
-        return [c for c in cards if not c.evidence_ids]
-    return [
-        c
-        for c in cards
-        if not c.evidence_ids or set(c.evidence_ids).issubset(visible_ids)
-    ]
+    """Every citation must still be eligible. Independent Markdown requires no database."""
+    bound = [c for c in cards if not c.binding_missing]
+    cited_ids = {eid for c in bound for eid in c.evidence_ids}
+    visible = _current_citations(data_dir, cited_ids, conn=conn, timeout=timeout)
+    return [c for c in bound if not c.evidence_ids or visible.issuperset(c.evidence_ids)]
 
 
 def load_active_markdown_cards(
@@ -673,7 +708,7 @@ def load_active_markdown_cards(
     for c in cards:
         if c.rel_path.startswith(f"{ARCHIVE_DIR}/") or c.status != "active":
             continue
-        if _is_expired_date(c.expires_at):
+        if c.expired():
             continue
         if kind_set is not None and c.kind not in kind_set:
             continue
@@ -683,6 +718,188 @@ def load_active_markdown_cards(
     if not allow_local_only:
         active = _filter_l0_visible_cards(data_dir, active, conn=conn)
     return active
+
+
+def _markdown_inventory_items(
+    cards: list[MarkdownCard], entries: dict[str, Any], *, for_agent: bool = True,
+) -> list[dict[str, Any]]:
+    """Project visible cards into the Hub inventory shape, preserving the caller's order."""
+    from .md_curation import protected
+
+    valid_ids = {c.id for c in cards}
+    items = []
+    for c in cards:
+        entry = entries.get(c.rel_path, {})
+        updated = _parse_iso_to_ms(c.updated_at) or _parse_iso_to_ms(c.as_of) or 0
+        created = c.valid_at_ms if c.valid_at_ms is not None else _parse_iso_to_ms(c.as_of) or updated
+        manual = protected(c, entry)
+        item = {
+            **c.to_dict(), "updated_at": updated, "created_at": created,
+            "revision": entry.get("revision") or entry.get("sqlite_revision") or 1,
+            "curated_by": c.author, "needs_review": c.status == "needs_review",
+            "manual_edited": manual, "origin": "manual" if manual else "curated",
+            "expires_at": (
+                c.expires_at_ms if c.expires_at_ms is not None
+                else _parse_iso_to_ms(c.expires_at, inclusive_date=True)
+            ),
+            "trust_level": "user_direct" if manual else "curated_verified",
+        }
+        if for_agent:
+            for key in ("supersedes", "superseded_by"):
+                if item[key] not in valid_ids:
+                    item[key] = None
+        if c.kind == "decision":
+            authority = next((t for t in c.tags if t in {
+                "assistant_suggested", "user_confirmed", "observed",
+            }), "observed")
+            item.update(
+                topic=c.title, statement=c.body, valid_at=created, invalid_at=None, authority=authority,
+                superseded_by=c.superseded_by if c.superseded_by in valid_ids else None,
+            )
+        else:
+            item.update(
+                usage_count=0, last_used_at=None, decayed=False, decay_reason="", decayed_at=None,
+                procedural=c.kind == "workflow", procedural_promoted_at=None,
+            )
+        items.append(item)
+    return items
+
+
+def _rank_markdown_query(
+    ms: MarkdownMemoryStore, q_str: str, p_str: str | None, fetch_cap: int, *, include_global: bool,
+    candidates: list[MarkdownCard] | None = None, allow_local_only: bool = False,
+) -> list[tuple[MarkdownCard, float | None, float | None, bool | None]]:
+    """Share lexical admission, issue scoping and bilingual ranking across search and recall."""
+    raw_cards: list[tuple[MarkdownCard, float | None, float | None, bool | None]] = []
+    md_q_profile = _prepare_md_query_profile(q_str, p_str)
+    # An explicit issue/PR reference must match by its own identifier.
+    translate = not md_q_profile["cues"]
+    hits = ms.search(
+        q_str, project=p_str, limit=fetch_cap, cross_language=translate,
+        _candidates=candidates, allow_local_only=allow_local_only,
+    )
+    cand_hits = list(hits)
+    if include_global and p_str and len(cand_hits) < fetch_cap:
+        seen_ids = {h.card.id for h in cand_hits}
+        for h in ms.search(
+            q_str, project=None, limit=fetch_cap, cross_language=translate,
+            _candidates=candidates, allow_local_only=allow_local_only,
+        ):
+            if (
+                h.card.project is None and h.card.scope == "global"
+                and h.card.kind != "user_profile" and h.card.id not in seen_ids
+            ):
+                cand_hits.append(h)
+                seen_ids.add(h.card.id)
+                if len(cand_hits) >= fetch_cap:
+                    break
+    for h in cand_hits:
+        admitted, rel_sc, is_strong = _evaluate_md_card_salience(
+            md_q_profile,
+            h.card,
+            raw_score=h.score,
+        )
+        if admitted:
+            raw_cards.append((h.card, h.score, rel_sc, is_strong))
+        elif h.cross_language_match:
+            # Secondary candidates never reserve space ahead of lexical matches.
+            raw_cards.append((h.card, h.score, 0.0, False))
+    raw_cards.sort(
+        key=lambda row: (
+            -(1 if row[3] else 0),
+            -float(row[2] or 0.0),
+            -float(row[1] or 0.0),
+            row[0].rel_path,
+        )
+    )
+    return raw_cards
+
+
+def inactive_decision_evidence(
+    ms: MarkdownMemoryStore, data_dir: Path, conn: sqlite3.Connection, candidates: set[str],
+) -> set[str]:
+    """Hide citations used only by superseded, withheld or not-yet-active decisions."""
+    cited: set[str] = set()
+    active = []
+    for rel, entry in ms.load_manifest()["entries"].items():
+        if entry.get("kind") != "decision":
+            continue
+        refs = candidates.intersection(entry.get("evidence_ids") or ())
+        if not refs:
+            continue
+        cited.update(refs)
+        if rel.startswith("archive/") or entry.get("status", "active") != "active":
+            continue
+        card = ms.get_card(rel)
+        if card and card.status == "active" and card.available() and not card.superseded_by:
+            active.append(card)
+    for card in _filter_l0_visible_cards(data_dir, active, conn=conn):
+        cited.difference_update(card.evidence_ids)
+    return cited
+
+
+def search_markdown_inventory(
+    ms: MarkdownMemoryStore,
+    data_dir: Path,
+    *,
+    conn: sqlite3.Connection,
+    query: str,
+    project: str | None,
+    limit: int,
+    since_ms: int | None,
+    until_ms: int | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Search active files with the Hub's read transaction enforcing evidence visibility."""
+    ranked = _rank_markdown_query(ms, query.strip(), project, limit * 4, include_global=False)
+    candidates = [card for card, *_ in ranked if card.kind not in {"project", "user_profile"}]
+    cards = _filter_l0_visible_cards(data_dir, candidates, conn=conn)
+    items = _markdown_inventory_items(cards, ms.load_manifest()["entries"])
+    decisions = [
+        item for item in items
+        if item["kind"] == "decision"
+        and (since_ms is None or item["valid_at"] >= since_ms)
+        and (until_ms is None or item["valid_at"] <= until_ms)
+    ]
+    memories = [item for item in items if item["kind"] != "decision"]
+    return decisions[:limit], memories[:limit]
+
+
+def names_other_project(overview: Overview, row: dict[str, Any]) -> bool:
+    """A longer project key corroborates an otherwise ambiguous leading phrase."""
+    project = normalize_text(str(row.get("project") or "")).replace("-", " ")
+    name = overview.name.replace("-", " ")
+    if overview.topic or project == name or not project.startswith(name):
+        return False
+    title = normalize_text(str(row.get("title") or row.get("topic") or ""))
+    return title == project or title.startswith(project + (" " if project.isascii() else ""))
+
+
+def conflicts_with_overview(overview: Overview | None, row: dict[str, Any]) -> bool:
+    """Reject explicit neighbour labels without requiring a heading for every hit."""
+    if not overview or overview.topic:
+        return False
+    title = str(row.get("title") or row.get("topic") or row.get("display_name") or "")
+    name = overview.name
+    normalized = normalize_text(title)
+    label = project_heading(title, name)
+    if label == name:
+        return False
+    if row.get("kind") == "project" or "display_name" in row:
+        # Without a heading, use the full display name and project key.
+        project = normalize_text(str(row.get("project") or "")).replace("-", " ")
+        names = {normalized, project} - {""}
+        return name not in names and any(n.startswith(name) or name.startswith(n) for n in names)
+
+    different = overview.different_heading(title)
+    if (different and label.startswith(name)) or names_other_project(overview, row):
+        return True
+    if overview.mentions(title) or not (different or (label and name.startswith(label)) or name in normalized):
+        return False
+    # A generic title can introduce an exact mention in the actual note.
+    return not any(
+        overview.mentions(str(row[key]))
+        for key in ("body", "summary", "snippet", "statement", "bullets") if row.get(key)
+    )
 
 
 def recall_markdown_memory(
@@ -723,10 +940,10 @@ def recall_markdown_memory(
         (c for c in all_active_cards if c.rel_path == "user/profile.md"),
         None,
     )
+    if user_prof_card is not None:
+        user_prof_card = user_prof_card.for_project(p_str)
     if user_prof_card is not None and (
-        user_prof_card.status != "active"
-        or _is_expired_date(user_prof_card.expires_at)
-        or (not allow_local_only and _is_local_only_card(user_prof_card))
+        user_prof_card.status != "active" or not user_prof_card.available()
     ):
         user_prof_card = None
 
@@ -738,51 +955,12 @@ def recall_markdown_memory(
             if c.kind == "project" and _norm_project_key(c.project) == proj_filter
         ]
         proj_readme_card = p_cards[0] if p_cards else None
-        if proj_readme_card is not None and not allow_local_only and _is_local_only_card(proj_readme_card):
-            proj_readme_card = None
 
     raw_cards: list[tuple[MarkdownCard, float | None, float | None, bool | None]] = []
     if q_str:
-        md_q_profile = _prepare_md_query_profile(q_str, p_str)
-        hits = ms.search(
-            q_str,
-            project=p_str,
-            limit=fetch_cap,
-            include_archived=False,
-            allow_local_only=allow_local_only,
-            _candidates=all_active_cards,
-        )
-        cand_hits = list(hits)
-        if p_str and len(cand_hits) < fetch_cap:
-            seen_ids = {h.card.id for h in cand_hits}
-            for h in ms.search(
-                q_str,
-                project=None,
-                limit=fetch_cap,
-                include_archived=False,
-                allow_local_only=allow_local_only,
-                _candidates=all_active_cards,
-            ):
-                if h.card.project is None and h.card.id not in seen_ids:
-                    cand_hits.append(h)
-                    seen_ids.add(h.card.id)
-                    if len(cand_hits) >= fetch_cap:
-                        break
-        for h in cand_hits:
-            admitted, rel_sc, is_strong = _evaluate_md_card_salience(
-                md_q_profile,
-                h.card,
-                raw_score=h.score,
-            )
-            if admitted:
-                raw_cards.append((h.card, h.score, rel_sc, is_strong))
-        raw_cards.sort(
-            key=lambda row: (
-                -(1 if row[3] else 0),
-                -float(row[2] or 0.0),
-                -float(row[1] or 0.0),
-                row[0].rel_path,
-            )
+        raw_cards = _rank_markdown_query(
+            ms, q_str, p_str, fetch_cap, include_global=True,
+            candidates=all_active_cards, allow_local_only=allow_local_only,
         )
     elif p_str or scope == "project":
         proj_cards = (
@@ -794,7 +972,10 @@ def recall_markdown_memory(
     else:
         raw_cards = [(c, None, None, None) for c in all_active_cards[:fetch_cap]]
 
-    all_project_cards = [c for c in all_active_cards if c.kind == "project"]
+    all_project_cards = [
+        c for c in all_active_cards if c.kind == "project"
+        and (proj_filter is None or _norm_project_key(c.project) == proj_filter)
+    ]
 
     # Single batched read-only L0 visibility/valid_until verification across all candidate cards.
     check_pool: list[MarkdownCard] = [c for c, _, _, _ in raw_cards]
@@ -803,12 +984,9 @@ def recall_markdown_memory(
     if proj_readme_card is not None:
         check_pool.append(proj_readme_card)
     check_pool.extend(all_project_cards)
-    if not allow_local_only:
-        check_pool = [c for c in check_pool if not _is_local_only_card(c)]
-        visible_pool = _filter_l0_visible_cards(data_dir, check_pool)
-    else:
-        visible_pool = check_pool
-    allowed_keys = {(c.id, c.rel_path) for c in visible_pool}
+    allowed_keys = {
+        (c.id, c.rel_path) for c in _filter_l0_visible_cards(data_dir, check_pool)
+    }
 
     if user_prof_card is not None and (user_prof_card.id, user_prof_card.rel_path) not in allowed_keys:
         user_prof_card = None
@@ -822,6 +1000,16 @@ def recall_markdown_memory(
     visible_project_cards = [
         c for c in all_project_cards if (c.id, c.rel_path) in allowed_keys
     ]
+
+    # The file-only CLI has no context pack. Use only the existing, visible
+    # candidates, after citation checks and before any item gets a budget.
+    if q_str and scope == "auto" and not p_str:
+        overview = parse_overview(q_str, (card.title for card, *_ in raw_cards))
+        if overview:
+            raw_cards = [row for row in raw_cards if not conflicts_with_overview(overview, row[0].to_dict())]
+            visible_project_cards = [
+                card for card in visible_project_cards[:20] if not conflicts_with_overview(overview, card.to_dict())
+            ]
 
     used_chars = 0
     matched_cards: list[dict[str, Any]] = []
@@ -923,6 +1111,7 @@ def remember_to_markdown(
     replace_memory_id: str | None = None,
     author: str = "agent",
     dry_run: bool = False,
+    check_agent_pause: bool = False,
 ) -> dict[str, Any]:
     """Write a durable memory directly into `<data_dir>/memory/` with L0 provenance & full safety checks."""
     from .store import HubStoreError
@@ -967,18 +1156,15 @@ def remember_to_markdown(
     if replace_id:
         try:
             prev_card = ms.get_card(replace_id)
-        except ValueError as exc:
-            raise HubStoreError(f"Invalid replace_memory_id: {exc}", 400) from exc
+        except ValueError:
+            raise HubStoreError("Invalid replace_memory_id", 400) from None
         if prev_card is None:
-            raise HubStoreError(f"Target memory card not found for replace_memory_id={replace_id!r}", 404)
-        if _is_local_only_card(prev_card):
-            raise HubStoreError(
-                "Cannot replace a privacy-protected (local_only) memory card",
-                403,
-            )
+            raise HubStoreError("Target memory card not found for replace_memory_id", 404)
+        if not prev_card.available():
+            raise HubStoreError("Cannot replace a restricted or out-of-date memory card", 403)
         if prev_card.rel_path.startswith(f"{ARCHIVE_DIR}/") or prev_card.status != "active":
             raise HubStoreError(
-                f"Cannot replace inactive or unreviewed card ({prev_card.status}): {replace_id}",
+                "Cannot replace inactive or unreviewed card",
                 409,
             )
         if prev_card.evidence_ids:
@@ -1012,7 +1198,7 @@ def remember_to_markdown(
                     403,
                 )
             refs = set(ev_ids)
-            if review_bound_sources(conn, refs):
+            if store.review_sources(conn, refs):
                 raise HubStoreError("Use fresh evidence to revise a reviewed source", 409)
             notes = spoken_notes(conn, refs)
             if replace_id and notes:
@@ -1022,11 +1208,13 @@ def remember_to_markdown(
                 )
             if notes and unconfirmed_words(notes, ev_ids, clean_body):
                 raise HubStoreError("Voice memory must match the reviewed utterance", 409)
-            if date_conflicts(conn, [(ev_ids, clean_title, clean_body)]):
+            if date_conflicts(conn, [MemoryDateClaim(ev_ids, clean_title, clean_body, kind, norm_proj)]):
                 raise HubStoreError("Memory date is not supported by the recording", 409)
 
     # Pre-write similarity search across active Markdown cards
     hits = ms.search(f"{clean_title} {clean_body}", project=norm_proj, limit=5)
+    with store._tx(False) as conn:
+        visible = {c.id for c in _filter_l0_visible_cards(store.data_dir, [h.card for h in hits], conn=conn)}
     similar_existing = [
         {
             "id": h.card.id,
@@ -1038,7 +1226,7 @@ def remember_to_markdown(
             "score": h.score,
         }
         for h in hits
-        if h.card.id != replace_id and h.score >= 3.0
+        if h.card.id in visible and h.card.id != replace_id and h.score >= 3.0
     ][:4]
 
     kind_map = {
@@ -1047,7 +1235,7 @@ def remember_to_markdown(
         "episode_note": "fact",
     }
     norm_kind = kind_map.get((kind or "preference").strip().lower(), (kind or "preference").strip().lower())
-    if norm_kind not in VALID_KINDS:
+    if norm_kind not in VALID_KINDS or norm_kind in {"project", "user_profile"}:
         norm_kind = "manual"
 
     conflict_hint = (
@@ -1082,7 +1270,25 @@ def remember_to_markdown(
         )
 
     auto_ev_id: str | None = None
-    with store._memory_change():
+    if not store.markdown_authority:
+        store._initialize_memory()
+    if not store.markdown_authority:
+        raise HubStoreError("Import the existing library before using Markdown", 409)
+    with store._memory_change(), store._curation_write() as (conn, draft):
+        # Recheck after acquiring the writer and draft, before the quote or card changes.
+        if check_agent_pause:
+            from .agent_pause import paused, paused_result
+
+            if paused(store.data_dir):
+                return paused_result()
+        if prev_card:
+            current = draft.target(prev_card.id, decision=prev_card.kind == "decision", sha=prev_card.sha256)
+            if current.project != norm_proj or (current.kind == "decision") != (norm_kind == "decision"):
+                raise HubStoreError("A replacement must preserve its project and card type", 409)
+            if current.evidence_ids and has_private_evidence(conn, current.evidence_ids):
+                raise HubStoreError("Previous evidence changed during replacement", 403)
+        if ev_ids and (has_private_evidence(conn, ev_ids) or store.review_sources(conn, set(ev_ids))):
+            raise HubStoreError("Evidence changed during replacement", 409)
         if not ev_ids:
             assert quote is not None
             quote_hash = hashlib.sha256(
@@ -1112,33 +1318,21 @@ def remember_to_markdown(
                     )
             ev_ids = [auto_ev_id]
 
-        try:
-            upsert_kwargs: dict[str, Any] = {
-                "title": clean_title,
-                "body": clean_body,
-                "kind": norm_kind,
-                "scope": "project" if norm_proj else "global",
-                "project": norm_proj,
-                "tags": clean_tags,
-                "author": author or "agent",
-                "evidence_ids": ev_ids,
-                "supersedes": replace_id,
-                "reindex": True,
-            }
-            if prev_card is not None and prev_card.expires_at:
-                upsert_kwargs["expires_at"] = prev_card.expires_at
-            saved = ms.upsert_card(**upsert_kwargs)
-        except ValueError as exc:
-            if auto_ev_id:
-                with contextlib.suppress(Exception):
-                    store.delete_raw(auto_ev_id)
-            raise HubStoreError(str(exc), 400) from exc
-
-    replaced_id: str | None = None
-    if replace_id:
-        old_card = ms.get_card(replace_id)
-        if old_card is not None and old_card.rel_path.startswith(f"{ARCHIVE_DIR}/"):
-            replaced_id = old_card.id
+        _, injected = store._evaluate_evidence_trust(conn, ev_ids, f"{clean_title}\n{clean_body}")
+        pending = injected or any(t.strip().casefold() == "tentative" for t in clean_tags)
+        if pending and prev_card:
+            raise HubStoreError("Unreviewed changes cannot replace a memory", 409)
+        saved = draft.ms.upsert_card(
+            title=clean_title, body=clean_body, kind=norm_kind,
+            scope="project" if norm_proj else "global", project=norm_proj,
+            tags=clean_tags, author=author or "agent", evidence_ids=ev_ids,
+            supersedes=replace_id, status="needs_review" if pending else "active",
+            expires_at=prev_card.expires_at if prev_card else None,
+            expires_at_ms=prev_card.expires_at_ms if prev_card else None,
+            reindex=False,
+        )
+        draft.changed.append(saved.rel_path)
+    replaced_id = prev_card.id if prev_card else None
 
     similar_other = [m for m in similar_existing if m["id"] != saved.id]
     return redact_agent_payload(
@@ -1155,6 +1349,58 @@ def remember_to_markdown(
     )
 
 
+def _expandable_markdown_card(
+    ms: MarkdownMemoryStore,
+    data_dir: Path | str,
+    item_id: str,
+    *,
+    conn: sqlite3.Connection | None,
+) -> MarkdownCard | None:
+    """Check the requested card and each exposed history pointer against the same L0 snapshot."""
+    from .store import HubStoreError
+
+    try:
+        card = ms.get_card(item_id)
+    except ValueError:
+        return None
+    if card is None:
+        return None
+
+    # Historical supersessions are available by ID. A withdrawal or archival
+    # must also stop a direct ID lookup, even if the source is still visible.
+    def available(target: MarkdownCard) -> bool:
+        return (
+            target.status in {"active", "superseded"}
+            and not (target.status == "active" and target.rel_path.startswith(f"{ARCHIVE_DIR}/"))
+            and target.available()
+        )
+
+    card = card.current_focus()
+    if card is None or not available(card):
+        raise HubStoreError(
+            "Markdown card is inactive, pending review, restricted or outside its validity dates",
+            403,
+        )
+
+    links = {}
+    for key in (card.supersedes, card.superseded_by):
+        if key:
+            with contextlib.suppress(ValueError, OSError):
+                linked = ms.get_card(key)
+                if linked is not None:
+                    linked = linked.current_focus()
+                if linked and linked.project == card.project and linked.kind == card.kind and available(linked):
+                    links[key] = linked
+    allowed = _filter_l0_visible_cards(data_dir, [card, *links.values()], conn=conn)
+    if card not in allowed:
+        raise HubStoreError("Record is privacy-protected or expired and cannot be expanded in agent mode", 403)
+    return replace(
+        card,
+        supersedes=card.supersedes if links.get(card.supersedes) in allowed else None,
+        superseded_by=card.superseded_by if links.get(card.superseded_by) in allowed else None,
+    )
+
+
 def expand_markdown_card(
     store: Any | None,
     item_id: str,
@@ -1163,47 +1409,28 @@ def expand_markdown_card(
     limit: int = 4000,
     context_before: int = 1,
     context_after: int = 1,
-    allow_local_only: bool = False,
 ) -> dict[str, Any] | None:
     """Drill down from a Markdown card ID or rel_path into full Markdown + verified L0 evidence."""
-    from .store import HubStoreError
-
     root = data_dir if data_dir is not None else (store.data_dir if store is not None else None)
     if root is None or not is_markdown_memory_active(root):
         return None
     ms = MarkdownMemoryStore(memory_root_dir(root))
-    try:
-        card = ms.get_card(item_id)
-    except ValueError:
-        return None
+    if store is not None:
+        with store._tx(False) as conn:
+            card = _expandable_markdown_card(ms, root, item_id, conn=conn)
+    else:
+        card = _expandable_markdown_card(ms, root, item_id, conn=None)
     if card is None:
         return None
 
-    # Block local_only, unreviewed, or expired cards in agent expand mode.
-    if not allow_local_only and _is_local_only_card(card):
-        raise HubStoreError(
-            "Markdown card is privacy-protected (local_only) and cannot be expanded in agent mode",
-            403,
-        )
-    if card.status == "needs_review" or _is_expired_date(card.expires_at):
-        raise HubStoreError(
-            "Markdown card is pending review or expired and cannot be expanded in agent mode",
-            403,
-        )
-
-    # Verify all cited L0 evidence IDs are currently shareable, non-vault, non-deleted, and non-expired.
-    if store is not None and card.evidence_ids:
-        with store._tx(False) as conn:
-            if has_private_evidence(conn, card.evidence_ids):
-                raise HubStoreError(
-                    "Record is privacy-protected or expired and cannot be expanded in agent mode",
-                    403,
-                )
-
     resolved_evidence: list[dict[str, Any]] = []
     if store is not None:
+        from .store import HubStoreError
+
+        # A source can expire or be withdrawn after the card was checked.
+        # A failed recheck invalidates the derivative and any fragments already read.
         for eid in card.evidence_ids[:8]:
-            with contextlib.suppress(Exception):
+            try:
                 ev_res = store.expand(
                     eid,
                     kind="raw",
@@ -1217,13 +1444,16 @@ def expand_markdown_card(
                     not ordinary_source(rec.get("source"))
                     or str(rec.get("privacy_tier") or "").strip().lower() == "local_only"
                 ):
-                    continue
+                    raise HubStoreError("Evidence unavailable", 403)
                 if context_before > 0 or context_after > 0:
-                    with contextlib.suppress(Exception):
-                        ev_res["exchange_window"] = store.get_evidence_context_window(
-                            eid, before=context_before, after=context_after, agent=True
-                        )
+                    ev_res["exchange_window"] = store.get_evidence_context_window(
+                        eid, before=context_before, after=context_after, agent=True
+                    )
                 resolved_evidence.append(ev_res)
+            except HubStoreError:
+                raise
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                raise HubStoreError("Evidence unavailable", 404) from exc
 
     return redact_agent_payload(
         {
@@ -1262,17 +1492,22 @@ def _map_sqlite_memory_kind(raw_kind: str | None) -> str:
 _BOLD_SPAN_RE = re.compile(r"\*\*(.+?)\*\*")
 
 
-def _parse_iso_to_ms(raw: str | None) -> int | None:
+def _parse_iso_to_ms(raw: str | None, *, inclusive_date: bool = False) -> int | None:
     s = (raw or "").strip()
     if not s:
         return None
     try:
         dt = datetime.datetime.fromisoformat(s)
-    except ValueError:
+        if len(s) == 10:
+            # Owner dates include the whole local day. Advance the calendar
+            # before converting to an instant, including on 23/25-hour days.
+            if inclusive_date:
+                dt += datetime.timedelta(days=1)
+        elif dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.UTC)
+        return int(dt.timestamp() * 1000)
+    except (ValueError, OverflowError, OSError):
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.UTC)
-    return int(dt.timestamp() * 1000)
 
 
 def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
@@ -1678,6 +1913,8 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 existing = cards_by_rel.get(explicit_rel_path)
             if existing is not None:
                 entry = (manifest.get("entries") or {}).get(existing.rel_path) or {}
+                if entry.get("file_native"):
+                    return
                 if existing.rel_path.startswith(f"{ARCHIVE_DIR}/") or existing.status in INACTIVE_STATUSES:
                     # Never resurrect cards archived directly by the owner; only restore when
                     # SQLite mirror previously archived it and SQLite explicitly bumped revision.
@@ -1796,7 +2033,7 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 kind=kind,
                 scope=norm_scope,
                 project=norm_proj,
-                status="active",
+                status="needs_review" if kind == "decision" and {"assistant_suggested", "observed"}.intersection(tags) else "active",
                 as_of=(as_of or _today_iso())[:10],
                 updated_at=_now_iso(),
                 expires_at=expires_at[:10] if expires_at else None,
@@ -1862,6 +2099,7 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 privacy_tier=str(mem.get("privacy_tier") or "shareable"),
                 preload_in_toc=mid not in lookup_only,
                 sqlite_rev=int(mem.get("revision") or 1),
+                extra_meta={"sqlite_expires_at_ms": mem.get("expires_at")},
             )
 
         for dec in active_decisions:
@@ -1870,7 +2108,7 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
             clean_t = _sanitize_migrated_text(str(dec.get("topic") or ""))
             clean_s = _sanitize_migrated_text(str(dec.get("statement") or ""))
             evs = list(dict.fromkeys(str(e).strip() for e in (dec.get("evidence_ids") or []) if str(e).strip()))
-            if _is_folded_project_decision(dec, pslug, clean_t, clean_s, evs):
+            if dec["valid_at"] <= now and _is_folded_project_decision(dec, pslug, clean_t, clean_s, evs):
                 continue
             _write_mirrored_card(
                 card_id=did,
@@ -1880,12 +2118,13 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 project=dec.get("project"),
                 as_of=_ms_to_date(dec.get("valid_at") or dec.get("created_at")),
                 expires_at=None,
-                tags=[],
+                tags=[str(dec.get("authority") or "observed")],
                 author=str(dec.get("curated_by") or "autodream"),
                 evidence_ids=evs,
                 privacy_tier=str(dec.get("privacy_tier") or "shareable"),
                 preload_in_toc=did not in lookup_only,
                 sqlite_rev=int(dec.get("revision") or 1),
+                extra_meta={"sqlite_valid_at_ms": dec["valid_at"]},
             )
 
         # Persist newly discovered legacy folded project item IDs onto their project manifest entries.

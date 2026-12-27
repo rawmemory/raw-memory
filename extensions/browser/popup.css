@@ -131,6 +131,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .group { padding: 5px 13px; }
 .group + .group { margin-top: 10px; }
 .group p { font-size: 12px; margin: 2px 0 8px; }
+#agentNotice { padding: 5px 0 10px; line-height: 1.55; border-bottom: 1px solid var(--rule); }
+#legacyClipLimit { border-bottom: 1px solid var(--rule); }
 #aiExtensionId { font: 11.5px ui-monospace, monospace; margin-bottom: 8px; }
 #aiIdLine { margin-bottom: 5px; justify-content: space-between; }
 #aiSites { display: grid; grid-template-columns: 1fr 1fr; column-gap: 18px; }

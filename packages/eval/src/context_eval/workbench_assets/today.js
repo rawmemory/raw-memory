@@ -1,6 +1,5 @@
 // ==================== First-Run 2-Step Quick Start Card ====================
 const QUICKSTART_DISMISS_KEY = "rawmemory_quickstart_dismissed_v1";
-const QUICKSTART_SAMPLE_PROMPT = "请帮我记住：以后回复尽量简洁直接，优先使用我当前项目已有的技术栈。";
 
 function isQuickStartDismissed() {
   try {
@@ -24,31 +23,17 @@ async function quickStartInstallAgent(clientId, name) {
   renderToday();
   try {
     await installAgentClient(clientId, name);
-    STATE.quickStartJustConnected = true;
+    const clients = STATE.agents?.clients;
+    STATE.quickStartJustConnected = Array.isArray(clients) && clients.some(c => c.id === clientId && c.connected);
   } finally {
     STATE.quickStartBusyId = null;
     renderToday();
   }
 }
 
-async function copyQuickStartPrompt() {
-  try {
-    await navigator.clipboard.writeText(QUICKSTART_SAMPLE_PROMPT);
-    showToast("已复制测试句 · 直接粘贴到你的 AI 对话里试试看");
-  } catch (_) {
-    showToast("请手动选中下方测试句复制");
-  }
-}
-
 function _isQuickStartVisible() {
-  if (isQuickStartDismissed()) return false;
+  if (isQuickStartDismissed() || firstLookupPaused()) return false;
   const ag = STATE.agents;
-  const connectPaused = Boolean(
-    (ag && ag.paused)
-    || (typeof CONNECT_HUB_STATE !== "undefined" && CONNECT_HUB_STATE && CONNECT_HUB_STATE.overview && CONNECT_HUB_STATE.overview.local && CONNECT_HUB_STATE.overview.local.paused)
-    || (STATE.connectOverview && STATE.connectOverview.local && STATE.connectOverview.local.paused)
-  );
-  if (connectPaused) return false;
   const connectedCount = (ag && ag.connected_count) || 0;
   const justConnected = Boolean(STATE.quickStartJustConnected && connectedCount > 0);
   if (!ag || (connectedCount > 0 && !justConnected)) return false;
@@ -77,10 +62,10 @@ function renderQuickStartCard() {
           ${displayClients.map(c => {
             const busy = STATE.quickStartBusyId === c.id;
             const metaText = c.connected
-              ? "已接入 · 重启客户端即可使用"
+              ? "请在新对话中验证"
               : (c.installed ? "本机已检测到" : "支持一键写入配置");
             const actionBtn = c.connected
-              ? `<span class="chip ok">✓ 已接入</span>`
+              ? `<span class="chip ok">✓ 已配置</span>`
               : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" ${busy ? "disabled" : ""} data-tl-action="qs-install" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">${busy ? "接入中…" : "一键接入"}</button>`;
             return `
               <div class="qs-client-row ${c.connected ? "connected" : ""}">
@@ -97,20 +82,10 @@ function renderQuickStartCard() {
 
   const handshakeBanner = hs
     ? `<div class="mem-fb-note ${hs.ok ? "ok" : "bad"}" style="margin-top:0;">
-         <strong>${hs.ok ? "✓ MCP 握手通过" : "✕ MCP 握手异常"}</strong>
+         <strong>${hs.ok ? "✓ 上次本机 MCP 握手通过" : "✕ 上次本机 MCP 握手异常"}</strong>
          ${hs.ok
            ? `<span>· ${fmtNum(hs.tool_count || 0)} 个工具就绪 · ${hs.latency_ms} ms</span>`
            : `<span>· ${esc(hs.error || "")}</span> <button type="button" class="md-btn md-btn--outlined md-btn--compact" style="margin-left:auto;" data-tl-action="qs-report">一键上报</button>`}
-       </div>`
-    : "";
-
-  const promptBoxHtml = connectedCount > 0
-    ? `<div class="qs-prompt-box">
-         <span><strong>试试看：</strong>在刚接入的 AI 里发送「<code>${esc(QUICKSTART_SAMPLE_PROMPT)}</code>」</span>
-         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="qs-copy-prompt">复制测试句</button>
-           <button type="button" class="md-btn md-btn--tonal md-btn--compact" ${STATE.agentsTesting ? "disabled" : ""} data-tl-action="qs-test-handshake">${STATE.agentsTesting ? "测试中…" : "⚡ 测试握手"}</button>
-         </div>
        </div>`
     : "";
 
@@ -120,12 +95,12 @@ function renderQuickStartCard() {
         <div>
           <div class="qs-eyebrow">
             <span class="dot ok"></span>
-            <span>本地引擎运行中 · 所有数据仅保存在你的电脑</span>
+            <span>本地引擎运行中 · 云端助手可能将检索片段发给模型服务商</span>
           </div>
-          <div class="qs-title">${connectedCount > 0 ? "🎉 已连上你的 AI！现在已经可以开始用了" : "欢迎使用 Raw Memory · 只需要做 1 步即可生效"}</div>
+          <div class="qs-title">${connectedCount > 0 ? "本机助手已配置" : "选择要连接的本机助手"}</div>
           <div class="qs-sub">${connectedCount > 0
-            ? "之后正常和 AI 对话即可自动调用本地记忆；下面的扩展数据源都是选配，随时按需开启。"
-            : "你已经安装成功了，不需要配置复杂参数。点一下你常用的 AI 客户端完成「一键接入」，其余扩展全部是可选的。"}</div>
+            ? "按提示重启助手，在新对话里粘贴下方问题。复制不会自动发送。"
+            : "开启采集不会自动接入助手。手动连接后，助手可检索符合条件的新记录。"}</div>
         </div>
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="qs-dismiss">${connectedCount > 0 ? "完成，进入工作台" : "稍后再说"}</button>
       </div>
@@ -134,11 +109,11 @@ function renderQuickStartCard() {
         <div class="qs-step-head">
           <span class="qs-num ${connectedCount > 0 ? "ok" : ""}">${connectedCount > 0 ? "✓" : "1"}</span>
           <span class="qs-step-title">连上你常用的 AI 客户端</span>
-          <span class="qs-badge-req">${connectedCount > 0 ? `已连 ${connectedCount} 个` : "唯一必做 · 10 秒"}</span>
-          <button type="button" class="md-btn md-btn--text md-btn--compact" style="margin-left:auto;" data-tl-action="qs-open-agents">手动配置 / 查看详情 →</button>
+          <span class="qs-badge-req">${connectedCount > 0 ? `已配置 ${connectedCount} 个` : "可选"}</span>
+          <button type="button" class="md-btn md-btn--text md-btn--compact" style="margin-left:auto;" data-home-action="chub-open-agents" data-chub-tab="local">${connectedCount > 0 ? "查看连接与测试" : "手动配置 / 查看详情"} →</button>
         </div>
         ${clientsHtml}
-        ${promptBoxHtml}
+        ${connectedCount > 0 ? renderFirstLookup("today") : ""}
         ${handshakeBanner}
       </div>
 
@@ -152,7 +127,7 @@ function renderQuickStartCard() {
           <button type="button" class="qs-opt-item" data-tl-action="qs-open-channel" data-channel="browser">
             <div>
               <div class="qs-opt-title">浏览器阅读插件</div>
-              <div class="qs-opt-desc">自动沉淀读过的网页重点</div>
+              <div class="qs-opt-desc">按设置保存网页片段和互动</div>
             </div>
             <span style="color:var(--muted);font-size:12px;">→</span>
           </button>
@@ -541,6 +516,7 @@ const DREAM_CTRL_STATE = {
   lifecycleLoading: false,
   lifecyclePendingForce: false,
   lifecycleReqSeq: 0,
+  lifecycleError: false,
   showLifecycle: false,
   lifecycleBusyId: "",
   draftEnabled: null,
@@ -548,31 +524,75 @@ const DREAM_CTRL_STATE = {
   dismissedConflictKeys: _loadDismissedDreamConflicts(),
 };
 
+function currentDreamLifecycle() {
+  const snapshot = DREAM_CTRL_STATE.lifecycle;
+  return STATE.maMdOnly && snapshot?.storage !== "markdown" ? null : snapshot;
+}
+
 async function loadDreamLifecycle(force) {
   if (typeof fetch !== "function") return;
   if (DREAM_CTRL_STATE.lifecycleLoading) {
     if (force) DREAM_CTRL_STATE.lifecyclePendingForce = true;
     return;
   }
-  if (DREAM_CTRL_STATE.lifecycle && !force) return;
+  if (currentDreamLifecycle() && !force) return;
   DREAM_CTRL_STATE.lifecycleLoading = true;
   DREAM_CTRL_STATE.lifecyclePendingForce = false;
+  DREAM_CTRL_STATE.lifecycleError = false;
   const seq = ++DREAM_CTRL_STATE.lifecycleReqSeq;
   try {
-    const data = await _todayFetchJson("/api/v1/dream/lifecycle");
+    const data = await _todayFetchJson("/api/v1/dream/lifecycle", { cache: "no-store" });
     if (seq !== DREAM_CTRL_STATE.lifecycleReqSeq) return;
+    if (!data || (STATE.maMdOnly && data.storage !== "markdown")) throw new Error();
     DREAM_CTRL_STATE.lifecycle = data;
-    renderDreamStatusSlot();
   } catch (_) {
-    // Non-blocking: lifecycle drawer degrades quietly if unavailable.
+    if (seq !== DREAM_CTRL_STATE.lifecycleReqSeq) return;
+    DREAM_CTRL_STATE.lifecycle = null;
+    DREAM_CTRL_STATE.lifecycleError = true;
   } finally {
     if (seq === DREAM_CTRL_STATE.lifecycleReqSeq) {
       DREAM_CTRL_STATE.lifecycleLoading = false;
+      renderDreamStatusSlot();
       if (DREAM_CTRL_STATE.lifecyclePendingForce) {
         DREAM_CTRL_STATE.lifecyclePendingForce = false;
         loadDreamLifecycle(true);
       }
     }
+  }
+}
+
+async function openDreamLifecycleFile(btn) {
+  const { memId, fileHash, filePath } = btn.dataset;
+  const snapshot = DREAM_CTRL_STATE.lifecycle;
+  const fromTab = STATE.tab;
+  if (!memId || !snapshot || snapshot.storage !== "markdown" || btn.disabled) return;
+  btn.disabled = true;
+  try {
+    const index = await _todayFetchJson("/api/v2/md-memory/index?include_archived=true", { cache: "no-store" });
+    if (STATE.tab !== fromTab || snapshot !== DREAM_CTRL_STATE.lifecycle) return;
+    const hit = index.enabled && _maFlattenMdCards(index).find(c => c.id === memId);
+    if (!hit || !hit.agent_visible || hit.status !== "active" || hit.rel_path.startsWith("archive/")
+        || hit.sha256 !== fileHash || hit.rel_path !== filePath) {
+      showToast(!hit || !hit.agent_visible || hit.status !== "active"
+        ? "这份记忆已失效或不可用，请重新核对维护建议。"
+        : "文件已移动或更新，请重新核对维护建议。");
+      DREAM_CTRL_STATE.lifecycle = null;
+      await loadDreamLifecycle(true);
+      return;
+    }
+    if (_maMdDirty()) {
+      showToast("请先在记忆库保存或取消正在编辑的草稿。");
+      return;
+    }
+    STATE.maMdOnly = true;
+    STATE.maMdIndex = index;
+    STATE.maMdCardDetail = null;
+    STATE.maMdBrowsing = false;
+    navigateToMemoryItem(memId, hit.kind === "decision" ? "decision" : "memory");
+  } catch (_) {
+    if (STATE.tab === fromTab) showToast("暂时无法核对文件，请稍后重试。");
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -684,7 +704,9 @@ function _startDreamPoll(opts) {
         if (last.status === "succeeded") {
           showToast("记忆整理完成，已同步最新变化");
         } else if (last.status === "skipped_empty") {
-          showToast("本次无新增高信号待沉淀片段");
+          showToast("没有需要整理的新记录。");
+        } else if (last.status === "skipped_unconnected") {
+          showToast("请先在「接入 AI」中连接助手，再整理记忆。");
         } else if (last.message || last.error_message) {
           showToast("整理结束：" + String(last.message || last.error_message));
         }
@@ -914,6 +936,23 @@ async function saveDreamSettingsForm() {
     schedule_minute: minute,
     auto_triage_noise: _readDreamSwitch(triageEl, true),
   };
+  const scheduler = DREAM_CTRL_STATE.data?.scheduler;
+  if (scheduler?.app_schedule) {
+    // Bind the action to the form that was rendered, even if another window
+    // saved settings while this form was open.
+    const previous = enabledEl?.dataset;
+    payload.schedule_revision = previous?.scheduleRevision;
+    const wasOn = previous?.scheduleEnabled === "true";
+    if (DREAM_CTRL_STATE.draftEnabled !== null && wasOn !== payload.enabled) {
+      payload.schedule_action = payload.enabled ? "enable" : "pause";
+    } else if (wasOn && timeEl && !timeEl.disabled && previous.scheduleTime !== timeEl.value) {
+      payload.schedule_action = "reschedule";
+    } else {
+      delete payload.enabled;
+      delete payload.schedule_hour;
+      delete payload.schedule_minute;
+    }
+  }
   if (baseUrlEl || modelEl || keyEnvEl) {
     payload.openai_compat = {
       base_url: baseUrlEl ? baseUrlEl.value.trim() : "",
@@ -933,9 +972,13 @@ async function saveDreamSettingsForm() {
     DREAM_CTRL_STATE.data = { ...(DREAM_CTRL_STATE.data || {}), ...data };
     DREAM_CTRL_STATE.draftEnabled = null;
     DREAM_CTRL_STATE.draftAutoTriage = null;
-    showToast("已保存每日自动整理设置");
+    showToast(scheduler?.app_schedule && !payload.schedule_action ? "已保存整理偏好，定时任务未变" : "已保存每日自动整理设置");
     await loadDreamControlStatus(true);
   } catch (err) {
+    if (scheduler?.app_schedule && err?.status === 409) {
+      DREAM_CTRL_STATE.draftEnabled = null;
+      await loadDreamControlStatus(true);
+    }
     showToast("保存失败：" + String(err.message || err));
   } finally {
     DREAM_CTRL_STATE.saving = false;
@@ -959,7 +1002,8 @@ function _fmtDreamTs(ms) {
 }
 
 function renderDreamLifecycleSectionHtml() {
-  const lc = DREAM_CTRL_STATE.lifecycle;
+  const lc = currentDreamLifecycle();
+  const files = lc && lc.storage === "markdown";
   const counts = (lc && lc.counts) || {};
   const expSoon = (lc && lc.expiring_soon) || [];
   const expRecent = (lc && lc.expired_recent) || [];
@@ -976,16 +1020,20 @@ function renderDreamLifecycleSectionHtml() {
   if (counts.expiring_soon) summaryParts.push(`即将到期 ${counts.expiring_soon}`);
   if (counts.expired_recent) summaryParts.push(`已归档 ${counts.expired_recent}`);
   if (visibleConflictCount) summaryParts.push(`冲突 ${visibleConflictCount}`);
-  if (counts.procedural_candidates) summaryParts.push(`建议常驻 ${counts.procedural_candidates}`);
-  if (counts.procedural_active) summaryParts.push(`常驻记忆 ${counts.procedural_active}`);
-  const summaryTxt = DREAM_CTRL_STATE.lifecycleLoading && !lc
-    ? "加载中…"
-    : (summaryParts.length ? summaryParts.join(" · ") : "状态良好");
+  if (counts.procedural_candidates) summaryParts.push(`${files ? "反复提及" : "建议常驻"} ${counts.procedural_candidates}`);
+  if (counts.procedural_active) summaryParts.push(`${files ? "工作流" : "常驻记忆"} ${counts.procedural_active}`);
+  const summaryTxt = DREAM_CTRL_STATE.lifecycleError ? "暂时无法加载"
+    : !lc ? "加载中…" : (summaryParts.length ? summaryParts.join(" · ") : "状态良好");
 
   let bodyHtml = "";
   if (DREAM_CTRL_STATE.showLifecycle) {
     const sections = [];
     const busyId = DREAM_CTRL_STATE.lifecycleBusyId;
+    const fileButton = (m, label = "打开文件") => `<button type="button"
+      class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-open-file"
+      aria-label="${esc(label + " · " + (m.title || "Markdown 记忆"))}"
+      data-mem-id="${esc(m.id || m.memory_id)}" data-file-hash="${esc(m.sha256)}"
+      data-file-path="${esc(m.rel_path)}">${esc(label)}</button>`;
 
     if (expSoon.length) {
       sections.push(`
@@ -998,8 +1046,8 @@ function renderDreamLifecycleSectionHtml() {
                 <span class="dc-lc-meta">剩余 ${Number(m.days_remaining || 0)} 天 · ${esc(_dreamProjectLabel(m.project))}</span>
               </div>
               <div class="dc-lc-acts">
-                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-extend" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>延 7 天</button>
-                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-clear-ttl" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>转长期</button>
+                ${files ? fileButton(m) : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-extend" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>延 7 天</button>
+                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-clear-ttl" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>转长期</button>`}
               </div>
             </div>`).join("")}
         </div>`);
@@ -1031,6 +1079,8 @@ function renderDreamLifecycleSectionHtml() {
             const itemB = c.item_b || {};
             const titleA = _homeHumanTitle(itemA.title || "", itemA.snippet || "");
             const titleB = _homeHumanTitle(itemB.title || "", itemB.snippet || "");
+            const matchingTitle = files && titleA === titleB && itemA.snippet && itemB.snippet;
+            const excerpt = item => String(item.snippet).replace(/\s+/g, " ").trim().slice(0, 28);
             const projLbl = _dreamProjectLabel(c.project);
             const cKey = _dreamConflictKey(c);
             const targetId = String(itemA.id || itemB.id || "");
@@ -1038,11 +1088,12 @@ function renderDreamLifecycleSectionHtml() {
             return `
             <div class="dc-lc-row" data-conflict-key="${esc(cKey)}">
               <div class="dc-lc-main">
-                <span class="dc-lc-name">${esc(titleA)} ↔ ${esc(titleB)}</span>
+                <span class="dc-lc-name">${matchingTitle ? esc(titleA) : esc(titleA) + " ↔ " + esc(titleB)}</span>
+                ${matchingTitle ? `<span class="dc-lc-meta">① ${esc(excerpt(itemA))}　② ${esc(excerpt(itemB))}</span>` : ""}
                 <span class="dc-lc-meta">${esc(c.reason || "存在潜在冲突")} · ${esc(projLbl)}</span>
               </div>
               <div class="dc-lc-acts">
-                ${targetId ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-inspect-conflict" data-mem-id="${esc(targetId)}" data-kind="${esc(targetKind)}" data-peer-title="${esc(titleB)}">查看</button>` : ""}
+                ${files ? fileButton(itemA, "第一条") + fileButton(itemB, "第二条") : targetId ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-inspect-conflict" data-mem-id="${esc(targetId)}" data-kind="${esc(targetKind)}" data-peer-title="${esc(titleB)}">查看</button>` : ""}
                 <button type="button" class="md-btn md-btn--text md-btn--compact" data-dc-action="lc-dismiss-conflict" data-conflict-key="${esc(cKey)}">忽略</button>
               </div>
             </div>`;
@@ -1053,8 +1104,8 @@ function renderDreamLifecycleSectionHtml() {
     if (procCands.length) {
       sections.push(`
         <div class="dc-lc-group">
-          <div class="dc-lc-group-title">建议设为常驻记忆</div>
-          <div class="dc-lc-hint">多天被反复提及，开启后每次新开 AI 对话都会自动带上</div>
+          <div class="dc-lc-group-title">${files ? "反复提及的偏好" : "建议设为常驻记忆"}</div>
+          <div class="dc-lc-hint">${files ? "打开对应文件，核对内容和原文后可修改类型。" : "多天被反复提及，可核对后设为常驻。"}</div>
           ${procCands.slice(0, 5).map((c) => `
             <div class="dc-lc-row">
               <div class="dc-lc-main">
@@ -1062,7 +1113,7 @@ function renderDreamLifecycleSectionHtml() {
                 <span class="dc-lc-meta">跨 ${Number(c.distinct_days || 0)} 天出现 · 关联 ${Number(c.distinct_evidence_count || 0)} 条原文</span>
               </div>
               <div class="dc-lc-acts">
-                <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="lc-promote" data-mem-id="${esc(c.memory_id)}" ${busyId === c.memory_id ? "disabled" : ""}>设为常驻</button>
+                ${files ? fileButton(c) : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="lc-promote" data-mem-id="${esc(c.memory_id)}" ${busyId === c.memory_id ? "disabled" : ""}>设为常驻</button>`}
               </div>
             </div>`).join("")}
         </div>`);
@@ -1071,7 +1122,7 @@ function renderDreamLifecycleSectionHtml() {
     if (procActive.length) {
       sections.push(`
         <div class="dc-lc-group">
-          <div class="dc-lc-group-title">已常驻的记忆（每次新对话自动带给 AI）</div>
+          <div class="dc-lc-group-title">${files ? "工作流" : "已常驻的记忆"}</div>
           ${procActive.slice(0, 6).map((p) => `
             <div class="dc-lc-row">
               <div class="dc-lc-main">
@@ -1079,13 +1130,16 @@ function renderDreamLifecycleSectionHtml() {
                 <span class="dc-lc-meta">${esc(_dreamProjectLabel(p.project))}</span>
               </div>
               <div class="dc-lc-acts">
-                <button type="button" class="md-btn md-btn--danger md-btn--compact" data-dc-action="lc-demote" data-mem-id="${esc(p.memory_id || p.id)}" ${busyId === (p.memory_id || p.id) ? "disabled" : ""}>取消常驻</button>
+                ${files ? fileButton(p) : `<button type="button" class="md-btn md-btn--danger md-btn--compact" data-dc-action="lc-demote" data-mem-id="${esc(p.memory_id || p.id)}" ${busyId === (p.memory_id || p.id) ? "disabled" : ""}>取消常驻</button>`}
               </div>
             </div>`).join("")}
         </div>`);
     }
 
-    bodyHtml = `<div class="dc-lc-body">${sections.length ? sections.join("") : '<div class="dc-lc-empty">所有记忆状态良好，暂无待处理建议。</div>'}</div>`;
+    const empty = DREAM_CTRL_STATE.lifecycleError
+      ? '<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-retry">重新加载维护建议</button>'
+      : `<div class="dc-lc-empty">${lc ? "暂无待处理建议。" : "正在核对记忆…"}</div>`;
+    bodyHtml = `<div class="dc-lc-body">${sections.length ? sections.join("") : empty}</div>`;
   }
 
   const lcChevSvg = DREAM_CTRL_STATE.showLifecycle
@@ -1099,6 +1153,12 @@ function renderDreamLifecycleSectionHtml() {
       </button>
       ${bodyHtml}
     </div>`;
+}
+
+function _appScheduleWarning(sched) {
+  if (sched.app_schedule === "conflict") return "检测到其他版本或已修改的定时任务，请在原安装版本中管理。";
+  if (sched.app_schedule === "unavailable") return "无法验证当前应用或定时任务，请检查安装位置和文件权限。";
+  return "";
 }
 
 function renderDreamHeaderPillHtml() {
@@ -1117,6 +1177,10 @@ function renderDreamHeaderPillHtml() {
   if (isRunning) {
     dotCls = "accent";
     label = "整理中…";
+  } else if (_appScheduleWarning(sched)) {
+    label = "定时任务待确认";
+  } else if (sched.app_schedule === "off") {
+    label = "未开启定时整理";
   } else if (sched.privacy_paused) {
     label = "自动整理已顺延";
   } else if (!cfg.enabled) {
@@ -1190,6 +1254,7 @@ function renderDreamStatusHtml() {
   }
   const cfg = d.config;
   const sched = d.scheduler || {};
+  const scheduleWarning = _appScheduleWarning(sched);
   const runnersInfo = d.runners || {};
   const runners = Array.isArray(runnersInfo.runners) ? runnersInfo.runners : [];
   const latest = d.latest_run || null;
@@ -1204,6 +1269,10 @@ function renderDreamStatusHtml() {
   if (isRunning) {
     dotCls = "accent";
     statusLine = `正在整理记忆（${esc(activeRunnerLabel)}）…`;
+  } else if (scheduleWarning) {
+    statusLine = "定时任务待确认";
+  } else if (sched.app_schedule === "off") {
+    statusLine = "未开启定时整理";
   } else if (sched.privacy_paused) {
     dotCls = "amber";
     statusLine = "采集处于隐私暂停态，自动整理已顺延";
@@ -1264,7 +1333,8 @@ function renderDreamStatusHtml() {
              failed: "失败",
              timeout: "超时",
              auth_required: "需登录",
-             runner_missing: "未找到 AI",
+             runner_missing: "助手不可用",
+             skipped_unconnected: "未连接助手",
              rate_limited: "限流",
            };
            const stLbl = stMap[r.status] || r.status;
@@ -1317,6 +1387,8 @@ function renderDreamStatusHtml() {
          <label class="dc-chk-row">
            <button
              id="dc_enabled"
+             ${sched.app_schedule ? `data-schedule-revision="${esc(sched.schedule_revision)}" data-schedule-enabled="${Boolean(cfg.enabled)}" data-schedule-time="${esc(timeVal)}"` : ""}
+             ${scheduleWarning ? "disabled" : ""}
              type="button"
              class="md-switch ${isEnabledOn ? "on" : ""}"
              role="switch"
@@ -1324,7 +1396,7 @@ function renderDreamStatusHtml() {
              aria-label="开启每日定时整理"
              data-dc-action="toggle-switch"
            ></button>
-           <span>开启每日定时整理（电脑休眠错过时，唤醒后自动补跑）</span>
+           <span>${sched.app_schedule ? "开启每日定时整理（退出应用后也会调用所选助手或模型）" : "开启每日定时整理（电脑休眠错过时，唤醒后自动补跑）"}</span>
          </label>
          <label class="dc-chk-row">
            <button
@@ -1340,14 +1412,14 @@ function renderDreamStatusHtml() {
          </label>
          <div class="dc-field">
            <label for="dc_time">每日运行时间</label>
-           <select id="dc_time" aria-label="每日运行时间">
+           <select id="dc_time" aria-label="每日运行时间" ${sched.app_schedule && (!isEnabledOn || scheduleWarning) ? "disabled" : ""}>
              ${_buildDreamTimeOptions(timeVal)}
            </select>
          </div>
          <div class="dc-field">
            <label for="dc_runner_mode">整理使用的 AI 工具</label>
            <select id="dc_runner_mode" data-dc-select="runner">
-             <option value="auto" ${cfg.runner_mode === "auto" ? "selected" : ""}>自动选择本机已登录的 AI（当前：${esc(recommendedRunnerLabel)}）</option>
+             <option value="auto" ${cfg.runner_mode === "auto" ? "selected" : ""}>自动选择已连接的本机助手（当前：${esc(recommendedRunnerLabel)}）</option>
              ${runners.map((r) => `<option value="${esc(r.kind)}" ${cfg.runner_mode === r.kind ? "selected" : ""}>${esc(_sanitizeDreamRunText(r.label || _humanizeDreamRunnerLabel(r.kind)))}${r.ready ? " ✓" : "（未就绪）"}</option>`).join("")}
            </select>
          </div>
@@ -1390,7 +1462,9 @@ function renderDreamStatusHtml() {
          </div>
        </div>
        <div class="dc-drawer-foot">
-         <span class="dc-sched-note">${sched.launchagent_installed && cfg.enabled
+         <span class="dc-sched-note">${sched.app_schedule
+           ? (scheduleWarning || (cfg.enabled ? "已保存定时时间，运行权限可在 macOS 后台项目中查看。" : "打开定时开关并保存后，才会添加后台任务。"))
+           : sched.launchagent_installed && cfg.enabled
            ? "✓ 每日后台定时已生效"
            : (!cfg.enabled
              ? "每日定时整理已暂停（开启上方开关并保存即可启用）"
@@ -1485,6 +1559,10 @@ function bindDreamStatusEvents(host) {
       DREAM_CTRL_STATE.showLifecycle = !DREAM_CTRL_STATE.showLifecycle;
       if (DREAM_CTRL_STATE.showLifecycle) loadDreamLifecycle(true);
       renderDreamStatusSlot();
+    } else if (act === "lc-open-file") {
+      openDreamLifecycleFile(btn);
+    } else if (act === "lc-retry") {
+      loadDreamLifecycle(true);
     } else if (act === "lc-extend") {
       extendDreamLifecycleMemory(btn.getAttribute("data-mem-id") || "", { extend_days: 7, restore: true });
     } else if (act === "lc-clear-ttl") {
@@ -1497,7 +1575,11 @@ function bindDreamStatusEvents(host) {
       const nextOn = !btn.classList.contains("on");
       btn.classList.toggle("on", nextOn);
       btn.setAttribute("aria-checked", nextOn ? "true" : "false");
-      if (btn.id === "dc_enabled") DREAM_CTRL_STATE.draftEnabled = nextOn;
+      if (btn.id === "dc_enabled") {
+        DREAM_CTRL_STATE.draftEnabled = nextOn;
+        const time = document.getElementById("dc_time");
+        if (time && btn.dataset.scheduleRevision) time.disabled = !nextOn;
+      }
       else if (btn.id === "dc_auto_triage") DREAM_CTRL_STATE.draftAutoTriage = nextOn;
     } else if (act === "lc-inspect-conflict") {
       const mid = btn.getAttribute("data-mem-id") || "";
@@ -1592,6 +1674,11 @@ function findTimelineItem(id) {
   return list.find(x => x.id === id) || null;
 }
 
+function timelineVersion(id) {
+  const item = findTimelineItem(id);
+  return item && item.sha256 ? { expected_sha256: item.sha256 } : {};
+}
+
 function setTimelineRange(r) {
   STATE.timelineRange = r;
   loadTimeline();
@@ -1600,11 +1687,6 @@ function setTimelineRange(r) {
 function setTimelineKind(k) {
   STATE.timelineKind = k;
   loadTimeline();
-}
-
-function setTimelinePrivacy(p) {
-  STATE.timelinePrivacy = p;
-  renderToday();
 }
 
 function toggleTimelineIncludeDismissed() {
@@ -1646,6 +1728,7 @@ async function submitTimelineFeedback(id, artifactType, verdict, noteOverride, o
       body: JSON.stringify({
         artifact_type: artifactType,
         target_id: id,
+        ...timelineVersion(id),
         verdict,
         note,
         apply_action: true,
@@ -1673,25 +1756,6 @@ async function submitTimelineFeedback(id, artifactType, verdict, noteOverride, o
   }
 }
 
-async function quickTogglePrivacy(id, artifactType, currentTier) {
-  const nextTier = currentTier === "shareable" ? "local_only" : "shareable";
-  try {
-    await _todayFetchJson("/api/timeline/memory/annotate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        artifact_type: artifactType,
-        target_id: id,
-        privacy_tier: nextTier,
-      }),
-    });
-    showToast(nextTier === "shareable" ? "已放行给 Agent 生效" : "已切为仅本机私密");
-    await refreshTimelineAndOverview();
-  } catch (err) {
-    showToast("切换边界失败：" + String(err.message || err));
-  }
-}
-
 async function saveCardAnnotation(id, artifactType) {
   const k = safeDomId(id);
   const val = (prefix) => {
@@ -1702,17 +1766,16 @@ async function saveCardAnnotation(id, artifactType) {
   const body = (val("tl_ed_body_") || "").trim();
   const scope = val("tl_ed_scope_");
   const project = (val("tl_ed_proj_") || "").trim();
-  const privacy_tier = val("tl_ed_priv_");
   const note = (val("tl_ed_note_") || "").trim();
 
   const payload = {
     artifact_type: artifactType,
     target_id: id,
+    ...timelineVersion(id),
     title: title || undefined,
     body: body || undefined,
     scope: scope || undefined,
     project: scope === "global" ? "" : project,
-    privacy_tier: privacy_tier || undefined,
     trust_level: "user_direct",
     needs_review: false,
     note: note || undefined,
@@ -1752,7 +1815,6 @@ async function promoteEpisodeSubmit(epId) {
   const target_type = val("tl_pr_kind_") || "fact";
   const scope = val("tl_pr_scope_") || "global";
   const project = val("tl_pr_proj_").trim();
-  const privacy_tier = val("tl_pr_priv_") || "shareable";
   const expRaw = val("tl_pr_exp_");
   const tags = val("tl_pr_tags_").split(/[,，\s]+/).map(s => s.replace(/^#/, "").trim()).filter(Boolean);
   if (!title || !body) {
@@ -1769,7 +1831,6 @@ async function promoteEpisodeSubmit(epId) {
         body,
         scope,
         project: scope === "global" ? null : (project || null),
-        privacy_tier,
         expires_in_days: expRaw ? Number(expRaw) : null,
         tags,
         source_episode_id: epId,
@@ -1793,7 +1854,6 @@ async function createQuickMemory() {
   const target_type = STATE.quickMemoryType || "preference";
   const scope = val("qm_scope") || "global";
   const project = val("qm_proj").trim();
-  const privacy_tier = val("qm_priv") || "shareable";
   const expRaw = val("qm_exp");
   const tags = val("qm_tags").split(/[,，\s]+/).map(s => s.replace(/^#/, "").trim()).filter(Boolean);
   if (!title || !body) {
@@ -1810,7 +1870,6 @@ async function createQuickMemory() {
         body,
         scope,
         project: scope === "global" ? null : (project || null),
-        privacy_tier,
         expires_in_days: expRaw ? Number(expRaw) : null,
         tags,
       }),
@@ -1828,7 +1887,7 @@ async function restoreTimelineItem(id, artifactType) {
     await _todayFetchJson("/api/timeline/memory/restore", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ artifact_type: artifactType, target_id: id }),
+      body: JSON.stringify({ artifact_type: artifactType, target_id: id, ...timelineVersion(id) }),
     });
     showToast("已恢复生效");
     await refreshTimelineAndOverview();
@@ -1846,6 +1905,7 @@ const TODAY_PULSE_STATE = {
   filterUserChosen: false,
   feedLimit: 15,
   editingRowKey: "",
+  editingSha256: "",
   editDraft: "",
   editPreviewMode: "edit",
   expandedBodyKeys: {},
@@ -2213,7 +2273,7 @@ function _renderHomeProvenanceDrawer(row) {
         }
         if (timeTxt) metaChunks.push(`<span class="tnum">${esc(timeTxt)}</span>`);
         const metaSepHtml = metaChunks.join(`<span aria-hidden="true">·</span>`);
-        const localTag = q.privacyTier === "local_only" ? `<span class="hb-prov-priv-local">仅本机</span>` : "";
+        const localTag = q.privacyTier === "local_only" ? `<span class="hb-prov-priv-local">旧版受限记录</span>` : "";
         const qKey = `${row.rowKey}::${q.id || idx}`;
         const collapsedQuoteText = typeof stripMarkdownForPreview === "function"
           ? stripMarkdownForPreview(q.text, 220)
@@ -2413,15 +2473,15 @@ function _homeHumanTitle(rawTitle, body) {
 }
 
 function _homeVisibilityText(privacy, topoModel, project) {
-  if (privacy === "local_only") return "已排除（历史）";
+  if (privacy === "local_only") return "旧版受限记录";
   if (topoModel && topoModel.localPaused) return "已暂停对 Agent 生效";
+  if (privacy === "redacted") return "仅脱敏内容可用";
   const names = (topoModel && Array.isArray(topoModel.connectedNames)) ? topoModel.connectedNames : [];
   if (names.length > 0) {
     const shown = names.slice(0, 2).join(" · ");
     return `对 ${shown}${names.length > 2 ? " 等" : ""} 生效`;
   }
-  if (!project) return "全局生效";
-  return "Agent 可用";
+  return "连接本机 Agent 后可用";
 }
 
 function _collectHomeFeedState() {
@@ -2465,10 +2525,11 @@ function _collectHomeFeedState() {
         ? String(it.evidence_previews[0].source)
         : "";
       const primarySource = String(it.primary_source || previewSrc || "").trim();
-      const privacy = (it.privacy === "local_only" || it.privacy_tier === "local_only") ? "local_only" : "shareable";
+      const privacy = it.privacy_tier || it.privacy || "shareable";
       const row = {
         rowKey: `diff:${diffId}`,
         source: "diff",
+        sha256: it.sha256,
         diffId,
         memoryId: memId,
         artifactType,
@@ -2536,7 +2597,7 @@ function _collectHomeFeedState() {
     const artifactType = m.target_type === "decision" || m.kind === "decision" ? "decision" : "memory";
     const rawKind = String(m.kind || (artifactType === "decision" ? "decision" : "fact")).toLowerCase();
     const procedural = Boolean(m.procedural || rawKind === "procedure" || rawKind === "procedural");
-    const privacy = (m.privacy === "local_only" || m.privacy_tier === "local_only") ? "local_only" : "shareable";
+    const privacy = m.privacy_tier || m.privacy || "shareable";
 
     const existingUnread = unreadByMemId.get(memId);
     if (existingUnread) {
@@ -2550,6 +2611,7 @@ function _collectHomeFeedState() {
       if (!existingUnread.primarySource && m.primary_source) existingUnread.primarySource = String(m.primary_source);
       if (m.privacy || m.privacy_tier) existingUnread.privacy = privacy;
       if (m.revision != null) existingUnread.revision = Number(m.revision) || null;
+      if (m.sha256) existingUnread.sha256 = m.sha256;
       continue;
     }
 
@@ -2573,6 +2635,7 @@ function _collectHomeFeedState() {
       body: cleanBody,
       rawBody,
       revision: m.revision != null ? (Number(m.revision) || null) : null,
+      sha256: m.sha256,
       privacy,
       project: String(m.project || "").trim(),
       primarySource: String(m.primary_source || (isManualOnly ? "notes.manual" : "")).trim(),
@@ -2632,7 +2695,8 @@ function _collectHomeFeedState() {
         body: cleanBody,
         rawBody,
         revision: it.revision != null ? (Number(it.revision) || null) : null,
-        privacy: it.privacy_tier === "local_only" ? "local_only" : "shareable",
+        sha256: it.sha256,
+        privacy: it.privacy_tier || "shareable",
         project: String(it.project || "").trim(),
         primarySource: String(it.primary_source || "").trim(),
         isManualOnly: false,
@@ -3032,7 +3096,7 @@ function _computeTodaySourceHealthSummary(topoModel) {
     : {};
   const failingSourceSet = new Set();
   const permMissingSourceSet = new Set();
-  const badRunStatuses = new Set(["failed", "error", "auth_required", "cli_missing", "timeout", "degraded", "exec_error"]);
+  const badRunStatuses = new Set(["failed", "error", "auth_required", "cli_missing", "not_configured", "timeout", "degraded", "exec_error"]);
   const nonOkActionStatuses = new Set([...badRunStatuses, "permission_denied"]);
   const badDaemonStatuses = new Set(["failed", "error", "degraded"]);
   const diagnosticProbeActions = new Set(["check_permissions", "request_permissions"]);
@@ -3414,6 +3478,7 @@ function renderTodayRailHtml() {
 
   // ---- Card 2: AI Recall Dashboard + Recent Agent Recalls ----
   const totalRecalls = Number(rec.total_recalls || 0);
+  const usageAvailable = rec.total_recalls !== null;
   const activeMemories = Number(rec.active_memories || 0);
   const newThisWeek = Number(rec.new_this_week_memories || 0);
   const usedWeek = Number(rec.used_this_week_memories ?? rec.used_this_week ?? 0);
@@ -3529,16 +3594,16 @@ function renderTodayRailHtml() {
     <div class="hb-rail-card" data-rail-card="recall">
       <div class="hb-rail-sec">
         <div class="hb-rail-head">
-          <span class="hb-rail-title">AI 召回看板</span>
+          <span class="hb-rail-title">${usageAvailable ? "AI 召回看板" : "生效中的记忆"}</span>
           ${weekBadgeHtml}
         </div>
         <div class="hb-kpi-row">
           <div class="hb-kpi-main">
             <div class="hb-kpi-val">
-              <span class="hb-kpi-num tnum">${fmtNum(totalRecalls)}</span>
-              <span class="hb-kpi-unit">次</span>
+              <span class="hb-kpi-num tnum">${fmtNum(usageAvailable ? totalRecalls : activeMemories)}</span>
+              <span class="hb-kpi-unit">${usageAvailable ? "次" : "条"}</span>
             </div>
-            <div class="hb-kpi-sub tnum">${fmtNum(activeMemories)} 条生效 · 连续 ${fmtNum(streakDays)} 天</div>
+            <div class="hb-kpi-sub tnum">${usageAvailable ? fmtNum(activeMemories) + " 条生效 · " : ""}连续 ${fmtNum(streakDays)} 天</div>
           </div>
           <div class="hb-rhythm-grid" role="img" aria-label="近 7 日活跃节律">${rhythmColsHtml}</div>
         </div>
@@ -3710,6 +3775,8 @@ async function submitHomeRowAnnotation(rowKey) {
       const payload = {
         artifact_type: row.artifactType || "memory",
         target_id: row.memoryId,
+        expected_sha256: TODAY_PULSE_STATE.editingRowKey === rowKey
+          ? (TODAY_PULSE_STATE.editingSha256 || row.sha256) : row.sha256,
         append_note: true,
         note,
         trust_level: "user_direct",
@@ -3730,7 +3797,8 @@ async function submitHomeRowAnnotation(rowKey) {
           TODAY_PULSE_STATE.editDraft = note;
           await Promise.all([loadFeedMemoryDiffs(true), loadTodayPulse(true)]);
           const refreshedRows = _collectHomeRecentRows();
-          const stillPresent = refreshedRows.some((r) => r.rowKey === rowKey);
+          const stillPresent = refreshedRows.find((r) => r.rowKey === rowKey);
+          TODAY_PULSE_STATE.editingSha256 = (stillPresent && stillPresent.sha256) || "";
           if (!stillPresent) {
             TODAY_PULSE_STATE.editingRowKey = "";
             showToast("原条目已被新版取代或移除，请在新版本上重新补充批注");
@@ -3755,44 +3823,13 @@ async function submitHomeRowAnnotation(rowKey) {
   }
 }
 
-async function toggleHomeRowPrivacy(rowKey) {
-  const rows = _collectHomeRecentRows();
-  const row = rows.find((r) => r.rowKey === rowKey);
-  if (!row || !row.memoryId || TODAY_PULSE_STATE.busyRowKey) return;
-  const nextTier = row.privacy === "local_only" ? "shareable" : "local_only";
-  TODAY_PULSE_STATE.busyRowKey = rowKey;
-  TODAY_PULSE_STATE.openMenuKey = "";
-  renderTodayFeedSlot();
-  try {
-    await _todayFetchJson("/api/timeline/memory/annotate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        artifact_type: row.artifactType || "memory",
-        target_id: row.memoryId,
-        privacy_tier: nextTier,
-      }),
-    });
-    showToast(nextTier === "local_only" ? "已切换为仅本机" : "已允许 AI 读取");
-    await Promise.all([
-      loadFeedMemoryDiffs(true),
-      loadTodayPulse(true),
-      typeof loadMemoryLibrary === "function" ? loadMemoryLibrary({ silent: true }) : Promise.resolve(),
-    ]);
-  } catch (err) {
-    showToast("切换可见范围失败：" + String((err && err.message) || err));
-  } finally {
-    TODAY_PULSE_STATE.busyRowKey = "";
-    renderTodayFeedSlot();
-  }
-}
-
-async function restoreForgottenHomeRow(memoryId, artifactType, diffId) {
+async function restoreForgottenHomeRow(memoryId, artifactType, diffId, archivedSha256) {
   if (!memoryId && !diffId) return;
   try {
     const payload = {
       artifact_type: artifactType || "memory",
       target_id: memoryId || "",
+      expected_sha256: archivedSha256,
     };
     if (diffId) payload.diff_id = String(diffId);
     await _todayFetchJson("/api/timeline/memory/restore", {
@@ -3823,24 +3860,30 @@ async function forgetHomeRow(rowKey) {
   TODAY_PULSE_STATE.openMenuKey = "";
   renderTodayFeedSlot();
   try {
+    let archivedSha256;
+    let canUndo = true;
     if (row.source === "diff") {
-      await _todayFetchJson(`/api/v1/feed/memory-diffs/${encodeURIComponent(row.diffId)}/revert`, {
+      const data = await _todayFetchJson(`/api/v1/feed/memory-diffs/${encodeURIComponent(row.diffId)}/revert`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
       });
+      archivedSha256 = data.sha256;
+      canUndo = data.action_taken !== "already_reverted";
     } else {
-      await _todayFetchJson("/api/timeline/memory/feedback", {
+      const data = await _todayFetchJson("/api/timeline/memory/feedback", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           artifact_type: row.artifactType || "memory",
           target_id: row.memoryId,
+          expected_sha256: row.sha256,
           verdict: "noise",
           note: "",
           apply_action: true,
         }),
       });
+      archivedSha256 = data.sha256;
     }
     if (TODAY_PULSE_STATE.editingRowKey === rowKey) {
       TODAY_PULSE_STATE.editingRowKey = "";
@@ -3854,10 +3897,10 @@ async function forgetHomeRow(rowKey) {
     }
     const toastMsg = row.source === "diff" ? "已忘掉" : "已归档";
     const diffIdForRestore = row.source === "diff" ? (row.diffId || "") : "";
-    if (row.memoryId) {
+    if (row.memoryId && canUndo) {
       showToast(toastMsg, {
         actionLabel: "撤销",
-        onAction: () => restoreForgottenHomeRow(row.memoryId, row.artifactType, diffIdForRestore),
+        onAction: () => restoreForgottenHomeRow(row.memoryId, row.artifactType, diffIdForRestore, archivedSha256),
       });
     } else {
       showToast(toastMsg);
@@ -4101,7 +4144,7 @@ function renderToday() {
   if (!DREAM_CTRL_STATE.loaded) {
     loadDreamControlStatus(false);
   }
-  if (!DREAM_CTRL_STATE.lifecycle) {
+  if (!currentDreamLifecycle()) {
     loadDreamLifecycle(false);
   }
   if (!FEED_DIFF_STATE.loaded) {
@@ -4271,6 +4314,7 @@ function _bindTodayActions(host) {
         const row = _collectHomeRecentRows().find((r) => r.rowKey === rk);
         TODAY_PULSE_STATE.openMenuKey = "";
         TODAY_PULSE_STATE.editingRowKey = rk;
+        TODAY_PULSE_STATE.editingSha256 = (row && row.sha256) || "";
         TODAY_PULSE_STATE.editDraft = (row && row.note) || "";
         TODAY_PULSE_STATE.editPreviewMode = "edit";
         renderTodayFeedSlot();
@@ -4294,8 +4338,6 @@ function _bindTodayActions(host) {
       } else if (hAct === "save-edit") {
         TODAY_PULSE_STATE.editPreviewMode = "edit";
         submitHomeRowAnnotation(homeBtn.dataset.rowKey || "");
-      } else if (hAct === "toggle-row-privacy") {
-        toggleHomeRowPrivacy(homeBtn.dataset.rowKey || "");
       } else if (hAct === "forget-row") {
         forgetHomeRow(homeBtn.dataset.rowKey || "");
       } else if (hAct === "chub-jump-source") {
@@ -4331,13 +4373,11 @@ function _bindTodayActions(host) {
       const errMsg = (STATE.agentsTest && STATE.agentsTest.handshake && STATE.agentsTest.handshake.error) || "未知错误";
       openFeedbackModal({ category: "bug", prefill: "新手引导 MCP 握手异常：" + errMsg });
     } else if (act === "qs-copy-prompt") {
-      copyQuickStartPrompt();
-    } else if (act === "qs-test-handshake") {
-      runAgentHandshakeTest();
+      copyFirstLookup(btn);
+    } else if (act === "lookup-language") {
+      switchFirstLookupLanguage(btn);
     } else if (act === "qs-dismiss") {
       dismissQuickStart();
-    } else if (act === "qs-open-agents") {
-      switchTab("agents");
     } else if (act === "qs-open-channel") {
       switchTab("channels", btn.dataset.channel || "");
     } else if (act === "qs-open-market") {
@@ -4359,8 +4399,6 @@ function _bindTodayActions(host) {
       setTimelineRange(btn.dataset.range || "today");
     } else if (act === "set-kind") {
       setTimelineKind(btn.dataset.kind || "all");
-    } else if (act === "set-privacy") {
-      setTimelinePrivacy(btn.dataset.privacy || "all");
     } else if (act === "toggle-dismissed") {
       toggleTimelineIncludeDismissed();
     } else if (act === "toggle-evergreen") {
@@ -4387,8 +4425,6 @@ function _bindTodayActions(host) {
       promoteEpisodeSubmit(btn.dataset.id || "");
     } else if (act === "restore-item") {
       restoreTimelineItem(btn.dataset.id || "", btn.dataset.artifactType || "");
-    } else if (act === "toggle-privacy") {
-      quickTogglePrivacy(btn.dataset.id || "", btn.dataset.artifactType || "", btn.dataset.privacy || "local_only");
     } else if (act === "open-channel") {
       switchTab("channels", btn.dataset.channel || "");
     }

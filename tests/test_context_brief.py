@@ -32,6 +32,7 @@ def hub(tmp_path):
 def put(
     hub, key, at, *, end=None, state="confirmed", source="calendar.local", kind="calendar_event",
     project="paper-kites", tier="shareable", actor="owner", title=None, ctx=None, until=None,
+    replay=False,
 ):
     return hub.ingest_event({
         "id": "ev_" + key,
@@ -41,7 +42,7 @@ def put(
         "context": {"state": state, **(ctx or {})},
         "valid_until": until if until is not None else now_ms() + 8 * 24 * HOUR,
         "provenance": {"source_id": key, "connector": "provider-test"},
-    })
+    }, write_l0=not replay)
 
 
 def ids(hub, **opts):
@@ -197,9 +198,11 @@ def test_mcp_brief_and_pinned_expansion(hub):
 
 def test_remote_brief_scope_version_and_revocation(hub):
     now = now_ms()
-    put(hub, "public", now + HOUR)
-    put(hub, "private", now + HOUR, tier="local_only")
-    put(hub, "masked", now + HOUR, tier="redacted")
+    put(hub, "public", now + HOUR, replay=True)
+    put(hub, "private", now + HOUR, tier="local_only", replay=True)
+    put(hub, "masked", now + HOUR, tier="redacted", replay=True)
+    put(hub, "new-device-event", now + HOUR)
+    assert "ev_new-device-event" in ids(hub)
     client = TestClient(create_remote_mcp_app(hub.data_dir, public_base_url_getter=lambda: "https://cloud.example.test"))
     grants = RemoteMCPGrantStore(hub.data_dir)
     token, grant = grants.create_static_grant(label="Demo", client_preset="custom", scopes=["memories:read"])
@@ -221,7 +224,7 @@ def test_remote_brief_scope_version_and_revocation(hub):
     pin = {k: data["items"][0][k] for k in ("id", "stamp")}
     assert pin["stamp"] not in result["content"][0]["text"]
     assert call("expand_evidence", pin)["structuredContent"]["text"] == "public"
-    put(hub, "public", now + HOUR, title="New time")
+    put(hub, "public", now + HOUR, title="New time", replay=True)
     assert call("expand_evidence", pin)["isError"]
     hub.update_raw_privacy("ev_public", "local_only")
     assert not call("recall_memory", args)["structuredContent"]["items"]

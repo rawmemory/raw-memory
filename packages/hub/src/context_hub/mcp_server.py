@@ -18,7 +18,9 @@ from .models import (
     DynamicFocusItem,
     ProjectProfileIn,
     UserProfileIn,
+    now_ms,
 )
+from .overview_query import Agenda, Overview, parse_agenda, parse_overview
 from .paths import default_data_dir as default_data_dir
 from .privacy import redact_agent_payload, redact_sensitive_text
 from .store import HubStore, HubStoreError
@@ -1086,7 +1088,19 @@ def execute_recall(
     q_str = (query or "").strip()
     p_str = store.project_resolver.resolve_scope(project) or ""
 
-    def _attach_knowledge_vault(target: dict[str, Any], remaining_budget: int) -> None:
+    def _without_conflicts(
+        rows: list[dict[str, Any]], overview: Overview | None = None,
+    ) -> list[dict[str, Any]]:
+        if sc != "auto" or p_str or not q_str or not rows:
+            return rows
+        from .md_memory_bridge import conflicts_with_overview
+
+        overview = overview or parse_overview(q_str, (row.get("title") or "" for row in rows))
+        return [row for row in rows if not conflicts_with_overview(overview, row)]
+
+    def _attach_knowledge_vault(
+        target: dict[str, Any], remaining_budget: int, overview: Overview | None = None,
+    ) -> None:
         if remaining_budget <= 0:
             return
         from .knowledge_vault import KnowledgeVaultManager
@@ -1097,6 +1111,11 @@ def execute_recall(
                 project=p_str or None,
                 limit=4,
             )
+            if kv and kv.get("hits"):
+                hits = _without_conflicts(kv["hits"], overview)
+                if not hits:
+                    return
+                kv = {**kv, "hits": hits}
             trimmed = _trim_knowledge_vault_to_budget(kv, remaining_budget)
             if trimmed:
                 target["knowledge_vault"] = trimmed
@@ -1196,6 +1215,23 @@ def execute_recall(
                 protect_evidence_md=True,
             )
         return _agent_paused_result() if _agent_paused(store.data_dir) else redacted_vault
+
+    if sc in ("auto", "recent", "project") and q_str and parse_agenda(q_str, now_ms()):
+        # Preserve the explicit date scope even on an empty agenda. In
+        # particular, never fill it with unrelated notes or the latest work.
+        agenda_rows: list[dict[str, Any]] = []
+        agenda_pack = store.get_context_pack(
+            query=q_str, project=p_str or None, agent=True, max_tokens=total_budget,
+            workbench_base_url=wb_url, _agenda_out=agenda_rows,
+        )
+        _compact_pack_for_mcp_wire(agenda_pack)
+        agenda_pack["live_context"] = _trim_live_context_to_budget(
+            agenda_rows, total_budget - _json_tokens(agenda_pack)
+        )
+        return _finish(
+            agenda_pack, enforce_budget=True, protect_evidence_md=True,
+            protect_raw_floor=min(4, len(agenda_pack.get("raw_evidence") or [])),
+        )
 
     _maybe_backfill_historical_relations(store)
 
@@ -1309,7 +1345,9 @@ def execute_recall(
     from .md_memory_bridge import is_markdown_memory_active
 
     rel_cand = _fetch_compact_relations(q_str or None, p_str or None, limit=10)
-    browser_cand = _fetch_browser_context(q_str or None, p_str or None, limit=4)
+    # A neighbouring page must not earn a strong-match reserve before
+    # any of the requested project's evidence has been budgeted.
+    browser_cand = _without_conflicts(_fetch_browser_context(q_str or None, p_str or None, limit=4))
     rel_strong = bool(rel_cand and rel_cand.get("strong_match")) if q_str else bool(p_str and rel_cand)
     br_strong = (
         bool(browser_cand and any(bool(b.get("strong_match")) for b in browser_cand if isinstance(b, dict)))
@@ -1405,6 +1443,7 @@ def execute_recall(
         br_reserve = int(br_reserve * scale)
     pack_budget = max(64, usable_budget - md_reserve - rel_reserve - br_reserve)
 
+    resolved: list[Overview] = []
     pack = store.get_context_pack(
         query=q_str or None,
         project=p_str or None,
@@ -1412,6 +1451,7 @@ def execute_recall(
         max_tokens=pack_budget,
         agent=True,
         workbench_base_url=wb_url,
+        _overview_out=resolved,
     )
     if p_str:
         profiles = pack.get("project_profiles") or []
@@ -1470,7 +1510,8 @@ def execute_recall(
         nonlocal browser_tokens
         if not browser_cand or rem_cap <= 0:
             return 0
-        trimmed_br = _trim_browser_context_to_budget(browser_cand, rem_cap)
+        rows = _without_conflicts(browser_cand, resolved[0]) if resolved else browser_cand
+        trimmed_br = _trim_browser_context_to_budget(rows, rem_cap)
         if trimmed_br:
             pack["browser_context"] = trimmed_br
             browser_tokens = _json_tokens(trimmed_br)
@@ -1481,11 +1522,38 @@ def execute_recall(
         nonlocal live_tokens
         if sc not in ("auto", "recent"):
             return 0
+        dated = resolved[0] if resolved and resolved[0].window else None
         live_items = store.get_live_working_context(
             limit=12,
             project=p_str or None,
             agent=True,
+            **({"agenda": Agenda(dated.window, dated.meetings_only)} if dated and dated.window else {}),
         )
+        # Supplemental calendar items must not restore a prefix neighbour
+        # discarded by the raw evidence and episode selection.
+        if q_str and live_items:
+            overview = resolved[0] if resolved else parse_overview(
+                q_str, (row.get("title") or "" for row in live_items), context_at=now_ms()
+            )
+            if overview:
+                live_items = [
+                    row for row in _without_conflicts(live_items, overview)
+                    if overview.accepts_kind(row.get("kind")) and overview.matches_background(
+                        row.get("source") or "", row.get("title") or "", row.get("snippet") or ""
+                    )
+                ]
+                live_items = overview.in_schedule(live_items)
+                if overview.topic:
+                    # A matched record may carry the topic beyond its short live
+                    # excerpt. State-only questions can also match structured fields.
+                    matched = {r["id"] for r in pack.get("raw_evidence") or ()}
+                    live_items = [
+                        row for row in live_items
+                        if row["id"] in matched or overview.supports_topic(
+                            row.get("source") or "", row.get("title") or "", row.get("snippet") or "",
+                            state=" ".join(row.get(k) or "" for k in ("kind", "state", "work_lifecycle")),
+                        )
+                    ]
         trimmed_live = _trim_live_context_to_budget(live_items, rem_cap)
         pack["live_context"] = trimmed_live
         live_tokens = _json_tokens(trimmed_live) if trimmed_live else 0
@@ -1515,7 +1583,7 @@ def execute_recall(
         remaining = max(0, remaining - _admit_relations(rel_cap))
         remaining = max(0, remaining - _admit_browser(remaining))
 
-    _attach_knowledge_vault(pack, remaining)
+    _attach_knowledge_vault(pack, remaining, resolved[0] if resolved else None)
 
     raw_floor = (
         min(
@@ -1732,231 +1800,6 @@ def _parse_card_ts_ms(raw: str | None) -> int:
         return 0
 
 
-def _augment_dream_status_with_markdown_cards(
-    store: HubStore,
-    dream_status: dict[str, Any],
-    *,
-    allow_local_only: bool = False,
-) -> dict[str, Any]:
-    """Augment `dream_status` stale-date & duplicate diagnostics with active Markdown-only cards.
-
-    `store.get_dream_status()` inspects only SQLite `memories`, leaving active Markdown-only
-    cards (created via `remember()`) invisible to AutoDream curation. This helper loads active,
-    visibility-checked Markdown cards via `MarkdownMemoryStore` / `load_active_markdown_cards`
-    that are not already tracked in active SQLite `memories`/`decisions` and merges any newly
-    detected relative-time or duplicate candidates cleanly without double-counting.
-    """
-    from .md_memory_bridge import is_markdown_memory_active, load_active_markdown_cards
-    from .models import now_ms as _now_ms
-    from .project_resolver import normalize_project_slug
-
-    if not is_markdown_memory_active(store.data_dir):
-        return dream_status
-
-    now_ts = _now_ms()
-    with store._tx(False) as conn:
-        md_cards = load_active_markdown_cards(
-            store.data_dir,
-            allow_local_only=allow_local_only,
-            conn=conn,
-        )
-        cand_cards = [
-            c
-            for c in md_cards
-            if c.kind not in {"user_profile", "project"} and c.rel_path != "user/profile.md"
-        ]
-        if not cand_cards:
-            return dream_status
-
-        cand_ids_json = json.dumps([c.id for c in cand_cards])
-        m_cols = store._memory_columns(conn)
-        mem_where = ["deleted = 0", "needs_review = 0", "id IN (SELECT value FROM json_each(?))"]
-        mem_params: list[Any] = [cand_ids_json]
-        if "decayed" in m_cols:
-            mem_where.append("COALESCE(decayed, 0) = 0")
-        if "expires_at" in m_cols:
-            mem_where.append("(expires_at IS NULL OR expires_at > ?)")
-            mem_params.append(now_ts)
-        sql_mem_ids = {
-            str(row[0])
-            for row in conn.execute(
-                f"SELECT id FROM memories WHERE {' AND '.join(mem_where)}",
-                mem_params,
-            ).fetchall()
-        }
-        sql_dec_ids = {
-            str(row[0])
-            for row in conn.execute(
-                "SELECT id FROM decisions WHERE status = 'active' AND id IN (SELECT value FROM json_each(?))",
-                (cand_ids_json,),
-            ).fetchall()
-        }
-
-    md_only_cards = [
-        c for c in cand_cards if c.id not in sql_mem_ids and c.id not in sql_dec_ids
-    ]
-    if not md_only_cards:
-        return dream_status
-
-    md_only_records: list[dict[str, Any]] = [
-        {
-            "id": c.id,
-            "title": c.title or "",
-            "body": c.body or "",
-            "project": c.project,
-            "updated_at": _parse_card_ts_ms(c.updated_at or c.as_of),
-            "rel_path": c.rel_path,
-            "is_md_only": True,
-        }
-        for c in md_only_cards
-    ]
-    md_only_records.sort(key=lambda r: (r["updated_at"], r["id"]), reverse=True)
-
-    # 1. Augment stale_relative_time_memories (deduped by ID, capped at 15)
-    stale_list = list(dream_status.get("stale_relative_time_memories") or [])
-    seen_stale_ids = {
-        str(item.get("id") or "") for item in stale_list if isinstance(item, dict)
-    }
-    new_stale: list[dict[str, Any]] = []
-    for rec in md_only_records:
-        if rec["id"] in seen_stale_ids:
-            continue
-        combined = f"{rec['title']} {rec['body']}"
-        rel_m = HubStore._RELATIVE_DATE_RE.search(combined)
-        if rel_m and not HubStore._ISO_DATE_RE.search(combined):
-            new_stale.append(
-                {
-                    "id": rec["id"],
-                    "title": rec["title"],
-                    "project": rec["project"],
-                    "matched_phrase": rel_m.group(0),
-                    "updated_at": rec["updated_at"],
-                    "rel_path": rec["rel_path"],
-                    "storage": "markdown",
-                }
-            )
-            seen_stale_ids.add(rec["id"])
-
-    added_stale = len(new_stale)
-    prev_stale_len = len(stale_list)
-    if added_stale > 0:
-        stale_list = (stale_list + new_stale)[:15]
-        dream_status["stale_relative_time_memories"] = stale_list
-
-    # 2. Augment duplicate_memory_candidates across Markdown-only <-> Markdown-only & Markdown-only <-> SQLite
-    dup_list = list(dream_status.get("duplicate_memory_candidates") or [])
-    seen_pairs = {
-        frozenset((str(d.get("keep_id") or ""), str(d.get("duplicate_id") or "")))
-        for d in dup_list
-        if isinstance(d, dict)
-    }
-    sql_memories = store.list_memories(limit=200, agent=not allow_local_only)
-    sql_records: list[dict[str, Any]] = []
-    for m in sql_memories:
-        if m.get("needs_review") or m.get("decayed"):
-            continue
-        exp = m.get("expires_at")
-        if isinstance(exp, (int, float)) and exp <= now_ts:
-            continue
-        sql_records.append(
-            {
-                "id": str(m.get("id") or ""),
-                "title": str(m.get("title") or ""),
-                "body": str(m.get("body") or ""),
-                "project": m.get("project"),
-                "updated_at": int(m.get("updated_at") or 0),
-                "rel_path": None,
-                "is_md_only": False,
-            }
-        )
-
-    def _proj_key(p: Any) -> str:
-        raw = str(p or "").strip()
-        if not raw:
-            return ""
-        return (normalize_project_slug(raw) or raw).strip().casefold()
-
-    combined_pool = md_only_records + sql_records
-    combined_pool.sort(key=lambda r: (r["updated_at"], r["id"]), reverse=True)
-    norm_titles = [
-        _TITLE_NORM_RE.sub("", (r["title"] or "").lower()) for r in combined_pool
-    ]
-    tok_sets = [
-        HubStore._memory_token_set(f"{r['title']} {r['body']}") for r in combined_pool
-    ]
-    proj_keys = [_proj_key(r.get("project")) for r in combined_pool]
-
-    added_dups = 0
-    for i in range(len(combined_pool)):
-        if len(dup_list) >= 15:
-            break
-        ri = combined_pool[i]
-        ti = norm_titles[i]
-        si = tok_sets[i]
-        proj_i = proj_keys[i]
-        for j in range(i + 1, len(combined_pool)):
-            rj = combined_pool[j]
-            if not ri["is_md_only"] and not rj["is_md_only"]:
-                continue
-            if ri["id"] == rj["id"]:
-                continue
-            pair_key = frozenset((ri["id"], rj["id"]))
-            if pair_key in seen_pairs:
-                continue
-            if proj_i != proj_keys[j]:
-                continue
-            tj = norm_titles[j]
-            sj = tok_sets[j]
-            exact_title = bool(ti and ti == tj)
-            jaccard = (len(si & sj) / len(si | sj)) if (si and sj) else 0.0
-            if exact_title or jaccard >= 0.72:
-                dup_list.append(
-                    {
-                        "keep_id": ri["id"],
-                        "keep_title": ri["title"],
-                        "duplicate_id": rj["id"],
-                        "duplicate_title": rj["title"],
-                        "project": ri.get("project") or rj.get("project"),
-                        "similarity": 1.0 if exact_title else round(jaccard, 2),
-                    }
-                )
-                seen_pairs.add(pair_key)
-                added_dups += 1
-                if len(dup_list) >= 15:
-                    break
-
-    if added_dups > 0:
-        dream_status["duplicate_memory_candidates"] = dup_list
-
-    # 3. Refresh AutoDream trigger reasons & due flag when Markdown-only items crossed/raised thresholds
-    if added_stale > 0 or added_dups > 0:
-        reasons = list(dream_status.get("reasons") or [])
-        if added_dups > 0:
-            reasons = [r for r in reasons if "疑似重复 L3 记忆待合并" not in str(r)]
-            if len(dup_list) >= 3:
-                reasons.append(f"检测到 {len(dup_list)} 组疑似重复 L3 记忆待合并")
-        if added_stale > 0:
-            prev_reason_cnt = 0
-            kept_reasons: list[str] = []
-            for r in reasons:
-                if "含相对时间词" in str(r):
-                    m_cnt = _DREAM_REASON_COUNT_RE.search(str(r))
-                    if m_cnt:
-                        prev_reason_cnt = max(prev_reason_cnt, int(m_cnt.group(1)))
-                else:
-                    kept_reasons.append(r)
-            reasons = kept_reasons
-            total_stale = max(prev_stale_len, prev_reason_cnt) + added_stale
-            if total_stale >= 3:
-                reasons.append(
-                    f"检测到 {total_stale} 条含相对时间词（昨天/上周等）的记忆待绝对日期化"
-                )
-        dream_status["reasons"] = reasons
-        dream_status["due"] = bool(reasons)
-
-    return dream_status
-
-
 def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = "mcp") -> None:
     """Wrap FastMCP tool registrations to capture scrubbed exceptions & frames to ai_diagnostics.jsonl."""
     import functools
@@ -2001,6 +1844,8 @@ def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = 
                     if paused(data_dir):
                         return paused_result(action)
                 except Exception as exc:
+                    if tool_name in {"remember", "record_memory"} and paused(data_dir):
+                        return paused_result()
                     dur_ms = (time.perf_counter() - t0) * 1000.0
                     exc_type = type(exc).__name__
                     detail = scrub_diagnostic_text(str(exc), max_len=360)
@@ -2021,7 +1866,7 @@ def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = 
                     raise
                 if tool_name in {"recall", "recall_memory"}:
                     record_mcp_daily_counter(data_dir, "mcp_recalls")
-                elif tool_name == "remember":
+                elif tool_name == "remember" and isinstance(res, dict) and not res.get("paused"):
                     record_mcp_daily_counter(data_dir, "mcp_remembers")
                 return res
 
@@ -2099,6 +1944,7 @@ def build_mcp_server(
                         project=project or None,
                         source_quote=quote or None,
                         author="agent",
+                        check_agent_pause=True,
                     )
                 )
             return redact_agent_payload(store.remember_from_agent(
@@ -2108,6 +1954,7 @@ def build_mcp_server(
                 project=project or None,
                 source_quote=quote or None,
                 author="agent",
+                check_agent_pause=True,
                 allow_local_only=allow_local_only_curation,
             ))
 
@@ -2309,8 +2156,7 @@ def build_mcp_server(
 
             if is_markdown_memory_active(store.data_dir):
                 hot_md = render_markdown_hook_context(store.data_dir)
-                if hot_md:
-                    return hot_md
+                return hot_md or "# Raw Memory · Personal Memory Index\n\n_No readable Markdown index._\n"
             hot = store.render_hot_memory_index(agent=True, include_dream_hint=True)
             if hot:
                 return redact_sensitive_text(hot)[0]
@@ -2422,11 +2268,6 @@ def build_mcp_server(
                     "project_profiles": store.list_project_profiles(agent=True),
                 }
                 if is_markdown_memory_active(store.data_dir):
-                    _augment_dream_status_with_markdown_cards(
-                        store,
-                        dream_st,
-                        allow_local_only=allow_local_only_curation,
-                    )
                     ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
                     lint_light = ms.lint(l0_db_path=None)
                     out_status["markdown_memory"] = {
@@ -2526,37 +2367,6 @@ def build_mcp_server(
                     allow_local_only=allow_local_only_curation,
                 )
 
-            def _archive_md_cards_safely(
-                card_ids: list[str], *, status_target: str, reason_text: str
-            ) -> list[str]:
-                from .evidence_visibility import has_private_evidence
-                from .md_memory import ARCHIVE_DIR, MarkdownMemoryStore
-                from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
-
-                if not card_ids or not is_markdown_memory_active(store.data_dir):
-                    return []
-                ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
-                archived_out: list[str] = []
-                for cid in card_ids:
-                    with contextlib.suppress(KeyError, ValueError):
-                        card = ms.get_card(cid)
-                        if card is None:
-                            continue
-                        if card.rel_path.startswith(f"{ARCHIVE_DIR}/") or card.status != "active":
-                            continue
-                        if not allow_local_only_curation and card.evidence_ids:
-                            with store._tx(False) as conn:
-                                if has_private_evidence(conn, card.evidence_ids):
-                                    continue
-                        moved = ms.archive_card(
-                            card.id,
-                            status=status_target,
-                            reason=reason_text,
-                            expected_sha256=card.sha256,
-                        )
-                        archived_out.append(moved.id)
-                return archived_out
-
             if act == "delete_memory":
                 ids = list(delete_memory_ids or [])
                 if memory_id:
@@ -2567,11 +2377,6 @@ def build_mcp_server(
                     delete_memory_ids=ids,
                     allow_local_only=allow_local_only_curation,
                 )
-                archived_md = _archive_md_cards_safely(
-                    ids, status_target="archived", reason_text=notes or "Pruned by curator"
-                )
-                if archived_md:
-                    res_del["markdown_archived_ids"] = archived_md
                 return res_del
             if act == "retract_decision":
                 ids = list(retract_decision_ids or [])
@@ -2583,11 +2388,8 @@ def build_mcp_server(
                     retract_decision_ids=ids,
                     allow_local_only=allow_local_only_curation,
                 )
-                retracted_md = _archive_md_cards_safely(
-                    ids, status_target="retracted", reason_text=notes or "Retracted by curator"
-                )
-                if retracted_md:
-                    res_ret["markdown_retracted_ids"] = retracted_md
+                if "markdown_archived_ids" in res_ret:
+                    res_ret["markdown_retracted_ids"] = res_ret["markdown_archived_ids"]
                 return res_ret
             if act == "finish_dream":
                 from .md_memory import MarkdownMemoryStore
@@ -2601,17 +2403,7 @@ def build_mcp_server(
                     allow_local_only=allow_local_only_curation,
                 )
                 if is_markdown_memory_active(store.data_dir):
-                    _archive_md_cards_safely(
-                        list(delete_memory_ids or []),
-                        status_target="archived",
-                        reason_text=notes or "AutoDream prune",
-                    )
-                    _archive_md_cards_safely(
-                        list(retract_decision_ids or []),
-                        status_target="retracted",
-                        reason_text=notes or "AutoDream retract",
-                    )
-                    rendered = MarkdownMemoryStore(memory_root_dir(store.data_dir)).reindex_toc()
+                    rendered = MarkdownMemoryStore(memory_root_dir(store.data_dir)).toc_path.read_text(encoding="utf-8")
                     res_fin["markdown_memory_lines"] = len(rendered.splitlines())
                 return res_fin
             if act == "lifecycle":
@@ -2694,6 +2486,7 @@ def build_mcp_server(
                         source_quote=source_quote,
                         replace_memory_id=replace_memory_id,
                         author="agent",
+                        check_agent_pause=True,
                     )
                 )
             return redact_agent_payload(store.remember_from_agent(
@@ -2706,6 +2499,7 @@ def build_mcp_server(
                 source_quote=source_quote,
                 replace_memory_id=replace_memory_id,
                 author="agent",
+                check_agent_pause=True,
                 allow_local_only=allow_local_only_curation,
             ))
 
@@ -3305,6 +3099,7 @@ def build_mcp_server(
                 source_quote=source_quote,
                 replace_memory_id=replace_memory_id,
                 author="agent",
+                check_agent_pause=True,
             )
         else:
             res = store.remember_from_agent(
@@ -3317,8 +3112,11 @@ def build_mcp_server(
                 source_quote=source_quote,
                 replace_memory_id=replace_memory_id,
                 author="agent",
+                check_agent_pause=True,
                 allow_local_only=allow_local_only_curation,
             )
+        if res.get("paused"):
+            return _agent_paused_result()
         # Preserve backward-compatible top-level memory keys while surfacing conflict metadata
         return redact_agent_payload({
             **res["memory"],
@@ -3458,7 +3256,7 @@ def run_stdio_mcp(
         if store._mem_conn is not None:
             store._mem_conn.execute("PRAGMA query_only=ON")
     else:
-        store = HubStore(target_dir, read_only=profile == "brief")
+        store = HubStore(target_dir, read_only=profile == "brief", initialize_memory=profile != "brief")
     try:
         server = build_mcp_server(
             store,

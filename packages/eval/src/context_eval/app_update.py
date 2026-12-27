@@ -14,6 +14,7 @@ import http.client
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -31,7 +32,10 @@ DEFAULT_GITHUB_LATEST_URL = (
     "https://api.github.com/repos/rawmemory/raw-memory/releases/latest"
 )
 DEFAULT_RELEASE_PAGE_URL = "https://rawmemory.app/beta"
-DEFAULT_INSTALL_COMMAND = "curl -fsSL https://rawmemory.app/install | bash"
+# Compatibility for clients that display this field. Never relay a manifest or
+# cached command to the clipboard. The only suggested operation is a read check.
+DEFAULT_INSTALL_COMMAND = "raw-memory upgrade --check"
+STANDALONE_PAGE = "https://rawmemory.app/zh/beta#standalone"
 CACHE_TTL_MS = 6 * 3600 * 1000  # 6 hours
 CACHE_FILENAME = "update_check_cache.json"
 MAX_VERSION_LEN = 64
@@ -370,9 +374,6 @@ def _summarize_release_notes(text: str, max_chars: int = 240) -> str:
     return joined
 
 
-_SAFE_INSTALL_CMD_RE = re.compile(
-    r"^curl -fsSL (?P<url>https://rawmemory\.app/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*(?:\.sh)?) \| bash\Z"
-)
 _UNSAFE_URL_CHARS = frozenset("@<>\"'`\\")
 
 
@@ -401,16 +402,9 @@ def _sanitize_release_url(raw: Any) -> str:
     return DEFAULT_RELEASE_PAGE_URL
 
 
-def _sanitize_install_command(raw: Any) -> str:
-    if not isinstance(raw, str):
-        return DEFAULT_INSTALL_COMMAND
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
-        return DEFAULT_INSTALL_COMMAND
-    cmd = raw.strip(" ")
-    m = _SAFE_INSTALL_CMD_RE.fullmatch(cmd)
-    if m and _sanitize_release_url(m.group("url")) == m.group("url"):
-        return cmd
-    return DEFAULT_INSTALL_COMMAND
+def is_standalone_runtime() -> bool:
+    """The signed app includes a marker even when opened outside the native host."""
+    return (Path(sys.prefix) / ".raw-memory-bundled").is_file()
 
 
 def _extract_from_manifest(doc: dict[str, Any]) -> dict[str, Any] | None:
@@ -428,7 +422,7 @@ def _extract_from_manifest(doc: dict[str, Any]) -> dict[str, Any] | None:
         "latest_version": tag,
         "release_notes": _summarize_release_notes(notes),
         "release_url": _sanitize_release_url(doc.get("release_url") or doc.get("beta_portal_url")),
-        "install_command": _sanitize_install_command(doc.get("one_line_install")),
+        "install_command": DEFAULT_INSTALL_COMMAND,
         "source": "manifest",
     }
 
@@ -476,20 +470,29 @@ def _fetch_remote_release_info(
     return None
 
 
+def _cache_checked_at_ms(cache: dict[str, Any]) -> int:
+    """Invalid timestamps must not break either the UI or the refresh decision."""
+    try:
+        return max(0, int(cache.get("checked_at_ms") or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _build_response(
     current_version: str,
     cache: dict[str, Any],
     *,
     offline: bool = False,
 ) -> dict[str, Any]:
+    standalone = is_standalone_runtime()
+    # A shared data directory may contain another installation's CLI release cache.
+    if standalone:
+        cache = {}
     raw_latest = cache.get("latest_version")
     latest = raw_latest.strip(" ") if _is_valid_version(raw_latest) else ""
     raw_dismissed = cache.get("dismissed_version")
     dismissed_ver = raw_dismissed.strip(" ") if _is_valid_version(raw_dismissed) else ""
-    try:
-        checked_at_ms = int(cache.get("checked_at_ms") or 0)
-    except (TypeError, ValueError):
-        checked_at_ms = 0
+    checked_at_ms = _cache_checked_at_ms(cache)
     avail = is_newer_version(current_version, latest) if latest else False
     is_dismissed = bool(
         avail
@@ -504,8 +507,10 @@ def _build_response(
         "dismissed": is_dismissed,
         "dismissed_version": dismissed_ver,
         "release_notes": str(cache.get("release_notes") or ""),
-        "release_url": _sanitize_release_url(cache.get("release_url")),
-        "install_command": _sanitize_install_command(cache.get("install_command")),
+        "release_url": STANDALONE_PAGE if standalone else _sanitize_release_url(cache.get("release_url")),
+        "install_command": "" if standalone else DEFAULT_INSTALL_COMMAND,
+        "install_channel": "standalone" if standalone else "cli",
+        "check_disabled": standalone or os.environ.get("RAWMEMORY_UPDATE_CHECK_DISABLED") == "1",
         "checked_at_ms": checked_at_ms,
         "checked": checked_at_ms > 0,
         "source": str(cache.get("source") or ""),
@@ -584,6 +589,8 @@ def check_app_update(
     - When `non_blocking=True` and cache is stale/empty, spawns a single-flight background
       refresh thread and returns immediately (guaranteed fast for `/api/menubar/pulse`).
     """
+    if is_standalone_runtime():
+        return _build_response(current_version, {})
     cache = _read_cache(data_dir)
     if os.environ.get("RAWMEMORY_UPDATE_CHECK_DISABLED") == "1":
         return _build_response(current_version, cache, offline=False)
@@ -598,8 +605,8 @@ def check_app_update(
         return _build_response(current_version, cache, offline=False)
 
     now_ms = int(time.time() * 1000)
-    checked_at_ms = int(cache.get("checked_at_ms") or 0)
-    is_fresh = checked_at_ms > 0 and (now_ms - checked_at_ms) < CACHE_TTL_MS
+    checked_at_ms = _cache_checked_at_ms(cache)
+    is_fresh = checked_at_ms > 0 and 0 <= now_ms - checked_at_ms < CACHE_TTL_MS
 
     if not force and is_fresh:
         return _build_response(current_version, cache, offline=False)
@@ -628,6 +635,8 @@ def dismiss_app_update(
     version: str | None = None,
 ) -> dict[str, Any]:
     """Persist dismissal for a specific release version (re-alerts on newer versions)."""
+    if is_standalone_runtime():
+        return _build_response(current_version, {})
     cache = _read_cache(data_dir)
     raw_target: Any = version if (version is not None and version != "") else cache.get("latest_version")
     if _is_valid_version(raw_target):

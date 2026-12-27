@@ -9,11 +9,13 @@ import re
 import shutil
 import socketserver
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from context_eval.app_update import (
@@ -188,7 +190,7 @@ def test_update_check_cache_dismiss_re_alert_and_sanitization(tmp_path: Path) ->
         assert res4["update_available"] is True
         assert res4["dismissed"] is False
         assert res4["release_url"] == "https://rawmemory.app/beta"
-        assert res4["install_command"] == "curl -fsSL https://rawmemory.app/install | bash"
+        assert res4["install_command"] == "raw-memory upgrade --check"
 
 
 def test_update_check_non_blocking_github_fallback_and_offline(tmp_path: Path) -> None:
@@ -358,6 +360,7 @@ const dom = new JSDOM(data.html, {
           ok: true,
           current_version: '0.5.0b4',
           latest_version: 'v0.5.0-beta.5',
+          checked: true,
           update_available: true,
           dismissed: true,
           release_notes: 'Bug fixes and smoother updates',
@@ -371,6 +374,7 @@ const dom = new JSDOM(data.html, {
           ok: true,
           current_version: '0.5.0b4',
           latest_version: 'v0.5.0-beta.5',
+          checked: true,
           update_available: true,
           dismissed,
           release_notes: 'Bug fixes and smoother updates',
@@ -411,6 +415,15 @@ setTimeout(async () => {
   modal.querySelector('[data-upd-action="copy-agent"]')?.click();
   await new Promise(r => setTimeout(r, 20));
 
+  const agentAsksFirst = w.__copied[1].includes("等我确认") && !w.__copied[1].includes('curl');
+  const commandNotRunnable = !modal.querySelector('[data-upd-action="native-update"]');
+  w.navigator.clipboard.writeText = async () => { throw Error("blocked"); };
+  modal.querySelector('[data-upd-action="copy-agent"]')?.click();
+  await new Promise(r => setTimeout(r, 20));
+  const manual = modal.querySelector('#updateCopyFallback');
+  const fallbackSelected = Boolean(manual && !manual.hidden && manual.value === w.__copied[1] &&
+    doc.activeElement === manual && manual.selectionEnd === manual.value.length);
+
   // Dismiss update from modal
   modal.querySelector('[data-upd-action="dismiss"]')?.click();
   await new Promise(r => setTimeout(r, 40));
@@ -421,13 +434,33 @@ setTimeout(async () => {
   doc.querySelector('[data-sb-action="check-update"]')?.click();
   await new Promise(r => setTimeout(r, 40));
 
+  // Even with a stale cached command, the standalone release never suggests CLI installation.
+  w.fetch = async () => ({ ok: true, json: async () => ({
+    ok: true, install_channel: "standalone", check_disabled: true,
+    current_version: '0.5.0b4', release_url: "https://example.com",
+    install_command: "curl untrusted | bash"
+  }) });
+  doc.querySelector('[data-sb-action="check-update"]')?.click();
+  await new Promise(r => setTimeout(r, 40));
+  const standalone = !modal.classList.contains('hidden') &&
+    !modal.querySelector('[data-upd-action="copy-cmd"]') &&
+    !modal.textContent.includes('upgrade --check') &&
+    !modal.textContent.includes('已是最新') &&
+    Boolean(modal.querySelector('a[href="https://rawmemory.app/zh/beta#standalone"]'));
+  const first = modal.querySelector('[data-upd-action="close"]');
+  first.focus();
+  first.dispatchEvent(new w.KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true }));
+  const wrapped = doc.activeElement === modal.querySelector('[data-upd-action="copy-agent"]');
+  doc.dispatchEvent(new w.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  const escapeClosed = modal.classList.contains("hidden");
+
   console.log(JSON.stringify({
-    errs: w.__errs,
+    errs: w.__errs, standalone, wrapped, escapeClosed, agentAsksFirst, commandNotRunnable, fallbackSelected,
     pillVisible,
     pillText,
     modalOpen,
     modalHasNotes: modalText.includes('Bug fixes and smoother updates'),
-    modalHasCmd: modalText.includes('curl -fsSL https://rawmemory.app/install | bash'),
+    modalHasCmd: modalText.includes('raw-memory upgrade --check') && !modalText.includes('curl'),
     copiedCount: w.__copied.length,
     copiedCmd: w.__copied[0] || '',
     copiedAgentHasDoc: (w.__copied[1] || '').includes('https://rawmemory.app/agent-install.md'),
@@ -455,9 +488,61 @@ setTimeout(async () => {
     assert res["modalOpen"] is True
     assert res["modalHasNotes"] is True
     assert res["modalHasCmd"] is True
+    for field in ("standalone", "wrapped", "escapeClosed", "agentAsksFirst", "commandNotRunnable", "fallbackSelected"):
+        assert res[field], field
     assert res["copiedCount"] == 2
-    assert res["copiedCmd"] == "curl -fsSL https://rawmemory.app/install | bash"
+    assert res["copiedCmd"] == "raw-memory upgrade --check"
     assert res["copiedAgentHasDoc"] is True
     assert res["modalClosedAfterDismiss"] is True
     assert res["pillAfterDismiss"] is False
     assert any("force=true" in c for c in res["updateCalls"])
+
+
+def test_bundled_runtime_ignores_cli_cache_and_never_changes_a_shared_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from context_eval import app_update
+    from context_hub import upgrade
+
+    prefix = tmp_path / "runtime"
+    prefix.mkdir()
+    (prefix / ".raw-memory-bundled").touch()
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.delenv("RAWMEMORY_UPDATE_CHECK_DISABLED", raising=False)
+    app_update._write_cache_atomic(tmp_path, {
+        "latest_version": "v9.1.2",
+        "install_command": "curl untrusted | bash",
+        "release_url": "https://example.com",
+    })
+    def deny_contact(*_args, **_kwargs):
+        pytest.fail("Unexpected network access")
+    monkeypatch.setattr(app_update, "_http_get_json", deny_contact)
+    monkeypatch.setattr(upgrade, "fetch_release_manifest", deny_contact)
+    for response in (check_app_update(tmp_path, "v1.2.3", force=True), dismiss_app_update(tmp_path, "v1.2.3", "v9.1.2")):
+        assert response["install_channel"] == "standalone"
+        assert not response["update_available"] and not response["latest_version"]
+        assert not response["install_command"] and response["check_disabled"]
+        assert response["release_url"] == app_update.STANDALONE_PAGE
+    assert "dismissed_version" not in app_update._read_cache(tmp_path)
+    with pytest.raises(upgrade.UpgradeError) as error:
+        upgrade.run_cli_upgrade(tmp_path)
+    assert error.value.code == "STANDALONE_RUNTIME"
+    (prefix / ".raw-memory-bundled").unlink()
+    monkeypatch.setenv("RAWMEMORY_UPDATE_CHECK_DISABLED", "1")
+    response = check_app_update(tmp_path, "v1.2.3")
+    assert response["install_channel"] == "cli"
+    assert response["install_command"] == "raw-memory upgrade --check"
+    assert response["release_url"] == app_update.DEFAULT_RELEASE_PAGE_URL
+
+
+def test_native_update_entry_points_only_open_review_pages():
+    native = Path(__file__).resolve().parents[1] / "native/RawMemoryApp/Sources/RawMemoryApp"
+    state = (native / "AppState.swift").read_text()
+    guide = state.split("func openUpdateGuide()", 1)[1].split("private func", 1)[0]
+    assert "NSWorkspace.shared.open(url)" in guide
+    assert "https://rawmemory.app/zh/beta#standalone" in guide
+    assert "https://rawmemory.app/agent-install.md" in guide
+    assert "openUpdateGuide()" in (native / "MenuBarView.swift").read_text()
+    assert "openUpdateGuide()" in (native / "WorkbenchWebView.swift").read_text()
+    assert "rawmemory-update-" not in state and "launchInstallerUpdateInTerminal" not in state
+    assert "install_command" not in (native / "EngineManager.swift").read_text()

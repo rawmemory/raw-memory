@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import datetime
 import json
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from context_eval.workbench import create_workbench_app
 from context_eval.workbench_memory_atlas import _fetch_episode_siblings_batched
 from context_hub.markdown_sync import MEMORY_INDEX_MAX_BYTES, MEMORY_INDEX_MAX_LINES
+from context_hub.md_memory import migrate_sqlite_to_markdown_memory
 from context_hub.models import (
     CuratedLinkIn,
     CurationBatchIn,
@@ -657,16 +658,24 @@ def test_p2_1_episode_siblings_bounded_btree_seek_and_session_isolation(tmp_path
         )
         xref_ids = [str(r["id"]) for r in xref_map[ep_xref]]
         assert {"ev_big_00010", "ev_big_00011", "ev_big_00012"}.issubset(set(xref_ids))
+    # A raw-only library initializes Markdown on first launch. Keep a real legacy
+    # L3 citation so the SQL ±2 API contract is exercised before the cutover.
+    store.save_manual_memory(
+        MemoryCurationIn(title="Fixture", body="Synthetic anchor.", kind="fact", evidence_ids=[anchor_id]),
+        sync_md=False,
+    )
     store.close()
 
-    # End-to-end API provenance check with ±2 window on middle anchor of 600-row episode
-    client = TestClient(create_workbench_app(tmp_path, enable_plugin_scheduler=False))
-    resp = client.get(
-        f"/api/memory/provenance/{anchor_id}",
-        params={"target_kind": "raw", "privacy": "agent", "context_window": 2},
-    )
-    assert resp.status_code == 200
-    win = resp.json()["exchange_window"]
+    def provenance() -> dict[str, Any]:
+        app = create_workbench_app(tmp_path, enable_plugin_scheduler=False, allow_collector_probes=False)
+        with TestClient(app) as client:
+            params = {"target_kind": "raw", "privacy": "agent", "context_window": 2}
+            assert client.get("/api/memory/provenance/ev_big_00297", params=params).status_code == 404
+            resp = client.get(f"/api/memory/provenance/{anchor_id}", params=params)
+            assert resp.status_code == 200
+            return resp.json()
+
+    win = provenance()["exchange_window"]
     assert [t["raw_id"] for t in win] == [
         *expected_prev_ids,
         anchor_id,
@@ -679,6 +688,17 @@ def test_p2_1_episode_siblings_bounded_btree_seek_and_session_isolation(tmp_path
         "next_context",
         "next_context",
     ]
+
+    # The Markdown view intentionally limits provenance to direct, eligible citations.
+    with closing(HubStore(tmp_path)) as legacy:
+        assert not legacy.markdown_authority
+        migrate_sqlite_to_markdown_memory(legacy, preserve_card_ids=True)
+        assert legacy.markdown_authority
+    direct = provenance()
+    assert direct["markdown_authority"] and direct["direct_evidence_only"]
+    assert direct["target"]["raw_id"] == anchor_id and direct["derived_count"] == 1
+    assert direct["context_window"] == 0 and direct["exchange_window"] == []
+    assert all(rid not in str(direct) for rid in (*expected_prev_ids, *expected_next_ids, "ev_big_00297"))
 
 
 def test_p2_1_ego_graph_episode_mode_bounded_on_large_episode(tmp_path: Path, monkeypatch) -> None:
@@ -1051,14 +1071,31 @@ def test_p1_4_stage1_prescreen_eqp_blobs_and_voice_gate(tmp_path: Path) -> None:
         connector="vault-for-agent",
     )
 
-    # Compact to tier long bodies into L0.5 blobs, simulate a legacy shareable blob row (ingest auto-downgrades secrets),
-    # and delete ev_blob_missing's blob file
-    with store._tx(True) as conn:
-        conn.execute("UPDATE raw_events SET privacy_tier = 'shareable' WHERE id = ?", (ev_blob_secret,))
+    # Modern intake masks the token before L0.5. Changing the tier cannot undo it.
+    legacy_id = _ingest_raw(
+        store, source_id="pre-legacy-blob", t_start=t_day1 + 1_000, project="alpha-proj",
+        text=long_secret_body[:1200],
+    )["id"]
     store.compact_l1_index(dry_run=False, vacuum=False)
     sec_row = store.get_raw(ev_blob_secret, agent=False)
     assert sec_row["body_blob_sha256"]
-    assert secret_tok not in sec_row["body_text"]  # secret lives ONLY in L0.5 blob, past inline prefix!
+    assert secret_tok not in sec_row["body_text"]
+    assert secret_tok not in store.blobs.get_text(sec_row["body_blob_sha256"])["text"]
+
+    # Separately represent a pre-firewall blob with the same inline preview.
+    # Keep the original privacy tier and update both stored blob references.
+    digest, length = store.blobs.put_text(long_secret_body)
+    with store._tx(True) as conn:
+        changed = conn.execute(
+            """UPDATE raw_events SET body_blob_sha256=?, body_char_len=?,
+               event_json=json_set(event_json, '$.content.body_blob_sha256', ?, '$.content.body_char_len', ?)
+               WHERE id=? AND privacy_tier='shareable'""",
+            (digest, length, digest, length, legacy_id),
+        )
+        assert changed.rowcount == 1
+        inline = conn.execute("SELECT body_text FROM raw_events WHERE id=?", (legacy_id,)).fetchone()[0]
+        assert inline and long_secret_body.startswith(inline) and secret_tok not in inline
+    assert store.blobs.verify_blob_text(digest) == long_secret_body
 
     miss_sha = store.get_raw(ev_blob_missing, agent=False)["body_blob_sha256"]
     assert miss_sha

@@ -36,7 +36,7 @@ from context_hub import (
 from context_hub.curation_safety import StaleCurationError
 from context_hub.evidence_visibility import curation_rows, eligible_voice
 from context_hub.models import CurationBatchIn, RawEventIn, now_ms
-from context_hub.store import HubStore
+from context_hub.store import HubStore, HubStoreError
 
 
 def _set_voice_context(store: HubStore, raw_id: str, updates: dict[str, Any]) -> None:
@@ -657,10 +657,9 @@ def test_p0_10_stale_raw_fts_rowids_never_leaks_local_only_or_deletes_unrelated(
 def test_p1_10_markdown_first_mirror_export_health_expires_and_l0_ttl(tmp_path: Path) -> None:
     hub_dir = tmp_path / "hub_md"
     ms = md_memory.MarkdownMemoryStore(hub_dir / "memory")
-    ms.upsert_card(title="Pure MD Rule", body="Always verify contracts.", kind="preference")
-
     store = HubStore(hub_dir)
     try:
+        assert not store.markdown_authority
         now = now_ms()
         ev_live = store.ingest_event(
             RawEventIn(
@@ -700,7 +699,7 @@ def test_p1_10_markdown_first_mirror_export_health_expires_and_l0_ttl(tmp_path: 
             )
         )["event"]["id"]
 
-        # 1. commit_curation_batch mirrors active shareable memories & decisions into memory/ (never markdown/)
+        # 1. Only a pre-switch writer may hold legacy, local-only SQL memories.
         committed = store.commit_curation_batch(
             CurationBatchIn(
                 curator_agent="autodream",
@@ -730,11 +729,31 @@ def test_p1_10_markdown_first_mirror_export_health_expires_and_l0_ttl(tmp_path: 
                 ],
             ),
             allow_local_only=True,
+            sync_md=False,
         )["committed"]
         mem_id = committed["memories"][0]
         dec_id = committed["decisions"][0]
         priv_mem_id = committed["memories"][1]
 
+        migrated = tmp_path / "migration"
+        md_memory.migrate_sqlite_to_markdown_memory(store, output_dir=migrated)
+        migrated_text = "\n".join(p.read_text() for p in migrated.rglob("*.md"))
+        assert "Evidence Provenance Rule" in migrated_text and "SQLite WAL" in migrated_text
+        assert "PRIVATE_MIRROR_NEVER_LEAK_555" not in migrated_text
+        if (hub_dir / "markdown").exists():
+            (hub_dir / "markdown").rename(hub_dir / "before_markdown")
+        ms.upsert_card(title="Pure MD Rule", body="Always verify contracts.", kind="preference")
+        assert store.markdown_authority
+        md_memory_bridge.sync_sqlite_to_markdown_memory(store)
+        with pytest.raises(HubStoreError) as denied:
+            store.commit_curation_batch({
+                "curator_agent": "autodream",
+                "memories": [{
+                    "title": "Private source", "body": "PRIVATE_MIRROR_NEVER_LEAK_555",
+                    "kind": "fact", "evidence_ids": [ev_priv],
+                }],
+            }, allow_local_only=True)
+        assert denied.value.status == 403
         assert not (hub_dir / "markdown").exists()
         assert ms.get_card(mem_id) is not None
         assert ms.get_card(dec_id) is not None
@@ -753,13 +772,18 @@ def test_p1_10_markdown_first_mirror_export_health_expires_and_l0_ttl(tmp_path: 
         store.sync_markdown_memory_layer()
         assert "User hand-added note." in card_file.read_text(encoding="utf-8")
 
-        # 3. Retract decision & delete memory -> archived in memory/
+        # 3. An owner archives the reviewed versions without changing SQL history.
         store.retract_decision(dec_id, reason="Superseded")
         retracted_card = ms.get_card(dec_id)
         assert retracted_card is not None and retracted_card.rel_path.startswith("archive/")
         store.delete_memory(mem_id)
         deleted_card = ms.get_card(mem_id)
         assert deleted_card is not None and deleted_card.rel_path.startswith("archive/")
+        assert "User hand-added note." in deleted_card.body
+        with store._tx() as conn:
+            assert conn.execute("SELECT status FROM decisions WHERE id=?", (dec_id,)).fetchone()[0] == "active"
+            assert conn.execute("SELECT deleted FROM memories WHERE id=?", (mem_id,)).fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 2
 
         # 4. get_dream_status & get_context_health audit memory/MEMORY.md
         ds = store.get_dream_status()
@@ -797,10 +821,18 @@ def test_p1_10_markdown_first_mirror_export_health_expires_and_l0_ttl(tmp_path: 
             expires_at="2027-06-30",
             evidence_ids=[ev_live],
         )
+        with pytest.raises(HubStoreError) as blocked:
+            md_memory_bridge.remember_to_markdown(
+                store, title="Do not overwrite", body="Protected owner commitment.",
+                kind="commitment", evidence_ids=[ev_live], replace_memory_id=exp_card.id,
+            )
+        assert blocked.value.status == 409
+        assert ms.get_card(exp_card.id).sha256 == exp_card.sha256
         sup_direct = ms.upsert_card(
             title="Sprint Focus Updated",
             body="Focus on Q4 milestone v2.",
             kind="commitment",
+            author="autodream:test",
             supersedes=exp_card.id,
             evidence_ids=[ev_live],
         )
@@ -1279,7 +1311,7 @@ def test_p2_shadow_clone_copies_blobs_and_memory(tmp_path: Path) -> None:
 
 
 def test_p2_dream_runner_oserror_failover_stdin_argv_and_no_dead_mcp_json(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, connect_test_agents
 ) -> None:
     # 1. gemini and agy MUST NOT place prompt_text on argv; both use stdin_text
     secret_brief = "PERSONAL_BRIEF_NEVER_ON_ARGV_777 " * 500
@@ -1295,6 +1327,7 @@ def test_p2_dream_runner_oserror_failover_stdin_argv_and_no_dead_mcp_json(
 
     # 2. OSError (e.g. ENOENT/E2BIG) on first runner cleanly fails over to second runner & writes NO mcp_curator.json
     store = HubStore(tmp_path / "hub")
+    connect_test_agents(store.data_dir, "claude_code", "antigravity")
     try:
         seeded = store.ingest_event(
             RawEventIn(
@@ -1824,12 +1857,12 @@ def test_followup_gap2_reverse_md_first_dream_runner_reads_memory_dir(tmp_path: 
 def test_followup_gap2_dream_runner_large_inventory_revisions_and_backfill_ev_validation(
     tmp_path: Path,
 ) -> None:
-    # 1. Bug #5 regression: >40 mirrored SQLite memories still preserve exact SQLite revision & origin
+    # 1. Over 40 legacy rows must retain the source revision and a current file hash.
     hub_rev = tmp_path / "hub_gap2_revs"
     store_rev = HubStore(hub_rev)
     try:
         ms_rev = md_memory.MarkdownMemoryStore(hub_rev / "memory")
-        ms_rev.reindex_toc()
+        assert not store_rev.markdown_authority
         now = now_ms()
         ev_r = store_rev.ingest_event(
             RawEventIn(
@@ -1878,13 +1911,25 @@ def test_followup_gap2_dream_runner_large_inventory_revisions_and_backfill_ev_va
                     ],
                 )
             )
+        with store_rev._tx() as conn:
+            migrated_versions = dict(conn.execute("SELECT id, revision FROM memories"))
+        assert len(migrated_versions) == 47
+        ms_rev.reindex_toc()
+        md_memory_bridge.sync_sqlite_to_markdown_memory(store_rev)
+        assert store_rev.markdown_authority
+        assert len(ms_rev.list_cards(kind="preference")) == 47
         brief_rev = dream_runner.prepare_daily_dream_brief(
             store_rev, allow_local_only=False, expand_on_empty=False, dry_run=True
         )
-        # All 5 early 'aaa_' cards sit in existing_memories[:30] and MUST retain SQLite revisions & non-manual status
+        entries = ms_rev.load_manifest()["entries"]
+        assert not brief_rev["memory_revisions"]
         for mid in early_ids:
-            assert mid in brief_rev["memory_revisions"], f"Missing SQLite revision for {mid} past 40-row cap"
+            card = ms_rev.get_card(mid)
+            assert entries[card.rel_path]["sqlite_revision"] == migrated_versions[mid]
+            assert brief_rev["md_memory_shas"][mid] == card.sha256
             assert mid in brief_rev["inventory_memory_ids"], f"Mislabeled {mid} as manual"
+        with store_rev._tx() as conn:
+            assert dict(conn.execute("SELECT id, revision FROM memories")) == migrated_versions
     finally:
         store_rev.close()
 

@@ -13,8 +13,9 @@ from context_hub.store import HubStore
 
 
 @pytest.fixture
-def hub(tmp_path):
+def hub(tmp_path, connect_test_agents):
     store = HubStore(tmp_path / "hub")
+    connect_test_agents(store.data_dir, "claude_code", "antigravity")
     try:
         yield store
     finally:

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from context_collectors import capture_receipts, cli, clipcontext
+from context_collectors import capture_coverage, capture_receipts, cli, clipcontext
 from context_collectors.capture_audit import compare_capture
 from context_collectors.registry import set_builtin_module_config
 from context_hub.store import HubStore
@@ -85,6 +85,11 @@ def test_voice_receipt_counts_distinguish_missing_legacy_alias_and_withdrawn(hub
     stats = report["sources"]
     assert stats["legacy"] == stats["legacy_without_text"] == stats["missing_asset_signature"] == 2
     assert stats["no_transcript"] == stats["pending_or_changed"] == 1
+    row, = capture_coverage.report(
+        hub.data_dir, ["voice"], since_ms=report["since_ms"], through_ms=report["through_ms"], compare=True,
+    )["channels"]
+    assert row["status"] == "partial" and row["counts"] == report["counts"]
+    assert "cloud_receipts" not in row and row["sources"]["no_transcript"] == 1
     assert hub.list_collector_checkpoints() == old
 
 
@@ -135,6 +140,10 @@ def test_clipboard_respects_retention_time_and_tombstones_without_conversion(hub
     assert result["status"] == "compared"
     assert result["counts"] == dict(eligible=3, matched=1, deleted=1, unmatched=1, time_only=0)
     assert result["sources"]["filtered"] == 1 and result["sources"]["retained"] == 3
+    row, = capture_coverage.report(
+        hub.data_dir, ["clipboard"], since_ms=result["since_ms"], through_ms=result["through_ms"], compare=True,
+    )["channels"]
+    assert row["status"] == "gaps" and row["counts"] == result["counts"]
     assert all(s not in json.dumps(result) for s in ("Synthetic", "batch", "fiction", "saved", str(tmp_path)))
     assert hub.list_collector_checkpoints() == old
 

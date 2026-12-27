@@ -9,16 +9,18 @@ import os
 import platform
 import plistlib
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 import tomllib
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from email.parser import BytesHeaderParser
 from pathlib import Path
 
-from verify_standalone import check, check_engine
+from verify_standalone import check_engine
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -30,14 +32,35 @@ REQUIRED_ENTITLEMENTS = (
 APP = "Raw Memory Standalone.app"
 BUNDLE_ID = "app.rawmemory.desktop.standalone"
 CHECKS = ["developer-id", "notarized", "stapled", "gatekeeper", "relocated", "published-bytes"]
+_CREDENTIAL_PREFIXES = ("RM_ORG_", "RM_NOTARY_", "RM_ASC_")
+
+
+class _ReleaseError(RuntimeError):
+    """Only fixed, operator-facing diagnostics may be displayed on the CLI."""
+
+
+def check(condition, message):
+    if not condition:
+        raise _ReleaseError(message)
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Never echo unexpected arguments (which might themselves contain credentials).
+        self.exit(2, "Invalid release arguments. Use --help for supported options.\n")
 
 
 def run(*cmd, env=None, timeout=180, ok=(0,)):
     # Never echo certificate names, profile details, response bodies or private paths.
-    result = subprocess.run(cmd, env=env, cwd=ROOT, capture_output=True, timeout=timeout)
-    check(
-        result.returncode in ok, f"{Path(cmd[0]).name} {cmd[1]} failed (exit {result.returncode})"
-    )
+    child = os.environ if env is None else env
+    clean = {k: v for k, v in child.items() if not k.startswith(_CREDENTIAL_PREFIXES)}
+    try:
+        result = subprocess.run(cmd, env=clean, cwd=ROOT, capture_output=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, TimeoutError):
+        raise TimeoutError("Release tool timed out") from None
+    except (subprocess.SubprocessError, OSError, ValueError):
+        raise _ReleaseError("Unable to run release tool") from None
+    check(result.returncode in ok, f"Release tool failed (exit {result.returncode})")
     return result
 
 
@@ -89,8 +112,61 @@ def identities():
     )
 
 
+@dataclass(frozen=True, repr=False)
+class _NotaryAuth:
+    options: tuple[str, ...]
+    metadata: tuple[int, ...] = ()
+
+
+def notary_auth() -> _NotaryAuth:
+    """Resolve one credential reference. Only Apple's tool may open the key file."""
+    profile = os.environ.get("RM_NOTARY_PROFILE")
+    key_id = os.environ.get("RM_ASC_KEY_ID")
+    issuer = os.environ.get("RM_ASC_ISSUER")
+    if profile is not None:
+        check(key_id is None and issuer is None, "Choose only one notarization credential source")
+        check(
+            profile and profile == profile.strip() and profile.isprintable() and not profile.startswith("-"),
+            "Invalid notary Keychain profile",
+        )
+        return _NotaryAuth(("--keychain-profile", profile))
+
+    check(
+        re.fullmatch(r"[A-Z0-9]{10}", key_id or "")
+        and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", issuer or ""),
+        "Configure a Keychain profile or a complete App Store Connect team key reference",
+    )
+    try:
+        home = Path.home()
+        if not home.is_absolute() or ".." in home.parts:
+            raise ValueError
+        path = home / ".appstoreconnect" / "private_keys" / f"AuthKey_{key_id}.p8"
+        # Walk from the filesystem root so a symlinked ancestor is rejected
+        # before looking up any descendant. No glob, open, copy or key parsing.
+        for parent in reversed(path.parents):
+            folder = parent.lstat()
+            if not stat.S_ISDIR(folder.st_mode):
+                raise ValueError
+            if parent.is_relative_to(home) and (folder.st_uid != os.getuid() or folder.st_mode & 0o022):
+                raise ValueError
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) not in (0o400, 0o600) or not info.st_size
+                or getattr(info, "st_flags", 0) & getattr(stat, "SF_DATALESS", 0x40000000)):
+            raise ValueError
+    except (OSError, ValueError, RuntimeError):
+        raise _ReleaseError("Team key must be a local, owner-only regular file in the standard directory") from None
+    return _NotaryAuth(
+        ("--key", str(path), "--key-id", key_id, "--issuer", issuer),
+        (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns),
+    )
+
+
 def doctor(tag):
-    found = identities()
+    try:
+        found = identities()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        found = set()
     try:
         configured = pins() in found
     except RuntimeError:
@@ -98,23 +174,30 @@ def doctor(tag):
     try:
         check_release(tag)
         aligned = True
-    except RuntimeError:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         aligned = False
+    try:
+        auth = notary_auth()
+    except RuntimeError:
+        auth = None
     capabilities = {
-        "release": tag,
+        "release": tag if re.fullmatch(r"v\d+\.\d+\.\d+(?:-beta\.\d+)?", tag) else None,
         "new_version_aligned": aligned,
         "developer_id_application_count": len(found),
         "approved_identity_present": configured,
-        "notary_profile_configured": bool(os.getenv("RM_NOTARY_PROFILE")),
+        "notary_profile_configured": bool(auth and not auth.metadata),
+        "notary_team_key_configured": bool(auth and auth.metadata),
+        "notary_credentials_configured": auth is not None,
     }
     for command in ("notarytool", "stapler"):
         try:
             run("/usr/bin/xcrun", "--find", command)
             capabilities[command] = True
-        except RuntimeError:
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             capabilities[command] = False
     print(json.dumps(capabilities, indent=2))
-    return 0 if all(capabilities.values()) else 2
+    ready = aligned and configured and auth and capabilities["notarytool"] and capabilities["stapler"]
+    return 0 if ready else 2
 
 
 def nested_code(app):
@@ -205,10 +288,12 @@ def check_bundle(app, tag):
         "Wrong bundle, preview or stale version",
     )
     build = str(info.get("CFBundleVersion", ""))
+    beta = re.fullmatch(r"v0\.5\.0-beta\.([1-9]\d*)", tag)
     check(
         info.get("CFBundleShortVersionString") == tag[1:].split("-")[0]
         and build.isdecimal()
-        and int(build) > 5008,
+        and int(build) > 5008
+        and (not beta or build == str(5000 + int(beta[1]))),
         "Update the native app version and build",
     )
     site = app / "Contents/Resources/runtime/lib/python3.12/site-packages"
@@ -241,7 +326,7 @@ def prepare(dmg, tag):
         env = {
             k: v
             for k, v in os.environ.items()
-            if not k.startswith(("RAW_MEMORY_", "RM_ORG_", "RM_NOTARY_"))
+            if not k.startswith(("RAW_MEMORY_", *_CREDENTIAL_PREFIXES))
         }
         env.update(SIGN_IDENTITY="-", UV_OFFLINE="1")
         run(
@@ -294,30 +379,68 @@ def package_image(app, dmg):
         os.link(candidate, dmg)
 
 
+def _notary_request(action, target, auth):
+    check(notary_auth() == auth, "Notary credentials changed during verification")
+    options = (*auth.options, "--no-progress", "--output-format", "json")
+    try:
+        if action == "submit":
+            result = run(
+                "/usr/bin/xcrun", "notarytool", "submit", target, "--no-wait", *options, timeout=1800
+            )
+        else:
+            result = run(
+                "/usr/bin/xcrun", "notarytool", "wait", target, *options, "--timeout", "45m", timeout=2800
+            )
+        response = json.loads(result.stdout)
+        if not isinstance(response, dict):
+            raise ValueError
+        if action == "submit":
+            return str(uuid.UUID(response["id"]))
+        if "id" in response and str(uuid.UUID(response["id"])) != target:
+            raise ValueError
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise TimeoutError("Apple notarization request timed out") from None
+    except Exception:
+        # Tool exceptions and malformed JSON can contain echoed credentials.
+        raise _ReleaseError("Apple notarization request failed or returned an invalid response") from None
+    check(response.get("status") == "Accepted", "Apple did not accept this submission")
+
+
 def notarize(dmg):
-    profile = os.getenv("RM_NOTARY_PROFILE", "")
-    check(profile and not profile.startswith("-"), "Set the Keychain profile name")
+    try:
+        _notarize(dmg)
+    except _ReleaseError:
+        raise
+    except TimeoutError:
+        raise TimeoutError("Apple notarization request timed out") from None
+    except Exception:
+        raise _ReleaseError("Unable to verify or notarize the private candidate") from None
+
+
+def _notarize(dmg):
+    auth = notary_auth()
     verify_signature(dmg, image=True)
     submission = dmg.with_suffix(".submission.json")
     digest = sha256(dmg)
-    options = ("--keychain-profile", profile, "--no-progress", "--output-format", "json")
     check(not submission.is_symlink(), "Invalid submission record")
     if submission.exists():
-        state = json.loads(submission.read_text())
-        check(state["sha256"] == digest, "Changed candidate. Refusing to reuse a submission.")
-        job = str(uuid.UUID(state["id"]))
+        try:
+            state = json.loads(submission.read_text())
+            if not isinstance(state, dict):
+                raise ValueError
+            check(state.get("sha256") == digest, "Changed candidate. Refusing to reuse a submission.")
+            job = str(uuid.UUID(state["id"]))
+        except (AttributeError, KeyError, OSError, ValueError, TypeError):
+            raise _ReleaseError("Invalid submission record") from None
     else:
-        result = run(
-            "/usr/bin/xcrun", "notarytool", "submit", dmg, "--no-wait", *options, timeout=1800
-        )
-        job = str(uuid.UUID(json.loads(result.stdout)["id"]))
-        with submission.open("x", encoding="utf-8") as file:
-            json.dump({"id": job, "sha256": digest}, file)
-    result = run(
-        "/usr/bin/xcrun", "notarytool", "wait", job, *options, "--timeout", "45m", timeout=2800
-    )
-    response = json.loads(result.stdout)
-    check(response.get("status") == "Accepted", "Apple did not accept this submission")
+        job = _notary_request("submit", dmg, auth)
+        try:
+            fd = os.open(submission, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                json.dump({"id": job, "sha256": digest}, file)
+        except OSError:
+            raise _ReleaseError("Could not save the private submission record") from None
+    _notary_request("wait", job, auth)
     check(sha256(dmg) == digest, "Candidate changed during notarization")
     run("/usr/bin/xcrun", "stapler", "staple", dmg)
 
@@ -387,6 +510,8 @@ def check_app_ticket(app):
 
 def prepare_final(source, final, tag):
     """Preserve the first notarized image and staple only its detached, verified app copy."""
+    check(final.resolve() == final and (not final.exists() or final.is_file()),
+          "Unsafe final image or symlink")
     submission = final.with_suffix(".submission.json")
     check(
         not submission.is_symlink() and (not submission.exists() or final.is_file()),
@@ -475,7 +600,7 @@ def receipt(dmg, tag):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "action", choices=("doctor", "sign", "notarize", "finalize", "verify", "site-receipt")
     )
@@ -501,21 +626,35 @@ def main(argv=None):
         prepare(dmg, tag)
         print("Private signed candidate only. No submission or website approval.")
         return 0
+    source = dmg
     if args.action in ("verify", "site-receipt") and final.parent.exists():
         dmg = final
-    check(dmg.is_file() and not dmg.is_symlink(), "Missing private candidate")
+    check(dmg.is_file() and not dmg.is_symlink() and dmg.stat().st_nlink == 1,
+          "Missing private candidate or unsafe link")
     if args.action == "site-receipt":
         check(args.approve_download, "Explicit --approve-download required after release approval")
     initial = args.action == "notarize"
     binary = None
+    if dmg == final:
+        # A later verification is a new process. Recover the original binary
+        # identity from the first notarized image before executing the final app.
+        check(source.is_file() and source.resolve() == source and source.stat().st_nlink == 1,
+              "Missing signed source or unsafe link")
+        original = sha256(source)
+        with relocated_app(source, tag, notarized=True) as app:
+            binary = sha256(app / "Contents/MacOS/RawMemoryApp")
+        check(sha256(source) == original, "Source changed during verification")
     if initial or args.action == "finalize":
         check(args.submit_to_apple, "Explicit --submit-to-apple required for external upload")
+        pins()
+        notary_auth()
         if not initial:
             binary = prepare_final(dmg, final, tag)
             if binary:
                 dmg = final
         if initial or binary:
-            check(dmg.is_file() and dmg.stat().st_nlink == 1, "Unsafe candidate for notarization")
+            check(dmg.resolve() == dmg and dmg.is_file() and dmg.stat().st_nlink == 1,
+                  "Unsafe candidate for notarization")
             digest = sha256(dmg)
             verify_image(dmg, tag, notarized=False, initial=initial, expected_binary=binary)
             check(digest == sha256(dmg), "Candidate changed before notarization")
@@ -542,16 +681,9 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (
-        RuntimeError,
-        ValueError,
-        OSError,
-        KeyError,
-        TypeError,
-        subprocess.SubprocessError,
-    ) as error:
-        print(
-            str(error) if isinstance(error, RuntimeError) else "Candidate check failed",
-            file=sys.stderr,
-        )
+    except _ReleaseError as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)
+    except Exception:
+        print("Candidate check failed", file=sys.stderr)
         sys.exit(1)

@@ -375,9 +375,10 @@ def test_defect3_codex_jsonl_unwrap_and_usage_parsing_with_stderr_fallback() -> 
 
 
 def test_defect1_and_3_codex_end_to_end_persists_tokens_in_dream_runs_and_backfill(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, connect_test_agents
 ) -> None:
     store = HubStore(tmp_path)
+    connect_test_agents(store.data_dir, "codex")
     try:
         r1 = _seed_episode(
             store,
@@ -536,10 +537,11 @@ def test_defect1_and_3_codex_end_to_end_persists_tokens_in_dream_runs_and_backfi
 
 
 def test_defect2_agy_standard_25_episodes_subbatches_without_timeout_and_dedups(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, connect_test_agents
 ) -> None:
     """25 dense multi-turn episodes (~70 KB) on `agy` standard tier must adaptively sub-batch without timing out."""
     store = HubStore(tmp_path)
+    connect_test_agents(store.data_dir, "antigravity")
     try:
         seeded: list[dict[str, Any]] = []
         for idx in range(25):
@@ -736,11 +738,12 @@ def test_defect2_linked_clipboard_submission_episodes_stay_in_same_subbatch() ->
 
 
 def test_defect2_reactive_timeout_split_and_concurrent_append_withdrawal_invariants(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, connect_test_agents
 ) -> None:
     """Tests reactive binary split on timeout + L10 live-append deferral + fail-closed withdrawal abort."""
     # Part A: Reactive timeout split (6 episodes start in 1 batch, time out, split into 3+3, succeed!)
     store_a = HubStore(tmp_path / "hub_split")
+    connect_test_agents(store_a.data_dir, "antigravity")
     try:
         rows_a = [
             _seed_episode(
@@ -819,6 +822,7 @@ def test_defect2_reactive_timeout_split_and_concurrent_append_withdrawal_invaria
 
     # Part B: Withdrawal between sub-batch 1 and sub-batch 2 aborts BEFORE launching sub-batch 2
     store_b = HubStore(tmp_path / "hub_withdraw")
+    connect_test_agents(store_b.data_dir, "antigravity")
     try:
         rows_b: list[dict[str, Any]] = []
         for i in range(12):
@@ -1003,7 +1007,7 @@ def test_review_finding1_merge_rejects_invalid_first_seen_items_across_all_secti
 
 
 def test_review_finding2_sibling_codex_fallbacks_in_knowledge_vault_and_cards(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, connect_test_agents
 ) -> None:
     """Both `knowledge_vault` and `knowledge_cards` must strip rejected codex flags (`--json`/`-c`) on retry."""
     # 1. knowledge_vault sibling fallback (standard tier where v_model=None, v_effort="medium")
@@ -1013,6 +1017,7 @@ def test_review_finding2_sibling_codex_fallbacks_in_knowledge_vault_and_cards(
     (vault_dir / "wiki").mkdir()
     save_dream_config(tmp_path, {"enabled": True, "runner_mode": "codex", "model_tier": "standard"})
     mgr = KnowledgeVaultManager(tmp_path)
+    connect_test_agents(tmp_path, "codex")
     mgr.update_config({"vault_path": str(vault_dir), "runner_mode": "codex"})
     monkeypatch.setattr(
         kv_mod,
@@ -1039,6 +1044,7 @@ def test_review_finding2_sibling_codex_fallbacks_in_knowledge_vault_and_cards(
     # 2. knowledge_cards sibling fallback
     kc_dir = tmp_path / "kc_data"
     kc_dir.mkdir()
+    connect_test_agents(kc_dir, "codex")
     save_dream_config(kc_dir, {"enabled": True, "runner_mode": "codex", "model_tier": "standard"})
     kstore = KnowledgeCardStore(kc_dir)
     kc_mod._RUNNER_COOLDOWN_UNTIL.clear()
@@ -1072,10 +1078,11 @@ def test_review_finding2_sibling_codex_fallbacks_in_knowledge_vault_and_cards(
 
 
 def test_review_finding3_runner_wall_clock_deadline_and_split_cap_failover(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, connect_test_agents
 ) -> None:
     """Runner-wide split cap (`<2`) & wall-clock deadline (`<90s` remaining) bound retries and trigger failover."""
     store = HubStore(tmp_path)
+    connect_test_agents(tmp_path, "antigravity", "codex")
     try:
         rows = [
             _seed_episode(
@@ -1155,6 +1162,7 @@ def test_review_finding3_runner_wall_clock_deadline_and_split_cap_failover(
 
     # Also verify runner-wide `splits_used < 2` cap independently of wall-clock exhaustion
     store_cap = HubStore(tmp_path / "hub_split_cap")
+    connect_test_agents(store_cap.data_dir, "antigravity")
     try:
         for i in range(8):
             _seed_episode(

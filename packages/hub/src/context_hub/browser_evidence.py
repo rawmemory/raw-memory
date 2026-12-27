@@ -275,13 +275,15 @@ def _owner_records(conn: sqlite3.Connection, connector: str, keys: list[str]):
             AND source_id IN ({','.join('?' for _ in keys)})""",
         [connector, now_ms(), *keys],
     ):
-        if connector == "browser-mv3" and row[3] != "local_only":
-            continue
         try:
             rec = json.loads(row[2])
         except (ValueError, TypeError):
             continue
         if isinstance(rec, dict):
+            if connector == "browser-mv3" and row[3] != "local_only":
+                privacy = rec.get("privacy")
+                if not isinstance(privacy, dict) or privacy.get("device_bound") is not True:
+                    continue
             yield row[0], row[1], rec
 
 

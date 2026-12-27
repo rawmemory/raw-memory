@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from contextlib import closing
 
@@ -12,6 +13,11 @@ from context_collectors import capture_audit
 from context_collectors.ai_chat import AIChatCollector, AIChatPaths
 from context_collectors.runtime import DirectHubSink, HubCheckpointStore
 from context_hub.store import HubStore
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 
 def _line(file, outer, now, **payload):
@@ -25,7 +31,7 @@ def history(tmp_path, monkeypatch):
     logs = tmp_path / "source"
     logs.mkdir()
     file = logs / "rollout-sample.jsonl"
-    _line(file, "session_meta", now, id="private-session")
+    _line(file, "session_meta", now, id="private-session", source="cli")
     collector = AIChatCollector(paths=AIChatPaths(codex_sessions=logs, enabled_providers=("codex",)))
     monkeypatch.setattr(capture_audit, "AIChatCollector", lambda **kw: collector)
     with closing(HubStore(tmp_path / "hub")) as store:
@@ -38,6 +44,70 @@ def _native(file, now, body, role="user"):
     _line(file, "event_msg", now, type="item_completed", thread_id="private-session",
           item={"type": "UserMessage" if role == "user" else "AgentMessage", "id": "native-id",
                 "content": [{"type": "text", "text": body}]})
+
+
+@pytest.mark.parametrize("suffix", [".zst", ".zstd"])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_compressed_rollout_needs_no_shell_decoder_and_rejects_partial_frames(history, monkeypatch, suffix, parallel):
+    now, file, store, sync = history
+    compressed = file.with_name(file.name + suffix)
+    first = zstd.compress(file.read_bytes())
+    file.write_bytes(b"")
+    _line(file, "event_msg", now, type="user_message", message="Local frame")
+    second = zstd.compress(file.read_bytes())
+    file.unlink()
+    monkeypatch.setenv("PATH", "/nonexistent")
+    monkeypatch.setattr(capture_audit, "_parallel", lambda jobs: parallel)
+    compressed.write_bytes(first + second[:-1])
+    assert sync().skipped_errors == 1
+    assert not store.list_raw() and not HubCheckpointStore(store).get_all("ai_chat")
+    compressed.write_bytes(first + second)
+    assert sync().created == 1
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat")
+    assert result["status"] == "compared" and result["sources"]["fully_matched"] == 1
+    assert result["counts"]["eligible"] == result["counts"]["matched"] == 1
+    assert sync().events_emitted == 0
+
+
+def test_reverse_inventory_separates_repacked_pending_and_missing_sessions(history):
+    now, file, store, sync = history
+    file.unlink()
+    paths = []
+    for i in range(4):
+        sid = f"00000000-0000-0000-0000-{i:012d}"
+        path = file.with_name(f"rollout-{sid}.jsonl")
+        _line(path, "session_meta", now, id=sid)
+        _line(path, "event_msg", now, type="user_message", message=f"Synthetic turn {i}")
+        paths.append(path)
+    assert sync().created == 4
+    original = paths[1]
+    original.with_suffix(".jsonl.zst").write_bytes(zstd.compress(original.read_bytes()))
+    original.unlink()
+    assert sync().created == 0
+    paths[2].unlink()
+    _line(paths[3], "event_msg", now + 1, type="agent_message", message="In progress")
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat")
+    assert result["status"] == "partial" and result["counts"]["matched"] == 2
+    stats = result["sources"]
+    assert stats["compressed_replacement_candidates"] == 1
+    assert stats["pending_or_changed"] == stats["previously_tracked_unseen"] == 1
+    assert stats["indexed_only_turns"] == 2
+    assert stats["indexed_only_pending_session"] == stats["indexed_only_unseen_session"] == 1
+    assert "00000000-" not in json.dumps(result)
+
+
+def test_same_assistant_text_with_reused_identity_is_a_conflict_not_two_matches(history):
+    now, file, store, sync = history
+    for stamp in (now, now + 55_000):
+        _line(file, "event_msg", stamp, type="agent_message", id="repeated", message="Same assistant sentence")
+    sync()
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat")
+    assert result["status"] == "partial" and result["counts"]["eligible"] == 0
+    stats = result["sources"]
+    assert stats["identity_conflicts"] == stats["conflict_same_assistant_text"] == stats["conflict_one_receipt"] == 1
+    assert stats["conflicting_time"] == stats["conflicting_order"] == 1
+    assert stats["conflicting_body"] == stats["conflicting_role"] == 0
+    assert "Same assistant" not in json.dumps(result)
 
 
 @pytest.mark.parametrize("role", ["user", "assistant"])
@@ -124,7 +194,7 @@ def test_worker_rejects_unbounded_or_unverifiable_echoes(copies):
 
     row = ["a" * 64, 10000, False, True, "b" * 64, "user", 3, copies]
     with pytest.raises(ValueError):
-        _validate(json.dumps([0, [row], 0, 0]).encode(), 1, 10001)
+        _validate(json.dumps([0, [row], 0, 0, 0, 0]).encode(), 1, 10001)
 
 
 def test_two_wire_lines_can_have_the_same_single_withdrawal(history):

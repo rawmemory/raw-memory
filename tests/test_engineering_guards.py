@@ -169,9 +169,11 @@ def test_atomic_io_and_corrupt_json_fail_closed_backup(tmp_path: Path) -> None:
     assert len(backups) == 1
     assert backups[0].read_text(encoding="utf-8") == "{broken json!!!"
 
-    # Saving after recovery writes cleanly atomically
-    save_chat_allowlist(al_path, {**loaded_al, "allow_sessions": ["sess_1"]})
-    assert load_chat_allowlist(al_path)["allow_sessions"] == ["sess_1"]
+    # A broken policy cannot be overwritten by a routine edit. Only an
+    # explicit replacement of the configuration is accepted.
+    assert loaded_al["config_error"]
+    save_chat_allowlist(al_path, {"exclude_sessions": ["sess_1"]})
+    assert load_chat_allowlist(al_path)["exclude_sessions"] == ["sess_1"]
 
     # 3. Malformed browser_config.json & PluginManager state.json also fail closed with backup
     br_path = tmp_path / "browser_config.json"
@@ -265,7 +267,14 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
     assert eng_swift.count("connectionProxyDictionary = [:]") >= 2
     assert "EKEventStore" in cal_swift
     assert "requestFullAccessToEvents" in cal_swift
-    assert 'defaultPrivacyTier: String = "local_only"' in cal_swift
+    assert "defaultPrivacyTier" not in cal_swift + wb_swift + state_swift
+    assert '["tier": "shareable", "device_bound": true]' in cal_swift
+    assert cal_swift.count('"privacy": Self.capturePrivacy') == 2
+    assert cal_swift.index("guard health.deviceBoundSupported") < cal_swift.index("let calOK = await")
+    assert 'EngineHealth.reportsDeviceBoundSupport(obj["device_bound_supported"])' in eng_swift
+    assert 'guard health.ok, health.deviceBoundSupported, canContactWorkbench' in eng_swift
+    assert 'Self.isBlockedWindow(appName: appName, bundleID: bundleID, windowTitle: meta.title)' in focus_swift
+    assert "filter(Self.canReplay)" in focus_swift
     assert "calendarTruncated" in cal_swift
     assert "has_due_date" in cal_swift
     assert "focus_pending_queue.json" in focus_swift
@@ -298,6 +307,8 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
     menubar_swift = (_REPO_ROOT / "native/RawMemoryApp/Sources/RawMemoryApp/MenuBarView.swift").read_text(
         encoding="utf-8"
     )
+    assert "onTogglePrivacy" not in menubar_swift
+    assert "toggleRecentEventPrivacy" not in state_swift
     assert "blindDelegateArmed" in menubar_swift
     assert "lockVault(fullLock: true)" in menubar_swift
     assert "enableBlindDelegate(passphrase: nil)" in menubar_swift
@@ -345,7 +356,7 @@ def test_privacy_promote_ai_session_cascade_and_memory_annotate_guards(tmp_path:
     store = HubStore(hub_dir)
     ts = now_ms()
 
-    # 1. REC-99a: Promoting a local_only raw event MUST inherit local_only even if client asks for shareable
+    # 1. Markdown cannot accept local-only evidence, even if the client asks to promote it.
     r_local = store.ingest_event(
         RawEventIn(
             source="ai_chat",
@@ -387,8 +398,7 @@ def test_privacy_promote_ai_session_cascade_and_memory_annotate_guards(tmp_path:
             "privacy_tier": "shareable",
         },
     )
-    assert prom_local.status_code == 200
-    assert prom_local.json()["privacy_tier"] == "local_only"
+    assert prom_local.status_code == 403
     assert store.list_memories(agent=True) == []
 
     # 2. REC-99b: Promote a shareable turn -> then revoke entire AI session -> returns 200 & cascades to memory
@@ -412,12 +422,21 @@ def test_privacy_promote_ai_session_cascade_and_memory_annotate_guards(tmp_path:
         "/api/channels/ai_chat/session/privacy",
         json={"session_id": "ai_sess_priv", "tier": "local_only"},
     )
-    assert rev.status_code == 200
-    assert rev.json()["updated"] == 2
+    assert rev.status_code == 410
+    assert len(store.list_memories(agent=True)) == 1
+    path = "/api/channels/ai_chat/session/ai_sess_priv"
+    assert client.delete(path, params={"expected_count": 1}).status_code == 409
+    assert client.delete(path, params={"expected_count": 2}).json()["deleted"] == 2
     assert store.list_memories(agent=True) == []
 
     # 3. REC-100: Editing only title via /api/timeline/memory/annotate preserves project, scope, and expires_at
     exp_ts = ts + 86_400_000
+    fresh = store.ingest_event(RawEventIn(
+        source="notes.manual", kind="note", actor="self", t_start=ts,
+        content={"title": "Fresh evidence", "text": "Original body"},
+        provenance=Provenance(connector="manual", source_id="fresh-note"),
+        privacy=Privacy(tier="shareable"),
+    ))
     mem = store.save_manual_memory(
         MemoryCurationIn(
             kind="fact",
@@ -426,14 +445,15 @@ def test_privacy_promote_ai_session_cascade_and_memory_annotate_guards(tmp_path:
             project="alpha_proj",
             scope="project",
             expires_at=exp_ts,
-            evidence_ids=[r_share["event"]["id"]],
+            evidence_ids=[fresh["event"]["id"]],
         ),
         author="owner",
         allow_local_only=True,
     )
     ann = client.post(
         "/api/timeline/memory/annotate",
-        json={"artifact_type": "memory", "target_id": mem["id"], "title": "Updated title"},
+        json={"artifact_type": "memory", "target_id": mem["id"], "title": "Updated title",
+              "expected_sha256": mem["sha256"]},
     )
     assert ann.status_code == 200
     after = next(m for m in store.list_memories(agent=False) if m["id"] == mem["id"])
@@ -518,13 +538,16 @@ def test_im_source_isolation_merge_safety_and_vault_attachment_policy(tmp_path: 
     assert len(msgs_a["items"]) == 1
     assert msgs_a["items"][0]["id"] == a1_id
 
-    # Allowlisting im.alpha must NOT touch im.beta
+    # A stale write or an ambiguous project map may not affect a second source.
     r_al = client.post(
         "/api/channels/chat/allowlist",
         json={"session_id": "shared_room", "allow": True, "tier": "shareable", "source": "im.alpha"},
     )
-    assert r_al.status_code == 200
-    assert store.get_raw(a1_id, agent=False)["privacy"]["tier"] == "shareable"
+    assert r_al.status_code == 410
+    assert client.post("/api/channels/chat/project", json={
+        "session_ids": ["shared_room"], "source": "im.alpha", "project": "only-a",
+    }).status_code == 409
+    assert store.get_raw(a1_id, agent=False)["privacy"]["tier"] == "local_only"
     assert store.get_raw(b1_id, agent=False)["privacy"]["tier"] == "local_only"
 
     # Merging merge_src -> shared_room in im.alpha preserves a2 (100s apart + evidence-referenced) AND keeps it local_only!

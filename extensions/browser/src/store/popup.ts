@@ -198,6 +198,9 @@ action('undo', async () => {
   const clip = last;
   const result = await emit('REVOKE_EVENT', clip).catch(() => null);
   if (last !== clip) return;
+  if (result?.error === 'permission_denied' || result?.error === 'forbidden') {
+    return notice(t('未确认撤销，请在工作台核对并删除。', 'Undo unconfirmed. Check Workbench and delete the clip there if present.'));
+  }
   if (!result?.ok) return notice(t('未确认撤销，请重试。', 'Undo unconfirmed. Please retry.'), clip);
   notice(result.removedFromSpool && !result.revokedOnHub ?
     t('已从待补传队列移除', 'Removed from pending items') : t('已撤销', 'Undone'));

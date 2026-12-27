@@ -24,7 +24,8 @@ from typing import Any
 
 from packaging.version import InvalidVersion, Version
 
-from context_hub.dream_runner import load_dream_config
+from context_hub.atomic_io import atomic_write_text
+from context_hub.dream_runner import dream_config_path, load_dream_config, save_dream_config
 from context_hub.mcp_server import default_data_dir
 
 from .runtime import open_loopback_aware, read_bounded_response
@@ -297,7 +298,7 @@ def _wheel_version_key(wheel_path: Path) -> tuple[int, Version, int, str]:
     return (valid, parsed, mtime_ns, wheel_path.name)
 
 
-def _atomic_write_plist(plist_path: Path, plist_obj: dict[str, Any]) -> None:
+def _atomic_write_plist(plist_path: Path, plist_obj: dict[str, Any], *, create_only: bool = False) -> None:
     """Atomically write a LaunchAgent plist, rejecting symlinked targets (L6)."""
     if plist_path.is_symlink():
         raise OSError(f"Refusing to overwrite symlinked LaunchAgent plist: {plist_path}")
@@ -319,7 +320,12 @@ def _atomic_write_plist(plist_path: Path, plist_obj: dict[str, Any]) -> None:
             raise
     try:
         os.chmod(tmp_path, 0o644)
-        os.replace(tmp_path, plist_path)
+        if create_only:
+            # Publish the complete file only if another installation hasn't claimed this label.
+            os.link(tmp_path, plist_path)
+            tmp_path.unlink()
+        else:
+            os.replace(tmp_path, plist_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -632,15 +638,157 @@ def sync_dream_launchagent(
     return entry
 
 
+def _app_dream_plist(data_dir: Path, runtime_bin: Path, cfg: dict[str, Any]) -> dict[str, Any]:
+    # Unlike CLI service installation, a desktop opt-in must never discover a
+    # command from the old data directory, PATH, or another Python environment.
+    obj = build_dream_launchagent_plist(
+        program_arguments=[
+            str(runtime_bin / "raw-memory"), "--data-dir", str(data_dir),
+            "dream", "run", "--trigger", "scheduled", "--if-due",
+        ],
+        log_dir=data_dir / "logs",
+        data_dir=data_dir,
+        schedule_hour=cfg["schedule_hour"],
+        schedule_minute=cfg["schedule_minute"],
+        runtime_bin_dir=runtime_bin,
+    )
+    obj["EnvironmentVariables"]["RAW_MEMORY_STANDALONE_DREAM"] = "1"
+    return obj
+
+
+def app_dream_state(data_dir: Path, runtime_bin: Path, cfg: dict[str, Any]) -> str:
+    """Inspect only the local registration. An installed file is not proof of a loaded job."""
+    path = default_launch_agents_dir() / f"{DREAM_LABEL}.plist"
+    try:
+        if (
+            platform.system() != "Darwin" or data_dir != default_data_dir().resolve()
+            or any(p.is_symlink() for p in (path.parent, path.parent.parent, dream_config_path(data_dir)))
+            or runtime_bin != Path(sys.prefix) / "bin" or not runtime_bin.is_absolute()
+            or not (runtime_bin.parent / ".raw-memory-bundled").is_file()
+            or (runtime_bin.parent / ".raw-memory-bundled").is_symlink()
+            or any(p.is_symlink() for p in (runtime_bin, runtime_bin.parent, runtime_bin.parents[1], runtime_bin.parents[2]))
+            or not (runtime_bin / "raw-memory").is_file() or not os.access(runtime_bin / "raw-memory", os.X_OK)
+            or (runtime_bin / "raw-memory").is_symlink()
+        ):
+            return "unavailable"
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            return "off"
+        if (
+            stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1
+            and st.st_size <= 65536 and cfg["enabled"]
+            and path.read_bytes() == plistlib.dumps(_app_dream_plist(data_dir, runtime_bin, cfg))
+        ):
+            return "configured"
+        return "conflict"
+    except (OSError, ValueError, RuntimeError):
+        return "unavailable"
+
+
+class DreamScheduleError(RuntimeError):
+    """A safe message for the person editing the desktop schedule."""
+
+
+def update_app_dream_schedule(
+    data_dir: Path, runtime_bin: Path, current: dict[str, Any], patch: dict[str, Any], action: str,
+) -> dict[str, Any]:
+    """Synchronize an explicit desktop schedule edit without taking over another installation."""
+    path = default_launch_agents_dir() / f"{DREAM_LABEL}.plist"
+    domain = _launchctl_domain()
+    before = "off" if action == "enable" else "configured"
+    config_path = dream_config_path(data_dir)
+    conflict = "无法确认原定时任务属于当前应用。请在创建任务的安装版本中管理。"
+    logs = data_dir / "logs"
+    if action != "pause" and (logs.is_symlink() or any((logs / name).is_symlink() for name in DREAM_LOG_FILENAMES)):
+        raise DreamScheduleError("请先检查定时整理日志的保存位置。")
+
+    def ctl(*args: str) -> tuple[int, str, str]:
+        return _run_launchctl(list(args), system_binary=True)
+
+    def check_owner() -> None:
+        if app_dream_state(data_dir, runtime_bin, current) != before or load_dream_config(data_dir) != current:
+            raise DreamScheduleError("整理设置已改变，请刷新后再试。")
+
+    def loaded() -> bool:
+        rc, output, _ = ctl("print", f"{domain}/{DREAM_LABEL}")
+        if rc == 113:  # Service not found. A failed or ambiguous probe is not an empty slot.
+            return False
+        fields = {line.strip() for line in output.splitlines()}
+        if rc or before != "configured" or not {
+            f"path = {path}", f"program = {runtime_bin / 'raw-memory'}",
+            "RAW_MEMORY_STANDALONE_DREAM => 1", f"CONTEXT_HUB_DATA_DIR => {data_dir}",
+        } <= fields:
+            raise DreamScheduleError(conflict)
+        return True
+
+    check_owner()
+    was_loaded = loaded()
+    check_owner()
+    previous = config_path.read_text(encoding="utf-8") if config_path.exists() else None
+    old = _app_dream_plist(data_dir, runtime_bin, current) if before == "configured" else None
+    if was_loaded:
+        if ctl("bootout", domain, str(path))[0]:
+            raise DreamScheduleError("无法停止原定时任务，设置未保存。请检查 macOS 后台项目。")
+        # launchd tears down a service asynchronously. Don't replace a file
+        # still used by a running service or assume another job is ours.
+        for _ in range(10):
+            if not loaded():
+                break
+            time.sleep(0.2)
+        else:
+            raise DreamScheduleError("macOS 仍在停止原任务，设置未保存。请稍后重试。")
+    removed = written = saved = False
+    try:
+        check_owner()
+        if old:
+            path.unlink()
+            removed = True
+        cfg = save_dream_config(data_dir, patch)
+        saved = True
+        if action != "pause":
+            logs.mkdir(exist_ok=True, mode=0o700)
+            if app_dream_state(data_dir, runtime_bin, cfg) != "off":
+                raise OSError("schedule changed before publication")
+            obj = _app_dream_plist(data_dir, runtime_bin, cfg)
+            _atomic_write_plist(path, obj, create_only=True)
+            written = True
+            if app_dream_state(data_dir, runtime_bin, cfg) != "configured" or load_dream_config(data_dir) != cfg:
+                raise OSError("schedule changed before bootstrap")
+            if ctl("bootstrap", domain, str(path))[0]:
+                raise OSError("bootstrap failed")
+        return cfg
+    except Exception as exc:
+        try:
+            if saved:
+                if config_path.is_symlink() or load_dream_config(data_dir) != cfg:
+                    raise OSError("configuration changed during update")
+                if previous is None:
+                    config_path.unlink()
+                else:
+                    atomic_write_text(config_path, previous, mode=0o600)
+            if written and not path.is_symlink() and path.read_bytes() == plistlib.dumps(obj):
+                path.unlink()
+            if removed and old:
+                _atomic_write_plist(path, old, create_only=True)
+            if was_loaded:
+                check_owner()
+                if ctl("bootstrap", domain, str(path))[0]:
+                    raise OSError("rollback failed")
+        except Exception as rollback:
+            raise DreamScheduleError("定时更新失败，无法确认原任务已恢复。请检查 macOS 后台项目。") from rollback
+        raise DreamScheduleError("定时更新失败，已保留原设置。请检查 macOS 后台项目。") from exc
+
+
 def _launchctl_domain() -> str:
     return f"gui/{os.getuid()}"
 
 
-def _run_launchctl(args: list[str]) -> tuple[int, str, str]:
+def _run_launchctl(args: list[str], *, system_binary: bool = False) -> tuple[int, str, str]:
     clean_env = {k: v for k, v in os.environ.items() if k not in {"TMPDIR", "TEMP", "TMP"}}
     try:
         proc = subprocess.run(
-            ["launchctl", *args],
+            ["/bin/launchctl" if system_binary else "launchctl", *args],
             capture_output=True,
             text=True,
             timeout=10.0,

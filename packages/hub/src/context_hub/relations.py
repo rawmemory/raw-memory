@@ -26,7 +26,7 @@ from collections import defaultdict
 from email.utils import parseaddr
 from typing import TYPE_CHECKING, Any
 
-from . import browser_ingest
+from . import archive_references, browser_ingest
 from .agent_pause import paused as _agent_paused
 from .anchors import is_generic_doc_basename, is_valid_issue_tracker_key
 from .entity_registry import (
@@ -49,6 +49,7 @@ from .evidence_visibility import (
 )
 from .meeting_context import compute_time_overlap, is_meeting_candidate_row
 from .models import new_ulid, now_ms
+from .overview_query import parse_overview
 from .tokenizer import _WORD_RUN, _en_stem, extract_salient_query_units, normalize_text
 from .tool_signal import is_mechanical_ai_tool_record
 from .work_lifecycle import delivery_stage, is_production_shipment
@@ -2092,7 +2093,7 @@ def _expired_prunable_raw_sql(alias: str, at_ms: int) -> str:
     )
     return (
         f"{p}deleted = 0 AND {ttl} IS NOT NULL AND {ttl} <= {int(at_ms)} "
-        f"AND NOT {published} AND NOT {scheduled}"
+        f"AND NOT COALESCE({published}, 0) AND NOT COALESCE({scheduled}, 0)"
     )
 
 
@@ -4388,7 +4389,7 @@ def query_cross_channel_relations(
                 {
                     "stage": wk_stage or "linked",
                     "event_id": rid,
-                    "source": row["source"],
+                    "source": archive_references.evidence_source(row),
                     "kind": row["kind"],
                     "t_start": int(row["t_start"] or 0),
                     "title": row_title,
@@ -4414,7 +4415,7 @@ def query_cross_channel_relations(
         tl_item: dict[str, Any] = {
             "id": rid,
             "evidence_id": rid,
-            "source": row["source"],
+            "source": archive_references.evidence_source(row),
             "kind": row["kind"],
             "project": row_project,
             "episode_id": row["episode_id"],
@@ -4985,6 +4986,7 @@ def recall_compact_relations(
         # 1. Extract deterministic structured relation cues from query (work items, anchors, emails, people)
         structured_results: list[dict[str, Any]] = []
         matched_via_structured = False
+        overview = None
         if q_raw:
             wk_cues: list[str] = []
             for m in _QUERY_TRACKER_RE.findall(q_raw):
@@ -5054,7 +5056,7 @@ def recall_compact_relations(
                 # Bounded candidate search over visible events that participate in relation_entities
                 cand_q = conn.execute(
                     f"""SELECT DISTINCT re.event_id, re.entity_type, re.entity_key,
-                                        r.title, {cand_proj_expr},
+                                        r.source, r.kind, r.title, r.t_start, r.t_end, {cand_proj_expr},
                                         CASE WHEN ? THEN '' ELSE substr(COALESCE(r.body_text, ''), 1, 320) END AS snippet
                         FROM relation_entities re
                         JOIN raw_events r ON r.id = re.event_id
@@ -5063,11 +5065,27 @@ def recall_compact_relations(
                         LIMIT 120""",
                     (1 if match_projected_only else 0, *proj_args),
                 ).fetchall()
+                if not match_projected_only:
+                    # Several entities can cite a single event. Count its heading
+                    # once and exclude rival projects before scoring/reserving space.
+                    titles = {r["event_id"]: r["title"] or "" for r in cand_q}
+                    overview = parse_overview(q_raw, titles.values(), context_at=now_ms())
                 matched_wks: list[tuple[float, str]] = []
                 matched_wk_seen: set[str] = set()
                 matched_seeds: list[tuple[float, str]] = []
                 matched_seed_seen: set[str] = set()
                 for cr in cand_q:
+                    if overview and (
+                        not overview.accepts(cr["source"])
+                        or not overview.accepts_kind(cr["kind"])
+                        or not overview.matches_time(cr["t_start"], cr["t_end"])
+                    ):
+                        continue
+                    if overview and not (
+                        overview.matches_background(cr["source"], cr["title"] or "", cr["snippet"])
+                        or overview.mentions(cr["project"] or "")
+                    ):
+                        continue
                     if cr["entity_type"] == "work_item" and normalize_work_item_key(str(cr["entity_key"])) is None:
                         continue
                     clean_ek = _strip_rel_key_prefix(_compact_clean(cr["entity_key"], 120))
@@ -5179,7 +5197,7 @@ def recall_compact_relations(
 
         blob_col = ", r.body_blob_sha256" if has_blob else ""
         strict_rows = conn.execute(
-            f"""SELECT r.id, r.project, r.privacy_tier, r.event_json{blob_col}
+            f"""SELECT r.id, r.source, r.title, r.project, r.privacy_tier, r.event_json{blob_col}
                 FROM json_each(?) x
                 CROSS JOIN raw_events r ON r.id = x.value
                 WHERE {vis_sql}{share_sql}{inferred_sql}
@@ -5189,7 +5207,19 @@ def recall_compact_relations(
 
         blobs = getattr(store, "blobs", None)
         allowed_raw: dict[str, dict[str, Any]] = {}
+        conflicts: set[str] = set()
         for sr in strict_rows:
+            # Following a shared key can add a conflicting update, outside the
+            # initial candidates. Do not keep its status under another citation.
+            if overview and (
+                not overview.accepts(sr["source"])
+                or (
+                    overview.name in normalize_text(sr["title"] or "")
+                    and not overview.matches_title(sr["title"])
+                )
+            ):
+                conflicts.add(str(sr["id"]))
+                continue
             if (
                 has_blob
                 and blobs is not None
@@ -5219,6 +5249,12 @@ def recall_compact_relations(
 
     best_rel_score = 1.0 if matched_via_structured else 0.0
     any_strong_match = bool(matched_via_structured)
+
+    def _evidence(item: dict[str, Any]) -> list[str]:
+        ids = item.get("evidence_ids") or []
+        if not conflicts.isdisjoint(ids):
+            return []
+        return [str(eid) for eid in ids if str(eid) in allowed_raw]
 
     def _matches_item_query(projected_parts: list[str], evidence_ids: list[str]) -> bool:
         nonlocal best_rel_score, any_strong_match
@@ -5264,7 +5300,7 @@ def recall_compact_relations(
             wk_key = str(w.get("work_item_key") or "")
             if not wk_key or wk_key in seen_wk_keys:
                 continue
-            ev_ids = [str(eid) for eid in (w.get("evidence_ids") or []) if str(eid) in allowed_raw]
+            ev_ids = _evidence(w)
             if not ev_ids:
                 continue
             hist = [
@@ -5358,7 +5394,7 @@ def recall_compact_relations(
             sk = str(ex.get("session_key") or "")
             if not sk or sk in seen_exec:
                 continue
-            ev_ids = [str(eid) for eid in (ex.get("evidence_ids") or []) if str(eid) in allowed_raw]
+            ev_ids = _evidence(ex)
             if not ev_ids:
                 continue
             latest_status = _compact_clean(ex.get("latest_status") or "observed", 32) or "observed"
@@ -5448,7 +5484,7 @@ def recall_compact_relations(
             pk = str(p.get("person_key") or "")
             if not pk or pk in seen_people or pk in {"person:self", "self"}:
                 continue
-            ev_ids = [str(eid) for eid in (p.get("evidence_ids") or []) if str(eid) in allowed_raw]
+            ev_ids = _evidence(p)
             if not ev_ids:
                 continue
             # Avoid surfacing unconfirmed scoped mention noise when there's no core relation or direct match

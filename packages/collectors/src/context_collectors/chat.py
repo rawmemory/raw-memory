@@ -17,10 +17,9 @@ Implements strict privacy-by-default ingestion of user-owned exported chat archi
       `(session, timestamp, sender, content, occurrence)` fingerprints when only batch-local
       sequential `localId` (1..N) exists, preventing collisions across overlapping exports while
       preserving `import_batch_sha256` and `record_index` provenance.
-  - Privacy-by-Default Boundary:
-      Every imported conversation defaults to `privacy.tier = "local_only"` unless its
-      session ID or group name appears explicitly in `chat_allowlist.json` (e.g. an opted-in
-      project group), protecting personal DMs from ever leaking into Agent context packs.
+  - Capture boundary:
+      Imports apply exclusions before storage. A manually connected device agent
+      can use new records. Project mappings have no effect on access.
 """
 
 from __future__ import annotations
@@ -40,8 +39,10 @@ import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from context_hub.atomic_io import atomic_write_json, backup_corrupt_file, read_json_dict_safe
+from context_hub.cloud_files import is_placeholder
 from context_hub.models import EventLinkInput, PrivacyTier, RawEventIn
 
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
@@ -76,21 +77,21 @@ _DATE_DIVIDER_RE = re.compile(
 _CHAT_HEADER_SENDER_FIRST_RE = re.compile(
     r"^(?P<sender>[^\n:：]{1,64}?)\s+"
     r"(?:(?P<date>(?:20\d{2}[-/])?\d{1,2}[-/]\d{1,2})\s+)?"
-    r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\s*[:：]?$"
+    r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?)(?P<offset>Z|[+-]\d{2}:?\d{2})?\s*[:：]?$"
 )
 # Pattern 2: "[2026-11-25 14:30:12] 张三: 内容" or "[2026-11-25 14:30:12] 张三:\n内容" or "2026/11/25 14:30 张三：内容"
 _CHAT_INLINE_TS_FIRST_RE = re.compile(
-    r"^\[?(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\]?\s+"
+    r"^\[?(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+(?P<time>\d{1,2}:\d{2}(?::\d{2})?)(?P<offset>Z|[+-]\d{2}:?\d{2})?\]?\s+"
     r"(?P<sender>[^:：\n]{1,64}?)\s*[:：]\s*(?P<body>.*)$"
 )
 # Pattern 2b (quoted sender header): "2026-11-25 14:30:00 '发送者'"
 _CHAT_QUOTED_SENDER_HDR_RE = re.compile(
-    r"^(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\s+'(?P<sender>[^']{1,64})'\s*$"
+    r"^(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+(?P<time>\d{1,2}:\d{2}(?::\d{2})?)(?P<offset>Z|[+-]\d{2}:?\d{2})?\s+'(?P<sender>[^']{1,64})'\s*$"
 )
 # Pattern 3: "张三 2026/11/25 14:30: 内容"
 _CHAT_INLINE_SENDER_FIRST_RE = re.compile(
     r"^(?P<sender>[^:：\n]{1,64}?)\s+(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+"
-    r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\s*[:：]\s*(?P<body>.+)$"
+    r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?)(?P<offset>Z|[+-]\d{2}:?\d{2})?\s*[:：]\s*(?P<body>.+)$"
 )
 # Inline quote divider inside message body
 _CHAT_QUOTE_BLOCK_RE = re.compile(
@@ -105,10 +106,14 @@ _MAX_CHAT_FILE_BYTES = 50 * 1024 * 1024
 _SUPPORTED_CHAT_SUFFIXES = frozenset({".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm", ".zip"})
 
 
+def _archive_signature(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _read_regular_file_bounded(path: Path, max_bytes: int = _MAX_CHAT_FILE_BYTES) -> bytes:
     """Read a regular non-symlink file with a hard byte limit (anti-OOM / anti-symlink)."""
     before = path.lstat()
-    if not stat.S_ISREG(before.st_mode):
+    if not stat.S_ISREG(before.st_mode) or is_placeholder(path, before):
         raise OSError(f"Refusing to read symlink or non-regular chat file: {path.name}")
     if before.st_size > max_bytes:
         raise ValueError(f"Chat export file exceeds size limit ({max_bytes} bytes): {path.name}")
@@ -118,6 +123,8 @@ def _read_regular_file_bounded(path: Path, max_bytes: int = _MAX_CHAT_FILE_BYTES
         if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(before, actual):
             raise OSError(f"Chat file changed during open: {path.name}")
         data = fh.read(max_bytes + 1)
+        if _archive_signature(before) != _archive_signature(os.fstat(fh.fileno())):
+            raise OSError("Chat archive changed during read")
     if len(data) > max_bytes:
         raise ValueError(f"Chat export file exceeds size limit ({max_bytes} bytes): {path.name}")
     return data
@@ -150,7 +157,9 @@ def _valid_chat_policy(data: dict[str, Any]) -> bool:
     tiers = ("local_only", "redacted", "shareable")
     if data.get("default_allowed_tier", "shareable") not in tiers:
         return False
-    for key in ("allow_sessions", "ambient_watch_titles", "ambient_exclude_titles", "self_names", "watch_dirs"):
+    if data.get("config_error"):
+        return False
+    for key in ("allow_sessions", "exclude_sessions", "ambient_watch_titles", "ambient_exclude_titles", "self_names", "watch_dirs"):
         value = data.get(key, [])
         if not isinstance(value, list) or not all(isinstance(entry, str) for entry in value):
             return False
@@ -162,6 +171,7 @@ def _valid_chat_policy(data: dict[str, Any]) -> bool:
         return False
     return all(isinstance(data.get(flag, False), bool) for flag in (
         "ambient_ocr_enabled", "ocr_capture_all_local_only", "ambient_notif_enabled",
+        "ocr_capture_all", "notif_capture_all",
         "notif_capture_all_local_only", "enable_clipboard_bridge", "capture_moments_enabled",
         "capture_articles_enabled", "articles_default_shareable", "capture_favorites_enabled",
         "capture_channels_enabled", "capture_miniprogram_enabled",
@@ -169,9 +179,10 @@ def _valid_chat_policy(data: dict[str, Any]) -> bool:
 
 
 def load_chat_allowlist(path: Path | None) -> dict[str, Any]:
-    """Load optional `chat_allowlist.json` controlling which IM sessions may leave `local_only`."""
+    """Read exclusions, attribution and capture controls, including earlier settings."""
     default: dict[str, Any] = {
         "allow_sessions": [],
+        "exclude_sessions": [],
         "default_allowed_tier": "shareable",
         "session_tiers": {},
         "project_map": {},
@@ -179,11 +190,11 @@ def load_chat_allowlist(path: Path | None) -> dict[str, Any]:
         "watch_dirs": [],
         "enable_clipboard_bridge": False,
         "ambient_ocr_enabled": False,
-        "ocr_capture_all_local_only": False,
+        "ocr_capture_all": False,
         "ambient_notif_enabled": False,
         "ambient_watch_titles": [],
         "ambient_exclude_titles": [],
-        "notif_capture_all_local_only": False,
+        "notif_capture_all": False,
         "capture_moments_enabled": True,
         "capture_articles_enabled": True,
         "articles_default_shareable": False,
@@ -199,9 +210,10 @@ def load_chat_allowlist(path: Path | None) -> dict[str, Any]:
     if corrupt or not isinstance(data, dict) or not _valid_chat_policy(data):
         if not corrupt and path.is_file():
             backup_corrupt_file(path)
-        return {k: False if isinstance(v, bool) else v for k, v in default.items()}
+        return {**{k: False if isinstance(v, bool) else v for k, v in default.items()}, "config_error": True}
     return {
         "allow_sessions": [str(x) for x in (data.get("allow_sessions") or []) if str(x).strip()],
+        "exclude_sessions": [x.strip() for x in data.get("exclude_sessions", []) if x.strip()],
         "default_allowed_tier": str(data.get("default_allowed_tier") or "shareable"),
         "session_tiers": {
             str(k): str(v)
@@ -217,7 +229,7 @@ def load_chat_allowlist(path: Path | None) -> dict[str, Any]:
         "watch_dirs": [str(x).strip() for x in (data.get("watch_dirs") or []) if str(x).strip()],
         "enable_clipboard_bridge": bool(data.get("enable_clipboard_bridge", False)),
         "ambient_ocr_enabled": bool(data.get("ambient_ocr_enabled", False)),
-        "ocr_capture_all_local_only": bool(data.get("ocr_capture_all_local_only", False)),
+        "ocr_capture_all": data.get("ocr_capture_all", data.get("ocr_capture_all_local_only", False)),
         "ambient_notif_enabled": bool(data.get("ambient_notif_enabled", False)),
         "ambient_watch_titles": [
             str(x).strip() for x in (data.get("ambient_watch_titles") or []) if str(x).strip()
@@ -225,7 +237,7 @@ def load_chat_allowlist(path: Path | None) -> dict[str, Any]:
         "ambient_exclude_titles": [
             str(x).strip() for x in (data.get("ambient_exclude_titles") or []) if str(x).strip()
         ],
-        "notif_capture_all_local_only": bool(data.get("notif_capture_all_local_only", False)),
+        "notif_capture_all": data.get("notif_capture_all", data.get("notif_capture_all_local_only", False)),
         "capture_moments_enabled": bool(data.get("capture_moments_enabled", True)),
         "capture_articles_enabled": bool(data.get("capture_articles_enabled", True)),
         "articles_default_shareable": bool(data.get("articles_default_shareable", False)),
@@ -253,6 +265,7 @@ def save_chat_allowlist(path: Path, allowlist: dict[str, Any]) -> dict[str, Any]
         raise ValueError("Invalid chat consent configuration")
     default_tier = str(allowlist.get("default_allowed_tier") or "shareable")
     normalized = {
+        "exclude_sessions": sorted({x.strip() for x in allowlist.get("exclude_sessions", []) if x.strip()}),
         "allow_sessions": sorted(
             {str(x).strip() for x in (allowlist.get("allow_sessions") or []) if str(x).strip()}
         ),
@@ -275,7 +288,7 @@ def save_chat_allowlist(path: Path, allowlist: dict[str, Any]) -> dict[str, Any]
         ),
         "enable_clipboard_bridge": bool(allowlist.get("enable_clipboard_bridge", False)),
         "ambient_ocr_enabled": bool(allowlist.get("ambient_ocr_enabled", False)),
-        "ocr_capture_all_local_only": bool(allowlist.get("ocr_capture_all_local_only", False)),
+        "ocr_capture_all": allowlist.get("ocr_capture_all", allowlist.get("ocr_capture_all_local_only", False)),
         "ambient_notif_enabled": bool(allowlist.get("ambient_notif_enabled", False)),
         "ambient_watch_titles": sorted(
             {str(x).strip() for x in (allowlist.get("ambient_watch_titles") or []) if str(x).strip()}
@@ -283,7 +296,7 @@ def save_chat_allowlist(path: Path, allowlist: dict[str, Any]) -> dict[str, Any]
         "ambient_exclude_titles": sorted(
             {str(x).strip() for x in (allowlist.get("ambient_exclude_titles") or []) if str(x).strip()}
         ),
-        "notif_capture_all_local_only": bool(allowlist.get("notif_capture_all_local_only", False)),
+        "notif_capture_all": allowlist.get("notif_capture_all", allowlist.get("notif_capture_all_local_only", False)),
         "capture_moments_enabled": bool(allowlist.get("capture_moments_enabled", True)),
         "capture_articles_enabled": bool(allowlist.get("capture_articles_enabled", True)),
         "articles_default_shareable": bool(allowlist.get("articles_default_shareable", False)),
@@ -640,18 +653,17 @@ def _resolve_session_policy(
     session_name: str,
     allowlist: dict[str, Any],
     explicit_project: str | None = None,
-) -> tuple[PrivacyTier, str | None]:
-    allowed_set = {x.casefold() for x in (allowlist.get("allow_sessions") or [])}
+) -> tuple[PrivacyTier | None, str | None]:
     keys = {session_id.casefold(), session_name.casefold()}
-    tier: PrivacyTier = "local_only"
-
-    session_tiers = allowlist.get("session_tiers") or {}
-    tier_map = {str(k).casefold(): str(v) for k, v in session_tiers.items()}
-    explicit_tier = tier_map.get(session_id.casefold(), tier_map.get(session_name.casefold()))
-
-    if keys & allowed_set:
-        cand = explicit_tier or str(allowlist.get("default_allowed_tier", "shareable"))
-        tier = cand if cand in {"local_only", "redacted", "shareable"} else "local_only"  # type: ignore[assignment]
+    aliases = allowlist.get("session_aliases") or {}
+    keys.update(v.strip().casefold() for k, v in aliases.items() if k.strip().casefold() in keys)
+    excluded = {v.strip().casefold() for v in allowlist.get("exclude_sessions", [])}
+    tiers = {tier for k, tier in allowlist.get("session_tiers", {}).items() if k.strip().casefold() in keys}
+    if not tiers and any(item.casefold() in keys for item in allowlist.get("allow_sessions", [])):
+        tiers.add(allowlist.get("default_allowed_tier", "shareable"))
+    if keys & excluded or "local_only" in tiers:
+        return None, None
+    tier: PrivacyTier = "redacted" if "redacted" in tiers else "shareable"
 
     project = explicit_project
     if not project:
@@ -853,6 +865,27 @@ def looks_like_chat_thread(text: str) -> bool:
     return False
 
 
+def _source_zone(name: str | None) -> datetime.tzinfo | None:
+    """None uses the OS time zone at the message date, including historical DST."""
+    if name is None or not name.strip():
+        return None
+    name = name.strip()
+    if name in {"UTC", "Z"}:
+        return datetime.UTC
+    offset = re.fullmatch(r"(?:UTC)?([+-])(\d{2}):?(\d{2})", name)
+    if offset:
+        h, m = int(offset[2]), int(offset[3])
+        if m >= 60 or h > 14 or (h == 14 and m):
+            raise ValueError("时区偏移无效。请使用 UTC±HH:MM。")
+        return datetime.timezone(datetime.timedelta(minutes=(h * 60 + m) * (-1 if offset[1] == "-" else 1)))
+    if len(name) <= 96 and re.fullmatch(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*", name):
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            pass
+    raise ValueError("无法识别原始时区。请使用 Asia/Shanghai 或 UTC±HH:MM。")
+
+
 def parse_pasted_chat_text(
     raw_text: str,
     *,
@@ -863,9 +896,11 @@ def parse_pasted_chat_text(
     project: str | None = None,
     self_names: set[str] | None = None,
     reference_date: datetime.date | None = None,
+    source_timezone: str | None = None,
     connector: str = "chat-for-agent/chat-paste",
     import_filename: str = "pasted_chat.txt",
-    detected_platform: str = "wechat",
+    detected_platform: str | None = None,
+    manual_import: bool = False,
 ) -> list[RawEventIn]:
     """Parse copy-pasted or merged-forward plain text chat threads into `RawEventIn`."""
     policy = allowlist or load_chat_allowlist(None)
@@ -875,7 +910,8 @@ def parse_pasted_chat_text(
     lines = _INVISIBLE_AND_PUA_RE.sub("", raw_text).replace("\r\n", "\n").replace("\r", "\n").splitlines()
     detected_name = (session_name or "").strip()
     detected_group = is_group
-    cur_date = reference_date or datetime.datetime.now(datetime.UTC).date()
+    default_zone = _source_zone(source_timezone)
+    cur_date = reference_date or datetime.datetime.now(default_zone).date()
 
     parsed_msgs: list[dict[str, Any]] = []
     active: dict[str, Any] | None = None
@@ -897,8 +933,9 @@ def parse_pasted_chat_text(
             parsed_msgs.append(active)
         active = None
 
-    def _resolve_ts(date_str: str | None, time_str: str) -> int:
+    def _resolve_ts(match: re.Match[str]) -> dict[str, Any]:
         nonlocal cur_date
+        date_str, time_str, offset = match["date"], match["time"], match["offset"]
         if date_str:
             parts = [int(p) for p in re.split(r"[-/]", date_str)]
             if len(parts) == 3:
@@ -909,10 +946,23 @@ def parse_pasted_chat_text(
         hh = tparts[0]
         mm = tparts[1]
         ss = tparts[2] if len(tparts) > 2 else 0
-        dt = datetime.datetime(
-            cur_date.year, cur_date.month, cur_date.day, hh, mm, ss, tzinfo=datetime.UTC
-        )
-        return int(dt.timestamp() * 1000)
+        zone = _source_zone(offset) if offset else default_zone
+        wall = datetime.datetime(cur_date.year, cur_date.month, cur_date.day, hh, mm, ss)
+        dt = wall.replace(tzinfo=zone)
+        epoch = dt.timestamp()
+        local = datetime.datetime.fromtimestamp(epoch, zone)
+        if local.replace(tzinfo=None) != wall:
+            raise ValueError("该时间在所选时区不存在。请检查夏令时或填写明确的 UTC 偏移。")
+        if not offset and dt.replace(fold=1).timestamp() != epoch:
+            raise ValueError("该时间在夏令时切换时出现两次。请在时间后标注 UTC 偏移，例如 01:30-04:00。")
+        # Existing naive pastes used UTC wall time in their identity. Preserve
+        # that ID across upgrades while storing the actual instant for new rows.
+        ts = int(epoch * 1000)
+        return {
+            "ts": ts,
+            "fingerprint_ts": ts if offset else int(wall.replace(tzinfo=datetime.UTC).timestamp() * 1000),
+            "source_time": dt.astimezone(zone).isoformat(),
+        }
 
     for raw_line in lines:
         stripped = raw_line.strip()
@@ -947,10 +997,9 @@ def parse_pasted_chat_text(
         m_wf_txt = _CHAT_QUOTED_SENDER_HDR_RE.match(stripped)
         if m_wf_txt:
             _flush_active()
-            ts_ms = _resolve_ts(m_wf_txt.group("date"), m_wf_txt.group("time"))
             active = {
                 "sender": m_wf_txt.group("sender").strip(),
-                "ts": ts_ms,
+                **_resolve_ts(m_wf_txt),
                 "body_lines": [],
             }
             continue
@@ -958,10 +1007,9 @@ def parse_pasted_chat_text(
         m_inline_ts = _CHAT_INLINE_TS_FIRST_RE.match(stripped)
         if m_inline_ts:
             _flush_active()
-            ts_ms = _resolve_ts(m_inline_ts.group("date"), m_inline_ts.group("time"))
             active = {
                 "sender": m_inline_ts.group("sender").strip(),
-                "ts": ts_ms,
+                **_resolve_ts(m_inline_ts),
                 "body_lines": [m_inline_ts.group("body").strip()] if m_inline_ts.group("body").strip() else [],
             }
             continue
@@ -969,10 +1017,9 @@ def parse_pasted_chat_text(
         m_inline_sender = _CHAT_INLINE_SENDER_FIRST_RE.match(stripped)
         if m_inline_sender:
             _flush_active()
-            ts_ms = _resolve_ts(m_inline_sender.group("date"), m_inline_sender.group("time"))
             active = {
                 "sender": m_inline_sender.group("sender").strip(),
-                "ts": ts_ms,
+                **_resolve_ts(m_inline_sender),
                 "body_lines": [m_inline_sender.group("body").strip()],
             }
             continue
@@ -980,10 +1027,9 @@ def parse_pasted_chat_text(
         m_hdr = _CHAT_HEADER_SENDER_FIRST_RE.match(stripped)
         if m_hdr:
             _flush_active()
-            ts_ms = _resolve_ts(m_hdr.group("date"), m_hdr.group("time"))
             active = {
                 "sender": m_hdr.group("sender").strip(),
-                "ts": ts_ms,
+                **_resolve_ts(m_hdr),
                 "body_lines": [],
             }
             continue
@@ -1016,6 +1062,8 @@ def parse_pasted_chat_text(
                 "local_id": str(idx),
                 "record_index": idx,
                 "ts": msg["ts"],
+                "fingerprint_ts": msg["fingerprint_ts"],
+                "source_time": msg["source_time"],
                 "sender": msg["sender"],
                 "is_self": msg["sender"].casefold() in merged_self,
                 "text": text,
@@ -1031,7 +1079,8 @@ def parse_pasted_chat_text(
 
     return _records_to_raw_events(
         records,
-        detected_platform=detected_platform,
+        detected_platform=detected_platform or "wechat",
+        unspecified_platform=manual_import and not detected_platform,
         default_session_id=final_sid,
         default_session_name=final_name,
         default_is_group=bool(detected_group),
@@ -1105,9 +1154,13 @@ def _records_to_raw_events(
     batch_sha256: str,
     import_filename: str,
     connector_override: str | None = None,
+    require_complete: bool = False,
+    unspecified_platform: bool = False,
 ) -> list[RawEventIn]:
     events: list[RawEventIn] = []
     source_name = "wechat" if detected_platform == "wechat" else f"im.{detected_platform}"
+    if not _valid_chat_policy(policy):
+        raise ValueError("Chat capture settings are unavailable. Repair the exclusions before importing.")
     connector = connector_override or f"chat-for-agent/{detected_platform}"
     device_id = default_device_id()
     occurrence_counter: dict[tuple[str, int, str, str], int] = {}
@@ -1122,6 +1175,8 @@ def _records_to_raw_events(
             continue
         t_start = _parse_ts_ms(rec.get("ts"))
         if t_start <= 0:
+            if require_complete:
+                raise ValueError("Message has no usable timestamp")
             continue
 
         sid = _clean_chat_label(str(rec.get("session_id") or default_session_id)) or str(default_session_id)
@@ -1136,6 +1191,8 @@ def _records_to_raw_events(
             allowlist=policy,
             explicit_project=explicit_project,
         )
+        if tier is None and not recall:
+            continue
 
         # Overlap-safe deterministic ID strategy (Issue #7):
         # 1) Genuine platform/server ID -> stable across overlapping exports.
@@ -1154,17 +1211,20 @@ def _records_to_raw_events(
             locator_anchor = platform_id
         else:
             norm_text = " ".join(text.split())
-            occ_key = (sid, t_start, sender.casefold(), norm_text)
+            fingerprint_ts = int(rec.get("fingerprint_ts", t_start))
+            occ_key = (sid, fingerprint_ts, sender.casefold(), norm_text)
             occ = occurrence_counter.get(occ_key, 0) + 1
             occurrence_counter[occ_key] = occ
             fp = hashlib.sha256(
-                f"{detected_platform}|{sid}|{t_start}|{sender.casefold()}|{norm_text}|{occ}".encode()
+                f"{detected_platform}|{sid}|{fingerprint_ts}|{sender.casefold()}|{norm_text}|{occ}".encode()
             ).hexdigest()[:20]
             source_id = f"{detected_platform}:{sid}:fp:{fp}"
             id_kind = "content_fingerprint"
             locator_anchor = f"fp-{fp}"
 
         day_str = datetime.datetime.fromtimestamp(t_start / 1000.0, tz=datetime.UTC).strftime("%Y%m%d")
+        if rec.get("source_time"):
+            day_str = rec["source_time"][:10].replace("-", "")
         ep_hash = hashlib.sha1(f"{detected_platform}:{sid}:{day_str}".encode()).hexdigest()[:14]
 
         content: dict[str, Any] = {
@@ -1194,6 +1254,14 @@ def _records_to_raw_events(
             "import_filename": import_filename,
             "record_index": record_index,
         }
+        # Keep the historical namespace for native IDs, ACLs, references and
+        # tombstones. It is not evidence that the user imported from WeChat.
+        locator_scheme = detected_platform
+        if unspecified_platform and detected_platform == "wechat" and not rec.get("platform_declared"):
+            context["platform_declared"] = False
+            locator_scheme = "chat-import"
+        if rec.get("source_time"):
+            context["source_time"] = rec["source_time"]
         if recall:
             context.update(recalled=True, recalled_source_id=recall)
             content = {"title": "Message withdrawn", "text": text}
@@ -1224,7 +1292,7 @@ def _records_to_raw_events(
                     "connector": connector,
                     "source_id": source_id,
                     "source_hash": batch_sha256,
-                    "locator": f"{detected_platform}://{sid}#{locator_anchor}",
+                    "locator": f"{locator_scheme}://{sid}#{locator_anchor}",
                     "extra": {
                         "batch_sha256": batch_sha256,
                         "record_index": record_index,
@@ -1233,8 +1301,9 @@ def _records_to_raw_events(
                 },
                 privacy={
                     "tier": tier,
+                    "device_bound": True,
                     "locked": tier != "shareable",
-                    "pii_tags": [] if tier != "local_only" else ["unlisted_im_chat"],
+                    "pii_tags": [],
                 },
             )
         )
@@ -1249,6 +1318,8 @@ def _parse_chat_bytes(
     allowlist: dict[str, Any] | None = None,
     project: str | None = None,
     self_names: set[str] | None = None,
+    require_complete: bool = False,
+    manual_import: bool = False,
 ) -> list[RawEventIn]:
     policy = allowlist or load_chat_allowlist(None)
     self_low = {s.casefold() for s in (self_names or {"self", "me", "我"})}
@@ -1271,20 +1342,30 @@ def _parse_chat_bytes(
                     continue
                 if Path(inner_name).name.startswith(".") or "__MACOSX" in Path(inner_name).parts:
                     continue
+                if Path(inner_name).name.casefold() in _SKIP_META_FILENAMES:
+                    continue
                 inner_suffix = Path(inner_name).suffix.casefold()
                 if inner_suffix not in _SUPPORTED_CHAT_SUFFIXES - {".zip"}:
                     continue
                 remaining_budget = _MAX_ZIP_TOTAL_BYTES - total_decompressed
                 if remaining_budget <= 0:
+                    if require_complete:
+                        raise ValueError("Chat archive exceeds the total size limit")
                     break
                 member_cap = min(_MAX_ZIP_MEMBER_BYTES, remaining_budget)
                 if info.file_size > member_cap:
+                    if require_complete:
+                        raise ValueError("Chat archive member exceeds the size limit")
                     continue
                 count += 1
                 if count > _MAX_ZIP_FILES:
+                    if require_complete:
+                        raise ValueError("Too many chat archive members")
                     break
                 member_bytes = _read_zip_member_bounded(zf, info, member_cap)
                 if member_bytes is None:
+                    if require_complete:
+                        raise ValueError("Unavailable chat archive member")
                     continue
                 total_decompressed += len(member_bytes)
                 try:
@@ -1296,9 +1377,13 @@ def _parse_chat_bytes(
                             allowlist=policy,
                             project=project,
                             self_names=self_names,
+                            require_complete=require_complete,
+                            manual_import=manual_import,
                         )
                     )
                 except (ValueError, KeyError, UnicodeDecodeError):
+                    if require_complete:
+                        raise
                     continue
         return all_events
 
@@ -1313,7 +1398,8 @@ def _parse_chat_bytes(
             self_names=self_names,
             connector="chat-for-agent/chat-text",
             import_filename=filename,
-            detected_platform=platform_hint if platform_hint != "auto" else "wechat",
+            detected_platform=platform_hint if platform_hint != "auto" else None,
+            manual_import=manual_import,
         )
 
     if suffix in {".html", ".htm"}:
@@ -1327,7 +1413,8 @@ def _parse_chat_bytes(
             self_names=self_names,
             connector="chat-for-agent/chat-html",
             import_filename=filename,
-            detected_platform=platform_hint if platform_hint != "auto" else "wechat",
+            detected_platform=platform_hint if platform_hint != "auto" else None,
+            manual_import=manual_import,
         )
 
     raw_records: list[dict[str, Any]] = []
@@ -1335,9 +1422,10 @@ def _parse_chat_bytes(
     session_name = stem
     is_group = False
     detected_platform = platform_hint if platform_hint != "auto" else "wechat"
+    unspecified_platform = manual_import and platform_hint == "auto"
 
     if suffix == ".csv":
-        for idx, row in enumerate(csv.DictReader(io.StringIO(text_content)), 1):
+        for idx, row in enumerate(csv.DictReader(io.StringIO(text_content), strict=require_complete), 1):
             pid = str(
                 row.get("serverId")
                 or row.get("server_id")
@@ -1357,6 +1445,7 @@ def _parse_chat_bytes(
                 {
                     "platform_id": pid or None,
                     "local_id": row.get("localId") or row.get("local_id") or f"row_{idx}",
+                    "platform_declared": row.get("platform"),
                     "record_index": idx,
                     "ts": (
                         row.get("timestamp")
@@ -1391,6 +1480,8 @@ def _parse_chat_bytes(
                 continue
             obj = json.loads(line)
             if not isinstance(obj, dict):
+                if require_complete:
+                    raise ValueError("Expected a chat object on every JSONL line")
                 continue
             if obj.get("_type") == "header" and isinstance(obj.get("meta"), dict):
                 archive_meta = obj["meta"]
@@ -1404,6 +1495,8 @@ def _parse_chat_bytes(
             # Support archive delta segment records (`op="upsert"`, `uid`, `payload`)
             if obj.get("schema") in {"chat-archive-delta/v1", "wechat-archive-delta/v1"}:
                 if obj.get("op") != "upsert" or not isinstance(obj.get("payload"), dict):
+                    if require_complete:
+                        raise ValueError("Incomplete or unsupported chat update")
                     continue
                 pl = obj["payload"]
                 raw_mc = pl.get("message_content")
@@ -1425,6 +1518,7 @@ def _parse_chat_bytes(
                     {
                         "platform_id": pid or None,
                         "local_id": str(pl.get("local_id") or f"wa_{idx}"),
+                        "platform_declared": obj.get("schema") == "wechat-archive-delta/v1",
                         "record_index": idx,
                         "ts": pl.get("create_time"),
                         "sender": send_u,
@@ -1452,6 +1546,7 @@ def _parse_chat_bytes(
                 {
                     "platform_id": pid or None,
                     "local_id": obj.get("localId") or obj.get("local_id") or f"line_{idx}",
+                    "platform_declared": obj.get("platform"),
                     "record_index": idx,
                     "ts": obj.get("createTime") or obj.get("create_time") or obj.get("timestamp") or obj.get("time") or obj.get("t_start"),
                     "sender": (
@@ -1474,6 +1569,7 @@ def _parse_chat_bytes(
                 }
             )
         if archive_meta is not None and archive_msgs:
+            unspecified_platform = False
             detected_platform, session_id, session_name, is_group, cl_recs = _extract_standard_chat_records(
                 {"meta": archive_meta, "members": archive_members, "messages": archive_msgs},
                 default_sid=session_id,
@@ -1482,11 +1578,16 @@ def _parse_chat_bytes(
             raw_records.extend(cl_recs)
     else:
         payload = json.loads(text_content)
+        if require_complete:
+            messages = payload.get("messages") if isinstance(payload, dict) else payload
+            if not isinstance(messages, list) or any(not isinstance(msg, dict) for msg in messages):
+                raise ValueError("Expected an array of message objects")
         if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
             # 1) Standard structured chat archive JSON (`meta` + `members`)
             if isinstance(payload.get("chatlab"), dict) or (
                 isinstance(payload.get("meta"), dict) and isinstance(payload.get("members"), list)
             ):
+                unspecified_platform = False
                 detected_platform, session_id, session_name, is_group, raw_records = _extract_standard_chat_records(
                     payload,
                     default_sid=session_id,
@@ -1498,6 +1599,8 @@ def _parse_chat_bytes(
                 explicit_plat = str(payload.get("platform") or sess.get("platform") or "").strip().casefold()
                 detected_platform = explicit_plat or (platform_hint if platform_hint != "auto" else "wechat")
                 session_id = str(sess.get("accountId") or sess.get("wxid") or sess.get("id") or stem)
+                if explicit_plat or sess.get("wxid") or session_id.endswith("@chatroom"):
+                    unspecified_platform = False
                 session_name = str(
                     sess.get("displayName")
                     or sess.get("name")
@@ -1619,6 +1722,7 @@ def _parse_chat_bytes(
                     {
                         "platform_id": pid or None,
                         "local_id": msg.get("localId") or f"item_{idx}",
+                        "platform_declared": msg.get("platform"),
                         "record_index": idx,
                         "ts": msg.get("createTime") or msg.get("timestamp") or msg.get("date"),
                         "sender": msg.get("senderName") or msg.get("sender") or msg.get("from") or "unknown",
@@ -1644,7 +1748,9 @@ def _parse_chat_bytes(
         explicit_project=project,
         self_low=self_low,
         batch_sha256=batch_sha,
+        require_complete=require_complete,
         import_filename=filename,
+        unspecified_platform=unspecified_platform,
     )
 
 
@@ -1655,6 +1761,8 @@ def parse_chat_export_file(
     allowlist: dict[str, Any] | None = None,
     project: str | None = None,
     self_names: set[str] | None = None,
+    require_complete: bool = False,
+    manual_import: bool = False,
 ) -> list[RawEventIn]:
     """Parse a structured chat JSON, JSONL, TXT/MD, HTML, ZIP, or CSV archive safely."""
     return _parse_chat_bytes(
@@ -1664,6 +1772,8 @@ def parse_chat_export_file(
         allowlist=allowlist,
         project=project,
         self_names=self_names,
+        require_complete=require_complete,
+        manual_import=manual_import,
     )
 
 
@@ -1677,7 +1787,7 @@ def promote_clipboard_chat_threads(
 ) -> dict[str, int]:
     """Opt-in bridge: parse structured multi-message chat threads already in Clip for Agent.
 
-    All promoted messages strictly obey Privacy-by-Default (`local_only` unless session allowlisted)
+    Promoted messages follow the same session exclusions as file imports
     and link back to the originating clipboard event via `relation='derived_from'`.
     """
     policy = allowlist or load_chat_allowlist(None)
@@ -1697,7 +1807,7 @@ def promote_clipboard_chat_threads(
         if not looks_like_chat_thread(text):
             continue
         ref_dt = datetime.datetime.fromtimestamp(
-            int(clip.get("t_start") or 0) / 1000.0, tz=datetime.UTC
+            int(clip.get("t_start") or 0) / 1000.0
         ).date()
         events = parse_pasted_chat_text(
             text,
@@ -1868,45 +1978,62 @@ class ChatInboxCollector:
             "inbox_dir": str(self.inbox_dir),
             "watch_dirs": list(allowlist.get("watch_dirs") or []),
             "export_files_found": len(files),
-            "allowlisted_sessions": len(allowlist.get("allow_sessions") or []),
+            "excluded_sessions": len(allowlist.get("exclude_sessions") or []),
+            "config_error": bool(allowlist.get("config_error")),
             "supported_formats": sorted(_SUPPORTED_CHAT_SUFFIXES),
-            "privacy_default": "local_only",
+            "privacy_default": "shareable",
+            "device_bound": True,
         }
 
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport:
         report = SyncReport(collector=self.name, source=self.source)
+        def retry() -> None:
+            report.status = "degraded"
+            report.skipped_errors += 1
+            if not report.errors:
+                report.errors.append("Unreadable, incomplete or changing chat archive. Checkpoint retained for retry.")
+
         allowlist = load_chat_allowlist(self.allowlist_path)
         files = self._discover_files(allowlist)
+        if allowlist.get("config_error"):
+            report.status = "degraded"
+            report.errors.append("Chat exclusions unavailable. Capture paused until settings are repaired.")
+            report.skipped_errors = 1
+            return report
         if not files:
             report.status = "unconfigured" if not self.inbox_dir.is_dir() else "ok"
-            report.message = f"No chat export archives in {self.inbox_dir}"
+            report.message = "No chat export archives available"
             return report
 
         for path in files:
             report.sources_scanned += 1
             try:
                 st = path.lstat()
-                if not stat.S_ISREG(st.st_mode):
-                    raise OSError("Refusing symlink or non-regular chat export")
-            except OSError as exc:
-                report.skipped_errors += 1
-                report.errors.append(f"{path.name}: {exc}")
+                if not stat.S_ISREG(st.st_mode) or is_placeholder(path, st):
+                    raise OSError("Chat archive is unavailable")
+                source_key = f"chat:{path.resolve(strict=True)}"
+            except OSError:
+                retry()
                 continue
-            source_key = f"chat:{path.resolve()}"
             cp = checkpoints.get(self.name, source_key)
             if (
                 cp
                 and cp.get("inode") == st.st_ino
                 and cp.get("file_size") == st.st_size
                 and cp.get("mtime_ns") == st.st_mtime_ns
+                and isinstance(cp.get("cursor"), dict)
+                and cp["cursor"].get("validated_ctime_ns") == st.st_ctime_ns
             ):
                 report.sources_unchanged += 1
                 continue
             try:
-                events = parse_chat_export_file(path, allowlist=allowlist)
-            except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
-                report.skipped_errors += 1
-                report.errors.append(f"{path.name}: {exc}")
+                # An interactive preview may display a valid subset. A durable
+                # inbox checkpoint needs a stable and fully parsed snapshot.
+                events = parse_chat_export_file(path, allowlist=allowlist, require_complete=True)
+                if _archive_signature(path.lstat()) != _archive_signature(st):
+                    raise OSError("Archive was replaced")
+            except (OSError, ValueError, KeyError, TypeError, OverflowError, RuntimeError, csv.Error, zipfile.BadZipFile):
+                retry()
                 continue
             delivered = 0
             for idx in range(0, len(events), 500):
@@ -1922,13 +2049,19 @@ class ChatInboxCollector:
                 report.add_receipt(res)
             if delivered != len(events):
                 continue
+            try:
+                if _archive_signature(path.lstat()) != _archive_signature(st):
+                    raise OSError("Archive changed during delivery")
+            except OSError:
+                retry()
+                continue
             checkpoints.put(
                 self.name,
                 source_key,
                 inode=st.st_ino,
                 file_size=st.st_size,
                 mtime_ns=st.st_mtime_ns,
-                cursor={"events": len(events)},
+                cursor={"events": len(events), "validated_ctime_ns": st.st_ctime_ns},
             )
             report.watermark = str(st.st_mtime_ns)
         return report

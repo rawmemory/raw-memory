@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from context_eval.plugin_manager import (
@@ -33,7 +34,7 @@ from context_hub.models import (
     now_ms,
 )
 from context_hub.remote_mcp import _execute_cloud_tool
-from context_hub.store import HubStore
+from context_hub.store import HubStore, HubStoreError
 
 _BANNED_UI_JARGON = (
     "LaunchAgent",
@@ -489,7 +490,8 @@ def test_live_working_context_mcp_remote_and_usage_tracking(tmp_path: Path) -> N
     )
     assert is_err is False
     cloud_live_ids = [it["id"] for it in (cloud_payload.get("live_context") or [])]
-    assert ev_cal_up in cloud_live_ids
+    assert ev_pr_open in cloud_live_ids
+    assert ev_cal_up not in cloud_live_ids
     assert ev_cal_priv not in cloud_live_ids
 
     # Usage tracking coverage in get_project_state() and expand(kind="memory")
@@ -780,25 +782,18 @@ def test_plugin_v2_privacy_toggle_rules_seed_and_conformance(tmp_path: Path) -> 
             locked=True,
         )
     )["event"]["id"]
-    # Toggle plugin privacy to shareable with apply_existing=True
+    # A stale client cannot grant a whole plugin access to history.
     r_priv = client.post(
         "/api/plugins/rawmemory-connector-v2-demo/privacy",
         json={"privacy_tier": "shareable", "apply_existing": True},
     )
-    assert r_priv.status_code == 200, r_priv.text
-    body = r_priv.json()
-    assert body["ok"] is True
-    assert body["plugin"]["effective_privacy"] == "shareable"
-    assert body["plugin"]["privacy_override"] == "shareable"
-    assert body["updated_events"] == 1
-
-    # Regular existing event upgraded to shareable; raw secret stays hard-locked local_only!
-    assert store.get_raw(ev_norm, agent=True)["privacy"]["tier"] == "shareable"
+    assert r_priv.status_code == 410
+    assert store.get_raw(ev_norm, agent=False)["privacy"]["tier"] == "local_only"
     assert store.get_raw(ev_secret, agent=False)["privacy"]["tier"] == "local_only"
     assert store.get_raw(ev_private, agent=False)["privacy"]["tier"] == "local_only"
     assert store.get_raw(ev_private, agent=False)["privacy"]["locked"] is True
 
-    # New boilerplate plugin event emitting `privacy.tier='local_only'` (unlocked) is governed by the user's shareable rule!
+    # No plugin policy was installed by the retired control.
     ev_new = store.ingest_event(
         _make_event(
             source="notes.v2demo",
@@ -810,7 +805,7 @@ def test_plugin_v2_privacy_toggle_rules_seed_and_conformance(tmp_path: Path) -> 
             privacy_tier="local_only",
         )
     )
-    assert ev_new["event"]["privacy"]["tier"] == "shareable"
+    assert ev_new["event"]["privacy"]["tier"] == "local_only"
 
     # Event with `privacy.locked=True` STILL stays local_only!
     ev_locked = store.ingest_event(
@@ -831,7 +826,7 @@ def test_plugin_v2_privacy_toggle_rules_seed_and_conformance(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 # 9. source_event_promote, chat_distill_commit & session policy atomic sync
 # ---------------------------------------------------------------------------
-def test_promote_and_distill_upgrade_evidence_without_expand_404(tmp_path: Path) -> None:
+def test_promote_and_distill_cannot_unlock_history_or_forge_evidence(tmp_path: Path) -> None:
     hub_dir = tmp_path / "hub_prom"
     store = HubStore(hub_dir)
     ts = now_ms() - 30_000
@@ -862,7 +857,7 @@ def test_promote_and_distill_upgrade_evidence_without_expand_404(tmp_path: Path)
 
     client = TestClient(create_workbench_app(hub_dir))
 
-    # 1. source_event_promote with promote_evidence=True upgrades backing raw event -> expand_evidence succeeds!
+    # 1. Saving a card never changes a source grant, even on a legacy client request.
     r_p = client.post(
         "/api/channels/source/event/promote",
         json={
@@ -876,14 +871,27 @@ def test_promote_and_distill_upgrade_evidence_without_expand_404(tmp_path: Path)
             "promote_evidence": True,
         },
     )
+    assert r_p.status_code == 403
+    grant = client.post("/api/channels/source/event/privacy", json={"event_id": ev_prom, "tier": "shareable"})
+    assert grant.status_code == 410
+    assert store.get_raw(ev_prom, agent=False)["privacy"]["tier"] == "local_only"
+    ev_prom = store.ingest_event(_make_event(
+        source="notes.obsidian", source_id="new-note", title="Ordinary Note",
+        text="We standardized on strict schema contracts for all connectors.",
+        t_start=ts + 1, project="proj-sync", privacy_tier="shareable",
+    ))["event"]["id"]
+    payload = json.loads(r_p.request.content)
+    payload["event_id"] = ev_prom
+    r_p = client.post("/api/channels/source/event/promote", json=payload)
     assert r_p.status_code == 200
     assert r_p.json()["privacy_tier"] == "shareable"
     mem_id_1 = r_p.json()["id"]
     expanded_1 = execute_expand(store, item_id=mem_id_1, kind="memory", level="raw")
     assert expanded_1["record"]["id"] == mem_id_1
-    assert expanded_1["record"]["evidence"][0]["id"] == ev_prom
+    assert expanded_1["evidence_ids"] == [ev_prom]
+    assert expanded_1["evidence"][0]["record"]["id"] == ev_prom
 
-    # 2. chat_distill_commit creating shareable memory from local_only evidence upgrades evidence -> ZERO 404 on expand!
+    # 2. Chat distillation requires the same explicit grant, then expansion follows the card citation.
     r_d = client.post(
         "/api/channels/chat/distill",
         json={
@@ -900,17 +908,28 @@ def test_promote_and_distill_upgrade_evidence_without_expand_404(tmp_path: Path)
             ]
         },
     )
+    assert r_d.status_code == 403
+    grant = client.post("/api/channels/source/event/privacy", json={"event_id": ev_dist, "tier": "shareable"})
+    assert grant.status_code == 410
+    assert store.get_raw(ev_dist, agent=False)["privacy"]["tier"] == "local_only"
+    ev_dist = store.ingest_event(_make_event(
+        source="im.team", source_id="new-decision", title="New Decision",
+        text="Confirmed: ship context health checks in v0.5.", t_start=ts + 2,
+        project="proj-sync", privacy_tier="shareable",
+        context={"session_id": "room_team_1", "session_name": "Core Team"},
+    ))["event"]["id"]
+    payload = json.loads(r_d.request.content)
+    payload["items"][0]["evidence_ids"] = [ev_dist]
+    r_d = client.post("/api/channels/chat/distill", json=payload)
     assert r_d.status_code == 200
     dec_id = r_d.json()["created"][0]["id"]
     expanded_2 = execute_expand(store, item_id=dec_id, kind="decision", level="raw")
     assert expanded_2["record"]["id"] == dec_id
-    assert expanded_2["record"]["evidence"][0]["id"] == ev_dist
+    assert expanded_2["evidence_ids"] == [ev_dist]
+    assert expanded_2["evidence"][0]["record"]["id"] == ev_dist
 
-    # 3. Session revoke via chat/allowlist routes through update_raw_privacy and cleans entity_edges
-    r_rev = client.post(
-        "/api/channels/chat/allowlist",
-        json={"session_id": "room_team_1", "allow": False, "tier": "local_only", "source": "im.team"},
-    )
+    # Explicit withdrawal removes both new and protected records and cleans entity edges.
+    r_rev = client.delete("/api/channels/chat/session/room_team_1?source=im.team")
     assert r_rev.status_code == 200
     with store._tx(False) as conn:
         ee_cnt = conn.execute(
@@ -1450,19 +1469,20 @@ def test_session_grants_skip_hard_secrets_and_revoke_blocks_replay(tmp_path: Pat
         if idx:
             event.privacy.pii_tags = ["credential"]
         store.ingest_event(event)
-    for allow, expected in [(True, 1), (False, 0)]:
+    for allow in (True, False):
         res = client.post(
             "/api/channels/chat/allowlist",
             json={"source": "chat.fixture", "session_id": "sample-001", "allow": allow},
         )
-        assert res.status_code == 200, res.text
-        assert len(store.list_raw(agent=True)) == expected
-        if allow:
-            assert store.list_raw(agent=True)[0]["body_text"] == "ordinary session fixture"
-    store.ingest_event(_make_event(
-        source="chat.fixture", source_id="item-0", title="Synthetic", text="replayed with new text",
-        t_start=ts, privacy_tier="shareable", context={"session_id": "sample-001"},
-    ))
+        assert res.status_code == 410
+        assert not store.list_raw(agent=True)
+    assert client.delete("/api/channels/chat/session/sample-001?source=chat.fixture").status_code == 200
+    with pytest.raises(HubStoreError) as error:
+        store.ingest_event(_make_event(
+            source="chat.fixture", source_id="item-0", title="Synthetic", text="replayed with new text",
+            t_start=ts, privacy_tier="shareable", context={"session_id": "sample-001"},
+        ))
+    assert error.value.status == 410
     assert not store.list_raw(agent=True)
 
 def test_malformed_consent_cannot_enable_capture_or_grant_history(tmp_path: Path) -> None:
@@ -1477,7 +1497,7 @@ def test_malformed_consent_cannot_enable_capture_or_grant_history(tmp_path: Path
     archive.write_text("时间,发送者,类型,内容\n2026-11-26 15:00:00,测试,文本,历史标记\n", encoding="utf-8-sig")
     event = parse_chat_export_file(archive)[0]
     sid = event.context["session_id"]
-    assert event.privacy.locked is True and event.privacy.tier == "local_only"
+    assert event.privacy.device_bound and event.privacy.tier == "shareable"
     for malformed in (
         {"ambient_ocr_enabled": "false"}, {"default_allowed_tier": "unknown"},
         {"session_tiers": {sid: False}}, {"allow_sessions": sid}, {"watch_dirs": 23},
@@ -1486,9 +1506,10 @@ def test_malformed_consent_cannot_enable_capture_or_grant_history(tmp_path: Path
         policy = load_chat_allowlist(path)
         assert policy["allow_sessions"] == []
         assert not policy["ambient_ocr_enabled"] and not policy["articles_default_shareable"]
-        assert parse_chat_export_file(archive, allowlist=policy)[0].privacy.tier == "local_only"
+        with pytest.raises(ValueError, match="exclusions"):
+            parse_chat_export_file(archive, allowlist=policy)
     assert list(tmp_path.glob("consent.json.corrupt-*"))
     save_chat_allowlist(path, {"allow_sessions": [sid], "default_allowed_tier": "local_only"})
-    assert parse_chat_export_file(archive, allowlist=load_chat_allowlist(path))[0].privacy.tier == "local_only"
+    assert not parse_chat_export_file(archive, allowlist=load_chat_allowlist(path))
     save_chat_allowlist(path, {"allow_sessions": [sid], "default_allowed_tier": "shareable"})
     assert parse_chat_export_file(archive, allowlist=load_chat_allowlist(path))[0].privacy.tier == "shareable"

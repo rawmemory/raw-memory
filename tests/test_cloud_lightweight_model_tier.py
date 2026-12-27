@@ -216,10 +216,11 @@ def test_cli_invocation_flags_usage_extraction_and_model_fallback(tmp_path: Path
     assert usage["input_tokens"] == 1200
 
 
-def test_skill_driven_agentic_planner_constructs_and_executes_goal_plan(tmp_path: Path, monkeypatch) -> None:
+def test_skill_driven_agentic_planner_constructs_and_executes_goal_plan(tmp_path: Path, monkeypatch, connect_test_agents) -> None:
     """In default `skill_auto` mode, the Agent constructs an ExtractionPlan from the Goal & Skill constraints."""
     _AGY_LIGHT_MEM_CACHE.clear()
     store = HubStore(tmp_path)
+    connect_test_agents(store.data_dir, "antigravity")
     try:
         r_deep = _seed_event(
             store,
@@ -369,10 +370,11 @@ def test_skill_driven_agentic_planner_constructs_and_executes_goal_plan(tmp_path
         store.close()
 
 
-def test_planner_auth_failure_fails_over_immediately_without_double_invoking(tmp_path: Path, monkeypatch) -> None:
+def test_planner_auth_failure_fails_over_immediately_without_double_invoking(tmp_path: Path, monkeypatch, connect_test_agents) -> None:
     """If the first candidate runner returns auth_required during Planning, fail over in 1 call."""
     _AGY_LIGHT_MEM_CACHE.clear()
     store = HubStore(tmp_path)
+    connect_test_agents(store.data_dir, "claude_code", "antigravity")
     try:
         r1 = _seed_event(store, sid="fo-1", title="Topic A", text="Important architecture principle about Skill governance.")
         r2 = _seed_event(store, sid="fo-2", title="Topic B", text="Another substantive engineering workflow note.")
@@ -430,8 +432,9 @@ def test_planner_auth_failure_fails_over_immediately_without_double_invoking(tmp
         store.close()
 
 
-def test_tiered_autodream_two_stage_and_stage1_short_circuit(tmp_path: Path, monkeypatch) -> None:
+def test_tiered_autodream_two_stage_and_stage1_short_circuit(tmp_path: Path, monkeypatch, connect_test_agents) -> None:
     store = HubStore(tmp_path)
+    connect_test_agents(store.data_dir, "antigravity")
     try:
         r1 = _seed_event(
             store,

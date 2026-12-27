@@ -45,6 +45,7 @@ from context_eval.app_update import (
     _summarize_release_notes,
     _write_cache_atomic,
     is_newer_version,
+    is_standalone_runtime,
     parse_version_tuple,
 )
 
@@ -779,6 +780,32 @@ def _find_uv() -> str | None:
     return None
 
 
+# The installer keeps its bootstrap outside PATH. Never infer trust from a local
+# executable's name, an adjacent sidecar or a previously successful installation.
+_PRIVATE_UV_VERSION = "0.14.0"
+_PRIVATE_UV_SHA256 = {
+    "arm64": "3442c0f9e86bdf9bbbe8f8d4cabf52162716644c322886ef75235bc216882f6a",
+    "x86_64": "f4a05091babd76679eadf6c83b51aab487f28af7a9f8e2e54fa4cb0ba1f6b51a",
+}
+
+
+def _verified_private_uv(data_dir: Path) -> str | None:
+    runtime = data_dir / "runtime"
+    folder = runtime / f".rawmemory-uv-{_PRIVATE_UV_VERSION}"
+    candidate = folder / "uv"
+    if not os.path.lexists(folder):
+        return None
+    expected = _PRIVATE_UV_SHA256.get(platform.machine())
+    if not expected or runtime.is_symlink() or folder.is_symlink():
+        raise UpgradeError("UNSAFE_PRIVATE_UV", "Invalid private uv directory or architecture.")
+    fd, _ = _open_local_regular_file(candidate, max_bytes=50_000_000, missing_code="INVALID_PRIVATE_UV")
+    with os.fdopen(fd, "rb") as stream:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if not hmac.compare_digest(expected, actual) or not os.access(candidate, os.X_OK):
+        raise UpgradeError("INVALID_PRIVATE_UV", "Private uv verification failed. Check the installation.")
+    return str(candidate)
+
+
 def _resolve_target_python(data_dir: Path) -> tuple[Path, bool]:
     """Return `(absolute_python_executable, is_isolated_runtime)` for wheel installation."""
     root = Path(data_dir).expanduser().resolve()
@@ -791,7 +818,8 @@ def _resolve_target_python(data_dir: Path) -> tuple[Path, bool]:
         "NO_ISOLATED_RUNTIME",
         (
             f"No isolated Raw Memory runtime found at {runtime_py} and current Python is not a virtualenv. "
-            "Install via the official installer first: curl -fsSL https://rawmemory.app/install | bash"
+            "For a standalone app, check the signed Mac release at https://rawmemory.app/beta. "
+            "For a CLI installation, follow https://rawmemory.app/agent-install.md."
         ),
     )
 
@@ -814,9 +842,13 @@ def _install_python_wheel(
     root = Path(data_dir).expanduser().resolve()
     target_py, is_isolated = _resolve_target_python(root)
     uv_bin = _find_uv()
+    if is_isolated and (not uv_bin or Path(uv_bin).resolve().is_relative_to(root / "runtime")):
+        uv_bin = _verified_private_uv(root) or uv_bin
     env = os.environ.copy()
     dist_name = _wheel_dist_name(wheel_path)
     if uv_bin:
+        if is_isolated:
+            env.setdefault("UV_LINK_MODE", "copy")
         cmd = [uv_bin, "pip", "install", "--python", str(target_py)]
         if offline:
             cmd.extend(["--offline", "--no-deps"])
@@ -824,7 +856,7 @@ def _install_python_wheel(
             cmd.extend(["--reinstall-package", dist_name])
         elif offline or reinstall:
             cmd.append("--reinstall")
-        cmd.append(str(wheel_path))
+        cmd.extend(["--only-binary", ":all:", str(wheel_path)])
     else:
         cmd = [str(target_py), "-m", "pip", "install"]
         if offline:
@@ -833,7 +865,7 @@ def _install_python_wheel(
             cmd.extend(["--upgrade", "--no-deps", "--force-reinstall"])
         else:
             cmd.append("--upgrade")
-        cmd.append(str(wheel_path))
+        cmd.extend(["--only-binary", ":all:", str(wheel_path)])
 
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300)
@@ -1336,6 +1368,11 @@ def run_cli_upgrade(
     timeout_s: float = 30.0,
 ) -> dict[str, Any]:
     """Check, plan, or execute a SHA-256-verified Raw Memory upgrade."""
+    if is_standalone_runtime():
+        raise UpgradeError(
+            "STANDALONE_RUNTIME",
+            "Review the signed standalone Mac release at https://rawmemory.app/zh/beta#standalone.",
+        )
     cur_ver = str(current_version or package_version()).strip()
     root = Path(data_dir).expanduser().resolve()
     manifest = (
@@ -1470,9 +1507,7 @@ def run_cli_upgrade(
                         "latest_version": target_tag,
                         "release_notes": manifest["release_notes"],
                         "release_url": manifest["release_url"],
-                        "install_command": str(
-                            existing_cache.get("install_command") or DEFAULT_INSTALL_COMMAND
-                        ),
+                        "install_command": DEFAULT_INSTALL_COMMAND,
                         "source": manifest["source"],
                         "checked_at_ms": int(time.time() * 1000),
                     },

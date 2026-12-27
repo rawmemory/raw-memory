@@ -311,14 +311,18 @@ def test_sessions_known_cache_survives_core_ingests_and_invalidates_on_im_mutati
         assert r6.status_code == 200
         assert {s["session_id"] for s in r6.json()["sessions"]} == {"sess_a", "sess_b", "sess_c"}
 
-        # 7. Privacy mutation via HTTP AND direct SQLite are both reflected immediately
+        # A stale grant cannot mutate existing records. Project edits and store changes refresh the cache.
         r_allow = client.post(
             "/api/channels/chat/allowlist",
             json={"session_id": "sess_a", "allow": True, "tier": "shareable", "source": "im.demo"},
         )
-        assert r_allow.status_code == 200
+        assert r_allow.status_code == 410
+        assert client.post("/api/channels/chat/project", json={
+            "session_ids": ["sess_a"], "source": "im.demo", "project": "new-project",
+        }).status_code == 200
         s_map = {s["session_id"]: s for s in client.get("/api/channels/chat/sessions/known", params={"source": "im.demo"}).json()["sessions"]}
-        assert s_map["sess_a"]["privacy_tier"] == "shareable"
+        assert s_map["sess_a"]["privacy_tier"] == "local_only"
+        assert s_map["sess_a"]["project"] == "new-project"
 
         store.update_raw_privacy(ev_c_id, "shareable")
         s_map2 = {s["session_id"]: s for s in client.get("/api/channels/chat/sessions/known", params={"source": "im.demo"}).json()["sessions"]}

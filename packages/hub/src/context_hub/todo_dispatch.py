@@ -9,10 +9,11 @@ import threading
 from dataclasses import dataclass, replace
 from typing import Any
 
+from .agent_pause import paused
 from .context_changes import digest
 from .models import new_ulid, now_ms
 from .privacy import redact_sensitive_text
-from .session_host import Receipt, SessionHost, Target, Unavailable
+from .session_host import GuardedProgress, Receipt, SessionHost, Target, Unavailable
 from .store import HubStoreError
 from .todo_board import TodoBoard, get_task
 from .todo_model import ACTIVE, Attempt, Board, Task
@@ -70,16 +71,40 @@ class Handoffs:
         self.host = host
         self.pending: dict[str, Preview] = {}
 
-    def recover(self) -> None:
-        """Mark abandoned reservations unknown. Never launch a worker on startup."""
-        if self.hub.read_only or not self.todos.file.path.exists():
-            return
-        if not any(
+    def _paused(self) -> bool:
+        from .dream_runner import is_capture_privacy_paused
+
+        root = self.hub.data_dir
+        if not paused(root) and not is_capture_privacy_paused(root, read_only=True):
+            return False
+        # Observing a pause invalidates open previews even if the owner
+        # subsequently resumes. Durable attempts are never erased or resent.
+        with _LOCK:
+            self.pending.clear()
+        return True
+
+    def _require_active(self) -> None:
+        if self._paused():
+            raise Unavailable("agent_paused")
+
+    def listing(self, *, history: bool = False) -> dict[str, Any]:
+        self.recover()
+        view = self.todos.listing(history=history)
+        view["dispatch_paused"] = self._paused()
+        if view["dispatch_paused"]:
+            for item in view["items"]:
+                item["can_dispatch"] = False
+        return view
+
+    def recover(self) -> Board:
+        """Return the current board, marking abandoned reservations unknown without resending."""
+        board = self.todos.file.read()
+        if self.hub.read_only or not any(
             a.status in _PENDING and not _alive(a)
-            for t in self.todos.file.read().tasks.values()
+            for t in board.tasks.values()
             for a in t.attempts
         ):
-            return
+            return board
         with self.todos.file.change() as board:
             for task in board.tasks.values():
                 for a in task.attempts:
@@ -89,16 +114,19 @@ class Handoffs:
                         a.reason = "interrupted"
                         a.updated = now_ms()
                         task.touch("unknown", a.dispatch, invalidate=False)
+        return board
 
     def detail(self, task_id: str) -> dict[str, Any]:
-        board = self.todos.file.read()
+        # A reopened workbench can poll a saved card before visiting the list.
+        board = self.recover()
         task = get_task(board, task_id)
         with self.hub.read_snapshot() as conn:
             view = self.todos.detail(task.id, task=task)
             view["attempts"] = [
                 result_view(self.todos.stream, conn, a, task.id) for a in task.attempts
             ]
-            if board.more:
+            view["dispatch_paused"] = self._paused()
+            if board.more or view["dispatch_paused"]:
                 view["can_dispatch"] = False
             view["targets"] = (
                 options(conn, self.host, view) if view["can_dispatch"] else {"items": []}
@@ -106,6 +134,8 @@ class Handoffs:
             return view
 
     def targets(self, task_id: str, offset: int = 0) -> dict[str, Any]:
+        if self._paused():
+            return {"items": [], "more": False, "reason": "agent_paused", "dispatch_paused": True}
         board = self.todos.file.read()
         if board.more:
             raise Unavailable("inventory_incomplete")
@@ -114,7 +144,7 @@ class Handoffs:
             view = self.todos.detail(task_id, task=task)
             if not view["can_dispatch"]:
                 raise Unavailable("not_assignable")
-            return options(conn, self.host, view, offset=offset)
+            return {**options(conn, self.host, view, offset=offset), "dispatch_paused": False}
 
     def _check(
         self,
@@ -126,6 +156,7 @@ class Handoffs:
         reserved: bool = False,
         baseline: str = "",
     ) -> tuple[Target, str, str]:
+        self._require_active()
         with self.hub.read_snapshot() as conn:
             view = self.todos.detail(task.id, task=task)
             if view["unavailable"] or (not reserved and not view["can_dispatch"]):
@@ -147,7 +178,9 @@ class Handoffs:
             target = self.host.prepare(anchor, fresh=handle == NEW)
             if target.fresh != (handle == NEW) or target.anchor != anchor:
                 raise Unavailable("identity_mismatch")
-            return target, stamp, material(dispatch, target, view)
+            prompt = material(dispatch, target, view)
+            self._require_active()
+            return target, stamp, prompt
 
     def preview(self, task_id: str, version: int, handle: str) -> dict[str, Any]:
         self.todos._writable()
@@ -216,6 +249,7 @@ class Handoffs:
     ) -> dict[str, Any]:
         """Only the local owner's confirmation route may call this method."""
         self.todos._writable()
+        self._require_active()
         with _LOCK:
             p = self.pending.get(token)
         if not p or task_id != p.task_id or dispatch != p.dispatch:
@@ -285,6 +319,45 @@ class Handoffs:
             task.touch(status, p.dispatch, invalidate=False)
             return True
 
+    def _progress_guard(self, p: Preview) -> GuardedProgress:
+        """Close the gap between reservation and stdin; notice cancellations during silence."""
+        seen: os.stat_result | None = None
+
+        def check(before_send: bool) -> None:
+            nonlocal seen
+            self._require_active()
+            try:
+                stat = self.todos.file.path.lstat()
+                # Owner edits and host progress use atomic replacements.
+                # Don't reparse a large inventory on every idle tick.
+                if not before_send and stat == seen:
+                    return
+                board = self.todos.file.read()
+                task = get_task(board, p.task_id)
+                attempt = _find(task, p.dispatch)
+                if attempt.superseded or attempt.status not in _PENDING:
+                    raise Unavailable("dispatch_revoked")
+                if before_send:
+                    if task.version != p.version + 1 or attempt.status != "sent":
+                        raise Unavailable("task_changed")
+                    with self.hub.read_snapshot() as conn:
+                        if not premises_current(self.todos.stream, conn, attempt):
+                            raise Unavailable("evidence_changed")
+                        view = self.todos.detail(task.id, task=task)
+                        watermark(
+                            conn, board, view["project"], baseline=p.cursor, evidence=attempt.premises
+                        )
+                    if p.expires <= now_ms():
+                        raise Unavailable("preview_expired")
+                    self._require_active()
+                seen = stat
+            except Unavailable:
+                raise
+            except (OSError, HubStoreError, sqlite3.Error) as exc:
+                raise Unavailable("dispatch_revoked") from exc
+
+        return GuardedProgress(lambda state, tid: self._progress(p, state, tid), check)
+
     def _work(self, p: Preview) -> None:
         launched = False
         try:
@@ -300,7 +373,7 @@ class Handoffs:
                     target,
                     p.dispatch,
                     prompt,
-                    lambda state, tid: self._progress(p, state, tid),
+                    self._progress_guard(p),
                 )
                 if receipt.dispatch != p.dispatch:
                     receipt = Receipt(p.dispatch, "", "unknown", reason="unverified_receipt")
@@ -324,7 +397,9 @@ class Handoffs:
         with self.todos.file.change() as board:
             task = get_task(board, task_id)
             a = _find(task, receipt.dispatch)
-            if a.status not in _PENDING and not (reconcile and a.status == "unknown"):
+            if a.status not in _PENDING and not (reconcile and (
+                a.status == "unknown" or (a.status == "blocked" and a.reason == "unexpected_tool" and a.accepted)
+            )):
                 return
             if (a.thread and receipt.thread and a.thread != receipt.thread) or (
                 receipt.status == "returned"
@@ -369,9 +444,13 @@ class Handoffs:
     def reconcile(self, task_id: str, dispatch: str, version: int) -> dict[str, Any]:
         """Read the original trace. There is deliberately no send path here."""
         self.todos._writable()
+        self._require_active()
         task = get_task(self.todos.file.read(), task_id, version)
         a = _find(task, dispatch)
-        if a.status != "unknown" or _alive(a) or not a.thread:
+        # Re-evaluate the native record after parser upgrades without ever
+        # sending another request or accepting an unverified response.
+        recheck = a.status == "blocked" and a.reason == "unexpected_tool" and a.accepted
+        if (a.status != "unknown" and not recheck) or _alive(a) or not a.thread:
             raise Unavailable("no_receipt")
         with self.hub.read_snapshot() as conn:
             if len(self.todos.stream.current(a.premises, excerpt=1)) != len(a.premises):
@@ -387,7 +466,9 @@ class Handoffs:
                 if not target.fresh or target.anchor != anchor or target.fingerprint != a.target_fingerprint:
                     raise Unavailable("target_unavailable")
                 anchor = replace(anchor, session=a.thread, origin="automation")
+        self._require_active()
         receipt = self.host.reconcile(anchor, dispatch, a.prompt_hash)
+        self._require_active()
         if receipt.dispatch != dispatch or receipt.thread != a.thread:
             raise Unavailable("unverified_receipt")
         self._finish(task.id, receipt, reconcile=True)

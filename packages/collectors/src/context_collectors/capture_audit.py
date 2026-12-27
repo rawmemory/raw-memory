@@ -20,6 +20,10 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
+from context_hub.cloud_files import is_placeholder, safe_directory
+from context_hub.dream_runner import is_capture_privacy_paused
+
+from . import capture_bookmarks as bookmarks
 from .ai_chat import AIChatCollector
 from .ai_chat.parsers import parse_codex_file
 from .browser import (
@@ -30,13 +34,22 @@ from .browser import (
     _scope_events,
     _scoped_id,
     _snapshot_sqlite_run,
+    default_browser_config_path,
 )
-from .registry import is_builtin_module_enabled
-from .runtime import default_device_id, is_privacy_paused
+from .capture_browser_gaps import GAP_HINTS, BrowserEvidence
+from .registry import builtin_modules_config_path, is_builtin_module_enabled
+from .runtime import default_device_id
 
 DAY = 86_400_000
 MAX_VISITS = 2_000  # Per page, never a cap on the comparison window.
 _BUCKETS = ("eligible", "matched", "deleted", "time_only", "unmatched")
+_INCOMPLETE = (
+    "changed_during_read", "read_errors", "incomplete_read", "pending_or_changed",
+    "truncated", "backlog", "malformed_lines", "invalid_times", "untracked", "legacy", "duplicate",
+    "missing_asset_signature", "pending_bodies", "identity_conflicts", "fidelity_gaps", "order_gaps",
+    "previously_tracked_unseen", "unrecognized_messages",
+    "compressed_changed_cursors", "compressed_unverified_cursors",
+)
 
 
 class _Blocked(Exception):
@@ -56,12 +69,61 @@ def stop_comparison_on(event: Event) -> Iterator[None]:
         _stop.reset(token)
 
 
+def _local(path: Path, *, optional: bool = False) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return optional
+    return stat.S_ISREG(info.st_mode) and not is_placeholder(path, info)
+
+
 def _check(root: Path, source: str) -> None:
     stop = _stop.get()
     if stop is not None and stop.is_set():
         raise _Blocked
-    if is_privacy_paused(root) or not is_builtin_module_enabled(root, source):
+    if not _local(root / "privacy_pause.json", optional=True) or is_capture_privacy_paused(root, read_only=True):
         raise _Blocked
+    if not _local(builtin_modules_config_path(root), optional=True) or not is_builtin_module_enabled(
+        root, source, read_only=True,
+    ):
+        raise _Blocked
+    if source == "browser" and not _local(default_browser_config_path(root), optional=True):
+        raise _Blocked
+
+
+def _available_database(path: Path) -> bool:
+    return safe_directory(path.parent) and _local(path) and all(
+        _local(Path(f"{path}{suffix}"), optional=True) for suffix in ("-wal", "-shm", "-journal")
+    )
+
+
+@contextmanager
+def _read_index(root: Path) -> Iterator[sqlite3.Connection]:
+    """Never create a Hub, migrate it or manufacture WAL sidecars on a closed database."""
+    path = root / "hub.sqlite3"
+    if not _available_database(path):
+        raise FileNotFoundError
+    wal = Path(f"{path}-wal")
+    shared = Path(f"{path}-shm")
+    journal = Path(f"{path}-journal")
+    if journal.exists() or (wal.exists() and not shared.exists()):
+        # An uncheckpointed WAL must never be silently ignored as immutable.
+        raise OSError("No safe SQLite snapshot")
+    closed = not wal.exists()
+    before = path.lstat()
+    uri = path.absolute().as_uri() + ("?mode=ro&immutable=1" if closed else "?mode=ro")
+    with closing(sqlite3.connect(uri, uri=True, timeout=3)) as db:
+        db.row_factory = sqlite3.Row
+        if stop := _stop.get():
+            db.set_progress_handler(stop.is_set, 4096)
+        db.execute("PRAGMA query_only=ON")
+        yield db
+    after = path.lstat()
+    if not os.path.samestat(before, after) or (closed and (
+        wal.exists() or journal.exists() or before.st_mtime_ns != after.st_mtime_ns
+        or before.st_size != after.st_size
+    )):
+        raise OSError("Index changed during comparison")
 
 
 def _has_symlink(path: Path, suffixes: tuple[str, ...] = ("",)) -> bool:
@@ -89,22 +151,43 @@ def _position(db: sqlite3.Connection, channel: str, key: str) -> sqlite3.Row | N
     ).fetchone()
 
 
+def _unseen(
+    db: sqlite3.Connection, channel: str, prefix: str, keys: set[str], start: int,
+    *, disabled_browsers: set[str] | None = None,
+) -> set[str]:
+    """Flag recent checkpoints absent from discovery. Never open a path from the index.
+
+    A file could have been moved, intentionally removed or become inaccessible. Its
+    modification time bounds this warning only, never the count of upstream events.
+    """
+    rows = db.execute(
+        """SELECT source_key FROM collector_checkpoints
+             WHERE collector=? AND source_key GLOB ? AND mtime_ns>=?""",
+        (channel, prefix + ":*", start * 1_000_000),
+    )
+    return {key for (key,) in rows if key not in keys
+            and not (disabled_browsers and key.split(":", 2)[1].casefold() in disabled_browsers)}
+
+
 def _same_file(item: tuple[int, int, int, Path]) -> bool:
     mtime, inode, size, path = item
     try:
         st = path.lstat()
     except FileNotFoundError:
         return False
-    return stat.S_ISREG(st.st_mode) and (mtime, inode, size) == (st.st_mtime_ns, st.st_ino, st.st_size)
+    return (stat.S_ISREG(st.st_mode) and not is_placeholder(path, st)
+            and (mtime, inode, size) == (st.st_mtime_ns, st.st_ino, st.st_size))
 
 
 def _inspect_file(item: tuple[int, int, int, Path], start: int, end: int) -> list | str:
     state: dict[str, Any] = {}
     try:
-        if not _same_file(item):
+        if not safe_directory(item[3].parent) or not _same_file(item):
             return "changed_during_read"
         echoes: dict[int, list[tuple[str, int, int]]] = {}
-        turns = parse_codex_file(item[3], state_out=state, receipt_echoes=echoes)
+        # An enrolled job has already acknowledged the entire file, including
+        # a complete final object in a closed archive without a newline.
+        turns = parse_codex_file(item[3], state_out=state, receipt_echoes=echoes, allow_complete_tail=True)
         if not _same_file(item):
             return "changed_during_read"
         if state.get("next_offset") != item[2]:
@@ -113,18 +196,20 @@ def _inspect_file(item: tuple[int, int, int, Path], start: int, end: int) -> lis
 
         facts = []
         missing_clock = 0
+        uncertain = 0
         for turn in turns:
             if turn.provenance.connector != "chat-history/codex" or turn.kind != "chat_turn":
                 return "read_errors"
             if turn.t_start <= 0:
                 missing_clock += 1
             elif start <= turn.t_start <= end:
+                uncertain += int(turn.actor == "unknown" and turn.context.get("role") == "user")
                 entry = fact(turn)
                 copies = echoes.get(entry[6])
                 if copies and len(copies) <= 2 and all(start <= at <= end for _, at, _ in copies):
                     entry.append([[_key(turn.provenance.connector, sid), at, line] for sid, at, line in copies])
                 facts.append(entry)
-        return [state.get("malformed", 0), facts, 0, missing_clock]
+        return [state.get("malformed", 0), facts, 0, missing_clock, state.get("unrecognized_messages", 0), uncertain]
     except FileNotFoundError:
         return "changed_during_read"
     except Exception:
@@ -205,13 +290,13 @@ def _matches_receipt(
     return all(old is None or old == new for old, new in zip(old_signature, signature, strict=True))
 
 
-def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict, dict, set]:
+def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict, dict, set, BrowserEvidence]:
     """Only accept the current device and the matching native history connector.
 
     A visit number can repeat across profiles, and telemetry can share its timestamp.
     Legacy records without a profile may still carry a profile-scoped source ID.
     """
-    ids, anchors, times = {}, {}, set()
+    ids, anchors, times, evidence = {}, {}, set(), BrowserEvidence(db)
     # A grouped event can start just before the comparison window.
     for row in db.execute(
         """SELECT connector,source_id,kind,t_start,deleted,json_extract(event_json,'$.context')
@@ -224,6 +309,7 @@ def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict,
         if raw is None and deleted:
             # Tombstones keep the device and scoped source ID but no body or context.
             ids[connector, sid, kind, stamp] = (None, deleted, None, (None, None, None))
+            evidence.remember(connector, sid, kind, None, None, stamp, deleted, (None, None, None))
             continue
         if not isinstance(raw, str):
             continue
@@ -247,6 +333,7 @@ def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict,
             if not isinstance(visit, dict) or type(visit.get("t_start")) is not int:
                 continue
             at = visit["t_start"]
+            evidence.remember(connector, sid, kind, profile, visit.get("visit_id"), at, deleted, signature)
             times.add((connector, profile, kind, at))
             if profile and type(visit.get("visit_id")) is int:
                 key = (connector, profile, kind, visit["visit_id"], at, signature)
@@ -254,7 +341,7 @@ def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict,
                     # A grouped child is proved by the archived membership,
                     # independent of where the comparator splits pages.
                     anchors[key] = (deleted, native is not None and visit["visit_id"] != native)
-    return ids, anchors, times
+    return ids, anchors, times, evidence
 
 
 class _BrowserCounts:
@@ -267,22 +354,26 @@ class _BrowserCounts:
             search_content_annotations=0,
         )
         self.by_kind = {"page_visit": _counts(), "search_query": _counts()}
+        self.gap_hints = {kind: Counter(dict.fromkeys(names, 0)) for kind, names in GAP_HINTS.items()}
         self.origins = {name: _counts() for name in ("url", "keyword_search_terms", "content_annotations")}
+        self.legacy_by_source = Counter(dict.fromkeys(self.origins, 0))
         self.counts = _counts()
 
     def merge(self, other: _BrowserCounts) -> None:
         self.stats.update(other.stats)
         self.counts.update(other.counts)
+        self.legacy_by_source.update(other.legacy_by_source)
         for kind, counts in other.by_kind.items():
             self.by_kind[kind].update(counts)
+            self.gap_hints[kind].update(other.gap_hints[kind])
         for origin, counts in other.origins.items():
             self.origins[origin].update(counts)
 
     def add_page(
         self, src: BrowserProfileSource, events: list, namespace: str,
-        index: tuple[dict, dict, set], start: int, end: int,
+        index: tuple[dict, dict, set, BrowserEvidence], start: int, end: int, minimum_ms: int,
     ) -> None:
-        ids, anchors, times = index
+        ids, anchors, times, evidence = index
         stats, counts, by_kind, origins = self.stats, self.counts, self.by_kind, self.origins
         # One navigation can yield both a search annotation and a page.
         # Keep per-kind evidence and distinct visit denominators separate.
@@ -319,12 +410,22 @@ class _BrowserCounts:
                         old = ids.get((connector, sid.partition(":v")[0], event.kind, stamp))
                         if _matches_receipt(old, src.profile_ref, visit["visit_id"], signature, daily=True):
                             deleted = old[1]
+                    if deleted is None and evidence.withdrawn(connector, own_id, event.kind):
+                        deleted = 1
                 weak = any((connector, p, event.kind, stamp) in times for p in (None, src.profile_ref))
                 result = _record(counts, deleted, weak)
+                hint = None
+                if result in ("time_only", "unmatched"):
+                    hint = evidence.hint(event, src.profile_ref, visit, signature, minimum_ms)
+                    self.gap_hints[event.kind][hint] += 1
                 if event.kind == "search_query":
                     origin = event.context.get("search_source")
                     if origin not in origins:
                         raise ValueError("Unknown search evidence source")
+                    if hint == "legacy_day_with_page":
+                        # This is the source in today's history snapshot. It
+                        # cannot establish what was visible on the first scan.
+                        self.legacy_by_source[origin] += 1
                     stats[f"search_{origin}"] += 1
                     origins[origin]["eligible"] += 1
                     origins[origin][result] += 1
@@ -345,7 +446,7 @@ class _BrowserCounts:
 
 def _compare_profile(
     root: Path, src: BrowserProfileSource, collector: BrowserHistoryCollector, policy: dict,
-    namespace: str, index: tuple[dict, dict, set], start: int, end: int, pending: _BrowserCounts,
+    namespace: str, index: tuple[dict, dict, set, BrowserEvidence], start: int, end: int, pending: _BrowserCounts,
 ) -> str | None:
     before = _db_freshness_signature(src.db_path)
     if before is None:
@@ -385,7 +486,7 @@ def _compare_profile(
                 return "incomplete_read"
             for key in ("rows_scanned", "filtered_short", "invalid_times"):
                 pending.stats[key] += meta.get(key, 0)
-            pending.add_page(src, events, namespace, index, start, end)
+            pending.add_page(src, events, namespace, index, start, end, collector.min_dwell_ms)
             if not more:
                 return None
             after = next_id
@@ -394,42 +495,73 @@ def _compare_profile(
     return "changed_during_read" if stale() else failure
 
 
-def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -> dict:
+def _browser(
+    root: Path, db: sqlite3.Connection, start: int, end: int, days: int, *, bookmark_snapshot: bool = False,
+) -> dict:
     collector = BrowserHistoryCollector(
-        data_dir=root, include_bookmarks=False, max_events_per_source=MAX_VISITS, since_days=days
+        data_dir=root, include_bookmarks=False, max_events_per_source=MAX_VISITS, since_days=days,
+        read_only_config=True,
     )
     policy = collector._load_policy()
     if policy.get("config_error"):
         raise _Blocked
+    if bookmark_snapshot and not policy.get("sync_bookmarks"):
+        raise _Blocked
+    bookmark_counts = Counter(dict.fromkeys(bookmarks.FIELDS, 0))
     sources = collector._sources()
     totals = _BrowserCounts()
     stats = totals.stats
     stats["profiles"] = len(sources)
+    if unseen := _unseen(
+        db, collector.name, "browser", {src.source_key for src in sources}, start,
+        disabled_browsers=set(policy.get("disabled_browsers") or []),
+    ):
+        stats["previously_tracked_unseen"] = len(unseen)
     index = _indexed_visits(db, start, end)
     for src in sources:
         cp = _position(db, collector.name, src.source_key)
-        if cp is None:
-            stats["untracked"] += 1
-            continue
         _check(root, collector.name)
         if collector._load_policy() != policy:
             raise _Blocked
-        if _has_symlink(src.db_path, ("", "-wal", "-shm")):
-            stats["read_errors"] += 1
-            continue
         pending = _BrowserCounts()
         try:
-            cursor = json.loads(cp["cursor_json"] or "{}")
             label = f"{src.browser}:{src.profile}" if src.engine != "safari" else "safari"
             owner = _position(db, collector.name, f"browser_profile_owner:{label}")
             ref = json.loads(owner["cursor_json"] or "{}").get("profile_ref") if owner else None
-            namespace = (src.profile_ref if ref and ref != src.profile_ref else "") + (cursor.get("generation") or "")
+            scope = src.profile_ref if ref and ref != src.profile_ref else ""
+            if bookmark_snapshot and src.engine == "chromium":
+                location = src.bookmarks_path or src.db_path.with_name("Bookmarks")
+                key = f"browser_bookmarks:{src.browser}:{src.profile}:{location}"
+                if bookmark_cp := _position(db, collector.name, key):
+                    bookmark_counts.update(bookmarks.snapshot(db, src, bookmark_cp, policy, scope))
+                    _check(root, collector.name)
+                elif src.bookmarks_path:
+                    bookmark_counts["unavailable_profiles"] += 1
+            # Current bookmark receipts are bound to their own checkpoint and
+            # profile. A missing or damaged visit cursor is a separate gap.
+            if cp is None:
+                stats["untracked"] += 1
+                continue
+            if not _available_database(src.db_path):
+                stats["read_errors"] += 1
+                stats["unsafe_or_unavailable_database"] += 1
+                continue
+            cursor = json.loads(cp["cursor_json"] or "{}")
+            namespace = scope + (cursor.get("generation") or "")
             failure = _compare_profile(root, src, collector, policy, namespace, index, start, end, pending)
         except _Blocked:
             raise
-        except Exception:
+        except Exception as exc:
             _check(root, collector.name)
             stats["read_errors"] += 1
+            if isinstance(exc, PermissionError):
+                stats["permission_denied"] += 1
+            elif isinstance(exc, sqlite3.Error):
+                stats["sqlite_read_error"] += 1
+            elif isinstance(exc, OSError):
+                stats["snapshot_io_error"] += 1
+            else:
+                stats["unsupported_history"] += 1
             continue
         if failure:
             stats[failure] += 1
@@ -441,12 +573,15 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
         raise _Blocked
     return {
         "unit": "visit_evidence", "counts": dict(totals.counts), "sources": dict(stats),
-        "by_kind": totals.by_kind, "by_search_source": totals.origins,
+        "by_kind": totals.by_kind, "by_search_source": totals.origins, "gap_hints": totals.gap_hints,
+        "legacy_day_by_current_source": dict(totals.legacy_by_source),
+        **({"bookmark_snapshot": dict(bookmark_counts)} if bookmark_snapshot else {}),
     }
 
 
 def compare_capture(
     root: Path, source: str, *, days: int = 7, settle_minutes: int = 10, provider: str | None = None,
+    since_ms: int | None = None, through_ms: int | None = None, bookmark_snapshot: bool = False,
 ) -> dict:
     """Return only fixed aggregate metrics. Never print exceptions, paths, IDs or content."""
     from functools import partial
@@ -456,25 +591,32 @@ def compare_capture(
 
     if provider is not None and (source != "ai_chat" or provider not in PROVIDERS):
         raise ValueError("Choose one supported local provider with ai_chat")
+    if bookmark_snapshot and source != "browser":
+        raise ValueError("Bookmark snapshots require browser")
     readers = {
-        "browser": _browser, "clipboard": clipboard, "voice": voice,
+        "browser": partial(_browser, bookmark_snapshot=True) if bookmark_snapshot else _browser,
+        "clipboard": clipboard, "voice": voice,
         "ai_chat": partial(compare, provider=provider or "codex", factory=AIChatCollector),
     }
     if source not in readers or not 1 <= days <= 90 or not 0 <= settle_minutes < days * 1440:
         raise ValueError("Use browser, ai_chat, clipboard or voice, a 1-90 day window and a shorter settling interval")
     now = time.time_ns() // 1_000_000
     start, end = now - days * DAY, now - settle_minutes * 60_000
+    if since_ms is not None or through_ms is not None:
+        if (type(since_ms) is not int or type(through_ms) is not int
+                or not 0 < since_ms <= through_ms <= now or through_ms - since_ms > 90 * DAY):
+            raise ValueError("Choose a closed comparison window of at most 90 days")
+        start, end = since_ms, through_ms
+        days = max(1, (now - start) // DAY + 1)
     report = {"collector": source, "since_ms": start, "through_ms": end}
     try:
+        if not safe_directory(root):
+            return {**report, "status": "archive_unavailable"}
         _check(root, source)
         path = root / "hub.sqlite3"
-        if _has_symlink(path, ("", "-wal", "-shm")) or not path.is_file():
+        if not _available_database(path):
             return {**report, "status": "archive_unavailable"}
-        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
-            db.row_factory = sqlite3.Row
-            if stop := _stop.get():
-                db.set_progress_handler(stop.is_set, 4096)
-            db.execute("PRAGMA query_only=ON")
+        with _read_index(root) as db:
             if source != "ai_chat":  # Chat releases its snapshot before long transcript reads.
                 db.execute("BEGIN")
             result = readers[source](root, db, start, end, days)
@@ -489,11 +631,7 @@ def compare_capture(
     stats = result["sources"]
     if not stats.get("compared"):
         status = "no_comparable_source"
-    elif any(stats.get(key) for key in (
-        "changed_during_read", "read_errors", "incomplete_read", "pending_or_changed",
-        "truncated", "backlog", "malformed_lines", "invalid_times", "untracked", "legacy", "duplicate",
-        "missing_asset_signature", "pending_bodies", "identity_conflicts", "fidelity_gaps", "order_gaps",
-    )):
+    elif any(stats.get(key) for key in _INCOMPLETE):
         status = "partial"
     else:
         status = "compared"

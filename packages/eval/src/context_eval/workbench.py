@@ -319,13 +319,14 @@ def create_workbench_app(
     vault_allow_insecure_http_for_test: bool = False,
     vault_allow_private_network_for_test: bool = False,
     enable_plugin_scheduler: bool | None = None,
+    allow_collector_probes: bool = True,
     plugin_scheduler_workbench_url: str | None = None,
     allow_ui_nudges_in_test: bool = False,
     ui_nudges_home_dir: Path | None = None,
 ) -> FastAPI:
     """Create the localhost-only Raw Memory Human-in-the-Loop Debug Workbench FastAPI app."""
     root = Path(data_dir).expanduser()
-    store = HubStore(root)
+    store = HubStore(root, initialize_memory=True)
     plugin_mgr = PluginManager(root)
     knowledge_router, knowledge_store, knowledge_scheduler = build_knowledge_router(
         store=store, root=root
@@ -436,6 +437,7 @@ def create_workbench_app(
         root,
         store,
         plugin_mgr=plugin_mgr,
+        allow_collector_probes=allow_collector_probes,
         vault_clipboard_backend=vault_clipboard_backend,
         vault_http_transport=vault_http_transport,
         vault_allow_insecure_http_for_test=vault_allow_insecure_http_for_test,

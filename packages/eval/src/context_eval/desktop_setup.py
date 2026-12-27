@@ -27,16 +27,14 @@ def _app_runtime_bin() -> Path | None:
     ):
         return None
     cli = root / "bin" / "raw-memory"
-    if not cli.is_file() or not os.access(cli, os.X_OK):
+    if (root.is_symlink() or (root / ".raw-memory-bundled").is_symlink() or cli.parent.is_symlink()
+            or cli.is_symlink() or not cli.is_file() or not os.access(cli, os.X_OK)):
         raise ValueError("应用内的 Raw Memory 命令不可用，请重新安装完整的应用。")
     return cli.parent
 
 
-def _cli_skill_for_client(data_dir: Path | None) -> str:
+def _cli_skill_for_client(source: str, data_dir: Path | None) -> str:
     """GUI clients need executable commands even when their shell has no CLI on PATH."""
-    from . import agent_connect as ac
-
-    source = ac._load_bundled_skills(data_dir)[ac.SINGLE_CLI_SKILL_NAME]
     bundled = _app_runtime_bin()
     if bundled is None:
         return source
@@ -81,7 +79,7 @@ def check_sample() -> bool:
             from context_hub.mcp_server import execute_recall
             from context_hub.store import HubStore
 
-            with closing(HubStore(root)) as store:
+            with closing(HubStore(root, initialize_memory=True)) as store:
                 seed_demo_data(store)
                 result = execute_recall(store, query="Defuddle", max_tokens=600)
                 return any(row["id"] == "ev_demo_browser_01" for row in result["raw_evidence"])
@@ -129,9 +127,9 @@ def connect_codex(home: Path, data_dir: Path) -> int:
     if any((directory / name / "SKILL.md").exists() for name in ac.ALL_MANAGED_SKILL_NAMES):
         return EXISTING
     name = ac.SINGLE_CLI_SKILL_NAME
-    body = _cli_skill_for_client(data_dir)
-    ac._put_skill(directory / name, body)
+    ac._install_skills(spec, home_dir=home, data_dir=data_dir, skills_mode="single")
     ac._check_skill_targets(spec, home, data_dir, installing=True)
+    body = ac._load_bundled_skills(data_dir)[name]
     return 0 if (directory / name / "SKILL.md").read_bytes() == body.encode() else 1
 
 
@@ -139,8 +137,9 @@ def run_manual_workbench(argv: list[str]) -> int:
     """Run Workbench with plugin/knowledge schedulers, warmup and update checks disabled."""
     parser = argparse.ArgumentParser(prog="desktop_setup workbench")
     parser.add_argument("--data-dir", type=Path, default=None)
-    parser.add_argument("--host", type=str, default="127.0.0.1")
+    parser.add_argument("--host", choices=("127.0.0.1",), default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--enable-collector-probes", action="store_true")
     parser.add_argument("--results-dir", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -159,6 +158,7 @@ def run_manual_workbench(argv: list[str]) -> int:
         data_dir,
         results_dir=args.results_dir,
         enable_plugin_scheduler=False,
+        allow_collector_probes=args.enable_collector_probes,
     )
     sys.stdout.write(
         f"Raw Memory Workbench running at http://{args.host}:{args.port} (data={data_dir})\n"

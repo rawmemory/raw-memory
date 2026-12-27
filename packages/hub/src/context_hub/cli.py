@@ -11,6 +11,7 @@ import json
 import os
 import re
 import select
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -1038,7 +1039,17 @@ def main(argv: list[str] | None = None) -> int:
     index_sem_cmd.add_argument(
         "--model",
         default=None,
-        help="Optional ONNX embedding model override (default: BAAI/bge-small-en-v1.5)",
+        help="Override the local ONNX embedding model (defaults to RAW_MEMORY_EMBED_MODEL or multilingual MiniLM)",
+    )
+    index_sem_cmd.add_argument(
+        "--download-model",
+        action="store_true",
+        help="Fetch the chosen embedding model into the local cache first. Normal indexing stays offline.",
+    )
+    index_sem_cmd.add_argument(
+        "--download-reranker",
+        action="store_true",
+        help="Also fetch the configured search reranker. Normal search stays offline.",
     )
     index_sem_cmd.add_argument(
         "--use-cache",
@@ -1170,7 +1181,7 @@ def main(argv: list[str] | None = None) -> int:
     migrate_md.add_argument(
         "--force",
         action="store_true",
-        help="Back up existing memory/ directory before rebuilding",
+        help="Back up and replace an independent export before cutover. Never replaces the active library",
     )
     migrate_md.add_argument(
         "--aggregate-only",
@@ -1890,7 +1901,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
         from .privacy import redact_agent_payload, redact_sensitive_text
 
-        store = HubStore(root)
+        store = HubStore(root, initialize_memory=not args.dry_run)
         try:
             if is_markdown_memory_active(root):
                 if args.dry_run:
@@ -1948,6 +1959,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     source_quote=quote,
                     replace_memory_id=args.replace_memory_id,
                     author="agent-cli",
+                    check_agent_pause=True,
                 )
             elif args.dry_run:
                 norm_project, scope, expires_at = store.memory_target(args.project, args.replace_memory_id)
@@ -2020,12 +2032,15 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     source_quote=quote,
                     replace_memory_id=args.replace_memory_id,
                     author="agent-cli",
+                    check_agent_pause=True,
                     allow_local_only=False,
                 )
-        except HubStoreError as exc:
+        except (HubStoreError, sqlite3.OperationalError) as exc:
             if is_agent_injection_paused(root):
                 _emit_remember_paused(args)
                 return 0
+            if not isinstance(exc, HubStoreError):
+                raise
             safe_err = redact_sensitive_text(str(exc))[0]
             exit_code = 2 if exc.status == 403 else 1
             if args.as_json:
@@ -2036,7 +2051,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         finally:
             store.close()
 
-        if is_agent_injection_paused(root):
+        if res.get("paused") or is_agent_injection_paused(root):
             _emit_remember_paused(args)
             return 0
         safe_res = redact_agent_payload({"ok": True, **res})
@@ -2279,6 +2294,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
 
     if args.command == "migrate-markdown-first":
         from .md_memory import migrate_sqlite_to_markdown_memory
+        from .memory_layout import memory_root_dir
 
         data_dir = Path(args.data_dir).expanduser()
         try:
@@ -2289,10 +2305,14 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     output_dir=args.output_dir,
                     dry_run=bool(args.dry_run),
                     force=bool(args.force),
+                    preserve_card_ids=(
+                        args.output_dir is None
+                        or args.output_dir.expanduser().resolve() == memory_root_dir(data_dir).resolve()
+                    ),
                 )
             finally:
                 ro_store.close()
-        except (FileExistsError, FileNotFoundError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
             return 1
         if args.aggregate_only:
@@ -2345,8 +2365,6 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0 if res.get("ok") else 1
 
     if args.command == "slim-index":
-        import sqlite3
-
         is_dry = not bool(args.yes)
         data_dir = Path(args.data_dir).expanduser()
         try:
@@ -2493,7 +2511,10 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             action in {"history", "triage-chats"}
             or (action == "repair-episodes" and bool(args.dry_run))
         )
-        store = HubStore(dream_data_dir, read_only=dream_read_only)
+        store = HubStore(
+            dream_data_dir, read_only=dream_read_only,
+            initialize_memory=action in {"run", "prepare", "apply"} and not getattr(args, "dry_run", False),
+        )
         try:
             if action == "prepare":
                 brief = prepare_daily_dream_brief(
@@ -2603,7 +2624,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
 
         print(json.dumps(paused_result(), ensure_ascii=False, indent=2))
         return 0
-    store = HubStore(args.data_dir)
+    store = HubStore(args.data_dir, initialize_memory=args.command == "seed-demo")
     try:
         if args.command == "dream-status":
             from .agent_pause import paused_result
@@ -2644,7 +2665,23 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 )
             )
         elif args.command == "index-semantic":
-            from .semantic import PersistentEmbedCache
+            from .semantic import (
+                DEFAULT_EMBED_MODEL,
+                PersistentEmbedCache,
+                get_embedder,
+                get_reranker,
+            )
+
+            if args.download_model or args.download_reranker:
+                try:
+                    if args.download_model:
+                        get_embedder(args.model or DEFAULT_EMBED_MODEL, download=True)
+                    if args.download_reranker:
+                        get_reranker(download=True)
+                except (ImportError, ValueError, OSError, RuntimeError) as exc:
+                    print(f"Model setup failed ({type(exc).__name__}). Check the semantic extra and connectivity.",
+                          file=sys.stderr)
+                    return 1
 
             kinds = tuple(k.strip() for k in str(args.kinds).split(",") if k.strip()) or ("episode", "memory")
             embed_cache = PersistentEmbedCache(store.data_dir / "embed_cache.sqlite3") if args.use_cache else None

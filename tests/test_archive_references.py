@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import zipfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -20,6 +23,80 @@ _QUOTE = ('<msg><appmsg><title>Standalone answer</title><refermsg><messageId>123
 def _message(number: int, text: str, room="red") -> dict:
     return {"id": str(number), "timestamp": _START + number, "sender": "Participant",
             "session_id": room, "session_name": room, "text": text, "isSelf": "false"}
+
+
+@pytest.mark.parametrize("kind", ["jsonl", "zip", "csv", "json", "invalid-time.jsonl", "delta.jsonl"])
+def test_incomplete_inbox_never_advances_archive_checkpoint(tmp_path, kind):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    path = inbox / ("private-filename." + kind)
+    good = json.dumps(_message(12345, "synthetic confidential detail")) + "\n"
+
+    def write(complete):
+        if kind == "zip":
+            with zipfile.ZipFile(path, "w") as bundle:
+                bundle.writestr("manifest.json", '{"format":"test"}')
+                bundle.writestr("ready.jsonl", good)
+                bundle.writestr("pending.jsonl", "" if complete else "{")
+        elif kind == "csv":
+            path.write_text("id,timestamp,sender,text\n12345,1791111111111,Person,\"example" + ('"\n' if complete else ""))
+        elif kind == "json":
+            path.write_text(json.dumps([json.loads(good)] + ([] if complete else [None])))
+        elif kind == "invalid-time.jsonl":
+            path.write_text(good + ("" if complete else json.dumps({**json.loads(good), "timestamp": "bad"})))
+        elif kind == "delta.jsonl":
+            path.write_text(good + ("" if complete else '{"schema":"chat-archive-delta/v1","op":"upsert"}'))
+        else:
+            path.write_text(good + ("" if complete else "[]\n"))
+
+    with closing(HubStore(tmp_path / "hub")) as hub:
+        collector = ChatInboxCollector(inbox_dir=inbox)
+        sink, checkpoints = DirectHubSink(hub), HubCheckpointStore(hub)
+        write(False)
+        if kind == "zip":
+            assert len(parse_chat_export_file(path)) == 1  # interactive preview remains compatible
+        report = collector.sync(sink, checkpoints)
+        assert report.status == "degraded" and report.skipped_errors == 1
+        assert not checkpoints.get_all("chat") and not hub.list_raw()
+        assert path.name not in str(report) and "confidential detail" not in str(report)
+        write(True)
+        assert collector.sync(sink, checkpoints).created == 1
+        assert collector.sync(sink, checkpoints).sources_unchanged == 1
+        saved = checkpoints.get_all("chat")
+        write(False)
+        assert collector.sync(sink, checkpoints).status == "degraded"
+        assert checkpoints.get_all("chat") == saved
+        assert len(hub.list_raw()) == len(hub.list_raw(agent=True)) == 1
+        assert hub.list_raw()[0]["privacy"]["device_bound"] is True
+
+
+def test_replaced_archive_never_pins_old_bytes_and_retries_same_size_edits(tmp_path, monkeypatch):
+    from context_collectors import chat
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    path = inbox / "data.jsonl"
+    path.write_text(json.dumps(_message(12345, "sample one")))
+    original = path.stat()
+
+    def replace(*args, **kw):
+        events = parse_chat_export_file(*args, **kw)
+        path.write_text(json.dumps(_message(12346, "sample two")))
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        return events
+
+    with closing(HubStore(tmp_path / "hub")) as hub:
+        collector = ChatInboxCollector(inbox_dir=inbox)
+        sink, checkpoints = DirectHubSink(hub), HubCheckpointStore(hub)
+        with monkeypatch.context() as patch:
+            patch.setattr(chat, "parse_chat_export_file", replace)
+            assert collector.sync(sink, checkpoints).status == "degraded"
+        assert not checkpoints.get_all("chat") and not hub.list_raw()
+        assert collector.sync(sink, checkpoints).created == 1
+        path.write_text(json.dumps(_message(12347, "sample tri")))
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        assert collector.sync(sink, checkpoints).created == 1
+        assert {e["content"]["text"] for e in hub.list_raw()} == {"sample two", "sample tri"}
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -84,7 +161,8 @@ def test_partial_archive_receipt_is_retried_and_ambiguous_ids_do_not_hide_text(t
     report = collector.sync(DirectHubSink(hub), cp)
     assert report.created == 2 and not report.skipped_errors
     assert collector.sync(DirectHubSink(hub), cp).sources_unchanged == 1
-    assert len(hub.list_raw(agent=False)) == 2 and not hub.list_raw(agent=True)
+    assert len(hub.list_raw(agent=False)) == len(hub.list_raw(agent=True)) == 2
+    assert all(row["privacy"]["device_bound"] for row in hub.list_raw())
     hub.close()
 
 

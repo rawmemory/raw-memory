@@ -41,6 +41,27 @@ def _capture(visit: str = "one", seq: int = 1, *, kind: str = "page_read") -> di
     }
 
 
+def test_activity_device_grant_retains_exclusions_and_masks_query(tmp_path):
+    from context_hub.delivery import external_delivery
+
+    store = HubStore(tmp_path)
+    capture = _capture(kind="page_activity")
+    capture["privacy"].update(device_bound=True, locked=True)
+    store.ingest_event(capture)
+    [item] = store.list_raw(agent=True)
+    assert "part=3" not in json.dumps(item)
+    assert item["privacy"]["device_bound"] is True
+    with external_delivery():
+        assert not store.list_raw(agent=True)
+    store.upsert_privacy_rule(PrivacyRuleIn(
+        scope="source", match_value="browser", default_tier="local_only", priority=1,
+    ))
+    next_item = _capture("another", kind="page_activity")
+    next_item["privacy"] = capture["privacy"]
+    stored = store.ingest_event(next_item)["event"]
+    assert stored["privacy"]["tier"] == "local_only"
+
+
 def _make_shareable(store: HubStore) -> None:
     store.upsert_privacy_rule(PrivacyRuleIn(
         scope="source", match_value="browser", default_tier="shareable", priority=1,
@@ -72,10 +93,9 @@ def test_batch_browser_boundary_and_policy(tmp_path: Path, factory: Any) -> None
     assert list(store.raw_log.iter_events()) == []
 
     cfg.write_text(json.dumps({"local_only_domains": ["example.test"]}))
-    assert client.post(_BATCH, json={"events": [event]}).json()["created"] == 1
-    assert client.post(_BATCH, json={"events": [event]}).json()["existing"] == 1
-    [stored] = store.list_raw(agent=False)
-    assert stored["privacy"]["tier"] == "local_only" and stored["privacy"]["locked"]
+    assert client.post(_BATCH, json={"events": [event]}).status_code == 403
+    assert list(store.raw_log.iter_events()) == []
+    assert not store.list_raw(agent=False)
     assert not store.list_raw(agent=True)
     assert client.post("/api/v2/events/revoke", json={
         "source": "clipboard", "connector": "other", "source_id": "a",
@@ -160,7 +180,7 @@ def test_actions_confined_to_owner_no_fields_or_query_and_no_cross_page_join(tmp
 
 
 def test_legacy_clip_url_cleanup_and_revoke(tmp_path: Path) -> None:
-    client = TestClient(create_app(tmp_path), headers=_ORIGIN)
+    client = TestClient(create_app(tmp_path), headers={**_ORIGIN, "X-RawMemory-Revoke-Token": "53" * 32})
     store = HubStore(tmp_path)
     dirty_url = _URL + "&token=remove_this"
     parent = dirty_url + "#session"

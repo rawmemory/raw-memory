@@ -1317,13 +1317,15 @@ def test_rec179_product_copy_dejargon_and_flat_lifecycle_drawer() -> None:
         "✓ 每日后台定时已生效",
         "记忆维护建议",
         "建议设为常驻记忆",
-        "多天被反复提及，开启后每次新开 AI 对话都会自动带上",
+        "多天被反复提及，可核对后设为常驻。",
+        "打开对应文件，核对内容和原文后可修改类型。",
         "设为常驻",
         "取消常驻",
-        "已常驻的记忆（每次新对话自动带给 AI）",
+        "已常驻的记忆",
         "已过期 / 久未用到",
         "恢复生效",
-        "所有记忆状态良好，暂无待处理建议。",
+        "暂无待处理建议。",
+        "重新加载维护建议",
     ):
         assert expected in today_src, f"Missing plain-Chinese copy {expected!r} in today.js"
 
@@ -1874,7 +1876,7 @@ const dom = new JSDOM(data.html, {
     drawerHasSpeakerMe: drawerText.includes('我'),
     drawerHasSpeakerAi: drawerText.includes('AI'),
     drawerHasChannelCn: drawerText.includes('AI 对话'),
-    drawerHasLocalOnlyCn: drawerText.includes('仅本机'),
+    drawerHasLocalOnlyCn: drawerText.includes('旧版受限记录') && !drawerText.includes('仅本机'),
     drawerHasQuote: drawerText.includes('我只想原地看原话'),
     hasJumpDialogueBtn,
     hasOpenAtlasBtn,
@@ -2509,6 +2511,7 @@ const dom = new JSDOM(html,{url:'http://127.0.0.1:8765/#todos',runScripts:'dange
       if(offline)throw Error('offline');
       if(url.endsWith('history=true'))return ok({items:[task],more:false,processed:1,as_of_ms:1700000000000});
       if(url.endsWith('/preview'))return ok({id:'one',version:1,target:{host:'demo',project:bad,session_id:'s1'},
+         dispatch:'one-send', expires:Date.now()+180000,
          token:'opaque',material:'instructions\n'+JSON.stringify({next_step:bad,evidence:[]})});
       if(url.endsWith('/discard')) {discarded++;return ok({discarded:true});}
       if(url.endsWith('/confirm')) {sent++;return ok({});}
@@ -2529,6 +2532,7 @@ const tick=()=>new Promise(r=>setTimeout(r,25));
  assert.ok(act("resume"));assert.ok($('.td-quote').textContent.includes(bad));assert.ok(!$('img'));
  act("resume").click();await tick();
  assert.ok($('dialog[open]'));assert.ok(!$('img'));
+ assert.ok($('#td-clock').textContent.includes('后失效'));
  act('send').click();await tick();
  assert.equal(sent,0);
  act('close').click();await tick();assert.equal(discarded,1);
@@ -2545,3 +2549,79 @@ const tick=()=>new Promise(r=>setTimeout(r,25));
 """
     result = _run_jsdom_script(tmp_path, "inventory", script)
     assert result["sent"] == 0 and result["discarded"] == 1 and result["count"] >= 7
+
+
+def test_inventory_expiry_pause_retry_and_tab_lifetime(tmp_path: Path) -> None:
+    result = _run_jsdom_script(tmp_path, "inventory_lifetime", r"""
+const {JSDOM} = require("jsdom");
+const assert = require("node:assert/strict");
+const {html}=JSON.parse(require("node:fs").readFileSync(process.argv[1]));
+const card={id:"ink",status:"agent",project:"ink",owner:"agent",title:"Paper sheets",version:1,
+  kinds:["project"],can_dispatch:true,evidence:[],attempts:[],history:[],
+  targets:{items:[{mode:"original",handle:"origin"}]}};
+const ok=value=>({ok:true,json:async()=>JSON.parse(JSON.stringify(value))});
+let previews=0, discards=0, sends=0, scans=0, release, paused=false, deferred, failLookup=false;
+const dom=new JSDOM(html,{url:"http://127.0.0.1:8765/#todos",runScripts:"dangerously",pretendToBeVisual:true,
+ beforeParse(win){
+  win.matchMedia=()=>({matches:false,addEventListener(){},removeEventListener(){}});
+  win.fetch=async(url,opt={})=>{
+    if (!url.startsWith("/api/todos"))return ok({completed:true,items:[],channels:[],summary:{},agents:[]});
+    if (url.endsWith("history=true"))return ok({items:[card],as_of_ms:Date.now(),processed:1,
+        more:false,dispatch_paused:paused});
+    if (url.endsWith("/scan")) {
+      scans++;
+      await new Promise(resolve=>release=resolve);
+      return ok({more:true,processed:17});
+    }
+    if (url.endsWith("/sources/search") && failLookup) throw Error("offline");
+    if (url.endsWith("/discard")) {discards++; return ok({discarded:true});}
+    if (url.endsWith("/confirm")) {sends++; return ok({});}
+    if (url.endsWith("/preview")) {
+      previews++;
+      return ok({id:"ink",version:1,token:"p"+previews,dispatch:"d"+previews,
+        expires:Date.now()+(previews===1?-1:180000),target:{host:"demo",project:"ink",session_id:"A"},
+        material:previews===3?"malformed":"summary\n"+JSON.stringify({next_step:"print",evidence:[]})});
+    }
+    if (url.endsWith("/action")) {await new Promise(resolve=>deferred=resolve);return ok({});}
+    return ok({...card,dispatch_paused:paused});
+  };
+ }});
+const w=dom.window,root=w.document.getElementById("tab-todos");
+const $=q=>root.querySelector(q), act=op=>$("dialog[open] [data-td="+op+"]")||$("[data-td="+op+"]");
+const wait=()=>new Promise(r=>setTimeout(r,30));
+const click=async op=>{assert.ok(act(op),op);act(op).click();await wait();};
+(async()=>{
+ for(let i=0;i<60&&!act("resume");i++)await wait();
+ await click("resume");
+ assert.equal(act("send"),null);
+ assert.match($("#td-clock").textContent,/过期/);
+ assert.equal(discards,1);
+ await click("resume");assert.ok(act("send"));await click("close");
+ assert.equal(discards,2);
+ await click("resume");assert.equal(act("send"),null);
+ assert.match($("dialog").textContent,/不完整/);await click("close");
+ assert.equal(discards,3);assert.equal(sends,0);
+ paused=true;w.openWorkInventory();await wait();
+ assert.ok(!act("resume") && !act("choose") && act("take"));
+ assert.match($(".td-route").textContent,/已暂停/);
+ paused=false;w.openWorkInventory();await wait();
+ await click("lookup");$("#td-source-query").value="a paper";
+ failLookup=true;await click("lookup-run");
+ assert.equal($("#td-source-query").value,"a paper");
+ assert.match($("#td-problem").textContent,/本机/);
+ await click("close");
+ const search=$("#td-search");search.value="missing";search.dispatchEvent(new w.Event("input",{bubbles:true}));
+ assert.ok(act("reset"));await click("reset");
+ assert.equal($("#td-search").value,"");
+ await click("sync");await click("pause-scan");release();await wait();
+ assert.equal(scans,1);assert.ok($("#td-scan").hidden);
+ await click("take");
+ w.closeWorkInventory();w.openWorkInventory();await wait();
+ assert.ok(act("resume"));await click("resume");assert.ok(act("send"));
+ deferred();await wait();assert.ok(act("send"));
+ await click("close");
+ console.log(JSON.stringify({sends,discards,scans}));
+ w.close();process.exit(0);
+})().catch(err=>{console.error(err);process.exit(1);});
+""")
+    assert result == {"sends": 0, "discards": 4, "scans": 1}

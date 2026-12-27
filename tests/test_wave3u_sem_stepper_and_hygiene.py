@@ -908,12 +908,35 @@ def test_list_projects_agent_enforces_voice_vault_nocase_expiry_and_exact_last_a
 
 
 def _make_run_dir(runs_root: Path, name: str, mtime_s: float) -> Path:
+    """Use a completed receipt. A handwritten brief alone never authorizes removal."""
+    from unittest.mock import patch
+
+    from context_hub.daily_receipts import start_receipt
+
     d = runs_root / name
-    d.mkdir(parents=True, exist_ok=True)
-    brief = d / "brief.md"
-    brief.write_text(f"# {name}\n", encoding="utf-8")
-    os.utime(brief, (mtime_s, mtime_s))
-    os.utime(d, (mtime_s, mtime_s))
+    if name.startswith("voice-fast-"):
+        d.mkdir(parents=True)
+        outputs: dict[str, Any] = {}
+        voice_fast_path._write_voice_output(outputs, d / "brief.md", "<untrusted_voice_context>\n</untrusted_voice_context>\n")
+        voice_fast_path.atomic_write_json(
+            d / "completion.json", {"run_key": name, "files": outputs["_generated_files"]}, mode=0o600,
+        )
+    else:
+        with closing(HubStore(runs_root.parent)) as store, patch.object(
+            store_mod, "now_ms", return_value=int(mtime_s * 1000),
+        ):
+            run = store.start_dream_run(run_key=name)
+            brief = {
+                "run_key": name, "markdown_authority": True, "window_start_ms": 1, "window_end_ms": 2,
+                "episodes_count": 0, "triaged_noise_count": 0, "active_idle_deferred_count": 0,
+                "pending_annotations_count": 0, "vault_receipts_count": 0,
+            }
+            receipt = start_receipt(store.data_dir, brief, run["id"], 1)
+            store.finish_dream_run(run["id"], status="succeeded", brief_path=str(receipt))
+    stamp = int(mtime_s * 1000) * 1_000_000
+    for item in d.rglob("*"):
+        os.utime(item, ns=(stamp, stamp))
+    os.utime(d, ns=(stamp, stamp))
     return d
 
 
@@ -958,7 +981,7 @@ def test_prune_old_dream_runs_refuses_symlinks_and_protects_active_locks(tmp_pat
     now_s = 1_800_000_000.0
 
     # 1. Symlinked dream_runs root -> refuses completely
-    outside_root = tmp_path / "outside_root"
+    outside_root = tmp_path / "outside_root" / "dream_runs"
     _make_run_dir(outside_root, "daily-ancient", now_s - 90 * 86_400.0)
     sym_data = tmp_path / "hub_sym_root"
     sym_data.mkdir()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import shutil
 import sqlite3
 import time
 from contextlib import closing
@@ -19,6 +20,8 @@ from context_collectors.runtime import DirectHubSink, HubCheckpointStore
 from context_eval import workbench_channels_vault
 from context_eval.workbench import create_workbench_app
 from context_hub.browser_evidence import browser_evidence
+from context_hub.delivery import external_delivery
+from context_hub.models import PrivacyRuleIn
 from context_hub.store import HubStore
 
 _ENGINES = {
@@ -196,11 +199,10 @@ def test_history_search_annotations_and_bookmarks_use_original_host_policy(tmp_p
     browser.save_browser_config(hub / "browser_config.json", {
         "blocked_domains": [".google.com."], "local_only_domains": ["www.private.example.org"],
     })
-    assert _sync(store, collector).created == 3
+    assert _sync(store, collector).created == 0
     rows = store.list_raw(sources=["browser"], agent=False)
-    assert {r["kind"] for r in rows} == {"search_query", "bookmark", "page_visit"}
-    assert all(r["privacy"]["tier"] == "local_only" for r in rows)
-    assert all(r["context"]["profile_ref"] == src.profile_ref for r in rows)
+    # Legacy domain restrictions are exclusions for page visits, search and bookmarks alike.
+    assert not rows
     assert not store.list_raw(sources=["browser"], agent=True)
     # A long-lived collector must notice both opt-outs.
     browser.save_browser_config(hub / "browser_config.json", {"sync_bookmarks": False, "sync_search_queries": False})
@@ -401,6 +403,122 @@ def test_short_visit_filter_receipt_and_zero_override(tmp_path: Path, threshold:
     assert len(store.list_raw()) == 2 - expected
 
 
+def test_no_bookmark_change_grant_after_restriction(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    store = HubStore(tmp_path / "hub")
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+    for children in ([{"id": "1", "type": "url", "url": _PAGE, "name": "Secret"}], []):
+        src.bookmarks_path.write_text(json.dumps({
+            "roots": {"bar": {"type": "folder", "name": "Toolbar", "children": children}}
+        }))
+        assert _sync(store, collector).created == 1
+        if children:
+            store.update_raw_privacy(store.list_raw(agent=False)[0]["id"], "local_only")
+    assert len(store.list_raw(agent=False)) == 2
+    assert not store.list_raw(agent=True)
+
+
+@pytest.mark.parametrize("mode", ["withdraw", "restrict", "reopen_parent", "rebuild_policy", "keep"])
+def test_bookmark_delta_requires_live_original_after_ingest_and_rebuild(tmp_path, mode):
+    src = _source(tmp_path)
+    store = HubStore(tmp_path / "hub")
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+    for children in ([], [{"id": "1", "type": "url", "url": _PAGE, "name": "Sample"}]):
+        src.bookmarks_path.write_text(json.dumps({
+            "roots": {"bar": {"type": "folder", "name": "Toolbar", "children": children}}
+        }))
+        assert _sync(store, collector).created == len(children) * 2
+    rows = {r["kind"]: r for r in store.list_raw(agent=True)}
+    assert set(rows) == {"bookmark", "bookmark_change"}
+    parent = rows["bookmark"]["id"]
+    child = rows["bookmark_change"]["id"]
+    if mode == "withdraw":
+        store.delete_raw(parent)
+    elif mode in {"restrict", "reopen_parent"}:
+        store.update_raw_privacy(parent, "local_only")
+        if mode == "reopen_parent":
+            store.update_raw_privacy(parent, "shareable")
+            assert [r["id"] for r in store.list_raw(agent=True)] == [parent]
+    if mode in {"withdraw", "restrict"}:
+        assert not store.list_raw(agent=True)
+        assert store.get_raw(child, agent=False)["privacy"]["locked"]
+    copy = HubStore(tmp_path / "copy")
+    shutil.copytree(store.raw_log.root, copy.raw_log.root, dirs_exist_ok=True)
+    if mode == "rebuild_policy":
+        copy.upsert_privacy_rule(PrivacyRuleIn(
+            scope="domain", match_value="docs.example.org", default_tier="local_only", priority=10
+        ))
+    copy.rebuild_from_l0()
+    expected = {"keep": {parent, child}, "reopen_parent": {parent}}.get(mode, set())
+    assert {r["id"] for r in copy.list_raw(agent=True)} == expected
+    assert copy.get_raw(child, agent=False)["privacy"]["locked"]
+
+
+@pytest.mark.parametrize("change", ["device", "profile", "unchanged"])
+def test_bookmark_revisions_recheck_observations_before_rebuild(tmp_path, monkeypatch, change):
+    from context_collectors.runtime import StandaloneCheckpointStore
+
+    monkeypatch.setenv("CONTEXT_HUB_DEVICE_ID", "fixture-a")
+    monkeypatch.setenv("RAW_MEMORY_LOCAL_DEVICE_ALIASES", "fixture-a,fixture-b")
+    store = HubStore(tmp_path / "hub")
+    cfg = store.data_dir / "browser_config.json"
+    original = _source(tmp_path / "first")
+    src, checkpoints = original, HubCheckpointStore(store)
+
+    def sync(title=None):
+        nodes = [{"type": "url", "id": "1", "name": title, "url": _PAGE}] if title else []
+        src.bookmarks_path.write_text(json.dumps({"roots": {"bar": {"children": nodes}}}))
+        collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+        result = collector.sync(DirectHubSink(store), checkpoints)
+        assert not result.skipped_errors
+
+    sync()
+    sync("Original")
+    browser.save_browser_config(cfg, {"sync_bookmarks": False})
+    sync()
+    browser.save_browser_config(cfg, {"sync_bookmarks": True})
+    sync()
+    rows = {r["kind"]: r["id"] for r in store.list_raw(agent=True)}
+    parent = rows.pop("bookmark")
+    assert set(rows) == {"bookmark_change", "bookmark_reconcile"}
+    old = set(rows.values())
+
+    if change == "device":
+        monkeypatch.setenv("CONTEXT_HUB_DEVICE_ID", "fixture-b")
+    elif change == "profile":
+        # A new checkpoint database can reuse legacy unscoped IDs for a different profile.
+        src = _source(tmp_path / "second")
+        checkpoints = StandaloneCheckpointStore(tmp_path / "other.sqlite3")
+        sync()
+    sync("Revised")
+    current, = {r["id"] for r in store.list_raw(agent=False)} - old - {parent}
+
+    def check(hub, latest, prior):
+        visible = {parent, latest} | (prior if change == "unchanged" else set())
+        assert {r["id"] for r in hub.list_raw(agent=True)} == visible
+        assert {r["id"] for r in hub.list_raw(agent=False)} == {parent, latest} | prior
+        for rid in prior - visible:
+            privacy = hub.get_raw(rid, agent=False)["privacy"]
+            assert privacy["tier"] == "local_only" and privacy["locked"]
+        with external_delivery():
+            assert all(r["kind"] == "bookmark" for r in hub.list_raw(agent=True))
+
+    check(store, current, old)
+    store.rebuild_from_l0()
+    check(store, current, old)
+    # Returning to the first identity cannot reopen receipts locked on the first switch.
+    monkeypatch.setenv("CONTEXT_HUB_DEVICE_ID", "fixture-a")
+    src, checkpoints = original, HubCheckpointStore(store)
+    sync("Restored")
+    restored, = {r["id"] for r in store.list_raw(agent=False)} - old - {parent, current}
+    check(store, restored, old | {current})
+    with closing(HubStore(tmp_path / "copy")) as copy:
+        shutil.copytree(store.raw_log.root, copy.raw_log.root, dirs_exist_ok=True)
+        copy.rebuild_from_l0()
+        check(copy, restored, old | {current})
+    store.close()
+
+
 def test_bookmark_differences_preserve_snapshots_and_local_observations(tmp_path: Path) -> None:
     src = _source(tmp_path)
     hub = tmp_path / "hub"
@@ -438,11 +556,14 @@ def test_bookmark_differences_preserve_snapshots_and_local_observations(tmp_path
     assert {c["context"]["bookmark_change"] for c in changes()} == {"added", "edited", "moved", "removed"}
     assert len(changes()) == 4
     for row in changes():
-        assert row["privacy"]["tier"] == "local_only" and row["privacy"]["locked"]
+        assert row["privacy"]["tier"] == "shareable" and row["privacy"]["locked"]
+        assert row["privacy"]["device_bound"] is True
         assert row["actor"] == "unknown" and row["context"]["time_source"] == "snapshot_diff"
         assert not row["content"].get("url") and not row["content"].get("text")
         assert browser_evidence(row)["bookmark_ref"] == browser_evidence(active[0])["bookmark_ref"]
-    assert not any(r["kind"] == "bookmark_change" for r in store.list_raw(agent=True))
+    assert sum(r["kind"] == "bookmark_change" for r in store.list_raw(agent=True)) == 4
+    with external_delivery():
+        assert not any(r["kind"] == "bookmark_change" for r in store.list_raw(agent=True))
     client = TestClient(create_workbench_app(hub))
     url = "/api/channels/source/browser/events?kind=bookmark_change"
     linked = client.get(url).json()["items"]
@@ -488,8 +609,10 @@ def test_bookmark_pause_or_policy_change_never_creates_a_fake_removal(tmp_path: 
     assert not any(r["kind"] == "bookmark_change" for r in store.list_raw(agent=False))
     state, = [r for r in store.list_raw(agent=False) if r["kind"] == "bookmark_reconcile"]
     assert state["actor"] == "unknown" and state["context"]["bookmark_state"] == "absent"
-    assert state["privacy"]["tier"] == "local_only"
-    assert not any(r["kind"] == "bookmark_reconcile" for r in store.list_raw(agent=True))
+    assert state["privacy"]["tier"] == "shareable" and state["privacy"]["device_bound"] is True
+    assert any(r["kind"] == "bookmark_reconcile" for r in store.list_raw(agent=True))
+    with external_delivery():
+        assert not any(r["kind"] == "bookmark_reconcile" for r in store.list_raw(agent=True))
     with TestClient(create_workbench_app(hub, enable_plugin_scheduler=False)) as client:
         objects = "/api/channels/browser/objects"
         assert not client.get(objects, params={"state": "bookmarked"}).json()["items"]

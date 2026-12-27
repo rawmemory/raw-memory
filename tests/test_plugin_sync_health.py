@@ -1,6 +1,7 @@
 """A successful settings action is neither a sync nor a cure for a failed sync."""
 
 import json
+import subprocess
 import sys
 
 import pytest
@@ -43,6 +44,45 @@ def manager(tmp_path):
     manager.install_from_local_dir(source)
     manager.set_enabled(PLUGIN, True)
     return manager
+
+
+def test_unconfigured_source_is_not_a_successful_sync(manager, monkeypatch):
+    # A missing workspace path or a signed-out meeting client is a normal
+    # connector exit. Neither one has actually checked the requested source.
+    previous = now_ms() - DAY
+    manager._record_last_run(PLUGIN, {"action": "sync", "ok": True, "at_ms": previous})
+    report = {"status": "not_configured", "notes": ["Select a folder"], "ingest": {"created": 0}}
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, json.dumps(report), ""
+        ))
+        result = manager.run_action(PLUGIN, "sync")
+    assert result["ok"] is False and result["status"] == "not_configured"
+    assert result["notes"] == report["notes"]
+    last = manager.list_plugins_health_summary()[0]["last_run"]
+    assert not last["ok"] and last["last_success_at_ms"] == previous
+    assert last["consecutive_failures"] == 1
+    assert manager.run_action(PLUGIN, "sync")["ok"]
+    assert manager.list_plugins_health_summary()[0]["last_run"]["consecutive_failures"] == 0
+
+
+@pytest.mark.parametrize("separate_sync_history", [False, True])
+def test_previous_version_unconfigured_receipts_do_not_refresh_health(manager, separate_sync_history):
+    now = now_ms()
+    old = {"action": "sync", "at_ms": now, "ok": True, "status": "not_configured",
+           "consecutive_failures": 0, "last_success_at_ms": now}
+    state = manager._load_state()
+    state["last_runs"][PLUGIN] = old
+    if separate_sync_history:
+        state["last_syncs"][PLUGIN] = old
+    manager._save_state(state)
+    before = manager.state_path.read_bytes()
+    for summary in (manager.list_plugins_health_summary()[0], manager.get_plugin(PLUGIN)):
+        last = summary["last_run"]
+        assert last["ok"] is False and last["status"] == "not_configured"
+        assert not last.get("last_success_at_ms")
+        assert last["consecutive_failures"] == 1
+    assert manager.state_path.read_bytes() == before
 
 
 def test_diagnostics_cannot_delay_delivery_or_mask_a_failed_sync(manager):

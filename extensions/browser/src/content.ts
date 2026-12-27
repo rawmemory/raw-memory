@@ -22,6 +22,7 @@ import { FeedObserver, isFeedSelection } from './feed';
 import { ObjectObserver } from './object_observer';
 import { eligibleObjectUrl } from './object_policy';
 import { feedAllowed, feedSite } from './feed_recipe';
+import { excerptPrivacy } from './observation_privacy';
 import { EffectiveDwellTracker } from './dwell';
 import { buildActivity, captureContext, controlKind, newVisitId, pageRef, scrollProgress } from './page_evidence';
 import { estimateArticle, extractPageArticle, extractPageArticleAsync, isExcludedContentNode, isExcludedInteractionNode, isExcludedSelection } from './extractor';
@@ -538,6 +539,7 @@ function getSelectionContextSnippet(sel: Selection | null): string | undefined {
 }
 
 export function buildExcerptEvent(params: {
+  privacyTier?: ClipPrivacySetting;
   url: string;
   title: string;
   sessionKey: string;
@@ -557,6 +559,7 @@ export function buildExcerptEvent(params: {
     source: 'browser',
     kind: 'excerpt',
     t_start: params.excerpt.captured_at,
+    privacy: excerptPrivacy(params.privacyTier, !!feedSite(params.url)),
     t_end: params.excerpt.captured_at,
     actor: 'self',
     attention: Math.min(1, Number((params.attention + 0.2).toFixed(3))),
@@ -660,9 +663,7 @@ export function buildActiveClipEvent(params: {
       locator: normUrl,
     },
   };
-  if (params.privacyTier === 'local_only' || params.privacyTier === 'shareable') {
-    event.privacy = { tier: params.privacyTier };
-  }
+  event.privacy = excerptPrivacy(params.privacyTier, !!feedSite(params.url));
   return event;
 }
 
@@ -794,6 +795,11 @@ function showClipToast(opts: {
           undoBtn.remove();
           if (clipToastTimer !== null) window.clearTimeout(clipToastTimer);
           clipToastTimer = window.setTimeout(() => removeClipToast(), 2_000);
+        } else if (res?.error === 'permission_denied' || res?.error === 'forbidden') {
+          msgSpan.textContent = '未确认撤销，请在工作台核对并删除';
+          sep.remove();
+          undoBtn.remove();
+          clipToastTimer = window.setTimeout(removeClipToast, 6000);
         } else retry();
       })
       .catch(retry);
@@ -834,6 +840,7 @@ async function markNote(pageUrl: string, selectionText?: string) {
     const activeHubUrl = res.activeHubUrl;
     receipt.confirm(target, queued, async () => {
       const reply = await pageRequest({ type: 'REVOKE_EVENT', sourceId, activeHubUrl });
+      if (reply?.error === 'permission_denied' || reply?.error === 'forbidden') return 'denied';
       return reply?.ok === true && reply.deleted === true;
     });
     return { ok: true, spooled: queued };
@@ -917,11 +924,11 @@ export async function clipActiveSelection(
     note,
     dwellMs: tracker.getDwellMs(),
     scrollDepth: tracker.getScrollDepth(),
-    privacyTier: feedSite(targetUrl) ? 'local_only' : settings.clipPrivacyTier || 'auto',
+    privacyTier: settings.clipPrivacyTier,
     reclipEpoch,
   });
 
-  // Manual clips have a separate privacy choice and can be undone. Never
+  // Manual clips can be undone independently. Never
   // copy them into the next automatic page payload.
   try {
     const resp = await pageRequest({ type: 'INGEST_EVENT', event });
@@ -966,11 +973,11 @@ function captureExcerpt(rawText: string, kind: 'selection' | 'copy'): void {
   if (excerpts.length > 20) excerpts = excerpts.slice(-20);
   // Preserve the observation even if the page closes before dwell or extraction fails.
   const event = buildExcerptEvent({
+    privacyTier: settings?.clipPrivacyTier === 'local_only' ? 'local_only' : undefined,
     url: currentUrl, title: document.title || currentUrl, sessionKey, seq: ++captureSeq,
     excerpt, dwellMs: tracker.getDwellMs(), scrollDepth: tracker.getScrollDepth(),
     attention: tracker.computeAttention(Date.now(), true),
   });
-  if (settings?.clipPrivacyTier === 'local_only' || feedSite(currentUrl)) event.privacy = { tier: 'local_only' };
   void pageRequest({ type: 'INGEST_EVENT', event }).catch(() => {});
   if (!captured && tracker.getDwellMs() >= 3000) void emitPageEvent({ force: true });
 }
@@ -991,7 +998,7 @@ async function emitPageEvent(opts: {
   reason?: string;
 }> {
   const { preview = false, force = false, pinned = false, note, allowUpgrade = false, syncOnly = false } = opts;
-  // Timeline views use individual, local-only items. Never archive the whole
+  // Timeline views use individual items. Never archive the whole
   // scroll buffer (including preloaded posts or private panes) as an article.
   if (feedSite(currentUrl)) return { ok: false, reason: 'scoped_feed' };
   if (incognito || !settings || !settings.enabled) {
@@ -1359,7 +1366,8 @@ async function refreshSidebarForCurrentUrl(): Promise<void> {
   const sidebarVisit = sessionKey;
   const rel = await pageRequest({ type: 'GET_RELATED', url: currentUrl })
     .catch(() => null);
-  if (sidebarVisit !== sessionKey || !isSameDocumentAnchorOnlyChange(currentUrl, location.href)) return;
+  if (sidebarVisit !== sessionKey || !isSameDocumentAnchorOnlyChange(currentUrl, location.href) ||
+      !settings?.sidebarEnabled || !permitted()) return;
   if (rel?.items?.length) {
     relatedItems = rel.items as RelatedItem[];
     mountSidebar(relatedItems, settings.hubUrl);
@@ -1538,14 +1546,19 @@ async function fetchConfigWithRetry(): Promise<{
 }
 
 async function init(): Promise<void> {
+  const generation = signalGeneration;
   const cfg = await fetchConfigWithRetry();
   if (!cfg?.settings) return;
   incognito = Boolean(cfg.incognito);
   if (incognito) return;
 
-  settings = cfg.settings as ExtensionSettings;
-  lastWindowFocused = Boolean(cfg.windowFocused);
-  lastUserActive = Boolean(cfg.userActive);
+  settings ??= cfg.settings;
+  // Registration can complete after a tab switch or idle transition. The
+  // earlier sender snapshot must not undo a newer signal received meanwhile.
+  if (generation === signalGeneration) {
+    lastWindowFocused = Boolean(cfg.windowFocused);
+    lastUserActive = Boolean(cfg.userActive);
+  }
   // Keep route and signal listeners installed on paused/blocked SPA routes,
   // but never start an extraction or a timer for them.
   const allowed = permitted();
@@ -1681,8 +1694,23 @@ async function synchronizeSignals(): Promise<void> {
     applySignals(false, false);
     return;
   }
-  settings = cfg.settings;
+  applyFreshConfig(cfg.settings);
   applySignals(cfg.windowFocused === true, cfg.userActive === true);
+}
+
+function applyFreshConfig(next: ExtensionSettings) {
+  const previous = settings;
+  settings = next;
+  if (!previous) return;
+  if (permitted(previous) !== permitted(next) || previous.browserLabel !== next.browserLabel ||
+      previous.trackReading !== next.trackReading || previous.trackFeed !== next.trackFeed ||
+      previous.trackObjects !== next.trackObjects) {
+    handleRouteChange(location.href, false, true);
+  } else if (!next.sidebarEnabled) {
+    removeSidebar();
+  } else if (!previous.sidebarEnabled) {
+    void refreshSidebarForCurrentUrl();
+  }
 }
 
 if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
@@ -1694,18 +1722,17 @@ if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
     const next = parsed && (!__READER_STORE__ || parsed.readerSession === readerTab.session)
       ? (__READER_STORE__ ? parsed : { ...parsed, ownerToken: '', vaultExtensionToken: '' })
       : { ...settings, enabled: false };
-    const changed = permitted(settings) !== permitted(next) || settings.browserLabel !== next.browserLabel
-      || settings.trackReading !== next.trackReading || settings.trackFeed !== next.trackFeed
-      || settings.trackObjects !== next.trackObjects;
-    settings = next;
-    if (changed) handleRouteChange(location.href, false, true);
-    else if (!next.sidebarEnabled) removeSidebar();
+    applyFreshConfig(next);
     void synchronizeSignals();
   });
 }
 
 if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === 'BROWSER_SETTINGS_CHANGED') {
+      if (!incognito) void synchronizeSignals();
+      return false;
+    }
     if (msg?.type === 'CLIP_REVOKED') {
       const ok = recordClipUndo(msg.sourceId);
       if (ok && msg.sourceId === visibleClip) removeClipToast();

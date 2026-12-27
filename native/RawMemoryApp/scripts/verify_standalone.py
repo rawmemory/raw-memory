@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import plistlib
+import re
 import shlex
 import socket
 import sqlite3
@@ -22,6 +23,76 @@ REQUIRED_ENTITLEMENTS = (
 def check(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def check_empty_hub(data):
+    db = sqlite3.connect((data / "hub.sqlite3").as_uri() + "?mode=ro", uri=True)
+    try:
+        count = db.execute("select count(*) from raw_events").fetchone()[0]
+        check(count == 0, "Empty Workbench should have zero events")
+    finally:
+        db.close()
+
+
+def check_native(app):
+    """Never pass an unknown flag to an older build that might open its normal UI."""
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    check(
+        info.get("RawMemoryEmbeddedEngine") is True
+        and info.get("RawMemoryInstallationCheck") == 1
+        and info.get("CFBundleIdentifier") in {
+            "app.rawmemory.desktop.preview", "app.rawmemory.desktop.standalone"
+        },
+        "No isolated native installation check in this build",
+    )
+    with tempfile.TemporaryDirectory(prefix="raw-memory-check-", dir=app.parent.parent) as tmp:
+        home = Path(tmp).resolve()
+        result = subprocess.run(
+            [app / "Contents/MacOS/RawMemoryApp", "--verify-standalone"],
+            env={
+                "HOME": str(home), "CFFIXED_USER_HOME": str(home),
+                "TMPDIR": str(home), "PATH": "/nonexistent",
+            },
+            cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=75, check=True,
+        )
+        marker = re.fullmatch(rb"RAW_MEMORY_NATIVE_CHECK_OK (\d+)", result.stdout.strip())
+        check(marker and 1024 < int(marker[1]) < 65536 and int(marker[1]) != 8765,
+              "Native installation check did not return an isolated port")
+        data = home / ".local/share/context-hub-v2"
+        check_empty_hub(data)
+        check(not list(data.glob("logs/collector*")), "Unexpected collector")
+        check(not (home / ".codex").exists(), "Unexpected Codex change")
+        check(not (home / "Library/LaunchAgents").exists(), "Unexpected launch agent")
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", int(marker[1])))
+    print("Native bootstrap, occupied port, manual mode, pulse, channel status and shutdown passed")
+
+
+def check_workbench_views(port):
+    def read(path):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+        try:
+            connection.request("GET", path)
+            response = connection.getresponse()
+            body = response.read()
+            check(response.status == 200 and body, f"Missing Workbench resource {path}")
+            return body
+        finally:
+            connection.close()
+
+    native = read("/?native=1")
+    modular = read("/?native=1&modular=true")
+    assets = set(re.findall(rb'(?:href|src)="(/assets/[a-zA-Z0-9_.-]+)"', modular))
+    check({b"/assets/workbench.css", b"/assets/core.js", b"/assets/onboarding.js"} <= assets,
+          "Missing first-run assets")
+    for asset in sorted(assets):
+        content = read(asset.decode())
+        check(content in native, "Native Workbench did not inline a bundled asset")
+    doctors = json.loads(read("/api/channels/status?refresh=true"))["doctors"]
+    check(doctors.get("window") and all(d.get("collection_disabled") for d in doctors.values()),
+          "Passive first launch should skip all collector probes")
+    print(f"Native shell, {len(assets)} local assets and passive diagnostics verified")
 
 
 def check_workbench(bin_dir, home, env):
@@ -46,7 +117,12 @@ def check_workbench(bin_dir, home, env):
             try:
                 connection.request("GET", "/api/v2/health")
                 result = json.loads(connection.getresponse().read())
-                check(result["status"] == "ok" and result["pid"] == proc.pid, "Unexpected service")
+                check(
+                    result["status"] == "ok" and result["pid"] == proc.pid
+                    and result["engine_host_mode"] == "app-owned"
+                    and result["service"] == "raw-memory-workbench",
+                    "Unexpected service",
+                )
                 check(Path(result["data_dir"]).resolve() == data, "Unexpected Hub")
                 break
             except ConnectionRefusedError:
@@ -55,12 +131,8 @@ def check_workbench(bin_dir, home, env):
                 connection.close()
         else:
             raise TimeoutError("Workbench not ready")
-        db = sqlite3.connect((data / "hub.sqlite3").as_uri() + "?mode=ro", uri=True)
-        try:
-            count = db.execute("select count(*) from raw_events").fetchone()[0]
-            check(count == 0, "Empty Workbench should have zero events")
-        finally:
-            db.close()
+        check_workbench_views(port)
+        check_empty_hub(data)
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -74,12 +146,14 @@ def check_workbench(bin_dir, home, env):
 
 
 def check_engine(app, home):
+    check_native(app)
     bin_dir = app / "Contents/Resources/runtime/bin"
     env = {
         "HOME": str(home),
         "PATH": "/nonexistent",
         "TMPDIR": str(home),
         "RAWMEMORY_UPDATE_CHECK_DISABLED": "1",
+        "RAWMEMORY_TELEMETRY_DISABLED": "1",
         "RAW_MEMORY_NATIVE_HOST": "1",
     }
 
@@ -89,6 +163,44 @@ def check_engine(app, home):
         return result.stdout
 
     setup = (bin_dir / "python3.12", "-IB", "-m", "context_eval.desktop_setup")
+    # Finder supplies no Homebrew commands. Read a real, compressed, synthetic
+    # rollout with the same parser the released collector will use.
+    invoke(bin_dir / "python3.12", "-IB", "-c", r"""
+import tempfile
+from pathlib import Path
+from backports import zstd
+from context_collectors.ai_chat.parsers import parse_codex_file
+with tempfile.TemporaryDirectory(dir=".") as folder:
+    path = Path(folder) / "rollout-preview.jsonl.zst"
+    path.write_bytes(zstd.compress(
+        b'{"type":"session_meta","payload":{"id":"preview"}}\n'
+        b'{"type":"event_msg","timestamp":1791000000000,"payload":{"type":"user_message","message":"Unit example"}}\n'
+    ))
+    events = parse_codex_file(path)
+    assert len(events) == 1 and events[0].content["text"] == "Unit example"
+""")
+    print("Bundled Codex archive decoder passed without shell tools")
+    # A previously installed CLI may still be present in a real Hub. Verify
+    # new opt-in bindings, including a real stdio handshake, inside a disposable
+    # library. The old executable must never be selected or overwritten.
+    invoke(bin_dir / "python3.12", "-IB", "-c", r"""
+import shlex, sys, tempfile
+from pathlib import Path
+from context_eval import agent_connect
+with tempfile.TemporaryDirectory(dir=".") as folder:
+    root = Path(folder).absolute()
+    app_cli = Path(sys.prefix) / "bin/raw-memory"
+    stale = root / "runtime/bin/raw-memory"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("#!/bin/sh\nexit 75\n")
+    stale.chmod(0o700)
+    assert agent_connect.build_mcp_server_entry(root)["command"] == str(app_cli)
+    hook = shlex.split(agent_connect.build_hook_command(root, "claude"))
+    assert hook[:4] == [str(app_cli), "--data-dir", str(root), "hook-context"]
+    assert agent_connect.test_mcp_stdio_handshake(root, timeout_s=15)["ok"]
+    assert stale.read_text() == "#!/bin/sh\nexit 75\n"
+""")
+    print("Bundled MCP handshake and hook selected the app over a previous installation")
     invoke(*setup, "sample")
     check(not any(home.iterdir()), "Sample modified the user's home")
     invoke(*setup, "connect-codex")

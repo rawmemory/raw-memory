@@ -190,15 +190,16 @@ def test_p0_chat_feed_lookup_uses_pk_and_partial_feed_index_and_avoids_write_loc
         assert r_404.status_code == 404
         assert tx_calls == [False], f"404 delete should only read-lookup, got tx_calls={tx_calls}"
 
-        # Privacy toggle updates all chunks cleanly
+        # Stale clients cannot mutate an entire feed through the retired route.
+        before = client.get("/api/channels/chat/feeds").json()["articles"]
+        tx_calls.clear()
         r_priv = client.post(
             "/api/channels/chat/feed/privacy",
             json={"target_id": art_id, "surface": "articles", "tier": "local_only"},
         )
-        assert r_priv.status_code == 200
-        assert r_priv.json()["updated"] == 2
-        feeds_after_priv = client.get("/api/channels/chat/feeds").json()
-        assert feeds_after_priv["articles"][0]["privacy_tier"] == "local_only"
+        assert r_priv.status_code == 410
+        assert True not in tx_calls
+        assert client.get("/api/channels/chat/feeds").json()["articles"] == before
 
         # Delete stitched article resolves in RO tx first, then deletes matched PKs in write tx
         tx_calls.clear()

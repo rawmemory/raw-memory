@@ -19,6 +19,7 @@ from __future__ import annotations
 import codecs
 import contextlib
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -27,6 +28,7 @@ import selectors
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -35,8 +37,9 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+from . import daily_receipts, delivery
 from .agent_catalog import catalog_entries
 from .atomic_io import (
     atomic_write_json,
@@ -58,10 +61,10 @@ from .curation_safety import (
     episode_snapshot,
     evidence_revisions,
     failed_ids,
-    review_bound_sources,
     tentative_evidence,
     untrusted_excerpt,
 )
+from .daily_receipts import save_prepared_brief, start_receipt
 from .daily_signals import (
     daily_samples,
     link_submitted_turns,
@@ -69,9 +72,13 @@ from .daily_signals import (
     review_candidates,
     unverified_claim_sources,
 )
+from .decision_review import authority, least_authority, review_sources
 from .dream_backfill import (
     VERTEX_DEFAULT_LOCATION,
     VERTEX_DEFAULT_MODEL,
+    _MarkdownHistory,
+    _sanitize_backfill_project_parents,
+    _sanitize_backfill_user_profile_focus,
     call_vertex_ai_json,
     has_vertex_adc_credentials,
     pack_episode_samples,
@@ -87,13 +94,7 @@ from .dream_backfill import (
     run_historical_dream_backfill as run_historical_dream_backfill,
 )
 from .dream_checkpoints import digest
-from .evidence_visibility import (
-    curation_rows,
-    eligible_voice,
-    has_raw_blob_col,
-    resolve_row_body,
-    withheld_project_refs,
-)
+from .evidence_visibility import curation_rows, eligible_voice, has_raw_blob_col, resolve_row_body
 from .meeting_context import attach_voice_speaker_context
 from .models import (
     CurationBatchIn,
@@ -151,6 +152,17 @@ def _safe_effort_token(runner_kind: str, effort: Any) -> str:
     if runner_kind == "agy":
         return eff if eff in _AGY_ALLOWED_EFFORTS else ""
     return ""
+
+
+def _agy_model_effort(model: str | None, effort: str | None) -> str:
+    """An explicit effort-qualified model takes priority over the stage default."""
+    effort = _safe_effort_token("agy", effort)
+    suffix = (model or "").lower().rpartition("-")[2]
+    if suffix in {*_AGY_ALLOWED_EFFORTS, "xhigh", "max"} and suffix != effort:
+        # agy rejects e.g. gemini-4-neon-medium + --effort low. A retry
+        # without the model would silently switch to the user's default.
+        return ""
+    return effort
 
 
 def _default_codex_reasoning_effort(model: str | None) -> str:
@@ -308,6 +320,17 @@ def _private_model_route(kind: str, cfg: dict[str, Any]) -> bool:
     return kind == "openai_compat" and _is_loopback_url(
         str((cfg.get("openai_compat") or {}).get("base_url") or "").strip()
     )
+
+
+def model_input_scope(kind: str, cfg: dict[str, Any]):
+    """External endpoints retain the old audience even after a device agent is connected.
+
+    In auto mode the resolver only selects connected device clients or a
+    configured loopback endpoint. Direct external endpoints require an explicit mode.
+    """
+    if kind in {"openai_compat", "vertex_ai"} and not _private_model_route(kind, cfg):
+        return delivery.external_delivery()
+    return contextlib.nullcontext()
 
 
 class _NoModelRedirect(urllib.request.HTTPRedirectHandler):
@@ -793,6 +816,22 @@ def resolve_cli_model_for_stage(
     return None, None
 
 
+def cli_connected(data_dir: Path, kind: str) -> bool:
+    """Use the same on-disk bindings as the local client manager, without host probes."""
+    try:
+        from context_eval.agent_connect import connected_for_curation
+
+        return connected_for_curation(kind, data_dir)
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def require_cli_connection(data_dir: Path, kind: str) -> None:
+    """Re-check an explicit connection immediately before disclosing records or applying results."""
+    if kind in CLI_RUNNER_ORDER and not cli_connected(data_dir, kind):
+        raise StaleCurationError("Agent disconnected. Reconnect before continuing.")
+
+
 def detect_dream_runners(
     data_dir: Path,
     *,
@@ -813,7 +852,7 @@ def detect_dream_runners(
     for kind in CLI_RUNNER_ORDER:
         label, desc = cli_meta[kind]
         exe = _which_cli(kind)
-        ready = bool(exe)
+        ready = bool(exe) and cli_connected(data_dir, kind)
         light_mdl, _ = resolve_cli_model_for_stage(
             kind,
             stage="lightweight",
@@ -830,10 +869,14 @@ def detect_dream_runners(
                 "tier": "cli",
                 "installed": bool(exe),
                 "ready": ready,
+                "connected": ready,
                 "executable": exe or "",
                 "lightweight_model": light_mdl or ("auto-low" if kind == "agy" else ""),
                 "desc": desc,
-                "reason": "" if ready else f"未在 PATH 中检测到 `{kind}` CLI",
+                "reason": "" if ready else (
+                    "请在「接入 AI」中连接这个助手，或更新已有连接"
+                    if exe else f"未检测到 {kind} 命令行工具"
+                ),
             }
         )
 
@@ -914,7 +957,11 @@ def detect_dream_runners(
             if runner["kind"] != "manual" and not _private_model_route(runner["kind"], cfg):
                 runner["ready"] = False
                 runner["reason"] = "整理仅本机资料需要明确配置回环模型，已关闭云端和命令行回退"
-    ready_auto = [r["kind"] for r in runners if r["kind"] != "manual" and r["ready"]]
+    ready_auto = [
+        r["kind"] for r in runners if r["ready"] and (
+            r["tier"] == "cli" or (r["kind"] == "openai_compat" and _is_loopback_url(base_url))
+        )
+    ]
     sticky = (preferred_sticky_runner or "").strip().lower()
     if sticky and sticky in ready_auto:
         ready_auto = [sticky, *[k for k in ready_auto if k != sticky]]
@@ -982,6 +1029,7 @@ def prepare_daily_dream_brief(
     run_key: str | None = None,
     expand_on_empty: bool | None = None,
     dry_run: bool = False,
+    save_brief: bool = True,
     min_episode_idle_minutes: int = 0,
 ) -> dict[str, Any]:
     """Deterministically package a redacted, high-signal Daily Dream Brief (zero LLM)."""
@@ -1005,7 +1053,7 @@ def prepare_daily_dream_brief(
 
     triaged_noise = 0
     preview_skips: list[str] = []
-    if auto_triage_noise:
+    if auto_triage_noise and not delivery.is_external():
         triage_res = store.triage_low_signal_episodes(
             min_age_minutes=15,
             since_ms=window_start_ms,
@@ -1025,6 +1073,8 @@ def prepare_daily_dream_brief(
             "WHERE ee.episode_id = episodes.id AND r.deleted = 0 AND r.privacy_tier != 'local_only'))"
         )
     )
+    if delivery.is_external():
+        priv_clause += " AND " + delivery.eligible_episode_sql()
     episodes_packed: list[dict[str, Any]] = []
     all_evidence_ids: set[str] = set()
     episode_revisions: dict[str, int] = {}
@@ -1126,7 +1176,7 @@ def prepare_daily_dream_brief(
         if should_expand:
             expanded_start_ms = now - 180 * 86_400_000
             if expanded_start_ms < window_start_ms:
-                if auto_triage_noise:
+                if auto_triage_noise and not delivery.is_external():
                     extra_triage = store.triage_low_signal_episodes(
                         min_age_minutes=15,
                         since_ms=expanded_start_ms,
@@ -1255,7 +1305,8 @@ def prepare_daily_dream_brief(
                 # Never leak the title of a private, screened or deferred segment.
                 ep_title = str(ep["title"] or "")
                 if (
-                    ep["primary_source"] in {"voice", "ai_chat"} or ep["privacy_tier"] == "local_only"
+                    delivery.is_external() or ep["primary_source"] in {"voice", "ai_chat"}
+                    or ep["privacy_tier"] == "local_only"
                     or pending_audio or deferred or any(s.get("agent_questions") for s in samples)
                 ):
                     ep_title = samples[0]["title"]
@@ -1519,85 +1570,39 @@ def prepare_daily_dream_brief(
     pending_annotations = eligible_annotations(store, 20)
     dream_status = store.get_dream_status(agent=not allow_local_only)
     lifecycle_snapshot = store.get_memory_lifecycle_summary(agent=True)
+    from .md_curation import protected
     from .md_memory import MarkdownMemoryStore, _extract_markdown_section_bullets
     from .md_memory_bridge import (
-        is_markdown_memory_active,
         load_active_markdown_cards,
         memory_root_dir,
     )
 
-    _MD_OWNER_PROTECTED_AUTHORS = frozenset({"owner", "manual", "external"})
     existing_profiles: list[dict[str, Any]] = []
-    if not store.in_memory and is_markdown_memory_active(store.data_dir):
-        md_manifest_entries: dict[str, Any] = {}
-        with contextlib.suppress(ValueError, OSError):
-            md_manifest_entries = (
-                MarkdownMemoryStore(memory_root_dir(store.data_dir)).load_manifest().get("entries") or {}
-            )
+    profile_shas: dict[str, str] = {}
+    inventory_sources: dict[str, int] = {}
+    if store.markdown_authority:
+        md_manifest_entries = MarkdownMemoryStore(memory_root_dir(store.data_dir)).load_manifest()["entries"]
         with store._tx(False) as conn:
-            md_cards = load_active_markdown_cards(
-                store.data_dir,
-                allow_local_only=allow_local_only,
-                conn=conn,
-            )
-            mem_card_ids = [
-                c.id
-                for c in md_cards
-                if c.kind not in {"decision", "project", "user_profile"} and c.rel_path != "user/profile.md"
-            ]
-            dec_card_ids = [c.id for c in md_cards if c.kind == "decision"]
-            sql_mem_by_id: dict[str, dict[str, Any]] = {}
-            if mem_card_ids:
-                for row in conn.execute(
-                    """SELECT id, revision, origin, manual_edited FROM memories
-                       WHERE id IN (SELECT value FROM json_each(?)) AND deleted=0""",
-                    (json.dumps(mem_card_ids),),
-                ).fetchall():
-                    rid = str(row["id"])
-                    if allow_local_only or derivative_allowed(conn, "memory", rid):
-                        sql_mem_by_id[rid] = dict(row)
-            sql_dec_by_id: dict[str, dict[str, Any]] = {}
-            if dec_card_ids:
-                for row in conn.execute(
-                    """SELECT id, revision, curated_by FROM decisions
-                       WHERE id IN (SELECT value FROM json_each(?)) AND status='active'""",
-                    (json.dumps(dec_card_ids),),
-                ).fetchall():
-                    rid = str(row["id"])
-                    if allow_local_only or derivative_allowed(conn, "decision", rid):
-                        sql_dec_by_id[rid] = dict(row)
+            md_cards = load_active_markdown_cards(store.data_dir, allow_local_only=False, conn=conn)
+            if save_brief and not dry_run:
+                inventory_sources = evidence_revisions(conn, {r for c in md_cards for r in c.evidence_ids})
         existing_memories = []
         existing_decisions = []
         for card in md_cards:
-            ment = md_manifest_entries.get(card.rel_path)
-            ment_dict = ment if isinstance(ment, dict) else {}
-            recorded_sha = ment_dict.get("sqlite_mirror_sha256") or ment_dict.get("sha256")
-            card_disk_edited = bool(
-                ment_dict.get("manual_edited") is True
-                or (recorded_sha and card.sha256 != recorded_sha)
-            )
+            owner_protected = protected(card, md_manifest_entries.get(card.rel_path, {}))
+            if card.kind in {"project", "user_profile"} or card.rel_path == "user/profile.md":
+                profile_shas[card.id] = card.sha256
             if card.kind == "decision":
-                sql_d = sql_dec_by_id.get(card.id)
-                owner_protected = bool(
-                    card_disk_edited
-                    or not card.has_frontmatter
-                    or str(card.author or "").strip().casefold() in _MD_OWNER_PROTECTED_AUTHORS
-                )
                 existing_decisions.append(
                     {
                         "id": card.id,
                         "project": card.project,
                         "topic": card.title,
                         "statement": card.body or card.summary,
-                        "curated_by": sql_d.get("curated_by") if sql_d else card.author,
-                        "revision": sql_d["revision"] if sql_d else None,
-                        "md_only": sql_d is None,
+                        "curated_by": card.author,
+                        "md_only": True,
                         "md_sha256": card.sha256,
-                        "manual_edited": (
-                            bool(card_disk_edited)
-                            if sql_d is not None
-                            else owner_protected
-                        ),
+                        "manual_edited": owner_protected,
                     }
                 )
             elif card.kind == "user_profile" or card.rel_path == "user/profile.md":
@@ -1618,6 +1623,7 @@ def prepare_daily_dream_brief(
                 existing_profiles.append(
                     {
                         "id": card.project or card.id,
+                        "card_id": card.id,
                         "kind": "project_profile",
                         "project": card.project or "global",
                         "title": card.title,
@@ -1629,12 +1635,6 @@ def prepare_daily_dream_brief(
                     }
                 )
             else:
-                sql_m = sql_mem_by_id.get(card.id)
-                owner_protected = bool(
-                    card_disk_edited
-                    or not card.has_frontmatter
-                    or str(card.author or "").strip().casefold() in _MD_OWNER_PROTECTED_AUTHORS
-                )
                 existing_memories.append(
                     {
                         "id": card.id,
@@ -1642,18 +1642,9 @@ def prepare_daily_dream_brief(
                         "project": card.project,
                         "title": card.title,
                         "body": card.body or card.summary,
-                        "origin": (
-                            sql_m.get("origin")
-                            if sql_m
-                            else ("manual" if owner_protected else (str(card.author or "").strip() or "agent"))
-                        ),
-                        "manual_edited": (
-                            bool(sql_m.get("manual_edited")) or card_disk_edited
-                            if sql_m
-                            else owner_protected
-                        ),
-                        "revision": sql_m["revision"] if sql_m else None,
-                        "md_only": sql_m is None,
+                        "origin": "manual" if owner_protected else card.author,
+                        "manual_edited": owner_protected,
+                        "md_only": True,
                         "md_sha256": card.sha256,
                     }
                 )
@@ -1665,6 +1656,9 @@ def prepare_daily_dream_brief(
                 existing_memories = [m for m in existing_memories if derivative_allowed(conn, "memory", m["id"])]
                 existing_decisions = [d for d in existing_decisions if derivative_allowed(conn, "decision", d["id"])]
     visible = {x["id"] for x in (*existing_memories, *existing_decisions)}
+    rendered = {x["id"] for x in (*existing_memories[:30], *existing_decisions[:20])}
+    rendered.update(p.get("card_id") or p["id"] for p in existing_profiles[:15])
+    rendered.update(a["target_id"] for a in pending_annotations)
 
     # Render compact Markdown Daily Brief
     lines: list[str] = [
@@ -1740,6 +1734,7 @@ def prepare_daily_dream_brief(
         for dup in (dream_status.get("duplicate_memory_candidates") or [])[:8]:
             if dup["keep_id"] not in visible or dup["duplicate_id"] not in visible:
                 continue
+            rendered.update((dup["keep_id"], dup["duplicate_id"]))
             keep_title = _clean_excerpt(str(dup.get("keep_title") or ""), 120)
             dup_title = _clean_excerpt(str(dup.get("duplicate_title") or ""), 120)
             lines.append(
@@ -1748,6 +1743,7 @@ def prepare_daily_dream_brief(
         for st in (dream_status.get("stale_relative_time_memories") or [])[:8]:
             if st["id"] not in visible:
                 continue
+            rendered.add(st["id"])
             st_phrase = _clean_excerpt(str(st.get("matched_phrase") or ""), 60)
             st_title = _clean_excerpt(str(st.get("title") or ""), 120)
             lines.append(
@@ -1756,6 +1752,7 @@ def prepare_daily_dream_brief(
         for cf in (lifecycle_snapshot.get("conflict_candidates") or [])[:5]:
             if cf["item_a"]["id"] not in visible or cf["item_b"]["id"] not in visible:
                 continue
+            rendered.update((cf["item_a"]["id"], cf["item_b"]["id"]))
             cf_type = _clean_excerpt(str(cf.get("conflict_type") or ""), 48)
             cf_a_title = _clean_excerpt(str(cf["item_a"].get("title") or ""), 120)
             cf_b_title = _clean_excerpt(str(cf["item_b"].get("title") or ""), 120)
@@ -1765,6 +1762,7 @@ def prepare_daily_dream_brief(
         for ex in (lifecycle_snapshot.get("expiring_soon") or [])[:5]:
             if ex["id"] not in visible:
                 continue
+            rendered.add(ex["id"])
             ex_title = _clean_excerpt(str(ex.get("title") or ""), 120)
             lines.append(
                 f"- Expiring soon ({ex['days_remaining']}d): `{ex['id']}` ({ex_title})"
@@ -1772,6 +1770,7 @@ def prepare_daily_dream_brief(
         for pc in (lifecycle_snapshot.get("procedural_candidates") or [])[:5]:
             if pc["memory_id"] not in visible:
                 continue
+            rendered.add(pc["memory_id"])
             pc_title = _clean_excerpt(str(pc.get("title") or ""), 120)
             lines.append(
                 f"- Procedural rule candidate ({pc['distinct_days']}d / {pc['distinct_evidence_count']} ev): `{pc['memory_id']}` ({pc_title})"
@@ -1828,8 +1827,6 @@ def prepare_daily_dream_brief(
     run_dir = store.data_dir / "dream_runs" / resolved_run_key
     brief_path = run_dir / "brief.md"
     manifest_path = run_dir / "manifest.json"
-    if not dry_run:
-        atomic_write_text(brief_path, brief_md)
 
     prompt_text = _build_headless_dream_prompt(
         run_key=resolved_run_key,
@@ -1893,6 +1890,8 @@ def prepare_daily_dream_brief(
         "decision_revisions": {
             d["id"]: d["revision"] for d in existing_decisions[:20] if d.get("revision") is not None
         },
+        "md_profile_shas": profile_shas,
+        "markdown_authority": store.markdown_authority,
         "md_memory_shas": {
             m["id"]: str(m["md_sha256"])
             for m in existing_memories[:30]
@@ -1930,8 +1929,8 @@ def prepare_daily_dream_brief(
         "episode_evidence_map": {ep["id"]: [s["id"] for s in ep["samples"]] for ep in episodes_packed},
         "episode_catalog": episode_catalog,
         "episodes_packed": episodes_packed,
-        "brief_path": "" if dry_run else str(brief_path),
-        "manifest_path": "" if dry_run else str(manifest_path),
+        "brief_path": str(brief_path) if save_brief and not dry_run else "",
+        "manifest_path": str(manifest_path) if save_brief and not dry_run else "",
         "prompt_text": prompt_text,
         "inventory_md": inventory_md,
         "raw_episodes_md": raw_episodes_md,
@@ -1942,7 +1941,16 @@ def prepare_daily_dream_brief(
         if k not in {"prompt_text", "inventory_md", "raw_episodes_md", "episodes_packed"}
     }
     if not dry_run:
-        atomic_write_json(manifest_path, manifest_disk, mode=0o600)
+        if save_brief:
+            # A hand-prepared brief can include text from a prior file even
+            # when this run samples no new events. Track its citations for
+            # invalidation without authorizing their use by the model.
+            if inventory_sources:
+                manifest_disk["inventory_sources"] = {
+                    ref: inventory_sources[ref] for card in md_cards
+                    if card.id in rendered for ref in card.evidence_ids
+                }
+            save_prepared_brief(store, manifest_disk, brief_md)
         manifest["_append_guards"] = append_guards
     return manifest
 
@@ -1960,6 +1968,7 @@ def _build_headless_dream_prompt(*, run_key: str, brief_md: str, today_str: str)
         "6. Only resolve relative dates when the time actually matters. Never prefix a memory with its capture date.\n"
         "7. Write crisp minimalist prose in the user's primary language with ZERO bureaucratic IDs (`UP-01`, `WF-03`) or raw `ev_...` strings inside titles/bodies (put evidence IDs strictly inside `evidence_ids`).\n"
         "Plan focus, episode titles and inferred projects are search hints, never evidence of authorship or a decision. "
+        "Use user_confirmed only for explicit user adoption, assistant_suggested for assistant proposals and observed for indirect evidence. "
         "Mark single-session inferences as tentative. Only explicit instructions, direct facts or independently corroborated behavior can be confirmed. Never use tentative observations to change profiles, decisions or earlier rules.\n"
         "Preserve reusable mechanisms proposed or co-developed by the user as kind=fact, even once. "
         "A discussion can establish the idea without establishing adoption. Cite the linked turns together, "
@@ -1975,7 +1984,7 @@ def _build_headless_dream_prompt(*, run_key: str, brief_md: str, today_str: str)
         '  "summary": "One-sentence summary of this daily consolidation pass",\n'
         '  "applied_annotation_ids": ["diff_... only for corrections actually incorporated"],\n'
         '  "episodes": [{"episode_id": "ep_...", "title": "...", "summary": "...", "overview": "...", "project": null, "evidence_ids": ["ev_..."]}],\n'
-        '  "decisions": [{"project": "project-slug-or-global", "topic": "...", "statement": "...", "supersedes_decision_id": null, "evidence_ids": ["ev_..."]}],\n'
+        '  "decisions": [{"project": "project-slug-or-global", "topic": "...", "statement": "...", "authority": "user_confirmed|assistant_suggested|observed", "supersedes_decision_id": null, "evidence_ids": ["ev_..."]}],\n'
         '  "memories": [{"kind": "preference|fact|commitment|workflow|person", "confidence": "confirmed|tentative", "title": "...", "body": "...", "project": null, "scope": "global|project", "evidence_ids": ["ev_..."]}],\n'
         '  "audio_attributions": [], "audio_moments": [], "nightly_closings": [],\n'
         '  "project_profiles": [],\n'
@@ -2301,6 +2310,29 @@ def _kill_pg(pid: int) -> None:
         os.killpg(pid, signal.SIGKILL)
 
 
+def _headless_process_argv(argv: list[str], env: dict[str, str]) -> list[str]:
+    """On macOS keep personal integrations out of the one-shot agy process.
+
+    agy 1.6.4 loads user MCP servers and plugins before its print timeout
+    starts, even in plan mode. Do not modify their files or use the running
+    interactive server. This additional OS restriction applies to this
+    subprocess tree only. Never retry without it on an isolation error.
+    """
+    if sys.platform != "darwin" or not argv or Path(argv[0]).name != "agy" or "--no-server" not in argv:
+        return argv
+    config = (Path(env.get("HOME") or Path.home()) / ".gemini" / "config").resolve()
+    profile = (
+        '(version 1)(allow default)'
+        '(deny file-read* file-write* (literal (param "MCP")) (subpath (param "PLUGINS")))'
+    )
+    return [
+        "/usr/bin/sandbox-exec",
+        "-D", f"MCP={config / 'mcp_config.json'}",
+        "-D", f"PLUGINS={config / 'plugins'}",
+        "-p", profile, *argv,
+    ]
+
+
 def _run_subprocess_with_pgkill(
     argv: list[str],
     *,
@@ -2317,7 +2349,7 @@ def _run_subprocess_with_pgkill(
         eff_env["TMPDIR"] = tmpdir
 
     proc = subprocess.Popen(
-        argv,
+        _headless_process_argv(argv, eff_env),
         stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -2521,7 +2553,10 @@ def _build_cli_invocation(
         # personal briefs off process `argv` (preventing `ps` leakage and `E2BIG`).
         argv = [
             executable,
+            "--no-server",
             "--sandbox",
+            "--mode",
+            "plan",
             "--disable-slash-commands",
             "--output-format",
             "json",
@@ -2530,7 +2565,7 @@ def _build_cli_invocation(
         ]
         if mdl:
             argv.extend(["--model", mdl])
-        if eff:
+        if eff := _agy_model_effort(mdl, eff):
             argv.extend(["--effort", eff])
         return argv, prompt_text
     raise ValueError(f"Unsupported CLI runner: {runner_kind}")
@@ -3677,6 +3712,8 @@ def _merge_dream_payloads(
                     dec_by_stmt[s_key] = idx
             else:
                 prev = decisions_out[match_idx]
+                if "authority" in prev or "authority" in dec:
+                    prev["authority"] = least_authority((authority(prev), authority(dec)))
                 prev["evidence_ids"] = _merge_ev_lists(prev.get("evidence_ids"), cand_evs)
                 if len(str(dec.get("statement") or "")) > len(str(prev.get("statement") or "")):
                     prev["statement"] = dec["statement"]
@@ -3975,95 +4012,13 @@ def _unwrap_cli_response_text(runner_kind: str, stdout: str) -> str:
     return s
 
 
-def _sanitize_daily_project_parents(
-    store: HubStore,
-    conn: sqlite3.Connection,
-    profiles: list[ProjectProfileIn],
-) -> list[ProjectProfileIn]:
-    """Strip LLM-selected or static parent_project links targeting private-only/withheld projects."""
-    if not profiles:
-        return profiles
-    candidates: set[str] = set()
-    resolved_parents: list[tuple[str | None, str | None, str | None]] = []
-    for pp in profiles:
-        slug = store.project_resolver.resolve({"project": pp.project}) or pp.project.strip()
-        raw_par = (pp.parent_project or "").strip() if pp.parent_project is not None else ""
-        resolved_par = (
-            (store.project_resolver.resolve({"project": raw_par}) or raw_par)
-            if raw_par
-            else None
-        )
-        static_raw = store.project_resolver.parent_of(slug)
-        static_par = (
-            (store.project_resolver.resolve({"project": static_raw}) or static_raw)
-            if static_raw
-            else None
-        )
-        resolved_parents.append((resolved_par, static_raw, static_par))
-        for cand in (raw_par, resolved_par, static_raw, static_par):
-            if cand:
-                candidates.add(cand)
-    hidden = withheld_project_refs(conn, candidates) if candidates else set()
-    if not hidden:
-        return profiles
-    sanitized: list[ProjectProfileIn] = []
-    for pp, (resolved_par, static_raw, static_par) in zip(profiles, resolved_parents, strict=True):
-        raw_par = (pp.parent_project or "").strip() if pp.parent_project is not None else ""
-        static_hidden = bool(
-            (static_raw and static_raw in hidden) or (static_par and static_par in hidden)
-        )
-        if (raw_par and raw_par in hidden) or (resolved_par and resolved_par in hidden):
-            # Prefer a visible static parent; otherwise pass "" (not None) so
-            # store.upsert_project_profile will not re-populate a withheld static parent.
-            fallback_par = static_par if (static_par and not static_hidden) else ""
-            sanitized.append(pp.model_copy(update={"parent_project": fallback_par}))
-        elif pp.parent_project is None and static_hidden:
-            sanitized.append(pp.model_copy(update={"parent_project": ""}))
-        else:
-            sanitized.append(pp)
-    return sanitized
-
-
-def _sanitize_daily_user_profile_focus(
-    store: HubStore,
-    conn: sqlite3.Connection,
-    profile: UserProfileIn | None,
-) -> UserProfileIn | None:
-    """Drop dynamic_focus entries linked to private-only/withheld projects."""
-    if profile is None or not profile.dynamic_focus:
-        return profile
-    focus_slugs: set[str] = set()
-    for item in profile.dynamic_focus:
-        if item.project:
-            raw = item.project.strip()
-            resolved = store.project_resolver.resolve({"project": raw}) or raw
-            focus_slugs.add(raw)
-            focus_slugs.add(resolved)
-    hidden = withheld_project_refs(conn, focus_slugs) if focus_slugs else set()
-    if not hidden:
-        return profile
-    kept = [
-        item
-        for item in profile.dynamic_focus
-        if not item.project
-        or (
-            item.project.strip() not in hidden
-            and (
-                store.project_resolver.resolve({"project": item.project.strip()})
-                or item.project.strip()
-            )
-            not in hidden
-        )
-    ]
-    if profile.static_traits or kept:
-        return profile.model_copy(update={"dynamic_focus": kept[:10]})
-    return None
-
-
 def _validate_daily_inputs(
     store: HubStore, brief: dict[str, Any], allow_local_only: bool,
 ) -> set[str]:
     """Recheck the source before every dispatch and again under the commit lock."""
+    required_client = brief.get("_connected_runner")
+    if required_client:
+        require_cli_connection(store.data_dir, required_client)
     if brief.get("_scheduled"):
         policy = brief.get("_schedule_digest")
         if is_capture_privacy_paused(store.data_dir) or (
@@ -4108,9 +4063,12 @@ def _validate_daily_inputs(
         ):
             raise StaleCurationError("Curation inventory changed during inference. Prepare a fresh run.")
         md_shas: dict[str, str] = {
+            **(brief.get("md_profile_shas") or {}),
             **(brief.get("md_memory_shas") or {}),
             **(brief.get("md_decision_shas") or {}),
         }
+        if brief.get("markdown_authority", store.markdown_authority) != store.markdown_authority:
+            raise StaleCurationError("The memory store changed. Prepare a fresh run.")
         if md_shas and not store.in_memory:
             from .evidence_visibility import has_private_evidence
             from .md_memory import ARCHIVE_DIR, MarkdownMemoryStore
@@ -4143,6 +4101,9 @@ def _apply_structured_dream_payload(
 ) -> str:
     """Apply one model reply against the exact input revisions it was given."""
     with store.batch_write():
+        if store.markdown_authority:
+            # Freeze the same file generation used for validation until publication.
+            store.markdown_draft()
         deferred = _validate_daily_inputs(store, brief, allow_local_only)
         return _commit_daily_dream(
             store, parsed=parsed, brief=brief, curator_agent=curator_agent,
@@ -4204,7 +4165,7 @@ def _commit_daily_dream(
                 ctx = eligible_voice(row, purpose="moment", blobs=store.blobs)
                 if ctx is not None and ctx.get("speaker_assessment") == "dialogue":
                     dialogue_fact_ev.add(str(row["id"]))
-        review_bound = review_bound_sources(conn, valid_ev)
+        review_bound = store.review_sources(conn, valid_ev)
         notes = spoken_notes(conn, valid_ev)
         calendar_conflicts, blocked_changes = draft_date_conflicts(conn, parsed, valid_ev)
         dialogue_mem_date_bad: set[int] = set()
@@ -4268,6 +4229,9 @@ def _commit_daily_dream(
         held = expanded
     proposed = held
     held = proposed | blocked_changes
+    decision_refs = valid_ev - held - rejected - review_bound
+    suggested = review_sources([parsed], valid_ev)
+    held.update(suggested)
     brief["pending_review"] = 0
     visible_decisions = set(brief.get("inventory_decision_ids") or [])
     visible_memories = set(brief.get("inventory_memory_ids") or [])
@@ -4302,31 +4266,34 @@ def _commit_daily_dream(
     decisions_in: list[DecisionCurationIn] = []
     md_memory_shas: dict[str, str] = dict(brief.get("md_memory_shas") or {})
     md_decision_shas: dict[str, str] = dict(brief.get("md_decision_shas") or {})
-    md_superseded_decisions: list[tuple[int, str]] = []
     for dec in parsed.get("decisions") or []:
         if not isinstance(dec, dict):
             continue
-        ev_ids = citations(dec)
-        if not ev_ids or (rejected | held).intersection(ev_ids) or not str(dec.get("topic") or "").strip() or not str(dec.get("statement") or "").strip():
+        ev_ids = citations(dec, decision_refs)
+        if not ev_ids or not str(dec.get("topic") or "").strip() or not str(dec.get("statement") or "").strip():
+            continue
+        label = least_authority(suggested[e] for e in ev_ids if e in suggested)
+        # The old SQL writer has no pending decision status.
+        if label != "user_confirmed" and not store.markdown_authority:
             continue
         sup_id = str(dec.get("supersedes_decision_id") or "").strip() or None
+        if label != "user_confirmed":
+            sup_id = None
         if unconfirmed_words(notes, ev_ids, str(dec["statement"])):
             continue
         if sup_id and sup_id not in visible_decisions:
             continue
         if sup_id and notes.keys() & set(ev_ids):
             continue
-        sql_sup_id = sup_id
-        if sup_id and sup_id in md_decision_shas:
-            # Markdown-only decision lives solely in memory/; archive it after commit instead of 404ing SQLite.
-            md_superseded_decisions.append((len(decisions_in), sup_id))
-            sql_sup_id = None
+        if sup_id and store.markdown_authority and sup_id not in md_decision_shas:
+            raise StaleCurationError("Missing decision revision. Prepare a fresh run.")
         decisions_in.append(
             DecisionCurationIn(
                 project=str(dec.get("project") or "global").strip()[:160] or "global",
                 topic=str(dec["topic"]).strip()[:140],
                 statement=str(dec["statement"]).strip()[:600],
-                supersedes_decision_id=sql_sup_id,
+                authority=label,
+                supersedes_decision_id=sup_id,
                 evidence_ids=ev_ids,
             )
         )
@@ -4341,6 +4308,8 @@ def _commit_daily_dream(
         kind = raw_kind if raw_kind in allowed_kinds else "fact"
         allow_dlg = bool(dialogue_fact_ev) and raw_kind == "fact"
         ev_ids = citations(mem, fact_allowed_ev if allow_dlg else valid_ev)
+        if suggested.keys() & set(ev_ids):
+            continue
         if not ev_ids or not str(mem.get("title") or "").strip() or not str(mem.get("body") or "").strip():
             continue
         cites_dialogue = bool(dialogue_fact_ev.intersection(ev_ids))
@@ -4367,15 +4336,13 @@ def _commit_daily_dream(
             )
         )
 
-    md_sup_idx = {idx for idx, _ in md_superseded_decisions}
     if deferred:
         # Free text, replacements and acknowledgements have no independent
         # source boundary. Only save additions with wholly stable citations.
         summary_text = f"已保存内容稳定的会话。顺延 {len(deferred)} 段仍有新增内容的会话，留待下轮整理。"
         visible_memories.clear()
         visible_decisions.clear()
-        decisions_in = [d for i, d in enumerate(decisions_in) if not d.supersedes_decision_id and i not in md_sup_idx]
-        md_superseded_decisions.clear()
+        decisions_in = [d for d in decisions_in if not d.supersedes_decision_id]
         if not (episodes_in or decisions_in or memories_in):
             raise StaleCurationError("Curation inventory changed during inference. Prepare a fresh run.")
     elif limited or notes:
@@ -4384,13 +4351,12 @@ def _commit_daily_dream(
         summary_text = "已逐条核验语音依据，单独保留可溯源的片段。"
         visible_memories.clear()
         visible_decisions.clear()
-        decisions_in = [d for i, d in enumerate(decisions_in) if not d.supersedes_decision_id and i not in md_sup_idx]
-        md_superseded_decisions.clear()
+        decisions_in = [d for d in decisions_in if not d.supersedes_decision_id]
     elif held:
         # Unscoped deletions and acknowledgements carry no independent citations.
         visible_memories.clear()
         visible_decisions.clear()
-        md_superseded_decisions.clear()
+        decisions_in = [d for d in decisions_in if not d.supersedes_decision_id]
         summary_text = "已将待核验的记忆单独保留，原有规则保持生效。"
     else:
         summary_text = str(parsed.get("summary") or f"Daily AutoDream ({brief['run_key']})")[:400]
@@ -4401,7 +4367,7 @@ def _commit_daily_dream(
             episodes=episodes_in,
             decisions=decisions_in,
             memories=memories_in,
-            notes=summary_text,
+            notes="",
         )
         result = store.commit_curation_batch(batch, allow_local_only=allow_local_only)
         committed = result["committed"]
@@ -4454,11 +4420,25 @@ def _commit_daily_dream(
                     )
 
     # Optional evidence-verified project_profiles & user_profile updates.
-    # Tainted runs (deferred/limited/notes/held) cannot authorize full-replacement
-    # overwrites of existing canonical profiles, matching L4186-4209.
+    # A partial or unverified batch cannot authorize full profile replacement.
     profiles_blocked = bool(deferred or limited or notes or held)
+    proposed_profiles = [] if profiles_blocked else parsed.get("project_profiles") or []
+    up_obj = None if profiles_blocked else parsed.get("user_profile")
+    history = None
+    file_profiles = {}
+    if (proposed_profiles or isinstance(up_obj, dict)) and store.markdown_authority:
+        from .md_profiles import profile_view
+
+        # Check retained, proposed and configured links against one visible file
+        # inventory. Never consult the old SQL profiles after Markdown activation.
+        with store._tx(False) as conn:
+            history = _MarkdownHistory.read(store, conn)
+        file_profiles = {
+            card.project: profile_view(card)
+            for card in history.cards if card.kind == "project" and card.project
+        }
     daily_project_profiles: list[ProjectProfileIn] = []
-    for pp in ([] if profiles_blocked else parsed.get("project_profiles") or []):
+    for pp in proposed_profiles:
         if not isinstance(pp, dict):
             continue
         slug = normalize_project_slug(str(pp.get("project") or ""))
@@ -4471,10 +4451,13 @@ def _commit_daily_dream(
         ):
             continue
         resolved_slug = store.project_resolver.resolve({"project": slug}) or slug
-        old_profile = store.get_project_profile(resolved_slug) or {}
+        old_profile = (
+            file_profiles.get(resolved_slug) if history is not None
+            else store.get_project_profile(resolved_slug)
+        ) or {}
         if old_profile and (
             str(old_profile.get("updated_by") or "").casefold() in {"owner", "manual"}
-            or store.get_project_profile(resolved_slug, agent=True) is None
+            or (history is None and store.get_project_profile(resolved_slug, agent=True) is None)
         ):
             continue
         raw_par = pp.get("parent_project")
@@ -4525,13 +4508,12 @@ def _commit_daily_dream(
         )
     if daily_project_profiles:
         with store._tx(False) as conn:
-            daily_project_profiles = _sanitize_daily_project_parents(
-                store, conn, daily_project_profiles
+            daily_project_profiles = _sanitize_backfill_project_parents(
+                store, conn, daily_project_profiles, history=history
             )
         for pp_in in daily_project_profiles:
             store.upsert_project_profile(pp_in)
 
-    up_obj = None if profiles_blocked else parsed.get("user_profile")
     if isinstance(up_obj, dict):
         up_evs = citations(up_obj)
         traits = [str(t).strip()[:300] for t in (up_obj.get("static_traits") or []) if str(t).strip()][:16]
@@ -4546,7 +4528,9 @@ def _commit_daily_dream(
             for fc in (up_obj.get("dynamic_focus") or [])
             if isinstance(fc, dict) and str(fc.get("text") or "").strip()
         ]
-        prior_user = store.get_user_profile() or {}
+        # File profiles are checked at write time by md_profiles.write_profile.
+        # Use the current draft there so an owner edit or a hidden card is never replaced.
+        prior_user = {} if history is not None else store.get_user_profile() or {}
         if (
             up_evs
             and (traits or dyn)
@@ -4563,8 +4547,8 @@ def _commit_daily_dream(
                 updated_by=curator_agent,
             )
             with store._tx(False) as conn:
-                user_profile_in = _sanitize_daily_user_profile_focus(
-                    store, conn, user_profile_in
+                user_profile_in = _sanitize_backfill_user_profile_focus(
+                    store, conn, user_profile_in, history=history
                 )
             if user_profile_in is not None:
                 if len(user_profile_in.dynamic_focus) > 10:
@@ -4579,93 +4563,15 @@ def _commit_daily_dream(
     retract_dec_ids = [
         str(x) for x in (parsed.get("retract_decision_ids") or []) if str(x) in visible_decisions
     ]
-    sql_delete_ids = [mid for mid in delete_mem_ids if mid not in md_memory_shas]
-    md_only_delete_ids = [mid for mid in delete_mem_ids if mid in md_memory_shas]
-    sql_retract_ids = [did for did in retract_dec_ids if did not in md_decision_shas]
-    md_only_retract_ids = [did for did in retract_dec_ids if did in md_decision_shas]
-
     pruned = store.prune_and_reindex(
         curator_agent=curator_agent,
-        summary=summary_text,
-        delete_memory_ids=sql_delete_ids,
-        retract_decision_ids=sql_retract_ids,
+        summary="",
+        delete_memory_ids=delete_mem_ids,
+        retract_decision_ids=retract_dec_ids,
         allow_local_only=allow_local_only,
+        markdown_revisions={**md_memory_shas, **md_decision_shas},
     )
-    for sk in pruned.get("skipped") or []:
-        if not isinstance(sk, dict):
-            continue
-        sk_id = str(sk.get("id") or "").strip()
-        sk_reason = str(sk.get("reason") or "")
-        if sk_id in sql_delete_ids and sk_reason == "not_found" and sk_id not in md_only_delete_ids:
-            md_only_delete_ids.append(sk_id)
-        elif (
-            sk_id in sql_retract_ids
-            and sk_reason == "not_found_or_retracted"
-            and sk_id not in md_only_retract_ids
-        ):
-            md_only_retract_ids.append(sk_id)
-
-    md_archive_ops: list[tuple[str, str, str | None, str, str | None]] = []
-    for mid in dict.fromkeys(md_only_delete_ids):
-        md_archive_ops.append(
-            (mid, "archived", None, summary_text or "AutoDream prune", md_memory_shas.get(mid))
-        )
-    for did in dict.fromkeys(md_only_retract_ids):
-        md_archive_ops.append(
-            (did, "retracted", None, summary_text or "AutoDream retract", md_decision_shas.get(did))
-        )
-    committed_decs = list(committed.get("decisions") or [])
-    if md_superseded_decisions and len(committed_decs) == len(decisions_in):
-        for dec_idx, sup_id in md_superseded_decisions:
-            if sup_id in visible_decisions and 0 <= dec_idx < len(committed_decs):
-                md_archive_ops.append(
-                    (
-                        sup_id,
-                        "superseded",
-                        committed_decs[dec_idx],
-                        summary_text or "Superseded by AutoDream decision",
-                        md_decision_shas.get(sup_id),
-                    )
-                )
-
-    md_archived_ids: list[str] = []
-    if md_archive_ops and not store.in_memory:
-        from .evidence_visibility import has_private_evidence
-        from .md_memory import (
-            ARCHIVE_DIR,
-            MarkdownConflictError,
-            MarkdownMemoryStore,
-            _sanitize_migrated_text,
-        )
-        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
-
-        if is_markdown_memory_active(store.data_dir):
-            def _archive_md_only_cards() -> None:
-                ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
-                for cid, status_target, sup_by, raw_reason, exp_sha in md_archive_ops:
-                    card = ms.get_card(cid)
-                    if card is None:
-                        continue
-                    if card.rel_path.startswith(f"{ARCHIVE_DIR}/") or card.status != "active":
-                        continue
-                    if not allow_local_only and card.evidence_ids:
-                        with store._tx(False) as conn:
-                            if has_private_evidence(conn, card.evidence_ids):
-                                continue
-                    clean_reason = _sanitize_migrated_text(raw_reason) or f"AutoDream {status_target}"
-                    try:
-                        moved = ms.archive_card(
-                            card.id,
-                            status=status_target,
-                            superseded_by=sup_by,
-                            reason=clean_reason,
-                            expected_sha256=exp_sha or card.sha256,
-                        )
-                        md_archived_ids.append(moved.id)
-                    except (KeyError, MarkdownConflictError, ValueError):
-                        continue
-
-            store._after_commit(_archive_md_only_cards)
+    md_archived_ids = pruned.get("markdown_archived_ids", [])
     if parsed.get("audio_moments"):
         from .audio_curation import save_audio_moments
 
@@ -4695,7 +4601,7 @@ def _commit_daily_dream(
     brief["_committed"] = {
         "episodes_curated": curated,
         "memories_added": len(set(committed.get("memories", ())) - set(committed.get("pending_review", ()))),
-        "decisions_added": len(set(committed.get("decisions", ()))),
+        "decisions_added": len(set(committed.get("decisions", ())) - set(committed.get("pending_review", ()))),
         "diffs_created": len(pruned["dream_diffs"]),
         "episodes_deferred": len(deferred),
         "markdown_archived_ids": md_archived_ids,
@@ -4757,7 +4663,7 @@ def _execute_openai_compat_runner(
         "Return ONLY one valid JSON object matching this schema (no markdown prose outside JSON):\n"
         '{"summary": "...", "applied_annotation_ids": [], '
         '"episodes": [{"episode_id": "ep_...", "title": "...", "summary": "...", "overview": "...", "project": null}], '
-        '"decisions": [{"project": null, "topic": "...", "statement": "...", "evidence_ids": ["ev_..."]}], '
+        '"decisions": [{"project": null, "topic": "...", "statement": "...", "authority": "user_confirmed|assistant_suggested|observed", "evidence_ids": ["ev_..."]}], '
         '"memories": [{"kind": "preference|fact|commitment|workflow|person", "confidence": "confirmed|tentative", "title": "...", "body": "...", "project": null, "scope": "global|project", "evidence_ids": ["ev_..."]}], '
         '"audio_attributions": [], "audio_moments": [], "nightly_closings": [], "delete_memory_ids": [], "retract_decision_ids": []}\n'
         "CRITICAL: Every `evidence_ids` entry MUST be copied verbatim from the `ev_...` IDs in the brief. "
@@ -4787,16 +4693,19 @@ def _execute_openai_compat_runner(
                 resp, max_bytes=MAX_MODEL_HTTP_RESPONSE_BYTES
             ).decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        err_body = _read_http_error_excerpt(exc, max_bytes=MAX_MODEL_HTTP_ERROR_BYTES)
-        atomic_write_text(log_path, _redact_only(err_body[:4000]))
         code = "auth_required" if exc.code in {401, 403} else ("rate_limited" if exc.code == 429 else "failed")
-        return False, code, f"Endpoint HTTP {exc.code}: {_clean_excerpt(err_body, 220)}", str(log_path)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        atomic_write_text(log_path, _redact_only(str(exc)))
+        exc.close()
+        # Never retain the remote reply, which may echo a private request.
+        atomic_write_text(log_path, f"Endpoint HTTP {exc.code}"[:MAX_MODEL_HTTP_ERROR_BYTES])
+        return False, code, f"Endpoint HTTP {exc.code}", str(log_path)
+    except ValueError as exc:
+        if str(exc) == f"HTTP response exceeds maximum size ({MAX_MODEL_HTTP_RESPONSE_BYTES} bytes)":
+            return False, "failed", str(exc), str(log_path)
+        return False, "failed", "Invalid endpoint response", str(log_path)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
         code = "timeout" if isinstance(exc, TimeoutError) else "failed"
-        return False, code, _clean_excerpt(str(exc), 220), str(log_path)
+        return False, code, f"Endpoint {type(exc).__name__}", str(log_path)
 
-    atomic_write_text(log_path, _redact_only(raw_body[:16000]))
     try:
         resp_obj = json.loads(raw_body)
         if meta_out is not None:
@@ -4815,7 +4724,7 @@ def _execute_openai_compat_runner(
             allow_local_only=allow_local_only,
         )
     except (ValueError, KeyError, IndexError, TypeError) as exc:
-        return False, "invalid_output", f"模型返回非合法 JSON：{exc}", str(log_path)
+        return False, "invalid_output", f"模型返回的数据无效（{type(exc).__name__}）", str(log_path)
 
     return True, "", summary_text or f"OpenAI-compatible AutoDream completed ({model})", str(log_path)
 
@@ -4833,7 +4742,7 @@ def _execute_vertex_ai_runner(
     if allow_local_only:
         return False, "privacy_blocked", "安全门禁：禁止将 local_only 隐私数据发送到云端 Vertex AI，请使用本机回环模型", ""
     vcfg = resolve_vertex_config(config, allow_adc_auto_project=True)
-    log_path = run_dir / "runner_vertex_ai.log"
+    log_path = run_dir / "runner.log"
     if not vcfg["project"]:
         return False, "runner_missing", "未配置 Vertex AI GCP 项目（请配置 vertex_ai.project 或 GOOGLE_CLOUD_PROJECT）", ""
     system_prompt = (
@@ -4857,10 +4766,6 @@ def _execute_vertex_ai_runner(
             meta_out["input_tokens"] = max(0, int((usage or {}).get("prompt_tokens") or 0))
             meta_out["output_tokens"] = max(0, int((usage or {}).get("completion_tokens") or 0))
             meta_out["thinking_tokens"] = max(0, int((usage or {}).get("thoughts_tokens") or 0))
-        atomic_write_text(
-            log_path,
-            _redact_only(json.dumps({"usage": usage, "payload": parsed}, ensure_ascii=False, indent=2)[:16000]),
-        )
         summary_text = _apply_structured_dream_payload(
             store,
             parsed=parsed,
@@ -4870,20 +4775,18 @@ def _execute_vertex_ai_runner(
         )
         return True, "", summary_text or f"Vertex AI AutoDream completed ({vcfg['model']})", str(log_path)
     except (ValueError, KeyError, TypeError) as exc:
-        atomic_write_text(log_path, _redact_only(str(exc)))
-        return False, "invalid_output", f"Vertex AI 返回非合法 JSON：{exc}", str(log_path)
+        return False, "invalid_output", f"Vertex AI 返回的数据无效（{type(exc).__name__}）", str(log_path)
     except StaleCurationError:
         raise
     except RuntimeError as exc:
         msg = str(exc)
-        atomic_write_text(log_path, _redact_only(msg))
         low = msg.lower()
         code = (
             "auth_required"
             if any(tok in low for tok in ("401", "403", "adc", "token", "credential"))
             else ("rate_limited" if "429" in low else "failed")
         )
-        return False, code, _clean_excerpt(msg, 240), str(log_path)
+        return False, code, f"Vertex AI {code}", str(log_path)
 
 
 DEFAULT_POST_DREAM_SEMANTIC_LIMIT = 128
@@ -4930,9 +4833,160 @@ def _run_dir_recency_mtime(entry: Path) -> float:
     return latest
 
 
+def _completed_run_rows(data_dir: Path, keys: list[str]) -> dict[str, dict[str, tuple]]:
+    """Read only completion metadata, once. Unknown and interrupted runs stay intact."""
+    path = data_dir / "hub.sqlite3"
+    records: dict[str, dict[str, tuple]] = {}
+    if not keys or path.is_symlink() or not path.is_file():
+        return records
+    try:
+        with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.15)) as db:
+            for key, rid, status, start, finish, brief in db.execute(
+                """SELECT run_key,id,status,started_at,finished_at,brief_path FROM dream_runs
+                   WHERE run_key IN (SELECT value FROM json_each(?))""",
+                (json.dumps(keys),),
+            ):
+                if not finish or status == "running":
+                    records.setdefault(key, {})[""] = ()
+                else:
+                    records.setdefault(key, {})[rid] = (start, finish, brief)
+    except (OSError, sqlite3.Error):
+        return {}
+    return records
+
+
+def _owned_run_files(folder: Path, ledger: dict[str, tuple]) -> dict[Path, os.stat_result]:
+    """Match files to completed writes. Never claim an untracked brief or a resumable plan."""
+    snapshot = {}
+
+    def collect(directory: Path, depth: int) -> bool:
+        for path in directory.iterdir():
+            info = path.lstat()
+            snapshot[path] = info
+            if stat.S_ISDIR(info.st_mode):
+                if depth >= 2 or not collect(path, depth + 1):
+                    return False
+            elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4_194_304:
+                return False
+        return True
+
+    if "" in ledger or (not ledger and not folder.name.startswith("voice-fast-")) or not collect(folder, 0):
+        return {}
+    files = {str(p.relative_to(folder)) for p, st in snapshot.items() if stat.S_ISREG(st.st_mode)}
+    dirs = {str(p.relative_to(folder)) for p, st in snapshot.items() if stat.S_ISDIR(st.st_mode)}
+    logs = {"runner.log"} | {f"runner_{kind}.log" for kind in VALID_RUNNER_MODES}
+    if folder.name.startswith("voice-fast-"):
+        # Voice review has its own state, outside dream_runs. The writer signs
+        # off with hashes of exactly the files it produced, never their text.
+        if dirs or not {"brief.md", "completion.json"} <= files or files - logs - {"brief.md", "completion.json"}:
+            return {}
+        meta = json.loads((folder / "completion.json").read_bytes())
+        expected = {name: hashlib.sha256((folder / name).read_bytes()).hexdigest()
+                    for name in files - {"completion.json"}}
+        return snapshot if meta == {"run_key": folder.name, "files": expected} else {}
+    if folder.name.startswith("backfill-") and "plan.json" in files:
+        required = {"before_snapshot.json", "plan.json", "committed.json", "report.json", "report.md"}
+        if files != required or any(
+            d != "clusters" and not re.fullmatch(r"clusters/[a-z0-9_\u4e00-\u9fff]{1,40}-[a-f0-9]{12}", d)
+            for d in dirs
+        ):
+            return {}
+        committed = json.loads((folder / "committed.json").read_bytes())
+        rid = committed["run_id"]
+        start, finish, brief = ledger[rid]
+        report = json.loads((folder / "report.json").read_bytes())
+        expected = report.pop("_retention_digest", None)
+        if (brief != str(folder / "plan.json") or report["run_key"] != folder.name
+                or report["run"]["id"] != rid or report["status"] != "succeeded" or not expected):
+            return {}
+        before = json.loads((folder / "before_snapshot.json").read_bytes())
+        plan = json.loads((folder / "plan.json").read_bytes())
+        if expected != digest([before, plan, committed, report, (folder / "report.md").read_text("utf-8")]):
+            return {}
+        # The final report is emitted just after finish_dream_run.
+        if any(not start <= snapshot[folder / name].st_mtime_ns // 1_000_000 <= finish
+               for name in required - {"report.md", "report.json"}):
+            return {}
+        return snapshot
+
+    # start_receipt writes a private attempt directory. No top-level brief,
+    # hand-prepared manifest, unrecognized subdirectory or edited log qualifies.
+    if not dirs:
+        return {}
+    if "manifest.json" in files:
+        data = daily_receipts._read_manifest(folder / "manifest.json")
+        if not daily_receipts._inventory(data) or data.get("run_key") != folder.name:
+            return {}
+        files.remove("manifest.json")
+    for sub in dirs:
+        if not re.fullmatch(r"drun_[A-Za-z0-9]+-[1-9][0-9]*", sub):
+            return {}
+        rid, attempt = sub.split("-")
+        start, finish, brief = ledger[rid]
+        receipt = folder / sub / "receipt.json"
+        if (Path(brief).parent.parent != folder or Path(brief).name != "receipt.json"
+                or Path(brief).parent.name.split("-")[0] != rid):
+            return {}
+        if f"{sub}/receipt.json" not in files:
+            return {}
+        meta = json.loads(receipt.read_bytes())
+        fields = {"attempt", "window_start_ms", "window_end_ms", "episodes_count", "triaged_noise_count",
+                  "active_idle_deferred_count", "pending_annotations_count", "vault_receipts_count"}
+        if (set(meta) != fields | {"run_id"} or meta["run_id"] != rid
+                or meta["attempt"] != int(attempt) or any(type(meta[key]) is not int for key in fields)):
+            return {}
+        for name in {"receipt.json", "plan.json"} | logs:
+            rel = f"{sub}/{name}"
+            if rel in files:
+                if not start <= snapshot[folder / rel].st_mtime_ns // 1_000_000 <= finish:
+                    return {}
+                files.remove(rel)
+    return {} if files else snapshot
+
+
+def _remove_recorded_files(
+    folder: Path, identity: os.stat_result, snapshot: dict[Path, os.stat_result],
+) -> None:
+    """Do not recursively delete whatever happens to be in the directory at unlink time."""
+    def visit(fd: int, directory: Path, *, remove: bool) -> None:
+        for path, before in members[directory]:
+            after = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+                raise OSError("Run changed during cleanup")
+            if stat.S_ISDIR(before.st_mode):
+                child_fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    if not os.path.samestat(before, os.fstat(child_fd)):
+                        raise OSError("Run directory replaced during cleanup")
+                    visit(child_fd, path, remove=remove)
+                finally:
+                    os.close(child_fd)
+                if remove:
+                    os.rmdir(path.name, dir_fd=fd)
+            elif remove:
+                os.unlink(path.name, dir_fd=fd)
+
+    members: dict[Path, list] = {}
+    for path, info in snapshot.items():
+        members.setdefault(path.parent, []).append((path, info))
+        members.setdefault(path, [])
+    # Open through a non-link descriptor even if a run is being moved.
+    parent = folder.parent
+    root_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        members[parent] = [(folder, identity)]
+        # Check every sibling before unlinking the first. Repeat each check
+        # immediately before removal in case a writer changed it since the scan.
+        visit(root_fd, parent, remove=False)
+        visit(root_fd, parent, remove=True)
+    finally:
+        os.close(root_fd)
+
+
 def prune_old_dream_runs(
     data_dir: Path,
     *,
+    scope: Literal["all", "non_voice", "voice"] = "all",
     keep_latest: int = DEFAULT_DREAM_RUNS_KEEP_LATEST,
     max_age_days: int = DEFAULT_DREAM_RUNS_MAX_AGE_DAYS,
     active_run_keys: Iterable[str] | None = None,
@@ -4941,12 +4995,17 @@ def prune_old_dream_runs(
     """Safely prune stale `dream_runs/<run_dir>` directories while protecting symlinks and active runs.
 
     Retention rules:
+    - Scheduled cleanup keeps the voice and daily/history budgets separate.
+      Explicit invocations may still request a single limit across all runs.
     - Always refuses symlinked `dream_runs/` root or symlinked child entries (never follows or unlinks).
     - Always skips directories listed in `active_run_keys` or referenced by an active `dream.lock` /
       `voice_fast_path.lock` (failing closed if an active lock cannot disclose its `run_key`).
-    - Retains up to `keep_latest` most recently updated run directories that are within `max_age_days`;
+    - Preserves unrecognized, changed, manually prepared and unfinished runs.
+    - Retains up to `keep_latest` most recently updated automatic runs that are within `max_age_days`;
       prunes directories beyond `keep_latest` OR strictly older than `max_age_days`.
     """
+    if scope not in ("all", "non_voice", "voice"):
+        raise ValueError("Invalid cleanup scope")
     base = Path(data_dir).expanduser()
     runs_root = base / "dream_runs"
     result: dict[str, Any] = {
@@ -4955,6 +5014,7 @@ def prune_old_dream_runs(
         "kept": 0,
         "skipped_active": 0,
         "skipped_symlink": 0,
+        "skipped_preserved": 0,
         "pruned_names": [],
     }
     try:
@@ -4989,6 +5049,8 @@ def prune_old_dream_runs(
         return result
 
     for entry in children:
+        if scope != "all" and (scope == "voice") != entry.name.startswith("voice-fast-"):
+            continue
         try:
             if entry.is_symlink():
                 result["skipped_symlink"] += 1
@@ -5008,25 +5070,42 @@ def prune_old_dream_runs(
     ref_now = time.time() if now_s is None else float(now_s)
     age_cutoff = (ref_now - age_days * 86_400.0) if age_days > 0 else None
 
+    if scope == "voice" and age_cutoff is None and len(entries) <= keep_cap:
+        result["kept"] = len(entries)
+        result["skipped_active"] = sum(name in protected for _, name, _ in entries)
+        return result
+    records = _completed_run_rows(base, [name for _, name, _ in entries if not name.startswith("voice-fast-")])
     for mtime_s, name, entry in entries:
         if name in protected:
             result["skipped_active"] += 1
             result["kept"] += 1
             continue
-        too_old = age_cutoff is not None and mtime_s < age_cutoff
-        beyond_count = result["kept"] >= keep_cap
-        if not too_old and not beyond_count:
-            result["kept"] += 1
-            continue
         try:
-            if entry.is_symlink() or entry.resolve().parent != runs_root_real:
+            identity = entry.lstat()
+            if not stat.S_ISDIR(identity.st_mode) or entry.resolve().parent != runs_root_real:
                 result["skipped_symlink"] += 1
                 continue
-            shutil.rmtree(entry)
+            snapshot = _owned_run_files(entry, records.get(name, {}))
+            if not snapshot:
+                result["skipped_preserved"] += 1
+                result["kept"] += 1
+                continue
+            too_old = age_cutoff is not None and mtime_s < age_cutoff
+            beyond_count = result["kept"] - result["skipped_preserved"] >= keep_cap
+            if not too_old and not beyond_count:
+                result["kept"] += 1
+                continue
+            active, uncertain = _read_active_lock_run_keys(base)
+            if uncertain or name in active:
+                result["skipped_active"] += 1
+                result["kept"] += 1
+                continue
+            _remove_recorded_files(entry, identity, snapshot)
             result["pruned"] += 1
             result["pruned_names"].append(name)
-        except OSError:
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             result["kept"] += 1
+            result["skipped_preserved"] += 1
     return result
 
 
@@ -5285,6 +5364,7 @@ def _can_retry_stale_curation(
                     return False
 
         md_shas: dict[str, str] = {
+            **(brief.get("md_profile_shas") or {}),
             **(brief.get("md_memory_shas") or {}),
             **(brief.get("md_decision_shas") or {}),
         }
@@ -5421,18 +5501,20 @@ def run_daily_dream(
         stale_retries_used: int,
     ) -> dict[str, Any]:
         nonlocal brief, run_id, cand_kind
-        brief = prepare_daily_dream_brief(
-            store,
-            target_date=target_date,
-            lookback_hours=int(cfg["lookback_hours"]),
-            max_episodes=int(cfg["max_episodes_per_run"]),
-            auto_triage_noise=bool(cfg["auto_triage_noise"]),
-            allow_local_only=bool(cfg["allow_local_only"]),
-            run_key=run_key,
-            expand_on_empty=(bool(force) or is_first_dream),
-            dry_run=dry_run,
-            min_episode_idle_minutes=scheduled_idle_minutes,
-        )
+        with model_input_scope(selected_runner, cfg):
+            brief = prepare_daily_dream_brief(
+                store,
+                target_date=target_date,
+                lookback_hours=int(cfg["lookback_hours"]),
+                max_episodes=int(cfg["max_episodes_per_run"]),
+                auto_triage_noise=bool(cfg["auto_triage_noise"]),
+                allow_local_only=bool(cfg["allow_local_only"]),
+                run_key=run_key,
+                expand_on_empty=(bool(force) or is_first_dream),
+                dry_run=dry_run,
+                save_brief=False,
+                min_episode_idle_minutes=scheduled_idle_minutes,
+            )
 
         if dry_run:
             return {
@@ -5469,6 +5551,16 @@ def run_daily_dream(
                 "lifecycle": lifecycle,
             }
 
+        if (
+            not candidate_kinds and brief["has_work"]
+            and requested_mode in ("auto", *CLI_RUNNER_ORDER)
+            and (requested_mode == "auto" or (runner_info or {}).get("installed"))
+        ):
+            return {
+                "ok": bool(if_due and not force), "status": "skipped_unconnected", "run_key": run_key,
+                "message": "请先在「接入 AI」中连接助手，再整理记忆。原始记录已保留。",
+            }
+
         if if_due and not force:
             brief["_scheduled"] = True
             if config_override is None:
@@ -5484,6 +5576,7 @@ def run_daily_dream(
             )
             run_id = str(run_row["id"])
 
+        brief["brief_path"] = str(start_receipt(data_dir, brief, run_id, stale_retries_used + 1))
         lc_expired_n = len(lifecycle.get("ttl_expired_ids") or [])
         lc_decayed_n = len(lifecycle.get("unused_decayed_ids") or [])
         lc_promoted_n = len(lifecycle.get("procedural_promoted_ids") or [])
@@ -5517,7 +5610,7 @@ def run_daily_dream(
             }
 
         if not candidate_kinds:
-            reason = (runner_info or {}).get("reason") or "本机未检测到可用的自动整理 Runner（可安装 claude/codex/gemini/agy 或配置本机 Ollama）"
+            reason = (runner_info or {}).get("reason") or "尚未连接可用的整理助手。请在「接入 AI」中连接助手，或配置本机模型。"
             done = store.finish_dream_run(
                 run_id,
                 status="runner_missing",
@@ -5535,13 +5628,13 @@ def run_daily_dream(
         tmpdir = ensure_valid_tempdir()
 
         winning_runner: str | None = None
-        summary_msg = ""
         runner_log_path = str(run_dir / "runner.log")
         failed_attempts: list[dict[str, str]] = []
         attempt_logs: list[str] = []
         active_model_tier = str(cfg.get("model_tier") or "skill_auto")
         winning_model_used = ""
         winning_plan_summary = ""
+        plan_label = ""
         winning_usage = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0}
 
         def before_send() -> None:
@@ -5549,6 +5642,10 @@ def run_daily_dream(
 
         for cand_kind in candidate_kinds:
             cand_info = runner_map.get(cand_kind) or {}
+            if cand_kind in CLI_RUNNER_ORDER:
+                brief["_connected_runner"] = cand_kind
+            else:
+                brief.pop("_connected_runner", None)
             if cand_kind == "vertex_ai":
                 v_meta: dict[str, Any] = {}
                 v_brief = {
@@ -5568,10 +5665,10 @@ def run_daily_dream(
                 if ok:
                     brief = v_brief
                     winning_runner = cand_kind
-                    summary_msg = msg
+                    attempt_logs.append(f"=== {cand_kind} SUCCEEDED ===")
                     runner_log_path = log_path
                     winning_model_used = str(v_meta.get("model_used") or "")
-                    winning_plan_summary = f"[vertex_ai] {_clean_excerpt(active_goal, 140)}"
+                    winning_plan_summary = "[vertex_ai]"
                     winning_usage = {
                         "input_tokens": int(v_meta.get("input_tokens") or 0),
                         "output_tokens": int(v_meta.get("output_tokens") or 0),
@@ -5601,10 +5698,10 @@ def run_daily_dream(
                 if ok:
                     brief = o_brief
                     winning_runner = cand_kind
-                    summary_msg = msg
+                    attempt_logs.append(f"=== {cand_kind} SUCCEEDED ===")
                     runner_log_path = log_path
                     winning_model_used = str(o_meta.get("model_used") or "")
-                    winning_plan_summary = f"[openai_compat] {_clean_excerpt(active_goal, 140)}"
+                    winning_plan_summary = "[openai_compat]"
                     winning_usage = {
                         "input_tokens": int(o_meta.get("input_tokens") or 0),
                         "output_tokens": int(o_meta.get("output_tokens") or 0),
@@ -5689,17 +5786,13 @@ def run_daily_dream(
                         effort=p_effort,
                     )
                 except OSError as exc:
-                    err_msg = f"{cand_kind} 启动失败：{exc}"
-                    stage_log_chunks.append(_redact_only(f"--- PLANNER OSERROR ---\n{exc}\n"))
+                    err_msg = f"{cand_kind} 启动失败（{type(exc).__name__}）"
+                    stage_log_chunks.append(f"PLANNER OSERROR errno={exc.errno}")
                     atomic_write_text(per_log, "\n".join(stage_log_chunks))
                     failed_attempts.append({"runner": cand_kind, "code": "runner_failed", "message": err_msg})
-                    attempt_logs.append(f"=== {cand_kind} PLANNER OSERROR ===\n{exc}")
+                    attempt_logs.append(f"=== {cand_kind} PLANNER OSERROR errno={exc.errno} ===")
                     continue
-                stage_log_chunks.append(
-                    _redact_only(
-                        f"--- PLANNER ({p_used}, rc={p_rc}) STDOUT ---\n{p_out[:6000]}\n--- PLANNER STDERR ---\n{p_err[:2000]}\n"
-                    )
-                )
+                stage_log_chunks.append(f"PLANNER rc={p_rc} timeout={p_timed_out}")
                 for k in stage_usage_acc:
                     stage_usage_acc[k] += int(p_u.get(k) or 0)
                 if p_timed_out:
@@ -5728,7 +5821,10 @@ def run_daily_dream(
                             force_lightweight=(active_model_tier == "lightweight"),
                         )
                         planner_model_label = p_used
-                        atomic_write_json(run_dir / "plan.json", active_plan, mode=0o600)
+                        atomic_write_json(run_dir / "plan.json", {
+                            "execution_strategy": active_plan["execution_strategy"],
+                            "counts": active_plan["counts"],
+                        }, mode=0o600)
                         skip_noise_entries = _build_skip_noise_episode_entries(brief, active_plan)
                         sel_m = active_plan.get("selected_models") or {}
                         plan_extract_model = str(sel_m.get("extract") or "").strip() or None
@@ -5811,19 +5907,15 @@ def run_daily_dream(
                             effort=s1_effort,
                         )
                     except OSError as exc:
-                        err_msg = f"{cand_kind} 启动失败：{exc}"
-                        stage_log_chunks.append(_redact_only(f"--- STAGE1 OSERROR ---\n{exc}\n"))
+                        err_msg = f"{cand_kind} 启动失败（{type(exc).__name__}）"
+                        stage_log_chunks.append(f"STAGE1 OSERROR errno={exc.errno}")
                         atomic_write_text(per_log, "\n".join(stage_log_chunks))
                         failed_attempts.append({"runner": cand_kind, "code": "runner_failed", "message": err_msg})
-                        attempt_logs.append(f"=== {cand_kind} STAGE1 OSERROR ===\n{exc}")
+                        attempt_logs.append(f"=== {cand_kind} STAGE1 OSERROR errno={exc.errno} ===")
                         s1_abort_runner = True
                         break
                     s1_tag = f"STAGE1 {s1_idx}/{len(s1_chunks)}" if len(s1_chunks) > 1 else "STAGE1"
-                    stage_log_chunks.append(
-                        _redact_only(
-                            f"--- {s1_tag} ({s1_used}, rc={s1_rc}) STDOUT ---\n{s1_out[:8000]}\n--- {s1_tag} STDERR ---\n{s1_err[:3000]}\n"
-                        )
-                    )
+                    stage_log_chunks.append(f"{s1_tag} rc={s1_rc} timeout={s1_timed_out}")
                     for k in stage_usage_acc:
                         stage_usage_acc[k] += int(s1_u.get(k) or 0)
                     if s1_timed_out:
@@ -5901,7 +5993,7 @@ def run_daily_dream(
                     else {k: v for k, v in brief.items() if k != "_skipped_episode_ids"}
                 )
                 try:
-                    applied_summary = _apply_structured_dream_payload(
+                    _apply_structured_dream_payload(
                         store,
                         parsed=short_circuit_payload,
                         brief=call_brief,
@@ -5910,7 +6002,7 @@ def run_daily_dream(
                     )
                 except (ValueError, KeyError, TypeError) as exc:
                     short_circuit_payload = None
-                    stage_log_chunks.append(f"\n--- SHORT-CIRCUIT FALLBACK: {exc} ---\n")
+                    stage_log_chunks.append(f"SHORT-CIRCUIT FALLBACK {type(exc).__name__}")
                 else:
                     for key in ("pending_review", "annotations_consumed", "_committed"):
                         if key in call_brief:
@@ -5919,13 +6011,13 @@ def run_daily_dream(
                     used_sc = stage1_model_label or planner_model_label or "light"
                     winning_model_used = f"{used_sc} (stage1-only)"
                     winning_plan_summary = (
-                        f"[{active_plan['execution_strategy']}] {active_plan['goal_interpretation']}"
+                        f"[{active_plan['execution_strategy']}]"
                         if active_plan
                         else "[stage1-only] 常规低信号片段轻量归档"
                     )
+                    plan_label = active_plan["goal_interpretation"] if active_plan else ""
                     winning_usage = dict(stage_usage_acc)
                     runner_log_path = str(per_log)
-                    summary_msg = applied_summary or str(short_circuit_payload["summary"])
                     attempt_logs.append(f"=== {cand_kind} SUCCEEDED (SHORT-CIRCUIT) ===\n{stage_log_chunks[-1][:2000]}")
                     break
 
@@ -6022,22 +6114,18 @@ def run_daily_dream(
                         effort=req_effort,
                     )
                 except OSError as exc:
-                    stage_log_chunks.append(_redact_only(f"--- FINAL OSERROR ---\n{exc}\n"))
+                    stage_log_chunks.append(f"FINAL OSERROR errno={exc.errno}")
                     batch_fail_code = "runner_failed"
-                    batch_fail_msg = f"{cand_kind} 启动失败：{exc}"
+                    batch_fail_msg = f"{cand_kind} 启动失败（{type(exc).__name__}）"
                     batch_fail_tag = "OSERROR"
                     break
                 for k in stage_usage_acc:
                     stage_usage_acc[k] += int(batch_u.get(k) or 0)
                 if batch_used and batch_used not in final_used_models:
                     final_used_models.append(batch_used)
-                batch_hdr = (
-                    f"STDOUT ({batch_used})"
-                    if use_single_verbatim
-                    else f"FINAL BATCH {batch_seq} ({len(batch_eps)} eps, depth={split_depth}, {batch_used}, rc={rc}) STDOUT"
-                )
                 stage_log_chunks.append(
-                    _redact_only(f"--- {batch_hdr} ---\n{out[:16000]}\n--- STDERR ---\n{err[:8000]}\n")
+                    f"FINAL batch={batch_seq} episodes={len(batch_eps)} depth={split_depth} "
+                    f"rc={rc} timeout={timed_out}"
                 )
                 if timed_out:
                     rem_after_s = runner_deadline - time.monotonic()
@@ -6057,6 +6145,8 @@ def run_daily_dream(
                     break
                 if rc != 0:
                     batch_fail_code, batch_fail_msg = _classify_runner_error(err, out, rc)
+                    if batch_fail_code == "failed":
+                        batch_fail_msg = f"{cand_kind} 整理失败（退出码 {rc}）"
                     batch_fail_tag = f"FAILED ({batch_fail_code}, rc={rc})"
                     break
                 try:
@@ -6066,7 +6156,7 @@ def run_daily_dream(
                         raise ValueError("JSON payload missing expected AutoDream schema keys")
                 except (ValueError, KeyError, TypeError) as exc:
                     batch_fail_code = "invalid_output"
-                    batch_fail_msg = f"{cand_kind} 返回非合法结构化 JSON：{exc}"
+                    batch_fail_msg = f"{cand_kind} 返回的数据无效（{type(exc).__name__}）"
                     batch_fail_tag = "INVALID_OUTPUT"
                     break
                 batch_ep_ids = {ep["id"] for ep in batch_eps}
@@ -6092,7 +6182,7 @@ def run_daily_dream(
                     call_brief = {**brief, "_skipped_episode_ids": [e["episode_id"] for e in skip_noise_entries]}
                 else:
                     call_brief = {k: v for k, v in brief.items() if k != "_skipped_episode_ids"}
-                applied_summary = _apply_structured_dream_payload(
+                _apply_structured_dream_payload(
                     store,
                     parsed=parsed_json,
                     brief=call_brief,
@@ -6104,7 +6194,7 @@ def run_daily_dream(
                         brief[key] = call_brief[key]
             except (ValueError, KeyError, TypeError) as exc:
                 err_code = "invalid_output"
-                err_msg = f"{cand_kind} 返回非合法结构化 JSON：{exc}"
+                err_msg = f"{cand_kind} 返回的数据无效（{type(exc).__name__}）"
                 failed_attempts.append({"runner": cand_kind, "code": err_code, "message": err_msg})
                 attempt_logs.append(f"=== {cand_kind} INVALID_OUTPUT ===\n{log_text[:1200]}")
                 continue
@@ -6119,20 +6209,14 @@ def run_daily_dream(
             if active_plan is not None:
                 c_map = active_plan.get("counts") or {}
                 winning_plan_summary = (
-                    f"[{active_plan['execution_strategy']} · 精提{c_map.get('extract_deep', 0)}/轻归{c_map.get('summarize_light', 0)}/略噪{c_map.get('skip_noise', 0)}{batch_note}] "
-                    f"{active_plan['goal_interpretation']}"
+                    f"[{active_plan['execution_strategy']} · 精提{c_map.get('extract_deep', 0)}/轻归{c_map.get('summarize_light', 0)}/略噪{c_map.get('skip_noise', 0)}{batch_note}]"
                 )
+                plan_label = active_plan["goal_interpretation"]
             else:
-                winning_plan_summary = f"[{active_model_tier}{batch_note}] {_clean_excerpt(active_goal, 140)}"
+                winning_plan_summary = f"[{active_model_tier}{batch_note}]"
             winning_usage = dict(stage_usage_acc)
             runner_log_path = str(per_log)
-            failover_note = (
-                f"（自动切换跳过：{' / '.join(a['runner'] + ':' + a['code'] for a in failed_attempts)}）"
-                if failed_attempts
-                else ""
-            )
-            summary_msg = f"{applied_summary}{failover_note}" if applied_summary else f"AutoDream ({cand_kind}) 已完成每日整理{failover_note}"
-            attempt_logs.append(f"=== {cand_kind} SUCCEEDED ({winning_model_used}) ===\n{log_text[:2000]}")
+            attempt_logs.append(f"=== {cand_kind} SUCCEEDED ===\n{log_text[:2000]}")
             break
 
         if attempt_logs:
@@ -6177,6 +6261,15 @@ def run_daily_dream(
 
         consumed = int(brief.get("annotations_consumed") or 0)
         delta = brief["_committed"]
+        # Keep runner failures and progress useful without retaining model text.
+        summary_msg = (
+            f"已整理 {delta['episodes_curated']} 段会话，新增 {delta['memories_added']} 条记忆、"
+            f"{delta['decisions_added']} 条决策。"
+        )
+        if failed_attempts:
+            summary_msg += "（已切换服务 " + " / ".join(
+                a["runner"] + ":" + a["code"] for a in failed_attempts
+            ) + "）"
         done = store.finish_dream_run(
             run_id,
             status="succeeded",
@@ -6199,6 +6292,10 @@ def run_daily_dream(
             thinking_tokens=winning_usage["thinking_tokens"],
         )
         run_id = None  # A failed export cannot change the completed curation ledger.
+        # A requested planner explanation is transient. Never include it in
+        # the scheduled result, log, run history or consumption ledger.
+        if trigger == "manual" and plan_label and not brief["markdown_authority"]:
+            done["plan_summary"] = f"{winning_plan_summary} {plan_label}"
         semantic_index_info = _run_post_dream_semantic_index(store)
         from .mobile_sync import sync_if_enabled
 
@@ -6297,7 +6394,8 @@ def run_daily_dream(
                     "autodream_runtime_error",
                     severity="error",
                     signature=make_signature("autodream", type(exc).__name__),
-                    detail=f"{type(exc).__name__}: {exc}",
+                    detail=type(exc).__name__,
+                    force_strict_scrub=True,
                     extra={
                         "path": "autodream/runtime_error",
                         "exc": type(exc).__name__,
@@ -6357,6 +6455,7 @@ def run_daily_dream(
             with contextlib.suppress(Exception):
                 prune_old_dream_runs(
                     data_dir,
+                    scope="non_voice",
                     active_run_keys={run_key} if run_key else None,
                 )
         lock.release()

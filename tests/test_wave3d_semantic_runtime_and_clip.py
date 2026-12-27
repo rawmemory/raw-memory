@@ -678,7 +678,7 @@ def test_native_focus_sensor_ctx08_document_metadata_passive_ax_and_wave3a_guard
     # 100% preservation of Wave 3A shift-left privacy & f42cca4c thread-safety guards
     assert "localOnlyApps" not in swift
     assert '"chat", "messenger"' not in swift
-    assert "sensitiveWindowBundleIDs" in swift
+    assert "legacyExcludedBundleIDs" in swift
     assert "isSensitiveWindowApp(" in swift
     assert "CFGetTypeID(win) == AXUIElementGetTypeID()" in swift
     assert "as! AXUIElement" not in swift

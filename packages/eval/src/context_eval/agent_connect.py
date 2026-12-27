@@ -32,13 +32,20 @@ import time
 import tomllib
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from context_hub import aggregate_changes
 from context_hub.agent_pause import read_pause_snapshot
-from context_hub.atomic_io import atomic_write_json, backup_corrupt_file
+from context_hub.atomic_io import (
+    atomic_write_json,
+    backup_corrupt_file,
+    exclusive_file_lock,
+    read_json_dict_safe,
+)
 from context_hub.cli import PAUSE_SNAPSHOT_FILENAME, _render_hook_context_output
 from context_hub.curation_rules import (
     build_always_on_rule_markdown,
@@ -415,6 +422,14 @@ Use this skill when the user asks to report a Raw Memory bug/UX issue/feature re
 
 def _resolve_cli_base(data_dir: Path) -> tuple[str, list[str], bool]:
     """Return `(executable, base_args, ready)` preferring the TCC-safe isolated runtime binary."""
+    from .desktop_setup import _app_runtime_bin
+
+    # Standalone installs can share a data directory with an older, external
+    # runtime. Use the same marked interpreter and wrapper as the CLI Skill.
+    # Looking up a command never writes or upgrades any existing binding.
+    bundled = _app_runtime_bin()
+    if bundled is not None:
+        return str(bundled / "raw-memory"), [], True
     root = Path(data_dir).expanduser()
     candidates = [
         root / "runtime" / "bin" / "raw-memory",
@@ -1153,7 +1168,10 @@ def _read_bundled_or_user_skill(path: Path | None, data_dir: Path | None) -> str
 
 
 def _load_bundled_skills(data_dir: Path | None = None) -> dict[str, str]:
+    from .desktop_setup import _cli_skill_for_client
+
     cli_md = _read_bundled_or_user_skill(find_cli_skill_path(data_dir), data_dir) or _FALLBACK_CLI_SKILL
+    cli_md = _cli_skill_for_client(cli_md, data_dir)
     recall_md = _read_bundled_or_user_skill(find_recall_skill_path(), None) or _FALLBACK_RECALL_SKILL
     curator_md = _read_bundled_or_user_skill(find_skill_path(data_dir), data_dir) or (
         "---\n"
@@ -1395,6 +1413,12 @@ def _install_skills(
     for name in ALL_MANAGED_SKILL_NAMES:
         if name not in names:
             _remove_skill(base / name)
+    if data_dir and mode == "single":
+        # A skill file is shared by libraries. A connection to one library must
+        # never imply that its host may process records from another one.
+        atomic_write_json(
+            _skill_binding(data_dir, spec), {"client": spec.id, "version": 1}, mode=0o600,
+        )
     return list(names)
 
 
@@ -1405,6 +1429,8 @@ def _uninstall_skills(
         return []
     _check_skill_targets(spec, home_dir, data_dir)
     base = home_dir / spec.rel_skills_dir
+    if data_dir:
+        _skill_binding(data_dir, spec).unlink(missing_ok=True)
     return [name for name in ALL_MANAGED_SKILL_NAMES if _remove_skill(base / name)]
 
 
@@ -1713,6 +1739,7 @@ _ORIG_SHUTIL_WHICH = shutil.which
 
 _CLIENT_SCAN_CACHE_MAX = 16
 _CLIENT_SCAN_CACHE_LOCK = threading.Lock()
+_CLIENT_SCAN_GENERATION = 0
 _CLIENT_SCAN_CACHE: OrderedDict[
     tuple[Any, ...], tuple[tuple[Any, ...], tuple[Any, ...] | None, list[dict[str, Any]]]
 ] = OrderedDict()
@@ -1726,15 +1753,21 @@ _VISIBILITY_RO_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
 def invalidate_agents_connect_cache() -> None:
     """Drop cached local client scans, host binary probes, and visibility snapshots."""
+    global _CLIENT_SCAN_GENERATION
     with _HOST_PROBE_CACHE_LOCK:
         _HOST_PROBE_CACHE["ts"] = 0.0
         _HOST_PROBE_CACHE["bins"] = {}
         _HOST_PROBE_CACHE["apps"] = {}
     with _CLIENT_SCAN_CACHE_LOCK:
+        _CLIENT_SCAN_GENERATION += 1
         _CLIENT_SCAN_CACHE.clear()
     with _VISIBILITY_RO_CACHE_LOCK:
-        for slot in _VISIBILITY_RO_CACHE.values():
+        slots = tuple(_VISIBILITY_RO_CACHE.values())
+    # Never wait for a database query while holding the global LRU lock.
+    for slot in slots:
+        with slot["lock"]:
             slot["cache_key"] = None
+            slot["snap"] = None
             slot["raw_by_src_priv"] = None
             slot["max_rowid"] = 0
             slot["full_reconciled_at"] = 0.0
@@ -1775,19 +1808,23 @@ def _probe_host_installed_cached(spec: AgentClientSpec) -> bool:
         apps_cache: dict[str, bool] = _HOST_PROBE_CACHE["apps"]
 
     for bin_name in spec.detect_bins:
-        hit = bins_cache.get(bin_name)
+        with _HOST_PROBE_CACHE_LOCK:
+            hit = bins_cache.get(bin_name)
         if hit is None:
             hit = bool(shutil.which(bin_name))
             with _HOST_PROBE_CACHE_LOCK:
-                _HOST_PROBE_CACHE["bins"][bin_name] = hit
+                if bins_cache is _HOST_PROBE_CACHE["bins"]:
+                    bins_cache[bin_name] = hit
         if hit:
             return True
     for app_path in spec.detect_app_paths:
-        hit = apps_cache.get(app_path)
+        with _HOST_PROBE_CACHE_LOCK:
+            hit = apps_cache.get(app_path)
         if hit is None:
             hit = Path(app_path).exists()
             with _HOST_PROBE_CACHE_LOCK:
-                _HOST_PROBE_CACHE["apps"][app_path] = hit
+                if apps_cache is _HOST_PROBE_CACHE["apps"]:
+                    apps_cache[app_path] = hit
         if hit:
             return True
     return False
@@ -2380,6 +2417,48 @@ def _inspect_client_config(
     }
 
 
+def _skill_binding(data_dir: Path, spec: AgentClientSpec) -> Path:
+    return Path(data_dir) / f"agent-skill-{spec.id}.json"
+
+
+def connected_for_curation(
+    kind: str, data_dir: Path, *, home_dir: Path | None = None
+) -> bool:
+    """Re-read the current library binding. CLI presence is only a capability."""
+    clients = {"claude": "claude_code", "codex": "codex", "gemini": "gemini_cli", "agy": "antigravity"}
+    if kind not in clients:
+        return False
+    snapshot = read_pause_snapshot(data_dir)
+    if snapshot is None or snapshot["paused"]:
+        return False
+    spec = _find_client_spec(clients[kind])
+    home = home_dir or Path.home()
+    receipt = _skill_binding(data_dir, spec)
+    config = home / spec.rel_config_path
+    if not config.is_file() and not receipt.is_file():
+        return False
+    if config.is_symlink():
+        return False
+    url = os.environ.get("CONTEXT_HUB_WORKBENCH_URL") or "http://127.0.0.1:8765"
+    info = _inspect_client_config(
+        spec, home_dir=home, data_dir=data_dir, workbench_url=url,
+        expected_entry=build_mcp_server_entry(data_dir, url), pause_state=snapshot,
+        include_token_bill=False, allow_host_probe=False,
+    )
+    mcp = info["layers"]["mcp"]
+    if info.get("parse_error") or mcp.get("disabled"):
+        return False
+    if mcp["connected"]:
+        return bool(mcp.get("up_to_date") and mcp.get("profile") != "brief")
+    skills = info["layers"]["skills"]
+    if not skills.get("cli_skill_installed") or not skills.get("up_to_date"):
+        return False
+    if receipt.is_symlink() or not receipt.is_file():
+        return False
+    binding, corrupt = read_json_dict_safe(receipt, backup_invalid=False)
+    return not corrupt and binding == {"client": spec.id, "version": 1}
+
+
 def _find_client_spec(client_id: str) -> AgentClientSpec:
     for spec in DEFAULT_AGENT_CLIENTS:
         if spec.id == client_id:
@@ -2578,6 +2657,21 @@ def _shared_rule_peers_needing_rule(
     return needing
 
 
+def _serialized_client_change(fn):
+    """Serialize restore-point updates with client edits across CLI and Workbench."""
+    @wraps(fn)
+    def change(*args, **kwargs):
+        root = Path(kwargs["data_dir"] if "data_dir" in kwargs else args[0]).expanduser()
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = root / ".agent-settings.lock"
+        if lock.is_symlink() or (lock.exists() and not lock.is_file()):
+            raise ValueError("Invalid agent settings lock")
+        with exclusive_file_lock(lock):
+            return fn(*args, **kwargs)
+    return change
+
+
+@_serialized_client_change
 def install_agent_mcp(
     client_id: str,
     *,
@@ -2726,6 +2820,7 @@ def install_agent_mcp(
     }
 
 
+@_serialized_client_change
 def uninstall_agent_mcp(
     client_id: str,
     *,
@@ -2741,8 +2836,20 @@ def uninstall_agent_mcp(
     prof = profile if profile in VALID_MCP_PROFILES else DEFAULT_MCP_PROFILE
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=prof)
 
+    state = get_agent_pause_state(data_dir)
+    _require_recoverable(state)
     _check_skill_targets(spec, home, data_dir)
     removed_layers: list[str] = []
+    # Pausing removes the integrations from disk but saves them for resume.
+    # Explicitly disconnecting still revokes that saved grant, even when
+    # there is no longer a live file to uninstall.
+    if state["paused"]:
+        snapshot = read_pause_snapshot(data_dir)
+        if snapshot is None or not snapshot["paused"] or not _restorable_snapshot(snapshot):
+            raise ValueError("Agent pause snapshot changed. Check the current settings before disconnecting.")
+        if snapshot["clients"].pop(spec.id, None) is not None:
+            atomic_write_json(_pause_snapshot_path(data_dir), snapshot, mode=0o600)
+            removed_layers.append("paused_connection")
     if _uninstall_mcp_config(spec, home_dir=home):
         removed_layers.append("mcp")
 
@@ -2779,6 +2886,7 @@ def uninstall_agent_mcp(
     }
 
 
+@_serialized_client_change
 def set_agent_client_layers(
     client_id: str,
     *,
@@ -2867,6 +2975,7 @@ def set_agent_client_layers(
     }
 
 
+@_serialized_client_change
 def slim_down_agent_client(
     client_id: str,
     *,
@@ -2999,6 +3108,7 @@ def slim_down_all_agents(
     }
 
 
+@_serialized_client_change
 def pause_all_agent_injections(
     data_dir: Path,
     *,
@@ -3179,6 +3289,7 @@ def pause_all_agent_injections(
     }
 
 
+@_serialized_client_change
 def resume_all_agent_injections(
     data_dir: Path,
     *,
@@ -3279,7 +3390,6 @@ def get_client_injection_preview(
     spec = _find_client_spec(client_id)
     home = Path(home_dir).expanduser() if home_dir else Path.home()
     allow_host_probe = home_dir is None
-    invalidate_agents_connect_cache()
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=DEFAULT_MCP_PROFILE)
     client = _inspect_client_config(
         spec,
@@ -3611,6 +3721,7 @@ def _close_visibility_slot_locked(slot: dict[str, Any]) -> None:
     slot["conn"] = None
     slot["inode"] = None
     slot["cache_key"] = None
+    slot["snap"] = None
     slot["raw_by_src_priv"] = None
     slot["max_rowid"] = 0
     slot["full_reconciled_at"] = 0.0
@@ -3620,6 +3731,7 @@ def _close_visibility_slot_locked(slot: dict[str, Any]) -> None:
 
 
 def _get_or_create_visibility_slot(db_key: str) -> dict[str, Any]:
+    retired = []
     with _VISIBILITY_RO_CACHE_LOCK:
         slot = _VISIBILITY_RO_CACHE.get(db_key)
         if slot is not None:
@@ -3627,8 +3739,7 @@ def _get_or_create_visibility_slot(db_key: str) -> dict[str, Any]:
             return slot
         while len(_VISIBILITY_RO_CACHE) >= _VISIBILITY_RO_CACHE_MAX:
             _, evicted = _VISIBILITY_RO_CACHE.popitem(last=False)
-            with evicted["lock"]:
-                _close_visibility_slot_locked(evicted)
+            retired.append(evicted)
         slot = {
             "lock": threading.Lock(),
             "conn": None,
@@ -3640,7 +3751,24 @@ def _get_or_create_visibility_slot(db_key: str) -> dict[str, Any]:
             "full_reconciled_at": 0.0,
         }
         _VISIBILITY_RO_CACHE[db_key] = slot
-        return slot
+    for evicted in retired:
+        with evicted["lock"]:
+            _close_visibility_slot_locked(evicted)
+    return slot
+
+
+@contextlib.contextmanager
+def _locked_visibility_slot(db_key: str):
+    # An entry may have been evicted between lookup and acquiring its lock.
+    # Never reopen the connection of a retired entry.
+    while True:
+        slot = _get_or_create_visibility_slot(db_key)
+        with slot["lock"]:
+            with _VISIBILITY_RO_CACHE_LOCK:
+                if _VISIBILITY_RO_CACHE.get(db_key) is not slot:
+                    continue
+            yield slot
+            return
 
 
 def build_agent_visibility_snapshot(data_dir: Path) -> dict[str, Any]:
@@ -3669,12 +3797,11 @@ def build_agent_visibility_snapshot(data_dir: Path) -> dict[str, Any]:
 
     inode = (int(st.st_dev), int(st.st_ino))
     db_key = str(db_path.resolve())
-    slot = _get_or_create_visibility_slot(db_key)
     core_sources = frozenset(
         {"browser", "clipboard", "window", "ai_chat", "voice", "audio", "vault", "notes.manual"}
     )
 
-    with slot["lock"]:
+    with _locked_visibility_slot(db_key) as slot:
         for attempt in range(2):
             try:
                 if slot["conn"] is None or slot["inode"] != inode:
@@ -3734,13 +3861,16 @@ def build_agent_visibility_snapshot(data_dir: Path) -> dict[str, Any]:
 
                     max_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
                     cur_max_rowid = int(max_row[0] or 0) if max_row is not None else 0
+                    raw_revision = aggregate_changes.revision(conn, "raw_events")
                     prev_map = slot["raw_by_src_priv"]
                     prev_max_rowid = int(slot["max_rowid"] or 0)
                     prev_full_at = float(slot["full_reconciled_at"] or 0.0)
                     can_incremental = (
                         isinstance(prev_map, dict)
+                        and raw_revision is not None
+                        and raw_revision == slot.get("raw_revision")
                         and prev_max_rowid > 0
-                        and cur_max_rowid > prev_max_rowid
+                        and cur_max_rowid >= prev_max_rowid
                         and (cur_max_rowid - prev_max_rowid) <= _VISIBILITY_MAX_DELTA_ROWS
                         and (now_mono - prev_full_at) < _VISIBILITY_FULL_RECONCILE_TTL_SEC
                     )
@@ -3785,6 +3915,7 @@ def build_agent_visibility_snapshot(data_dir: Path) -> dict[str, Any]:
 
                 slot["cache_key"] = (inode, snap_dv)
                 slot["snap"] = dict(snap)
+                slot["raw_revision"] = raw_revision
                 slot["raw_by_src_priv"] = by_src_priv
                 slot["max_rowid"] = cur_max_rowid
                 slot["full_reconciled_at"] = full_reconciled_at
@@ -3826,6 +3957,8 @@ def get_agents_connect_status(
     scan_cache_key: tuple[Any, ...] | None = None
     scan_fp: tuple[Any, ...] | None = None
     if can_use_scan_cache:
+        with _CLIENT_SCAN_CACHE_LOCK:
+            scan_generation = _CLIENT_SCAN_GENERATION
         scan_cache_key = (
             str(root),
             str(home),
@@ -3885,9 +4018,10 @@ def get_agents_connect_status(
                     _stat_sig(root / "hub.sqlite3-wal"),
                 )
             with _CLIENT_SCAN_CACHE_LOCK:
-                while len(_CLIENT_SCAN_CACHE) >= _CLIENT_SCAN_CACHE_MAX and scan_cache_key not in _CLIENT_SCAN_CACHE:
-                    _CLIENT_SCAN_CACHE.popitem(last=False)
-                _CLIENT_SCAN_CACHE[scan_cache_key] = (scan_fp, stored_hook_sig, copy.deepcopy(clients))
+                if scan_generation == _CLIENT_SCAN_GENERATION:
+                    while len(_CLIENT_SCAN_CACHE) >= _CLIENT_SCAN_CACHE_MAX and scan_cache_key not in _CLIENT_SCAN_CACHE:
+                        _CLIENT_SCAN_CACHE.popitem(last=False)
+                    _CLIENT_SCAN_CACHE[scan_cache_key] = (scan_fp, stored_hook_sig, copy.deepcopy(clients))
 
     connected_count = sum(1 for c in clients if c["connected"])
     installed_count = sum(1 for c in clients if c["detected"])

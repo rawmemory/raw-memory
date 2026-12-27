@@ -59,6 +59,7 @@ from .dream_runner import (
     _private_model_route,
     _run_subprocess_with_pgkill,
     _unwrap_cli_response_text,
+    cli_connected,
     detect_dream_runners,
     is_capture_privacy_paused,
     load_dream_config,
@@ -1351,6 +1352,8 @@ class KnowledgeCardStore:
                     "turn_index": ctx.get("turn_index") if ctx.get("turn_index") is not None else idx,
                     "project": (str(r["project"] or "").strip() or None),
                     "privacy_tier": str(r["privacy_tier"] or "shareable"),
+                    "device_bound": not ev_obj or not isinstance(ev_obj.get("privacy", {}), dict)
+                    or ev_obj.get("privacy", {}).get("device_bound", False) is not False,
                     "t_start": int(r["t_start"] or 0),
                     "t_end": int(r["t_end"] or r["t_start"] or 0),
                     "title": title,
@@ -2442,12 +2445,16 @@ class KnowledgeCardStore:
         runner_mode: str,
         timeout_seconds: int = 95,
         allow_local_only: bool = False,
+        device_bound: bool = False,
     ) -> tuple[dict[str, Any] | None, str, int]:
         """Run one headless synthesis call across local/CLI runners with strict local-only loopback safety gate."""
         global _LAST_GOOD_RUNNER
         if runner_mode in {"deterministic", "manual"}:
             return None, "", 0
         dream_cfg = load_dream_config(self.root)
+
+        if device_bound and runner_mode == "openai_compat" and not _private_model_route(runner_mode, dream_cfg):
+            return None, "privacy_blocked", 0
 
         # Hard Local-Only Safety Gate (mirrors dream_runner._private_model_route):
         # NEVER send local_only contexts to remote cloud `tier == "cli"` runners.
@@ -2529,6 +2536,8 @@ class KnowledgeCardStore:
                     effort=light_effort,
                 )
                 env = _cli_subprocess_env()
+                if not cli_connected(self.root, kind):
+                    return None, "", 0
                 rc, stdout, stderr_txt, timed_out = _run_subprocess_with_pgkill(
                     argv,
                     stdin_text=stdin_txt,
@@ -2568,6 +2577,8 @@ class KnowledgeCardStore:
                             mcp_config_path=tmp_path / "unused.json",
                             timeout_seconds=timeout_seconds,
                         )
+                    if not cli_connected(self.root, kind):
+                        return None, "", 0
                     rc, stdout, stderr_txt, timed_out = _run_subprocess_with_pgkill(
                         argv_fb,
                         stdin_text=stdin_fb,
@@ -2575,6 +2586,8 @@ class KnowledgeCardStore:
                         env=env,
                         timeout_seconds=timeout_seconds,
                     )
+                if not cli_connected(self.root, kind):
+                    return None, "", 0
                 dt_ms = int((time.monotonic() - t0) * 1000)
                 if rc != 0 or timed_out:
                     cooldown = 45.0 if timed_out else _RUNNER_COOLDOWN_SECONDS
@@ -2725,6 +2738,7 @@ class KnowledgeCardStore:
             runner_mode=runner_mode,
             timeout_seconds=95,
             allow_local_only=has_local_only,
+            device_bound=any(e.get("device_bound") for e in events),
         )
         if not parsed:
             return None
@@ -2811,6 +2825,7 @@ class KnowledgeCardStore:
             runner_mode=runner_mode,
             timeout_seconds=115,
             allow_local_only=has_local_only,
+            device_bound=any(ev.get("device_bound") for item in batch_entries for ev in item.get("events") or []),
         )
         if not parsed:
             return {}
@@ -3460,6 +3475,25 @@ class KnowledgeCardStore:
             body = "\n".join(dict.fromkeys(line for line in body_lines if line))
             tags = ["knowledge", *(card.get("tags") or [])[:4]]
 
+            # Look for the first canonical file before applying the held-evidence gate.
+            # A repeated click must never bypass its trust gate via a second manual save.
+            if store.markdown_authority and card.get("synced_artifact_ids"):
+                from .md_memory import MarkdownMemoryStore
+                from .memory_layout import memory_root_dir
+
+                ms = MarkdownMemoryStore(memory_root_dir(self.root))
+                for previous_id in card.get("synced_artifact_ids") or []:
+                    prev = ms.get_card(str(previous_id))
+                    if (
+                        prev and prev.status in {"active", "needs_review"} and prev.available()
+                        and (prev.project or "") == (proj or "")
+                        and prev.kind == ("decision" if proj else "fact")
+                        and prev.title == str(card["title"]).strip()
+                        and prev.body.strip() == str(card["conclusion"] if proj else body).strip()
+                        and set(prev.evidence_ids) == set(ev_ids[:8])
+                    ):
+                        return [prev.id]
+
             if proj:
                 batch = CurationBatchIn(
                     curator_agent="owner",
@@ -3495,42 +3529,6 @@ class KnowledgeCardStore:
                 )
                 res = store.commit_curation_batch(batch, allow_local_only=True)
                 created_ids = [str(x) for x in (res.get("committed", {}).get("memories") or [])]
-
-            # Mirror into Markdown-First `<data_dir>/memory/` when active (strictly shareable-only).
-            from .md_memory import MarkdownMemoryStore
-            from .md_memory_bridge import (
-                is_markdown_memory_active,
-                memory_root_dir,
-                remember_to_markdown,
-            )
-
-            if is_markdown_memory_active(self.root) and str(card.get("privacy_tier") or "") != "local_only":
-                with contextlib.suppress(Exception):
-                    ms = MarkdownMemoryStore(memory_root_dir(self.root))
-                    already_mirrored = False
-                    for cid in created_ids:
-                        if not cid:
-                            continue
-                        try:
-                            if ms.get_card(cid) is not None:
-                                already_mirrored = True
-                                break
-                        except ValueError:
-                            continue
-                    if not already_mirrored:
-                        md_saved = remember_to_markdown(
-                            store,
-                            title=redact_sensitive_text(str(card["title"]))[0],
-                            body=redact_sensitive_text(str(card["conclusion"] if proj else body))[0],
-                            kind="decision" if proj else "fact",
-                            project=proj,
-                            tags=[redact_sensitive_text(str(t))[0] for t in tags],
-                            evidence_ids=ev_ids[:8],
-                            author="owner",
-                        )
-                        md_id = str((md_saved.get("memory") or {}).get("id") or "")
-                        if md_id and md_id not in created_ids:
-                            created_ids.append(md_id)
 
             if created_ids:
                 with self._tx(True) as conn:

@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
 # Raw Memory · All-in-One Core Beta Installer (macOS)
 # Usage:
-#   curl -fsSL https://rawmemory.app/install | bash
-#   bash install-beta.sh --local-dir ./release-staging/v0.5.0-beta.1/assets
+#   Verify the installer first. See docs/AGENT_INSTALL.md.
+#   bash install-beta.sh --local-dir ./release-staging/v0.5.0-beta.10/assets
 #
 # Compatible with macOS default Bash 3.2+. Never touches or deletes existing user memory data.
 
 set -euo pipefail
 
 RELEASE_REPO="${RAWMEMORY_RELEASE_REPO:-rawmemory/raw-memory}"
-DEFAULT_RELEASE_TAG="v0.5.0-beta.9"
+DEFAULT_RELEASE_TAG="v0.5.0-beta.10"
 RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-${DEFAULT_RELEASE_TAG}}"
 BASE_URL="${RAWMEMORY_BASE_URL:-https://github.com/${RELEASE_REPO}/releases/download/${RELEASE_TAG}}"
-BASE_URL_CLI=0
+BASE_URL_EXPLICIT=0
+if [ -n "${RAWMEMORY_BASE_URL:-}" ]; then
+  BASE_URL="${BASE_URL%/}"
+  BASE_URL_EXPLICIT=1
+fi
 FALLBACK_EXPLICIT=0
 if [ -n "${RAWMEMORY_FALLBACK_BASE_URL+x}" ]; then FALLBACK_EXPLICIT=1; fi
-FALLBACK_BASE_URL="${RAWMEMORY_FALLBACK_BASE_URL:-https://rawmemory.app/install-assets}"
-if [ "$RELEASE_TAG" != "$DEFAULT_RELEASE_TAG" ] && [ "$FALLBACK_EXPLICIT" -eq 0 ]; then
+FALLBACK_BASE_URL="${RAWMEMORY_FALLBACK_BASE_URL-https://rawmemory.app/install-assets}"
+FALLBACK_BASE_URL="${FALLBACK_BASE_URL%/}"
+if [ "$FALLBACK_EXPLICIT" -eq 0 ] && { [ "$RELEASE_TAG" != "$DEFAULT_RELEASE_TAG" ] || [ "$BASE_URL_EXPLICIT" -eq 1 ]; }; then
   FALLBACK_BASE_URL=""
 fi
 LOCAL_DIR=""
@@ -30,15 +35,20 @@ SKIP_CLIP=0
 SKIP_SKILL=0
 NO_LAUNCH=0
 DRY_RUN=0
+# PyPI release metadata https://pypi.org/pypi/uv/0.14.0/json
+# Pin both the downloaded wheel and the extracted executable used on later upgrades.
+UV_BOOTSTRAP_VERSION="0.14.0"
+UV_BIN=""
+UV_MANAGED=0
 
-WHEEL_FILE="context_instrumentality-0.5.0b9-py3-none-any.whl"
+WHEEL_FILE="context_instrumentality-0.5.0b10-py3-none-any.whl"
 LEGACY_MV3_FILE="read-for-agent-mv3-v0.5.0.zip"
 MV3_FILE="${RAWMEMORY_MV3_FILE:-${LEGACY_MV3_FILE}}"
-DMG_FILE="RawMemory-v0.5.0-beta.9-darwin-arm64.dmg"
+DMG_FILE="RawMemory-v0.5.0-beta.10-darwin-arm64.dmg"
 CLIP_FILE="Clip-for-Agent-v0.1.5-darwin-arm64.zip"
 CLIP_EXPECTED_VERSION="0.1.5"
 CLIP_EXPECTED_BUILD="7"
-SKILL_FILE="record-for-agent-skill-v0.2.1-beta.1.zip"
+SKILL_FILE="record-for-agent-skill-v0.2.1-beta.2.zip"
 DIAG_FILE="diagnostics.sh"
 
 derive_release_filenames() {
@@ -76,30 +86,33 @@ derive_mv3_from_local_manifest() {
   elif [ -f "$(dirname "$dir")/MANIFEST.json" ]; then
     manifest_path="$(dirname "$dir")/MANIFEST.json"
   fi
-  if [ -n "$manifest_path" ] && command -v python3 >/dev/null 2>&1; then
+  # The system python3 may dispatch to the developer-tools installer, even in
+  # a dry run. Use the same stock Perl runtime required by macOS shasum.
+  if [ -n "$manifest_path" ]; then
     local found_mv3=""
-    found_mv3="$(python3 - "$manifest_path" <<'PY' 2>/dev/null || true
-import json, pathlib, sys
-data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-for art in data.get("artifacts") or []:
-    if isinstance(art, dict) and art.get("kind") == "browser_mv3_zip" and art.get("path"):
-        print(pathlib.Path(str(art["path"])).name)
-        break
-PY
-)"
+    found_mv3="$(/usr/bin/perl -MJSON::PP -MFile::Basename -e '
+      open my $input, "<", $ARGV[0] or exit 1;
+      local $/;
+      my $manifest = decode_json(<$input>);
+      for my $item (@{$manifest->{artifacts} || []}) {
+        next unless ref($item) eq "HASH" && $item->{kind} eq "browser_mv3_zip" && $item->{path};
+        print basename($item->{path});
+        last;
+      }
+    ' -- "$manifest_path" 2>/dev/null || true)"
     if [ -n "$found_mv3" ] && [[ "$found_mv3" =~ ^read-for-agent-mv3-[A-Za-z0-9._-]+\.zip$ ]]; then
       MV3_FILE="$found_mv3"
     fi
   fi
 }
-derive_release_filenames "$RELEASE_TAG"
 
 usage() {
   cat <<'EOF'
-Raw Memory Core Beta Installer (v0.5.0-beta.9)
+Raw Memory Core Beta Installer (v0.5.0-beta.10)
 
 Options:
-  --tag <tag>           Release tag to fetch (default: v0.5.0-beta.9)
+  --tag <tag>           Select release assets (default: v0.5.0-beta.10)
+                        Use the matching installer or --wheelhouse for other dependency versions.
   --base-url <url>      Custom download base URL
   --local-dir <dir>     Install from local staged assets directory (offline-friendly)
   --wheelhouse <dir>    Use only local dependency wheels with --local-dir (requires uv and Python 3.12)
@@ -108,7 +121,7 @@ Options:
   --bin-dir <dir>       CLI symlink dir (default: ~/.local/bin)
   --skip-clip           Do not install Clip for Agent.app
   --skip-skill          Do not stage record-for-agent local audio skill
-  --no-launch           Do not launch Raw Memory.app after install
+  --no-launch           Do not launch the app or register background schedules
   --dry-run             Print planned installation steps without writing
   -h, --help            Show this help message
 EOF
@@ -119,7 +132,7 @@ while [ $# -gt 0 ]; do
     --tag)
       [ $# -ge 2 ] || { echo "[error] Option $1 requires a value" >&2; usage >&2; exit 1; }
       RELEASE_TAG="$2"
-      if [ "$BASE_URL_CLI" -eq 0 ]; then
+      if [ "$BASE_URL_EXPLICIT" -eq 0 ]; then
         BASE_URL="https://github.com/${RELEASE_REPO}/releases/download/${RELEASE_TAG}"
       fi
       if [ "$FALLBACK_EXPLICIT" -eq 0 ]; then
@@ -130,7 +143,7 @@ while [ $# -gt 0 ]; do
     --base-url)
       [ $# -ge 2 ] || { echo "[error] Option $1 requires a value" >&2; usage >&2; exit 1; }
       BASE_URL="${2%/}"
-      BASE_URL_CLI=1
+      BASE_URL_EXPLICIT=1
       if [ "$FALLBACK_EXPLICIT" -eq 0 ]; then
         FALLBACK_BASE_URL=""
       fi
@@ -244,11 +257,15 @@ derive_release_filenames "$RELEASE_TAG"
 if [ -n "$LOCAL_DIR" ]; then
   derive_mv3_from_local_manifest "$LOCAL_DIR"
 fi
+if ! [[ "$MV3_FILE" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*\.zip$ ]]; then
+  fail "Invalid extension filename"
+fi
 if [ -n "$WHEELHOUSE" ]; then
   [ -n "$LOCAL_DIR" ] && [ -d "$LOCAL_DIR" ] && [ -d "$WHEELHOUSE" ] || fail "Offline installation requires both --local-dir and --wheelhouse directories"
   export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never
 fi
 
+UV_MANAGED_DIR="$DATA_DIR/runtime/.rawmemory-uv-$UV_BOOTSTRAP_VERSION"
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 if [ "$OS" != "Darwin" ] && [ "$DRY_RUN" -eq 0 ]; then
@@ -261,6 +278,11 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ ! -w "$APPS_DIR" ];
   APPS_DIR="$HOME/Applications"
 fi
 
+REGISTER_SERVICES=0
+if [ "$NO_LAUNCH" -eq 0 ] && [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ "${DATA_DIR%/}" = "$HOME/.local/share/context-hub-v2" ]; then
+  REGISTER_SERVICES=1
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
   cat <<EOF
 Raw Memory Beta Install Plan (${RELEASE_TAG})
@@ -268,17 +290,32 @@ Raw Memory Beta Install Plan (${RELEASE_TAG})
   System:      ${OS} ${ARCH}
   Data Dir:    ${DATA_DIR}
   Runtime:     ${DATA_DIR}/runtime (isolated Python 3.12 venv via uv)
+  Bootstrap:   Prefer installed uv, otherwise verify private uv ${UV_BOOTSTRAP_VERSION} (offline requires existing uv)
   Apps Dir:    ${APPS_DIR}
   CLI Bin Dir: ${BIN_DIR}
   Components:
     - Raw Memory Python Core + Workbench + MCP + Vault (${WHEEL_FILE})
     - Read for Agent MV3 Extension (${MV3_FILE}) -> ${DATA_DIR}/extensions/browser/dist
-    - Raw Memory.app (${DMG_FILE}) -> ${APPS_DIR}/Raw Memory.app
-    - Clip for Agent.app ($([ "$SKIP_CLIP" -eq 1 ] && echo "SKIP" || echo "${CLIP_FILE}"))
+EOF
+  if [ "$ARCH" = "arm64" ]; then
+    echo "    - Raw Memory.app (${DMG_FILE}) -> ${APPS_DIR}/Raw Memory.app"
+    echo "    - Clip for Agent.app ($([ "$SKIP_CLIP" -eq 1 ] && echo "SKIP" || echo "${CLIP_FILE}"))"
+  else
+    echo "    - SKIP Raw Memory.app (${DMG_FILE}) and Clip for Agent.app (Apple silicon only)"
+    echo "    - Workbench and collector LaunchAgents: $([ "$REGISTER_SERVICES" -eq 1 ] && echo "register" || echo "SKIP")"
+  fi
+  cat <<EOF
     - Record for Agent Local Skill ($([ "$SKIP_SKILL" -eq 1 ] && echo "SKIP" || echo "${SKILL_FILE}"))
     - Scrubbed Diagnostics Tool (${DIAG_FILE}) -> ${BIN_DIR}/rawmemory-diagnostics
 EOF
   exit 0
+fi
+
+# A standalone installation may own the default port without a CLI runtime.
+if [ "$NO_LAUNCH" -eq 0 ] && [ ! -e "$DATA_DIR/runtime" ] && { [ "$ARCH" = arm64 ] || [ "$REGISTER_SERVICES" -eq 1 ]; }; then
+  if curl -q --noproxy '*' -fsS --max-time 1 -o /dev/null "http://127.0.0.1:8765/api/v2/health" 2>/dev/null; then
+    fail "Another service is already running on port 8765. If you use Raw Memory Standalone, open its Workbench. Quit the active engine before switching installations."
+  fi
 fi
 
 WORK_DIR="$(mktemp -d /tmp/rawmemory-install.XXXXXX)"
@@ -351,13 +388,29 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-find_uv() {
-  if command -v uv >/dev/null 2>&1; then
-    command -v uv
-    return 0
+verify_digest() {
+  local file_path="$1" expected="$2" actual
+  if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    fail "Invalid SHA-256 for $(basename "$file_path")"
   fi
-  for cand in "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv" "/opt/homebrew/bin/uv" "/usr/local/bin/uv"; do
-    if [ -x "$cand" ]; then
+  actual="$(shasum -a 256 < "$file_path")" || fail "Cannot hash $(basename "$file_path")"
+  actual="${actual%% *}"
+  if [ "$expected" != "$actual" ]; then
+    fail "SHA-256 mismatch for $(basename "$file_path")! expected=${expected} actual=${actual}"
+  fi
+  ok "Verified SHA-256: $(basename "$file_path") (${actual:0:12}...)"
+}
+
+verify_sha256() {
+  local expected
+  expected="$(awk '{print $1; exit}' "$2")" || fail "Cannot read SHA-256 sidecar"
+  verify_digest "$1" "$expected"
+}
+
+find_uv() {
+  local cand
+  for cand in "$(type -P uv || true)" "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv" "/opt/homebrew/bin/uv" "/usr/local/bin/uv"; do
+    if [ -f "$cand" ] && [ -x "$cand" ] && ! [ "$cand" -ef "$UV_MANAGED_DIR/uv" ]; then
       printf '%s\n' "$cand"
       return 0
     fi
@@ -366,53 +419,55 @@ find_uv() {
 }
 
 ensure_uv() {
-  local found=""
-  if found="$(find_uv)"; then
-    printf '%s\n' "$found"
+  local archive="$WORK_DIR/uv.whl" wheel_path wheel_sha
+  if UV_BIN="$(find_uv)"; then
     return 0
   fi
-  if [ -n "$WHEELHOUSE" ]; then
-    fail "Offline installation requires an existing uv executable"
+  case "$ARCH" in
+    arm64)
+      wheel_path="4f/b6/53273f03693939d28b735d44d37dadd578187efefab8f91e1b3fdfb5dbfe/uv-${UV_BOOTSTRAP_VERSION}-py3-none-macosx_11_0_arm64.whl"
+      wheel_sha="facb765f1064d5831935155ff350e181a691aeb57671edac3df03e4fc19c43ee"
+      UV_EXEC_SHA="3442c0f9e86bdf9bbbe8f8d4cabf52162716644c322886ef75235bc216882f6a"
+      ;;
+    x86_64)
+      wheel_path="cc/44/25800c67dc2bfc113b878c51d46efb9de2db785315106197530caa393fdf/uv-${UV_BOOTSTRAP_VERSION}-py3-none-macosx_10_12_x86_64.whl"
+      wheel_sha="278b26679b8213678e50c675d44fe374086ae4451c10503021fba1745af1317f"
+      UV_EXEC_SHA="f4a05091babd76679eadf6c83b51aab487f28af7a9f8e2e54fa4cb0ba1f6b51a"
+      ;;
+    *) fail "No verified uv bootstrap for architecture: $ARCH" ;;
+  esac
+  UV_MANAGED=1
+  UV_BIN="$WORK_DIR/uv"
+  if [ -L "$UV_MANAGED_DIR" ] || [ -L "$UV_MANAGED_DIR/uv" ]; then
+    fail "Refusing a symlinked private uv"
+  elif [ -e "$UV_MANAGED_DIR" ]; then
+    [ -f "$UV_MANAGED_DIR/uv" ] || fail "Invalid private uv installation"
+    cp "$UV_MANAGED_DIR/uv" "$UV_BIN"
+  else
+    if [ -n "$WHEELHOUSE" ] || [ "${UV_OFFLINE:-0}" = 1 ] || [ "${UV_OFFLINE:-}" = true ]; then
+      fail "Offline installation requires an existing uv executable"
+    fi
+    log "Downloading private uv $UV_BOOTSTRAP_VERSION ($ARCH) from PyPI..."
+    curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --http1.1 -fsSL --retry 1 \
+      --connect-timeout 15 --speed-limit 4096 --speed-time 15 \
+      --max-time 90 --retry-max-time 105 --max-filesize 25000000 \
+      -o "$archive" "https://files.pythonhosted.org/packages/$wheel_path" \
+      || fail "Cannot download verified uv. Install uv from a trusted source or retry."
+    verify_digest "$archive" "$wheel_sha"
+    unzip -p "$archive" "uv-${UV_BOOTSTRAP_VERSION}.data/scripts/uv" > "$UV_BIN" \
+      || fail "Cannot extract verified uv"
   fi
-  log "Installing uv (manages isolated Python 3.12 runtime cleanly without Homebrew)..."
-  # Prefer GitHub Releases directly to avoid Cloudflare 403 on shared VPN/proxy IPs; fall back to astral.sh or Homebrew.
-  if curl --proto '=https' --proto-redir '=https' --tlsv1.2 --http1.1 -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 "https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh" | sh >/dev/null 2>&1; then
-    :
-  elif curl --proto '=https' --proto-redir '=https' --tlsv1.2 --http1.1 -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 "https://astral.sh/uv/install.sh" | sh >/dev/null 2>&1; then
-    :
-  elif command -v brew >/dev/null 2>&1; then
-    log "Installer download blocked; installing uv via Homebrew..."
-    brew install uv >/dev/null
-  fi
-  if found="$(find_uv)"; then
-    printf '%s\n' "$found"
-    return 0
-  fi
-  fail "Failed to install uv automatically. Please run 'brew install uv' (or see https://docs.astral.sh/uv/) and re-run this installer."
-}
-
-verify_sha256() {
-  local file_path="$1"
-  local sha_path="$2"
-  local expected actual
-  expected="$(awk '{print $1; exit}' "$sha_path")"
-  if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
-    fail "Invalid SHA-256 for $(basename "$file_path")"
-  fi
-  actual="$(shasum -a 256 "$file_path" | awk '{print $1}')"
-  if [ "$expected" != "$actual" ]; then
-    fail "SHA-256 mismatch for $(basename "$file_path")! expected=${expected} actual=${actual}"
-  fi
-  ok "Verified SHA-256: $(basename "$file_path") (${actual:0:12}...)"
+  verify_digest "$UV_BIN" "$UV_EXEC_SHA"
+  chmod 700 "$UV_BIN"
 }
 
 curl_fetch_asset() {
   local url="$1"
   local dst="$2"
   if [[ "$url" == https://* ]]; then
-    curl --proto '=https' --proto-redir '=https' --tlsv1.2 --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "$url"
+    curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "$url"
   else
-    curl --noproxy '*' --proto '=http,https' --proto-redir '=http,https' --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "$url"
+    curl -q --noproxy '*' --proto '=http,https' --proto-redir '=https' --tlsv1.2 --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "$url"
   fi
 }
 
@@ -420,16 +475,45 @@ curl_fetch_sha256() {
   local url="$1"
   local dst="$2"
   if [[ "$url" == https://* ]]; then
-    curl --proto '=https' --proto-redir '=https' --tlsv1.2 --http1.1 -fsL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 20 -o "$dst" "$url" 2>/dev/null
+    curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --http1.1 -fsL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 20 -o "$dst" "$url" 2>/dev/null
   else
-    curl --noproxy '*' --proto '=http,https' --proto-redir '=http,https' --http1.1 -fsL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 20 -o "$dst" "$url" 2>/dev/null
+    curl -q --noproxy '*' --proto '=http,https' --proto-redir '=https' --tlsv1.2 --http1.1 -fsL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 20 -o "$dst" "$url" 2>/dev/null
+  fi
+}
+
+USE_MANAGED_PYTHON=0
+create_venv() {
+  if [ "$USE_MANAGED_PYTHON" -eq 1 ]; then
+    # Without this flag uv itself may probe the macOS developer-tools stub.
+    "$UV_BIN" venv --managed-python --python 3.12 "$1"
+  else
+    "$UV_BIN" venv --python 3.12 "$1"
+  fi
+}
+
+# Check every archive before extraction, even without Xcode Command Line Tools.
+# Do not probe /usr/bin/python3 by running it: on a stock Mac it is a GUI stub.
+prepare_archive_python() {
+  ARCHIVE_PY="$(type -P python3.12 || true)"
+  if [ -z "$ARCHIVE_PY" ]; then
+    if [[ "$OSTYPE" == darwin* ]] || command -v xcode-select >/dev/null 2>&1; then
+      if ! xcode-select -p >/dev/null 2>&1; then USE_MANAGED_PYTHON=1; fi
+    fi
+    if [ "$USE_MANAGED_PYTHON" -eq 0 ]; then
+      ARCHIVE_PY="$(type -P python3 || true)"
+    fi
+  fi
+  if [ -z "$ARCHIVE_PY" ]; then
+    # uv can reuse this interpreter for the real runtime. In offline mode,
+    # missing Python must fail before replacing any installed component.
+    create_venv "$WORK_DIR/verify"
+    ARCHIVE_PY="$WORK_DIR/verify/bin/python"
   fi
 }
 
 inspect_zip_archive() {
   local zip_path="$1"
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "$zip_path" <<'PY'
+  "$ARCHIVE_PY" -I - "$zip_path" <<'PY'
 import posixpath
 import stat
 import sys
@@ -464,28 +548,6 @@ try:
 except Exception:
     sys.exit(1)
 PY
-    return $?
-  fi
-
-  local entries modes entry mode_line
-  entries="$(unzip -Z -1 "$zip_path" 2>/dev/null)" || return 1
-  while IFS= read -r entry; do
-    [ -n "$entry" ] || continue
-    case "$entry" in
-      /*|*\\*|..|../*|*/..|*/../*) return 1 ;;
-    esac
-  done <<EOF
-$entries
-EOF
-  modes="$(unzip -Z "$zip_path" 2>/dev/null)" || return 1
-  while IFS= read -r mode_line; do
-    case "$mode_line" in
-      [lcbps][rwx-][rwx-][rwxstST-]*) return 1 ;;
-    esac
-  done <<EOF
-$modes
-EOF
-  return 0
 }
 
 safe_unzip() {
@@ -599,11 +661,7 @@ echo "  Local-first Personal Raw Data & Memory Engine"
 echo "============================================================"
 echo ""
 
-# 1. Ensure uv
-UV_BIN="$(ensure_uv)"
-ok "Using uv: $UV_BIN ($("$UV_BIN" --version))"
-
-# 2. Provision TCC-safe isolated Python 3.12 runtime
+# Lock and check the target before inspecting any managed executable.
 mkdir -p "$DATA_DIR" "$BIN_DIR" "$APPS_DIR"
 chmod 700 "$DATA_DIR" 2>/dev/null || true
 
@@ -621,6 +679,11 @@ fi
 RUNTIME_DIR="$DATA_DIR/runtime"
 RUNTIME_PY="$RUNTIME_DIR/bin/python"
 
+ensure_uv
+UV_VERSION="$("$UV_BIN" --version)" || fail "Cannot run uv"
+[[ "$UV_VERSION" =~ ^uv[[:space:]][0-9]+\.[0-9]+\.[0-9]+ ]] || fail "Unexpected uv version"
+ok "Using uv: $UV_BIN ($UV_VERSION)"
+
 # Preflight the complete required download before touching any previous runtime.
 WHEEL_PATH="$(fetch_asset "$WHEEL_FILE" 1)"
 if [ "$MV3_FILE" != "$LEGACY_MV3_FILE" ]; then
@@ -630,6 +693,7 @@ if [ "$MV3_FILE" != "$LEGACY_MV3_FILE" ]; then
 else
   MV3_ZIP="$(fetch_asset "$MV3_FILE" 1)"
 fi
+prepare_archive_python
 EXT_DST="$DATA_DIR/extensions/browser/dist"
 prepare_slot "$EXT_DST"
 EXT_SLOT="$SLOT"
@@ -668,22 +732,34 @@ else
 fi
 if [ ! -x "$RUNTIME_PY" ]; then
   log "Creating isolated Python 3.12 runtime at ${RUNTIME_DIR}..."
-  "$UV_BIN" venv --python 3.12 "$RUNTIME_DIR"
+  create_venv "$RUNTIME_DIR"
+fi
+
+# Keep the verified bootstrap private and inside the runtime rollback slot.
+# Never expose it on PATH or replace a user-managed uv installation.
+if [ "$UV_MANAGED" -eq 1 ]; then
+  if [ ! -e "$UV_MANAGED_DIR" ]; then
+    mkdir -m 700 "$UV_MANAGED_DIR"
+    cp "$UV_BIN" "$UV_MANAGED_DIR/uv"
+  fi
+  verify_digest "$UV_MANAGED_DIR/uv" "$UV_EXEC_SHA"
 fi
 
 log "Installing Raw Memory engine wheel into isolated runtime..."
+# Keep the managed runtime independent of cache files and filesystem clone support.
+export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
 PIP_INDEX_ARGS=""
 if [ -z "${UV_DEFAULT_INDEX:-}" ] && [ -z "${UV_INDEX_URL:-}" ] && [ -z "${UV_OFFLINE:-}" ]; then
   # Fast mirror detection for users on direct China networks (auto-falls back to official PyPI on any error)
-  PYPI_MS="$(LC_ALL=C curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSI -o /dev/null -w '%{time_total}' --max-time 3 https://pypi.org/simple/pip/ 2>/dev/null)" || PYPI_MS="9.0"
-  ALIYUN_MS="$(LC_ALL=C curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSI -o /dev/null -w '%{time_total}' --max-time 2 https://mirrors.aliyun.com/pypi/simple/pip/ 2>/dev/null)" || ALIYUN_MS="9.0"
+  PYPI_MS="$(LC_ALL=C curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSI -o /dev/null -w '%{time_total}' --max-time 3 https://pypi.org/simple/pip/ 2>/dev/null)" || PYPI_MS="9.0"
+  ALIYUN_MS="$(LC_ALL=C curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSI -o /dev/null -w '%{time_total}' --max-time 2 https://mirrors.aliyun.com/pypi/simple/pip/ 2>/dev/null)" || ALIYUN_MS="9.0"
   [ -n "$PYPI_MS" ] || PYPI_MS="9.0"
   [ -n "$ALIYUN_MS" ] || ALIYUN_MS="9.0"
   if LC_ALL=C awk -v a="$ALIYUN_MS" -v p="$PYPI_MS" 'BEGIN{exit !(((a + 0) * 1.5) < (p + 0) && (p + 0) > 0.35 && (a + 0) < 2.0)}' 2>/dev/null; then
     log "Detected faster regional PyPI mirror (Aliyun); accelerating dependency install..."
     PIP_INDEX_ARGS="--default-index https://mirrors.aliyun.com/pypi/simple"
   else
-    TUNA_MS="$(LC_ALL=C curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSI -o /dev/null -w '%{time_total}' --max-time 2 https://pypi.tuna.tsinghua.edu.cn/simple/pip/ 2>/dev/null)" || TUNA_MS="9.0"
+    TUNA_MS="$(LC_ALL=C curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSI -o /dev/null -w '%{time_total}' --max-time 2 https://pypi.tuna.tsinghua.edu.cn/simple/pip/ 2>/dev/null)" || TUNA_MS="9.0"
     [ -n "$TUNA_MS" ] || TUNA_MS="9.0"
     if LC_ALL=C awk -v t="$TUNA_MS" -v p="$PYPI_MS" 'BEGIN{exit !((t + 0) < (p + 0) && (p + 0) > 0.5 && (t + 0) < 2.5)}' 2>/dev/null; then
       log "Detected faster regional PyPI mirror (Tsinghua); accelerating dependency install..."
@@ -692,14 +768,61 @@ if [ -z "${UV_DEFAULT_INDEX:-}" ] && [ -z "${UV_INDEX_URL:-}" ] && [ -z "${UV_OF
   fi
 fi
 if [ -n "$WHEELHOUSE" ]; then
+  # Explicit, trusted offline wheelhouses may contain a different release.
   "$UV_BIN" pip install --offline --no-index --find-links "$WHEELHOUSE" --only-binary :all: \
     --python "$RUNTIME_PY" --reinstall-package context-instrumentality "$WHEEL_PATH"
-elif [ -n "$PIP_INDEX_ARGS" ]; then
-  # shellcheck disable=SC2086
-  "$UV_BIN" pip install $PIP_INDEX_ARGS --python "$RUNTIME_PY" --reinstall-package context-instrumentality "$WHEEL_PATH" \
-    || "$UV_BIN" pip install --python "$RUNTIME_PY" --reinstall-package context-instrumentality "$WHEEL_PATH"
 else
-  "$UV_BIN" pip install --python "$RUNTIME_PY" --reinstall-package context-instrumentality "$WHEEL_PATH"
+  # Generated from uv.lock by scripts/sync_installer_requirements.py.
+  # Pin transitives as well as direct dependencies on every index, including retry.
+  cat > "$WORK_DIR/runtime.txt" <<'RAW_MEMORY_WHEELS'
+annotated-doc==0.0.7 --hash=sha256:6bc31bbbec6dfaaedc1676dbc11dbda96fe22a2b5c400e9ebad113fec44a9dc6
+annotated-types==0.8.0 --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
+anyio==4.16.0 --hash=sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026
+attrs==26.1.0 --hash=sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309
+backports-zstd==1.9.0 --hash=sha256:8b1de28c01cd0fb0e51bd818409c8ff55aadff618780b35c461fd81be215280d --hash=sha256:9b81b4ad566c338eaea844edeacd9b93d89383ea2bc184ad4bbf7362a04a08e3
+certifi==2026.11.20 --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f
+cffi==2.1.1 --hash=sha256:c8c69575568085ba0b1b10c0249d779a214aea6f6522e949a0fc9fb0fcb449d0 --hash=sha256:f81b3b8f3d4e343550fa4baa0e479bba9f2d29ce9c2e9b51d1ce1718d7442fcf
+click==8.5.1 --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37
+cryptography==46.0.7 --hash=sha256:462ad5cb1c148a22b2e3bcc5ad52504dff325d17daf5df8d88c17dda1f75f2a4 --hash=sha256:ea42cbe97209df307fdc3b155f1b6fa2577c0defa8f1f7d3be7d31d189108ad4
+fastapi==0.165.0 --hash=sha256:896f48462042bb4f162147eb8fac7e858753dc1f486765709baf105d70e4fc5b
+h11==0.16.0 --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86
+httpcore==1.0.9 --hash=sha256:2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55
+httpx-sse==0.4.3 --hash=sha256:0ac1c9fe3c0afad2e0ebb25a934a59f4c7823b60792691f779fad2c5568830fc
+httpx==0.28.1 --hash=sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad
+idna==3.20 --hash=sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c
+jsonschema-specifications==2025.9.1 --hash=sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe
+jsonschema==4.26.0 --hash=sha256:d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce
+mcp==1.30.0 --hash=sha256:666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ffc484d0
+opentelemetry-api==1.45.2 --hash=sha256:2cbd737377e710ee740d261c94e93fa0f08e6d037c18f17513cc0a2d94479a34
+packaging==26.3 --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
+pycparser==3.12 --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
+pydantic-core==2.50.5 --hash=sha256:24d23de96195ff9637e5940a7fbde3bea6a355b26fb5f491737dd803aa5d5a93 --hash=sha256:a9bcf23628860d5a90cacdc188ee3b7d0547a38eb985214f03e7002a6ca0e558
+pydantic-settings==2.16.3 --hash=sha256:d1db16a2d34006323a1b42c0640898da58adfbad7ec30baaa9e2b18aafc08999
+pydantic==2.14.4 --hash=sha256:653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc
+pyjwt==2.15.1 --hash=sha256:42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193
+python-dotenv==1.2.4 --hash=sha256:42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc
+python-multipart==0.0.34 --hash=sha256:ebacd224bd686eee2f9aa1066a657affe07435a185834e05e5235e2e59173e91
+pyyaml==6.0.4 --hash=sha256:1088ad740f50c13178dad16fbc2fa1f634c791d42c7009fdb390e38e5b90b788 --hash=sha256:4d30c2f186612bd2f9f07c08a4c96721af59cfc8da3ec7cb27dfa2834e8bb019
+referencing==0.37.0 --hash=sha256:381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231
+rpds-py==2026.9.1 --hash=sha256:50906f5aea24b5a865cbd0a589698288631d9f3a54c3a937c83aefa95a0d14af --hash=sha256:e21c1429e205828ea886a2293a4a2c8e01f4c25d9893ca330e97a6cf73f52e7b
+sse-starlette==3.7.1 --hash=sha256:c1bb3af0508c6c24cd4ab6257047654bbec01456a424bed36b36e8020cd7a37f
+starlette==1.10.0 --hash=sha256:478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4
+typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+typing-inspection==0.4.5 --hash=sha256:bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39
+uvicorn==0.54.0 --hash=sha256:505bdb0f318731d45f1f712071fc781a8981f6847a31c902c9f5e652d4f67faf
+RAW_MEMORY_WHEELS
+  # fetch_asset verified the downloaded core wheel against its release sidecar.
+  core_sha="$(shasum -a 256 < "$WHEEL_PATH")"
+  printf '%s --hash=sha256:%s\n' "$WHEEL_PATH" "${core_sha%% *}" >> "$WORK_DIR/runtime.txt"
+  pip_args=(--python "$RUNTIME_PY" --reinstall-package context-instrumentality
+            --only-binary :all: --require-hashes -r "$WORK_DIR/runtime.txt")
+  if [ -n "$PIP_INDEX_ARGS" ]; then
+    # shellcheck disable=SC2086
+    "$UV_BIN" pip install $PIP_INDEX_ARGS "${pip_args[@]}" \
+      || "$UV_BIN" pip install "${pip_args[@]}"
+  else
+    "$UV_BIN" pip install "${pip_args[@]}"
+  fi
 fi
 ok "Installed context-instrumentality into ${RUNTIME_DIR}"
 
@@ -731,7 +854,7 @@ if [ "$ARCH" = "arm64" ]; then
   codesign --verify --deep --strict "$APPS_DIR/Raw Memory.app"
   ok "Installed & verified: $APPS_DIR/Raw Memory.app"
 else
-  log "Skipping Raw Memory.app (Apple Silicon only); will configure persistent macOS background LaunchAgents (app.rawmemory.workbench + app.rawmemory.collectors)."
+  log "Skipping Raw Memory.app and Clip for Agent.app (Apple silicon only)."
 fi
 
 # 5. Install Clip for Agent.app (optional companion, enabled by default)
@@ -843,11 +966,31 @@ fi
 COMMITTED=1
 
 # 8b. Install nightly AutoDream LaunchAgent on live default macOS installs (non-fatal)
-if [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ "$DATA_DIR" = "$HOME/.local/share/context-hub-v2" ]; then
+if [ "$REGISTER_SERVICES" -eq 1 ]; then
   if "$RUNTIME_PY" -c "import sys; from pathlib import Path; from context_collectors.service import sync_dream_launchagent; sync_dream_launchagent(data_dir=Path(sys.argv[1]), load=True)" "$DATA_DIR" >/dev/null 2>&1; then
     ok "Configured nightly AutoDream schedule (app.rawmemory.dream.plist)"
   fi
 fi
+
+workbench_ready() {
+  # A 200 from another local service or a different library is not proof.
+  curl -q --noproxy '*' -fsS --max-time 1 --max-filesize 65536 \
+    "http://127.0.0.1:8765/api/v2/health" 2>/dev/null | \
+    "$ARCHIVE_PY" -I -c '
+import json, os, sys
+try:
+    h = json.loads(sys.stdin.buffer.read(65537))
+    valid = (
+        h.get("status") == "ok" and h.get("service") == "raw-memory-workbench"
+        and h.get("engine_host_mode") == sys.argv[1]
+        and os.path.samefile(h.get("data_dir", ""), sys.argv[2])
+        and h.get("version") == sys.argv[3].split("-")[1]
+    )
+except Exception:
+    valid = False
+sys.exit(0 if valid else 1)
+' "$1" "$DATA_DIR" "$WHEEL_FILE"
+}
 
 # 9. Launch Raw Memory.app (Apple Silicon) or install persistent LaunchAgents (Intel Mac), wait up to 20s for :8765
 WORKBENCH_LIVE=0
@@ -855,12 +998,14 @@ APP_LAUNCHED=0
 LAUNCHAGENT_LIVE=0
 if [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" = "arm64" ] && [ -d "$APPS_DIR/Raw Memory.app" ]; then
   log "Launching Raw Memory.app (first-time cold start may take 5-15s)..."
-  if open -a "$APPS_DIR/Raw Memory.app" --args --open-workbench 2>/dev/null; then
+  # LaunchServices does not reliably inherit the invoking shell environment.
+  launch_data_dir="$(cd "$DATA_DIR" && pwd -P)"
+  if open -a "$APPS_DIR/Raw Memory.app" --env "CONTEXT_HUB_DATA_DIR=$launch_data_dir" --args --open-workbench 2>/dev/null; then
     APP_LAUNCHED=1
   fi
   sleep 1
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
-    if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:8765/api/v2/health" >/dev/null 2>&1; then
+    if workbench_ready app-owned; then
       WORKBENCH_LIVE=1
       break
     fi
@@ -872,14 +1017,14 @@ if [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" = "arm64" ] && [ -d "$APPS_DIR/Raw Memory
       open "http://127.0.0.1:8765/#agents" 2>/dev/null || true
     fi
   else
-    warn "Raw Memory.app is still starting (:8765). If no window appeared, click the Raw Memory icon in the top-right menu bar -> Open Workbench."
+    warn "Could not verify the installed Workbench at :8765. Check for another running engine, then use the Raw Memory menu bar icon to open Workbench."
   fi
-elif [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" != "arm64" ] && [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ "$DATA_DIR" = "$HOME/.local/share/context-hub-v2" ]; then
+elif [ "$ARCH" != "arm64" ] && [ "$REGISTER_SERVICES" -eq 1 ]; then
   log "Installing & starting persistent macOS background services (app.rawmemory.workbench + app.rawmemory.collectors)..."
   if "$RUNTIME_DIR/bin/raw-collectors" --data-dir "$DATA_DIR" service install --port 8765 >/dev/null 2>&1; then
     sleep 1
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
-      if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:8765/api/v2/health" >/dev/null 2>&1; then
+      if workbench_ready standalone; then
         WORKBENCH_LIVE=1
         LAUNCHAGENT_LIVE=1
         break
@@ -890,7 +1035,7 @@ elif [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" != "arm64" ] && [ "$APPS_DIR_CUSTOM" -e
       ok "Persistent macOS background services are LIVE at http://127.0.0.1:8765/ (auto-starts on login)"
       open "http://127.0.0.1:8765/#agents" 2>/dev/null || true
     else
-      warn "Background LaunchAgents installed, waiting for :8765 to come up. Check ${DATA_DIR}/logs/workbench.err.log if needed."
+      warn "Background LaunchAgents installed. Could not verify the installed Workbench at :8765. Check ${DATA_DIR}/logs/workbench.err.log if needed."
     fi
   else
     warn "Could not auto-register macOS LaunchAgents. Run: ${BIN_DIR}/raw-collectors service install --port 8765"
@@ -902,23 +1047,29 @@ echo "============================================================"
 echo "  ✅ Raw Memory 安装完成！ (${RELEASE_TAG})"
 echo "============================================================"
 echo ""
-echo "  👉 只需要做 1 步即可开始使用："
-if [ "$WORKBENCH_LIVE" -eq 1 ] && [ "$APP_LAUNCHED" -eq 1 ]; then
-echo "     在刚刚弹出的 Raw Memory 窗口里（或浏览器访问 http://127.0.0.1:8765/），"
+if [ "$NO_LAUNCH" -eq 1 ]; then
+  echo "  已按要求跳过启动和后台任务注册。"
+  echo "  在终端检查命令行工具：\"$RUNTIME_DIR/bin/raw-memory\" --version"
+elif [ "$WORKBENCH_LIVE" -eq 1 ] && [ "$APP_LAUNCHED" -eq 1 ]; then
+  echo "  在 Raw Memory 窗口中打开工作台，或访问 http://127.0.0.1:8765/ 。"
 elif [ "$WORKBENCH_LIVE" -eq 1 ] && [ "$LAUNCHAGENT_LIVE" -eq 1 ]; then
-echo "     后台常驻服务已自动启动，直接在浏览器访问 http://127.0.0.1:8765/ ，"
+  echo "  后台服务已启动。请在浏览器访问 http://127.0.0.1:8765/ 。"
 else
-echo "     浏览器打开 http://127.0.0.1:8765/#agents （或点右上角菜单栏 Raw Memory 图标），"
+  echo "  工作台启动后，请在浏览器访问 http://127.0.0.1:8765/ 。"
 fi
-echo "     找到你常用的 AI（Claude Code / Cursor / Codex 等），点一下「一键接入」即可！"
 echo ""
+echo "  选择采集来源，在工作台「接入 Agent」里手动连接本机助手，即可按需检索新记录。"
+echo "  可暂停采集、排除网站或会话，已保存的记录可单独撤回。"
+echo "  安装不会自动接入助手。远程访问需单独授权。"
+echo "  Choose your sources. In Workbench → Connect Agents, manually connect a local assistant to search new records."
+echo "  Pause capture, exclude sites or chats, or withdraw saved records. Remote access needs separate authorization."
 if [ "$ARCH" = "arm64" ]; then
 echo "  💡 以后随时可从 Mac 右上角菜单栏的 Raw Memory 图标打开工作台。"
 echo "     建议在首次引导或菜单栏中开启「登录时自动启动」，重启电脑后自动后台守护，无需终端命令。"
 elif [ "$WORKBENCH_LIVE" -eq 1 ] && [ "$LAUNCHAGENT_LIVE" -eq 1 ]; then
 echo "  💡 已配置 macOS 后台常驻服务（LaunchAgent），关闭终端与重启电脑后均会自动保持运行。"
 else
-echo "  💡 如需免终端后台常驻与开机自启，请执行：${BIN_DIR}/raw-collectors service install --port 8765"
+printf '  💡 如需后台常驻与开机自启，请执行：%q --data-dir %q service install --port 8765\n' "${BIN_DIR}/raw-collectors" "$DATA_DIR"
 fi
 echo ""
 echo "  ── 以下均为可选增强，用顺手后再按需开启（现在完全不用管）──"

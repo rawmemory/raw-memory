@@ -1322,6 +1322,8 @@ def test_mobile_export_fails_closed_409_on_taint_mutation_and_sidecar_changes(
         try:
             ids = _seed_store(store)
             now = now_ms()
+            # Begin with a previously exportable episode. Newly captured
+            # focus is device-bound, so it cannot seed a public snapshot.
             ep_res = store.ingest_event(
                 RawEventIn(
                     source="window",
@@ -1334,8 +1336,10 @@ def test_mobile_export_fails_closed_409_on_taint_mutation_and_sidecar_changes(
                     context={"session_id": "ep-taint-sess"},
                     provenance=Provenance(connector="focus.native", source_id="win-taint-1"),
                     privacy=Privacy(tier="shareable"),
-                )
+                ),
+                write_l0=False,
             )
+            assert not ep_res["event"]["privacy"].get("device_bound")
             ids["ep_open"] = ep_res["event"]["episode_id"]
             if setup_narrative:
                 save_audio_moments(
@@ -1381,6 +1385,7 @@ def test_mobile_export_fails_closed_409_on_taint_mutation_and_sidecar_changes(
 
             def _wrapped(*args, **kwargs):
                 res = real_render(*args, **kwargs)
+                assert ids["ep_open"] in res["_snapshot_guard"].exported_episodes
                 if strip_guard:
                     res.pop("_snapshot_guard", None)
                 mutate_fn(store, ids)
@@ -1395,9 +1400,7 @@ def test_mobile_export_fails_closed_409_on_taint_mutation_and_sidecar_changes(
             monkeypatch.setattr(mobile_export, "_render_snapshot", real_render)
             store.close()
 
-    def taint_open_episode_local_only(store: HubStore, ids: dict[str, str]) -> None:
-        # Append a shareable event to ep_open, then downgrade THAT newly appended member
-        # to local_only (so original cited raw rows didn't change, yet ep_open is now tainted!)
+    def append_focus(store: HubStore, ids: dict[str, str], *, live: bool) -> str:
         now = now_ms()
         appended = store.ingest_event(
             RawEventIn(
@@ -1411,10 +1414,20 @@ def test_mobile_export_fails_closed_409_on_taint_mutation_and_sidecar_changes(
                 context={"session_id": "ep-taint-sess"},
                 provenance=Provenance(connector="focus.native", source_id="win-taint-priv"),
                 privacy=Privacy(tier="shareable"),
-            )
+            ),
+            write_l0=live,
         )
         assert appended["event"]["episode_id"] == ids["ep_open"]
-        store.update_raw_privacy(appended["event"]["id"], "local_only")
+        assert bool(appended["event"]["privacy"].get("device_bound")) is live
+        return appended["event"]["id"]
+
+    def taint_open_episode_local_only(store: HubStore, ids: dict[str, str]) -> None:
+        # Exercise a historical shareable member being explicitly restricted.
+        store.update_raw_privacy(append_focus(store, ids, live=False), "local_only")
+
+    def taint_open_episode_device_bound(store: HubStore, ids: dict[str, str]) -> None:
+        # A live member alone must invalidate an already rendered episode.
+        append_focus(store, ids, live=True)
 
     def taint_open_episode_direct_link(store: HubStore, ids: dict[str, str]) -> None:
         # Directly link an existing local_only raw_event into episode_events without updating
@@ -1469,6 +1482,7 @@ def test_mobile_export_fails_closed_409_on_taint_mutation_and_sidecar_changes(
         )
 
     _run_case(taint_open_episode_local_only)
+    _run_case(taint_open_episode_device_bound)
     _run_case(taint_open_episode_direct_link)
     _run_case(edit_episode_title)
     _run_case(edit_voice_transcript)
@@ -1694,6 +1708,17 @@ def test_mobile_export_409_on_same_ms_profile_edit_and_revert_dream_diff(
                 (ids2["m_commit"], json.dumps([ids2["ev_pub"]]), now_ms()),
             )
         real_render2 = mobile_export._render_snapshot
+        synced_after_commit = []
+        sync_markdown = store2.sync_markdown_memory_layer
+
+        def _verify_after_commit(**options):
+            assert store2._batch.conn is None
+            result = sync_markdown(**options)
+            if not options:
+                synced_after_commit.append(True)
+            return result
+
+        monkeypatch.setattr(store2, "sync_markdown_memory_layer", _verify_after_commit)
 
         def _revert_during_render(*args, **kwargs):
             res = real_render2(*args, **kwargs)
@@ -1706,6 +1731,7 @@ def test_mobile_export_409_on_same_ms_profile_edit_and_revert_dream_diff(
             export_mobile_snapshot(store2, out2)
         assert exc2.value.status == 409
         assert not (out2 / "snapshot_manifest.json").exists()
+        assert synced_after_commit == [True]
         with store2._tx(False) as conn:
             row = conn.execute(
                 "SELECT body, revision FROM memories WHERE id=?", (ids2["m_commit"],)

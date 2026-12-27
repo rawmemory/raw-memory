@@ -162,7 +162,7 @@ afterEach(() => {
 
 describe('Wave 3O-3: Bounded AbortSignal.timeout on all 7 loopback fetch sites', () => {
   it('1. GET_RELATED (fetchRelated) passes AbortSignal.timeout and fails cleanly when /api/v2/related stalls', async () => {
-    const { env } = await setupBackgroundEnv({ enabled: true });
+    const { env } = await setupBackgroundEnv({ enabled: true, sidebarEnabled: true, vaultExtensionToken: 'test-pair' });
     const origTimeout = AbortSignal.timeout.bind(AbortSignal);
     const timeoutCalls: number[] = [];
     vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
