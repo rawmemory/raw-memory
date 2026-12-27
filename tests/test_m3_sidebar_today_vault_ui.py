@@ -136,6 +136,7 @@ const dom = new JSDOM(data.html, {
       const u = String(url);
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
       if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: { returned: 42, memories_active: 18 } });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         win.__atlasCalls.push(u);
         return ok({
@@ -493,6 +494,7 @@ const dom = new JSDOM(data.html, {
         });
       }
       if (u.startsWith('/api/v1/dream/runs')) return ok({ runs: [] });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
       if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
       if (u.startsWith('/api/agents/status')) return ok({ clients: [{ id: 'antigravity', name: 'Antigravity', connected: true }], connected_count: 1, installed_count: 1 });
@@ -777,6 +779,7 @@ const dom = new JSDOM(data.html, {
           ],
         });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         return ok({
           summary: { active_total: 2, memories_count: 2, decisions_count: 0, global_count: 2, project_count: 0, ephemeral_count: 0, dormant_count: 0, archived_count: 0 },
@@ -1174,6 +1177,7 @@ const dom = new JSDOM(data.html, {
         });
       }
       if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
       if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
       if (u.startsWith('/api/agents/status')) return ok({ clients: [], connected_count: 1, installed_count: 1 });
@@ -1396,6 +1400,7 @@ const dom = new JSDOM(data.html, {
       if (u.startsWith('/api/v1/dream/lifecycle')) return ok({ summary: {}, expiring_soon: [], expired_or_decayed: [], conflicts: [], procedural_candidates: [], active_procedural: [] });
       if (u.startsWith('/api/v1/feed/memory-diffs')) return ok({ batches: [] });
       if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         return ok({
           user_profile: { static_traits: ['偏好清爽单层卡片'], dynamic_focus: [{ project: 'workspace-ui', text: '走查展开态间距' }] },
@@ -2014,6 +2019,7 @@ const dom = new JSDOM(data.html, {
       if (u.startsWith('/api/v1/connect/overview')) return ok({ ok: true, sources: { active_count: 0, items: [] }, local: { connected_count: 0, detected_count: 0, clients: [] }, remote: { running: false, grants: [], recent_audit: [] } });
       if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
       if (u.startsWith('/api/plugins')) return ok({ plugins: [] });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
       if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
       return ok({});
@@ -2384,6 +2390,7 @@ const dom = new JSDOM(html, {
       if (u.startsWith('/api/v1/connect/overview')) return ok({ ok: true, sources: { active_count: 0, items: [] }, local: { connected_count: 0, detected_count: 0, clients: [] }, remote: { running: false, grants: [], recent_audit: [] } });
       if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
       if (u.startsWith('/api/plugins')) return ok({ plugins: [] });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
       if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
       return ok({});

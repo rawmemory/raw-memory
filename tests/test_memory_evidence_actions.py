@@ -471,6 +471,7 @@ const dom = new JSDOM(data.html, {
           doctors: {},
         });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         return ok({
           user_profile: { static_traits: [], dynamic_focus: [] },
@@ -806,6 +807,7 @@ const dom = new JSDOM(data.html, {
       if (u === '/api/timeline/memory/feedback') {
         return ok({ ok: true });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         return ok({
           user_profile: { static_traits: [], dynamic_focus: [] },
@@ -1002,6 +1004,7 @@ const dom = new JSDOM(data.html, {
       if (u === '/api/timeline/memory/feedback') {
         return ok({ ok: true });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         const sp = new win.URLSearchParams(u.split('?')[1] || '');
         const q = (sp.get('q') || '').trim();
@@ -1367,6 +1370,7 @@ const dom = new JSDOM(data.html, {
     win.fetch = async (url) => {
       const u = String(url);
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         // Simulate asynchronous network latency on cold start
         await new Promise((r) => setTimeout(r, 40));

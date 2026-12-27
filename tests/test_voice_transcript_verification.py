@@ -533,6 +533,7 @@ const dom = new JSDOM(data.html, {
           ],
         });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         return ok({
           user_profile: {},

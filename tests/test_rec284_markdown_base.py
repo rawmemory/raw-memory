@@ -546,6 +546,7 @@ const dom = new JSDOM(payload.html, {
           evidence_total: 1,
         });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         return ok({
           user_profile: { profile_key: 'self', static_traits: ['## **后端能力层优先**'], dynamic_focus: [] },

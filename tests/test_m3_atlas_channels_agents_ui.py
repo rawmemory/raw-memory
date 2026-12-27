@@ -138,6 +138,7 @@ const dom = new JSDOM(data.html, {
     win.fetch = async (url) => {
       const u = String(url);
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         return ok({
           user_profile: { static_traits: ['偏好克制单层卡片'], dynamic_focus: [{ project: 'atlas-ui', text: '收官 Track A Phase 3' }] },
@@ -441,6 +442,7 @@ const dom = new JSDOM(data.html, {
           ],
         });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
       if (u.startsWith('/api/memory/graph')) return ok({ mode: 'ego', nodes: [], edges: [], stats: {} });
       if (u.startsWith('/api/memory/provenance/')) return ok({ target: { id: 'raw_voice_1' }, derived_memories: [] });
@@ -556,6 +558,7 @@ const dom = new JSDOM(data.html, {
           ],
         });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         return ok({
           user_profile: {},
@@ -912,6 +915,7 @@ const dom = new JSDOM(data.html, {
       }
       if (u.startsWith('/api/agents/status')) return ok({ clients: [], connected_count: 0, installed_count: 0 });
       if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
       if (u.startsWith('/api/vault/status')) return ok({ initialized: true, unlocked: false, pending_requests: [], pending_requests_count: 0 });
       if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
@@ -1258,6 +1262,7 @@ const dom = new JSDOM(data.html, {
           ],
         });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
       if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
       if (u.startsWith('/api/v1/feed/memory-diffs')) return ok({ batches: [] });

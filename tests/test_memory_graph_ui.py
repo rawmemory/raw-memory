@@ -564,6 +564,7 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
       win.requestAnimationFrame = (cb) => setTimeout(cb, 0);
       win.fetch = async (url) => {
         const u = String(url);
+        if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
         if (u.startsWith('/api/memory/atlas')) {
           return { ok: true, status: 200, json: async () => fixture.atlas };
         }

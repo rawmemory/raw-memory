@@ -179,6 +179,7 @@ const dom = new JSDOM(data.html, {
       if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
       if (u.startsWith('/api/plugins')) return ok({ plugins: [] });
       if (u.startsWith('/api/vault/status')) return ok({ initialized: false, unlocked: false, pending_requests: [] });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
       if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
       if (u.startsWith('/api/v1/feed/memory-diffs')) return ok({ batches: [] });
@@ -407,6 +408,7 @@ const dom = new JSDOM(data.html, {
         });
       }
       if (u.startsWith('/api/debug/overview')) return ok({ projects: [{ project: 'alpha-core', event_count: 80 }] });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: { 'alpha-core': {} } });
       if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
       if (u.startsWith('/api/plugins')) return ok({ plugins: [] });

@@ -592,6 +592,7 @@ const dom = new JSDOM(data.html, {
         data.atlas.memories.push(created);
         return ok({ ok: true, id: created.id });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok(data.atlas);
       if (u.startsWith('/api/memory/provenance/')) {
         return ok({ target_kind: 'memory', evidence_groups: [], shared_artifacts: [], supersession_chain: [] });
@@ -974,6 +975,7 @@ const dom = new JSDOM(data.html, {
     win.fetch = async (url) => {
       const u = String(url);
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok(data.atlas);
       if (u.startsWith('/api/memory/provenance/')) return ok({ target_kind: 'memory', evidence_groups: [], shared_artifacts: [] });
       return ok({ items: [], channels: [], plugins: [], clients: [], projects: [], summary: {} });
@@ -1122,6 +1124,7 @@ const dom = new JSDOM(data.html, {
     win.fetch = async (url) => {
       const u = String(url);
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
       return ok({});
     };
@@ -1262,6 +1265,7 @@ const dom = new JSDOM(data.html, {
     win.fetch = async (url) => {
       const u = String(url);
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         return ok({
           user_profile: {},
