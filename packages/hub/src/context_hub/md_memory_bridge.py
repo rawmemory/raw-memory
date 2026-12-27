@@ -57,6 +57,7 @@ from .md_memory import (
     _manifest_entry_for_card,
     _migrate_project_slug,
     _ms_to_date,
+    _norm_project_key,
     _now_iso,
     _one_line,
     _render_card_markdown,
@@ -693,12 +694,13 @@ def recall_markdown_memory(
     limit: int = 8,
     max_tokens: int = 1000,
     allow_local_only: bool = False,
+    _active_checked: bool = False,
 ) -> dict[str, Any]:
     """Read bounded durable memories, decisions, user profile, and project READMEs directly from `memory/`."""
     from .markdown_sync import estimate_text_tokens
 
     mem_dir = memory_root_dir(data_dir)
-    if not is_markdown_memory_active(data_dir):
+    if not _active_checked and not is_markdown_memory_active(data_dir):
         return {}
     try:
         ms = MarkdownMemoryStore(mem_dir)
@@ -713,7 +715,14 @@ def recall_markdown_memory(
     char_budget = max(120, min(token_cap * 3, 12_000))
     per_card_cap = max(80, min(600, char_budget // max(2, min(cap, 6))))
 
-    user_prof_card = ms.get_card("user/profile.md")
+    # Single active-card listing per recall: reused across profile, project README, search, and project index.
+    all_active_cards = ms.list_cards(allow_local_only=allow_local_only)
+    proj_filter = _norm_project_key(p_str)
+
+    user_prof_card = next(
+        (c for c in all_active_cards if c.rel_path == "user/profile.md"),
+        None,
+    )
     if user_prof_card is not None and (
         user_prof_card.status != "active"
         or _is_expired_date(user_prof_card.expires_at)
@@ -723,11 +732,11 @@ def recall_markdown_memory(
 
     proj_readme_card: MarkdownCard | None = None
     if p_str:
-        p_cards = ms.list_cards(
-            project=p_str,
-            kind="project",
-            allow_local_only=allow_local_only,
-        )
+        p_cards = [
+            c
+            for c in all_active_cards
+            if c.kind == "project" and _norm_project_key(c.project) == proj_filter
+        ]
         proj_readme_card = p_cards[0] if p_cards else None
         if proj_readme_card is not None and not allow_local_only and _is_local_only_card(proj_readme_card):
             proj_readme_card = None
@@ -741,6 +750,7 @@ def recall_markdown_memory(
             limit=fetch_cap,
             include_archived=False,
             allow_local_only=allow_local_only,
+            _candidates=all_active_cards,
         )
         cand_hits = list(hits)
         if p_str and len(cand_hits) < fetch_cap:
@@ -751,6 +761,7 @@ def recall_markdown_memory(
                 limit=fetch_cap,
                 include_archived=False,
                 allow_local_only=allow_local_only,
+                _candidates=all_active_cards,
             ):
                 if h.card.project is None and h.card.id not in seen_ids:
                     cand_hits.append(h)
@@ -774,17 +785,16 @@ def recall_markdown_memory(
             )
         )
     elif p_str or scope == "project":
-        raw_cards = [
-            (c, None, None, None)
-            for c in ms.list_cards(project=p_str, allow_local_only=allow_local_only)[:fetch_cap]
-        ]
+        proj_cards = (
+            [c for c in all_active_cards if _norm_project_key(c.project) == proj_filter]
+            if proj_filter is not None
+            else all_active_cards
+        )
+        raw_cards = [(c, None, None, None) for c in proj_cards[:fetch_cap]]
     else:
-        raw_cards = [
-            (c, None, None, None)
-            for c in ms.list_cards(allow_local_only=allow_local_only)[:fetch_cap]
-        ]
+        raw_cards = [(c, None, None, None) for c in all_active_cards[:fetch_cap]]
 
-    all_project_cards = ms.list_cards(kind="project", allow_local_only=allow_local_only)
+    all_project_cards = [c for c in all_active_cards if c.kind == "project"]
 
     # Single batched read-only L0 visibility/valid_until verification across all candidate cards.
     check_pool: list[MarkdownCard] = [c for c, _, _, _ in raw_cards]

@@ -2583,10 +2583,26 @@ def test_v2_25_scaffold_emits_safe_item_id_and_executes_multisource_find_related
     assert v40_active["item_id"] == v40_active["evidence_ids"][0]
     assert v40_active["include_timeline"] is True
 
-    # Run evaluate_personal_golden_set directly on the scaffolded V2-25 slot (both pack + mcp)
-    suite_v25_3src = _write_suite(tmp_path / "suite_v25_3src.json", [v25_3src])
+    # Raw unauthored `draft_ready` slot fails closed (`unauthored_draft`), then passes once authored!
+    suite_v25_3src_draft = _write_suite(tmp_path / "suite_v25_3src_draft.json", [v25_3src])
+    rep_3src_draft = evaluate_personal_golden_set(
+        hub_3src, bench_path=suite_v25_3src_draft, surface="both"
+    )
+    assert rep_3src_draft.total_cases == 2
+    assert rep_3src_draft.passed_cases == 0
+    assert rep_3src_draft.unauthored_draft_cases == 2
+    assert "unauthored_draft" in personal_gate_failures(rep_3src_draft, release=False)
+    assert "unauthored_draft" in personal_gate_failures(rep_3src_draft, release=True)
+
+    v25_3src_authored = {
+        **v25_3src,
+        "scaffold_status": "authored",
+        "must_include_any": ["NEB-701"],
+    }
+    suite_v25_3src = _write_suite(tmp_path / "suite_v25_3src.json", [v25_3src_authored])
     rep_3src = evaluate_personal_golden_set(hub_3src, bench_path=suite_v25_3src, surface="both")
     assert rep_3src.total_cases == 2
+    assert rep_3src.unauthored_draft_cases == 0
     assert rep_3src.passed_cases == 2, [c.model_dump() for c in rep_3src.cases]
     for c in rep_3src.cases:
         assert c.case_id == "V2-25"
@@ -2685,10 +2701,24 @@ def test_v2_25_scaffold_emits_safe_item_id_and_executes_multisource_find_related
     assert v25_2src["item_id"] in {ev_br, ev_ai}
     assert v25_2src["include_timeline"] is True
 
-    # Real live find_related on the 2-source anchor returns >= 2 distinct sources within <= 1600 tokens!
-    suite_v25_2src = _write_suite(tmp_path / "suite_v25_2src.json", [v25_2src])
+    # Raw draft fails closed; once authored, real live find_related returns >= 2 distinct sources <= 1600 tokens!
+    suite_v25_2src_draft = _write_suite(tmp_path / "suite_v25_2src_draft.json", [v25_2src])
+    rep_2src_draft = evaluate_personal_golden_set(
+        hub_2src, bench_path=suite_v25_2src_draft, surface="both"
+    )
+    assert rep_2src_draft.passed_cases == 0
+    assert rep_2src_draft.unauthored_draft_cases == 2
+    assert "unauthored_draft" in personal_gate_failures(rep_2src_draft, release=False)
+
+    v25_2src_authored = {
+        **v25_2src,
+        "scaffold_status": "authored",
+        "must_include_any": ["nebula-wal"],
+    }
+    suite_v25_2src = _write_suite(tmp_path / "suite_v25_2src.json", [v25_2src_authored])
     rep_2src = evaluate_personal_golden_set(hub_2src, bench_path=suite_v25_2src, surface="both")
     assert rep_2src.total_cases == 2
+    assert rep_2src.unauthored_draft_cases == 0
     assert rep_2src.passed_cases == 2, [c.model_dump() for c in rep_2src.cases]
     for c in rep_2src.cases:
         assert c.distinct_source_count == 2

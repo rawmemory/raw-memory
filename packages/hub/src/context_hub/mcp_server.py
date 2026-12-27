@@ -1101,12 +1101,12 @@ def execute_recall(
             if trimmed:
                 target["knowledge_vault"] = trimmed
 
-    def _fetch_markdown_memory(budget: int) -> dict[str, Any]:
+    def _fetch_markdown_memory(budget: int, *, active: bool | None = None) -> dict[str, Any]:
         if budget <= 0:
             return {}
         from .md_memory_bridge import is_markdown_memory_active, recall_markdown_memory
 
-        if not is_markdown_memory_active(store.data_dir):
+        if active is False or (active is None and not is_markdown_memory_active(store.data_dir)):
             return {}
         return recall_markdown_memory(
             store.data_dir,
@@ -1115,6 +1115,7 @@ def execute_recall(
             scope=sc,
             limit=8,
             max_tokens=budget,
+            _active_checked=True,
         )
 
     def _attach_markdown_pack(target: dict[str, Any], md_pack: dict[str, Any]) -> None:
@@ -1205,7 +1206,7 @@ def execute_recall(
         md_active = is_markdown_memory_active(store.data_dir)
         md_proj_cap = max(48, int(total_budget * 0.50))
         md_pack_raw = (
-            _fetch_markdown_memory(max(1600, total_budget))
+            _fetch_markdown_memory(max(1600, total_budget), active=True)
             if md_active
             else {}
         )
@@ -1263,7 +1264,7 @@ def execute_recall(
         md_active = is_markdown_memory_active(store.data_dir)
         md_rec_cap = max(48, int(total_budget * 0.30))
         md_pack_raw = (
-            _fetch_markdown_memory(max(1600, total_budget))
+            _fetch_markdown_memory(max(1600, total_budget), active=True)
             if md_active
             else {}
         )
@@ -1333,7 +1334,7 @@ def execute_recall(
     if md_active and md_cap > 0:
         # Fetch with a generous internal cap so `recall_markdown_memory` does not prematurely evict
         # matching cards due to uncompacted metadata/project-list overhead before wire compaction.
-        raw_md = _fetch_markdown_memory(max(1600, total_budget))
+        raw_md = _fetch_markdown_memory(max(1600, total_budget), active=True)
         if raw_md:
             raw_md_cards = [c for c in (raw_md.get("cards") or []) if isinstance(c, dict)]
             if q_str:
@@ -3063,6 +3064,7 @@ def build_mcp_server(
                 project=resolved_proj,
                 limit=8,
                 max_tokens=max_tokens,
+                _active_checked=True,
             )
             if md_pack:
                 pack["markdown_memory"] = md_pack
