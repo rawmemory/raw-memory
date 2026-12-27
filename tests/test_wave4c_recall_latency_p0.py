@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import sqlite3
@@ -420,6 +421,8 @@ def test_p0_1a_large_ai_chat_stratified_sampling_and_matrix_cache_invalidation(
         assert elapsed_ms < 250.0, f"Large ai_chat coverage cold miss too slow: {elapsed_ms:.1f}ms"
 
         # Verify `_load_semantic_matrix` skips `MAX(updated_at)` on warm cache hit, then detects external write
+        if importlib.util.find_spec("numpy") is None:
+            return
         with store._tx(False) as conn:
             ids1, _ = store._load_semantic_matrix(conn, "raw", model)
         assert len(ids1) == 220
