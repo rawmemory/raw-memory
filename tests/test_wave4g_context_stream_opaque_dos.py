@@ -89,7 +89,6 @@ def test_valid_opaque_handles_all_unsafe_classes_and_standard_ulids(tmp_path: Pa
         "opaque." + "0" * 64,
         synth_mobile,
         synth_uscc,
-        synth_api_key,
         near_ulid_bad_first,
         near_ulid_bad_char,
     ]
@@ -102,16 +101,17 @@ def test_valid_opaque_handles_all_unsafe_classes_and_standard_ulids(tmp_path: Pa
     for idx, rid in enumerate([*safe_ids, *unsafe_ids]):
         hub.ingest_event(_make_event(rid, ts + idx, f"body-{idx}"))
 
-    # Also test empty string ID via direct SQL (bypasses Pydantic min_length on RawEventIn).
+    # Legacy empty and key-shaped IDs must remain addressable only by an
+    # opaque handle. Current ingestion normalizes sensitive inbound identities.
     with hub._tx(True) as wconn:
-        wconn.execute(
+        wconn.executemany(
             """INSERT INTO raw_events (
                 id, source, connector, source_id, kind, t_start, t_end, t_observed,
                 privacy_tier, title, body_text, created_at, updated_at
-            ) VALUES ('', 'notes', 'test', 'empty-id-src', 'note', ?, ?, ?, 'shareable', '', '', ?, ?)""",
-            (ts, ts, ts, ts, ts),
+            ) VALUES (?, 'notes', 'test', ?, 'note', ?, ?, ?, 'shareable', '', '', ?, ?)""",
+            [(rid, f"legacy-{i}", ts, ts, ts, ts, ts) for i, rid in enumerate(("", synth_api_key))],
         )
-    unsafe_ids.append("")
+    unsafe_ids.extend(("", synth_api_key))
 
     with hub.read_snapshot() as conn:
         for rid in safe_ids:

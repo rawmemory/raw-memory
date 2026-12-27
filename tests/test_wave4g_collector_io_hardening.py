@@ -989,7 +989,7 @@ def test_browser_parse_bookmarks_blocks_symlinks_fifos_dirs_and_oversized(
 def test_browser_doctor_sync_and_snapshot_guard_hostile_files_while_preserving_profile_compat(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A. Legitimate profile & symlinked profile DIRECTORY both work seamlessly
+    # A. History aliases are supported, but bookmark imports require safe parent directories.
     profile_dir = tmp_path / "ChromeProfile" / "Default"
     profile_dir.mkdir(parents=True)
     db_path = profile_dir / "History"
@@ -997,13 +997,22 @@ def test_browser_doctor_sync_and_snapshot_guard_hostile_files_while_preserving_p
     _make_chromium_history_db(db_path)
     bm_path.write_bytes(_sample_bookmarks_json())
 
-    # Symlinked profile directory pointing to real Chromium user-data dir (legitimate compatibility!)
+    # History remains readable independently of bookmark eligibility.
     alias_root = tmp_path / "ChromeAlias"
     alias_root.symlink_to(profile_dir.parent, target_is_directory=True)
     discovered = discover_browser_sources(tmp_path / "empty_home", extra_paths=[alias_root])
     assert len(discovered) == 1
     assert discovered[0].bookmarks_path is not None
 
+    with closing(HubStore(tmp_path / "hub_browser_alias")) as store:
+        alias = BrowserHistoryCollector(sources=discovered, data_dir=tmp_path / "cfg_alias")
+        assert alias.doctor()["profiles"][0]["bookmarks_available"] is False
+        alias_report = run_collector(alias, DirectHubSink(store), HubCheckpointStore(store))
+        assert alias_report.created == 1
+        assert any(":bookmarks:" in error for error in alias_report.errors)
+
+    discovered = discover_browser_sources(tmp_path / "empty_home", extra_paths=[profile_dir.parent])
+    assert len(discovered) == 1
     with closing(HubStore(tmp_path / "hub_browser_ok")) as store:
         col_ok = BrowserHistoryCollector(sources=discovered, data_dir=tmp_path / "cfg_ok")
         doc_ok = col_ok.doctor()

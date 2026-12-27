@@ -1535,6 +1535,10 @@ class BrowserHistoryCollector:
                     err = "Invalid SQLite history header"
             except OSError as exc:
                 err = str(exc)
+            bookmarks_available = False
+            if src.bookmarks_path:
+                with suppress(OSError):
+                    bookmarks_available = _bookmark_stat(src.bookmarks_path).st_size <= MAX_BROWSER_BOOKMARKS_BYTES
             details.append(
                 {
                     "browser": src.browser,
@@ -1542,9 +1546,7 @@ class BrowserHistoryCollector:
                     "profile": src.profile,
                     "profile_ref": src.profile_ref,
                     "path": str(src.db_path),
-                    "bookmarks_available": bool(
-                        src.bookmarks_path and _is_regular_non_symlink(src.bookmarks_path)
-                    ),
+                    "bookmarks_available": bookmarks_available,
                     "last_modified_ms": mtime_ms,
                     "readable": ok,
                     "error": err,
