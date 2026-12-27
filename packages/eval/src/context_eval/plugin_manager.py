@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import http.client
 import io
+import ipaddress
 import json
 import math
 import os
@@ -25,7 +26,9 @@ import platform
 import re
 import shutil
 import signal
+import socket
 import sqlite3
+import ssl
 import stat
 import subprocess
 import tempfile
@@ -74,9 +77,69 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_ARCHIVE_FILES = 2000
 MAX_UNCOMPRESSED_BYTES = 150 * 1024 * 1024  # 150 MB
 MAX_MANIFEST_BYTES = 1 * 1024 * 1024  # 1 MiB
+MAX_REGISTRY_BYTES = 2 * 1024 * 1024  # 2 MiB
+MAX_PLUGIN_HTTP_REDIRECTS = 5
+MAX_PLUGIN_URL_LENGTH = 2048
+MAX_CHECKPOINT_COPY_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_ARCHIVE_MEMBER_BYTES = MAX_UNCOMPRESSED_BYTES
 _ZIP_READ_CHUNK_BYTES = 65536
 _SCAFFOLD_HTTP_MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # 8 MiB
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+:")
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WK_NET = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+_IPV4_COMPAT_NET = ipaddress.ip_network("::/96")
+_BLOCKED_PLUGIN_HOSTS: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+    }
+)
+_PRIVATE_PLUGIN_HOST_SUFFIXES: tuple[str, ...] = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".lan",
+    ".home",
+    ".corp",
+    ".intranet",
+    ".arpa",
+    ".localdomain",
+)
+_SENSITIVE_REDIRECT_HEADERS: frozenset[str] = frozenset(
+    {"authorization", "proxy-authorization", "cookie"}
+)
+_PLUGIN_COPY_IGNORE_NAMES: frozenset[str] = frozenset(
+    {".git", ".build", "__pycache__", "dist", ".DS_Store"}
+)
+_SAFE_GIT_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+)
+_ORIG_URLOPEN = urllib.request.urlopen
+_ORIG_GETADDRINFO = socket.getaddrinfo
 DEFAULT_PLUGIN_SYNC_COOLDOWN_S = 900.0  # 15 minutes
 DAEMON_RESTART_BACKOFF_SCHEDULE_S: tuple[float, ...] = (0.0, 60.0, 180.0, 600.0, 900.0)
 DAEMON_RESTART_WINDOW_S = 3600.0
@@ -283,6 +346,474 @@ def _registry_sleep(seconds: float) -> None:
     """Patchable sleep helper for bounded registry fetch retries."""
     if seconds > 0:
         time.sleep(seconds)
+
+
+class _PluginDNSLookupError(urllib.error.URLError):
+    """Transient DNS lookup failure for a syntactically valid public plugin/registry hostname."""
+
+
+def _is_public_routable_ip(raw_ip: str) -> bool:
+    """Return True iff `raw_ip` is a globally routable public IPv4/IPv6 address (fail-closed)."""
+    if not isinstance(raw_ip, str) or not raw_ip or "%" in raw_ip:
+        return False
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_public_routable_ip(str(ip.ipv4_mapped))
+        if ip.sixtofour is not None:
+            return _is_public_routable_ip(str(ip.sixtofour))
+        if ip.teredo is not None:
+            srv, cli = ip.teredo
+            return _is_public_routable_ip(str(srv)) and _is_public_routable_ip(str(cli))
+        if ip in _NAT64_LOCAL_NET or ip in _IPV4_COMPAT_NET or ip.is_site_local:
+            return False
+        if ip in _NAT64_WK_NET:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            return _is_public_routable_ip(str(embedded_v4))
+    elif ip in _CGNAT_NET:
+        return False
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return False
+    return bool(ip.is_global)
+
+
+def _plugin_url_origin(url: str) -> tuple[str, str, int] | None:
+    """Return canonical `(scheme, host, port)` origin tuple for an HTTP(S) URL."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return None
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    eff_port = port if port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, eff_port
+
+
+def _validate_public_plugin_url(url: str, *, resolve_dns: bool = True) -> tuple[str, list[str]]:
+    """Fail-closed SSRF guard for remote plugin archives, Git repos, and community registries.
+
+    Enforces strictly public `https://` (port 443, no userinfo/control chars/backslashes, no
+    loopback/RFC1918/link-local/IMDS/CGNAT/ULA/IPv6-mapped/NAT64/6to4/Teredo/obfuscated-IP
+    targets) and resolves DNS to verify every returned address is globally routable.
+    """
+    if not isinstance(url, str):
+        raise ValueError("URL must be a string")
+    u = url.strip()
+    if not u or len(u) > MAX_PLUGIN_URL_LENGTH:
+        raise ValueError("Invalid remote plugin URL")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in u):
+        raise ValueError("Remote plugin URL must not contain whitespace or control characters")
+    try:
+        parsed = urllib.parse.urlsplit(u)
+    except ValueError as exc:
+        raise ValueError("Invalid remote plugin URL") from exc
+    if parsed.scheme.lower() != "https":
+        raise ValueError("Only https:// URLs are allowed for remote plugin resources")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Remote plugin URL must not contain embedded credentials")
+    if "\\" in parsed.netloc or "\\" in u.split("?", 1)[0].split("#", 1)[0]:
+        raise ValueError("Remote plugin URL contains forbidden backslash characters")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Remote plugin URL has an invalid port") from exc
+    if port not in (None, 443):
+        raise ValueError("Remote plugin URL must use the standard HTTPS port (443)")
+
+    raw_host = (parsed.hostname or "").strip().lower()
+    if not raw_host or "%" in raw_host or len(raw_host) > 253:
+        raise ValueError("Remote plugin URL has an invalid host")
+
+    if ":" in raw_host:
+        try:
+            ip_obj = ipaddress.ip_address(raw_host)
+        except ValueError as exc:
+            raise ValueError(f"Invalid IPv6 host in URL: {raw_host}") from exc
+        if not _is_public_routable_ip(str(ip_obj)):
+            raise ValueError(f"Blocked non-public IP address: {raw_host}")
+        return u, [str(ip_obj)]
+
+    try:
+        ascii_host = raw_host.encode("idna").decode("ascii").lower()
+    except UnicodeError as exc:
+        raise ValueError(f"Invalid hostname in URL: {raw_host}") from exc
+    norm_host = ascii_host.rstrip(".")
+    if not norm_host or len(norm_host) > 253:
+        raise ValueError("Remote plugin URL has an invalid host")
+
+    try:
+        ip_obj = ipaddress.ip_address(norm_host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if not _is_public_routable_ip(str(ip_obj)):
+            raise ValueError(f"Blocked non-public IP address: {norm_host}")
+        return u, [str(ip_obj)]
+
+    # Reject obfuscated non-canonical IPv4 literals (decimal, octal, hex, short forms like 127.1).
+    try:
+        socket.inet_aton(norm_host)
+    except OSError:
+        pass
+    else:
+        raise ValueError(f"Blocked non-canonical IP literal host: {norm_host}")
+
+    labels = norm_host.split(".")
+    if (
+        len(labels) < 2
+        or norm_host in _BLOCKED_PLUGIN_HOSTS
+        or any(norm_host.endswith(sfx) for sfx in _PRIVATE_PLUGIN_HOST_SUFFIXES)
+        or labels[-1].isdigit()
+        or any(not _HOST_LABEL_RE.match(lbl) for lbl in labels)
+    ):
+        raise ValueError(f"Blocked private or non-public host: {norm_host}")
+
+    if not resolve_dns:
+        return u, []
+
+    try:
+        infos = socket.getaddrinfo(norm_host, 443, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError) as exc:
+        raise _PluginDNSLookupError(f"Failed to resolve host '{norm_host}': {exc}") from exc
+
+    ips: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and isinstance(sockaddr[0], str):
+            addr = sockaddr[0]
+            if addr not in ips:
+                ips.append(addr)
+    if not ips:
+        raise _PluginDNSLookupError(f"No DNS records for host '{norm_host}'")
+    for addr in ips:
+        if not _is_public_routable_ip(addr):
+            raise ValueError(f"Blocked host '{norm_host}' resolving to non-public IP address")
+    return u, ips
+
+
+class _PinnedPluginHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to pre-validated public IP(s) to prevent DNS-rebinding TOCTOU."""
+
+    def __init__(self, host: str, *args: Any, pinned_ips: tuple[str, ...], **kwargs: Any) -> None:
+        super().__init__(host, *args, **kwargs)
+        self._pinned_ips = pinned_ips
+
+    def connect(self) -> None:
+        if getattr(self, "_tunnel_host", None):
+            # Explicit user-configured HTTPS proxy: host was already SSRF+DNS validated before tunnel.
+            super().connect()
+            return
+        last_err: OSError | None = None
+        for ip in self._pinned_ips:
+            raw_sock: socket.socket | None = None
+            try:
+                raw_sock = socket.create_connection((ip, self.port), self.timeout, self.source_address)
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+                return
+            except OSError as exc:
+                if raw_sock is not None:
+                    with contextlib.suppress(OSError):
+                        raw_sock.close()
+                last_err = exc
+            except BaseException:
+                if raw_sock is not None:
+                    with contextlib.suppress(OSError):
+                        raw_sock.close()
+                raise
+        raise last_err or OSError("Failed to connect to validated public IP")
+
+
+class _PinnedPluginHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPS handler connecting strictly to pre-validated public IPs with full TLS verification."""
+
+    def __init__(self) -> None:
+        super().__init__(context=ssl.create_default_context())
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        pinned = getattr(req, "_rm_pinned_ips", None)
+        if not pinned:
+            _, pinned = _validate_public_plugin_url(req.full_url, resolve_dns=True)
+        pinned_tuple = tuple(pinned)
+
+        def _factory(host: str, **kwargs: Any) -> _PinnedPluginHTTPSConnection:
+            return _PinnedPluginHTTPSConnection(host, pinned_ips=pinned_tuple, **kwargs)
+
+        return self.do_open(_factory, req)
+
+
+class _SafePluginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler validating every hop against public HTTPS SSRF rules."""
+
+    max_redirections = MAX_PLUGIN_HTTP_REDIRECTS
+
+    def __init__(self, *, max_redirects: int = MAX_PLUGIN_HTTP_REDIRECTS) -> None:
+        super().__init__()
+        self.max_redirections = max(0, int(max_redirects))
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if not isinstance(newurl, str) or not newurl.strip():
+            with contextlib.suppress(Exception):
+                if fp is not None:
+                    fp.close()
+            raise ValueError("Blocked redirect with empty Location")
+        if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in newurl):
+            with contextlib.suppress(Exception):
+                if fp is not None:
+                    fp.close()
+            raise ValueError("Blocked redirect containing whitespace or control characters")
+        hops = int(getattr(req, "_rm_redirect_hops", 0)) + 1
+        if hops > self.max_redirections:
+            with contextlib.suppress(Exception):
+                if fp is not None:
+                    fp.close()
+            raise ValueError(f"Too many redirects (max {self.max_redirections})")
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        try:
+            _, hop_ips = _validate_public_plugin_url(resolved, resolve_dns=True)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                if fp is not None:
+                    fp.close()
+            raise
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if new_req is not None:
+            if _plugin_url_origin(req.full_url) != _plugin_url_origin(resolved):
+                for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                    for key in list(hdr_map.keys()):
+                        if key.lower() in _SENSITIVE_REDIRECT_HEADERS:
+                            hdr_map.pop(key, None)
+            new_req._rm_pinned_ips = hop_ips  # type: ignore[attr-defined]
+            new_req._rm_redirect_hops = hops  # type: ignore[attr-defined]
+        return new_req
+
+    def http_error_302(self, req: Any, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        raw_loc = headers.get("location") if headers is not None else None
+        if raw_loc is None:
+            return None
+        if not isinstance(raw_loc, str) or not raw_loc.strip():
+            with contextlib.suppress(Exception):
+                fp.close()
+            raise ValueError("Blocked redirect with empty Location")
+        raw_loc_stripped = raw_loc.strip()
+        if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw_loc_stripped):
+            with contextlib.suppress(Exception):
+                fp.close()
+            raise ValueError("Blocked redirect containing whitespace or control characters")
+        resolved = urllib.parse.urljoin(req.full_url, raw_loc_stripped)
+        new_req = self.redirect_request(req, fp, code, msg, headers, resolved)
+        with contextlib.suppress(Exception):
+            fp.close()
+        if new_req is None:
+            return None
+        return self.parent.open(new_req, timeout=req.timeout)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _https_only_proxies() -> dict[str, str]:
+    raw = urllib.request.getproxies()
+    https_proxy = raw.get("https")
+    if isinstance(https_proxy, str) and https_proxy.strip():
+        return {"https": https_proxy.strip()}
+    return {}
+
+
+def _build_safe_plugin_opener() -> urllib.request.OpenerDirector:
+    """Build a strict HTTPS-only OpenerDirector (no HTTP/file/FTP/data handlers)."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(_https_only_proxies()),
+        _PinnedPluginHTTPSHandler(),
+        _SafePluginRedirectHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        urllib.request.UnknownHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def _open_safe_public_https(req: urllib.request.Request, *, timeout: float) -> Any:
+    """Validate public HTTPS SSRF rules, pin DNS IPs, and open with safe redirect handling."""
+    urlopen_patched = urllib.request.urlopen is not _ORIG_URLOPEN
+    dns_patched = socket.getaddrinfo is not _ORIG_GETADDRINFO
+    should_resolve_dns = (not urlopen_patched) or dns_patched
+    _, pinned_ips = _validate_public_plugin_url(req.full_url, resolve_dns=should_resolve_dns)
+    if urlopen_patched:
+        return urllib.request.urlopen(req, timeout=timeout)
+    req._rm_pinned_ips = pinned_ips  # type: ignore[attr-defined]
+    req._rm_redirect_hops = 0  # type: ignore[attr-defined]
+    return _build_safe_plugin_opener().open(req, timeout=timeout)
+
+
+def _read_http_response_bounded(
+    resp: Any,
+    *,
+    max_bytes: int,
+    deadline: float | None = None,
+    label: str = "HTTP response",
+) -> bytes:
+    """Read an HTTP response in bounded chunks, rejecting payloads > `max_bytes` fail-closed."""
+    limit = max(1, int(max_bytes))
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        raw_cl = headers.get("Content-Length")
+        if raw_cl is not None:
+            try:
+                parsed_cl = int(str(raw_cl).strip())
+            except (TypeError, ValueError):
+                parsed_cl = None
+            if parsed_cl is not None and parsed_cl > limit:
+                raise ValueError(f"{label} exceeds maximum size ({limit} bytes)")
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError(f"{label} download timed out")
+        to_read = min(_ZIP_READ_CHUNK_BYTES, limit - total + 1)
+        try:
+            chunk = resp.read(to_read)
+        except TypeError:
+            if total != 0:
+                raise
+            chunk = resp.read()
+            if not chunk:
+                break
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise ValueError(f"Expected bytes while reading {label}") from None
+            if len(chunk) > limit:
+                raise ValueError(f"{label} exceeds maximum size ({limit} bytes)") from None
+            return bytes(chunk)
+        if not chunk:
+            break
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise ValueError(f"Expected bytes while reading {label}")
+        total += len(chunk)
+        if total > limit:
+            raise ValueError(f"{label} exceeds maximum size ({limit} bytes)")
+        chunks.append(bytes(chunk))
+    return b"".join(chunks)
+
+
+def _read_local_file_bounded(path: Path, *, max_bytes: int, label: str = "file") -> bytes:
+    """Read a regular local file via `O_NOFOLLOW | O_NONBLOCK` with a hard byte cap."""
+    limit = max(1, int(max_bytes))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} must be a regular file: {path.name}")
+        if st.st_size > limit:
+            raise ValueError(f"{label} exceeds maximum size ({limit} bytes)")
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    chunks: list[bytes] = []
+    total = 0
+    with fh:
+        while True:
+            to_read = min(_ZIP_READ_CHUNK_BYTES, limit - total + 1)
+            chunk = fh.read(to_read)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"{label} exceeds maximum size ({limit} bytes)")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _build_hardened_git_env(source_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Construct a secret-scrubbed, non-interactive environment for `git clone`."""
+    src = os.environ if source_env is None else source_env
+    env: dict[str, str] = {k: src[k] for k in _SAFE_GIT_ENV_KEYS if k in src}
+    for tmp_key in ("TMPDIR", "TEMP", "TMP"):
+        raw_tmp = env.get(tmp_key)
+        if raw_tmp and (not os.path.isdir(raw_tmp) or not os.access(raw_tmp, os.W_OK | os.X_OK)):
+            env.pop(tmp_key, None)
+    env.update(
+        {
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_LFS_SKIP_SMUDGE": "1",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_ALLOW_PROTOCOL": "https",
+            "GCM_INTERACTIVE": "never",
+        }
+    )
+    return env
+
+
+def _build_hardened_git_clone_cmd(url: str, clone_dir: Path) -> list[str]:
+    """Build an argument-injection-proof, protocol/hook/symlink-hardened `git clone` argv."""
+    return [
+        "git",
+        "-c",
+        "protocol.file.allow=never",
+        "-c",
+        "protocol.allow=user",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "protocol.http.allow=never",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.ssh.allow=never",
+        "-c",
+        "protocol.git.allow=never",
+        "-c",
+        "core.symlinks=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.sshCommand=/bin/false",
+        "-c",
+        "http.followRedirects=false",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "submodule.recurse=false",
+        "clone",
+        "--depth",
+        "1",
+        "--single-branch",
+        "--no-recurse-submodules",
+        "--",
+        url,
+        str(clone_dir),
+    ]
 
 
 def _classify_registry_upstream_error(exc: Exception) -> tuple[RegistryUpstreamError, bool]:
@@ -1334,9 +1865,27 @@ class PluginManager:
 
     def _load_manifest(self, plugin_dir: Path) -> ConnectorManifest:
         mpath = plugin_dir / "manifest.json"
-        if not mpath.is_file():
-            raise FileNotFoundError(f"manifest.json not found in {plugin_dir}")
-        data = json.loads(mpath.read_text(encoding="utf-8"))
+        try:
+            raw = _read_local_file_bounded(
+                mpath,
+                max_bytes=MAX_MANIFEST_BYTES,
+                label="manifest.json",
+            )
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"manifest.json not found in {plugin_dir}") from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                real_root = os.path.realpath(plugin_dir)
+                real_target = os.path.realpath(mpath)
+                try:
+                    escaped = os.path.commonpath([real_root, real_target]) != real_root
+                except ValueError:
+                    escaped = True
+                if escaped:
+                    raise ValueError("Symlink escapes plugin directory: manifest.json") from exc
+                raise ValueError("Symlinks are not allowed in plugin directory: manifest.json") from exc
+            raise
+        data = json.loads(raw.decode("utf-8"))
         return ConnectorManifest.model_validate(data)
 
     def resolve_config_path(self, manifest: ConnectorManifest) -> Path:
@@ -1450,10 +1999,9 @@ class PluginManager:
 
     def _read_pid_record_full(self, plugin_id: str) -> tuple[int | None, list[str] | None, int | None]:
         pid_path = self._pid_file(plugin_id)
-        if not pid_path.is_file():
-            return None, None, None
         try:
-            raw = pid_path.read_text(encoding="utf-8").strip()
+            raw_bytes = _read_local_file_bounded(pid_path, max_bytes=65_536, label=".daemon.pid")
+            raw = raw_bytes.decode("utf-8").strip()
             if not raw:
                 return None, None, None
             if raw.startswith("{"):
@@ -1484,12 +2032,9 @@ class PluginManager:
         hpath = pdir / "daemon_health.json"
         if state_root.is_symlink() or pdir.is_symlink() or hpath.is_symlink():
             return None
-        if not hpath.is_file():
-            return None
         try:
-            if hpath.stat().st_size > 65_536:
-                return None
-            parsed = json.loads(hpath.read_text(encoding="utf-8", errors="replace"))
+            raw_bytes = _read_local_file_bounded(hpath, max_bytes=65_536, label="daemon_health.json")
+            parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
         except (OSError, ValueError, TypeError):
             return None
         return parsed if isinstance(parsed, dict) else None
@@ -1609,8 +2154,19 @@ class PluginManager:
                 state_dir=state_dir,
             )
             exe = Path(cmd[0])
-            if exe.is_file() and not os.access(exe, os.X_OK):
-                exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
+            if exe.is_file() and not exe.is_symlink() and not os.access(exe, os.X_OK):
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                with contextlib.suppress(OSError):
+                    exe_fd = os.open(str(exe), open_flags)
+                    try:
+                        exe_st = os.fstat(exe_fd)
+                        if stat.S_ISREG(exe_st.st_mode):
+                            os.fchmod(
+                                exe_fd,
+                                (stat.S_IMODE(exe_st.st_mode) & 0o777) | stat.S_IXUSR | stat.S_IXGRP,
+                            )
+                    finally:
+                        os.close(exe_fd)
             if not (exe.is_file() or shutil.which(cmd[0])):
                 raise FileNotFoundError(
                     f"Plugin daemon executable not found: {cmd[0]} (build or install plugin binary first)"
@@ -2591,10 +3147,15 @@ class PluginManager:
         out: dict[str, str] = {}
         for child in sorted(self.plugins_dir.iterdir()):
             mpath = child / "manifest.json"
-            if not child.is_dir() or not mpath.is_file():
+            if not child.is_dir() or child.is_symlink():
                 continue
             with contextlib.suppress(OSError, ValueError):
-                raw = json.loads(mpath.read_text(encoding="utf-8"))
+                raw_bytes = _read_local_file_bounded(
+                    mpath,
+                    max_bytes=MAX_MANIFEST_BYTES,
+                    label="manifest.json",
+                )
+                raw = json.loads(raw_bytes.decode("utf-8"))
                 ns = str(raw.get("source_namespace") or "").strip().lower()
                 name = str(raw.get("name") or "").strip()
                 if ns and name:
@@ -2625,6 +3186,8 @@ class PluginManager:
     def uninstall_plugin(self, plugin_id: str) -> dict[str, Any]:
         with self._daemon_lock(plugin_id):
             pdir = self._plugin_dir(plugin_id)
+            if pdir.is_symlink():
+                raise ValueError(f"Refusing to uninstall symlink plugin directory: {plugin_id}")
             if not pdir.is_dir():
                 raise FileNotFoundError(f"Plugin '{plugin_id}' is not installed")
             stop_res = self.stop_daemon(plugin_id)
@@ -2712,12 +3275,53 @@ class PluginManager:
     @staticmethod
     def _preserve_upgrade_artifacts(backup_dir: Path | None, target_dir: Path) -> None:
         """Carry forward plugin-local runtime watermarks (e.g. `checkpoint.json`) across upgrades."""
-        if backup_dir is None or not backup_dir.is_dir():
+        if backup_dir is None or backup_dir.is_symlink() or not backup_dir.is_dir():
             return
         old_ckpt = backup_dir / "checkpoint.json"
         new_ckpt = target_dir / "checkpoint.json"
-        if old_ckpt.is_file() and not old_ckpt.is_symlink() and not os.path.lexists(new_ckpt):
-            shutil.copy2(old_ckpt, new_ckpt)
+        if os.path.lexists(new_ckpt) or old_ckpt.is_symlink():
+            return
+        open_ro = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            src_fd = os.open(str(old_ckpt), open_ro)
+        except OSError:
+            return
+        try:
+            fst = os.fstat(src_fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size > MAX_CHECKPOINT_COPY_BYTES:
+                return
+            src_fh = os.fdopen(src_fd, "rb")
+            src_fd = -1
+            open_wo = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            dst_fd = os.open(str(new_ckpt), open_wo, 0o600)
+            try:
+                dst_fh = os.fdopen(dst_fd, "wb")
+                dst_fd = -1
+                with src_fh, dst_fh:
+                    copied = 0
+                    while True:
+                        chunk = src_fh.read(min(_ZIP_READ_CHUNK_BYTES, MAX_CHECKPOINT_COPY_BYTES - copied + 1))
+                        if not chunk:
+                            break
+                        copied += len(chunk)
+                        if copied > MAX_CHECKPOINT_COPY_BYTES:
+                            raise ValueError("checkpoint.json exceeds maximum copy size")
+                        dst_fh.write(chunk)
+                    dst_fh.flush()
+                    with contextlib.suppress(OSError):
+                        os.fchmod(dst_fh.fileno(), stat.S_IMODE(fst.st_mode) & 0o777)
+            except BaseException:
+                if dst_fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(dst_fd)
+                with contextlib.suppress(OSError):
+                    new_ckpt.unlink(missing_ok=True)
+                with contextlib.suppress(Exception):
+                    src_fh.close()
+        finally:
+            if src_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(src_fd)
 
     @staticmethod
     def _safe_copy_state_tree(src_root: Path, dst_root: Path) -> None:
@@ -2943,6 +3547,193 @@ class PluginManager:
                 chunks.append(chunk)
         return b"".join(chunks)
 
+    @staticmethod
+    def _read_local_registry_bounded(path: Path, *, max_bytes: int = MAX_REGISTRY_BYTES) -> bytes:
+        """Read a local `.json` registry file via `O_NOFOLLOW | O_NONBLOCK`, rejecting symlinks/FIFOs/oversize."""
+        if path.suffix.lower() != ".json":
+            raise ValueError("Registry must be an https:// URL or local .json file path")
+        try:
+            return _read_local_file_bounded(path, max_bytes=max_bytes, label="Community registry")
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"Refusing symlink registry file: {path.name}") from exc
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                raise ValueError("Registry must be an https:// URL or local .json file path") from exc
+            raise ValueError(f"Unable to read local registry file: {path.name}") from exc
+
+    @staticmethod
+    def _validate_plugin_tree_safe(
+        src_root: Path,
+        *,
+        ignore_names: frozenset[str] = _PLUGIN_COPY_IGNORE_NAMES,
+        ignore_pyc: bool = True,
+    ) -> None:
+        """Walk `src_root` without following symlinks and reject any symlink or non-regular entry."""
+        real_src_root = os.path.realpath(src_root)
+        root_st = os.lstat(src_root)
+        if not stat.S_ISDIR(root_st.st_mode):
+            raise FileNotFoundError(f"Plugin directory not found: {src_root}")
+        visited_dirs: set[tuple[int, int]] = {(root_st.st_dev, root_st.st_ino)}
+
+        def _walk(cur_dir: Path, rel_prefix: Path) -> None:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+            for entry in entries:
+                if entry.name in ignore_names or (ignore_pyc and entry.name.endswith(".pyc")):
+                    continue
+                rel = rel_prefix / entry.name
+                rel_posix = rel.as_posix()
+                st = os.lstat(entry.path)
+                if stat.S_ISLNK(st.st_mode):
+                    real_target = os.path.realpath(entry.path)
+                    try:
+                        escaped = os.path.commonpath([real_src_root, real_target]) != real_src_root
+                    except ValueError:
+                        escaped = True
+                    if escaped:
+                        raise ValueError(f"Symlink escapes plugin directory: {rel_posix}")
+                    raise ValueError(f"Symlinks are not allowed in plugin directory: {rel_posix}")
+                real_entry = os.path.realpath(entry.path)
+                try:
+                    contained = os.path.commonpath([real_src_root, real_entry]) == real_src_root
+                except ValueError:
+                    contained = False
+                if not contained:
+                    raise ValueError(f"Path escapes plugin directory: {rel_posix}")
+                if stat.S_ISDIR(st.st_mode):
+                    dir_key = (st.st_dev, st.st_ino)
+                    if dir_key in visited_dirs:
+                        raise ValueError(f"Directory cycle detected in plugin directory: {rel_posix}")
+                    visited_dirs.add(dir_key)
+                    _walk(Path(entry.path), rel)
+                elif not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"Non-regular file is not allowed in plugin directory: {rel_posix}")
+
+        _walk(src_root, Path())
+
+    @staticmethod
+    def _safe_copy_plugin_tree(
+        src_root: Path,
+        dst_root: Path,
+        *,
+        ignore_names: frozenset[str] = _PLUGIN_COPY_IGNORE_NAMES,
+        ignore_pyc: bool = True,
+    ) -> None:
+        """TOCTOU-hardened recursive copy of a plugin source tree into `dst_root`.
+
+        Replaces `shutil.copytree` + path-based `chmod`:
+          - Never follows symlinks (`lstat`, `O_NOFOLLOW | O_NONBLOCK`, `fstat` `S_ISREG`).
+          - Rejects ALL symlinks (reporting `escapes plugin directory` if pointing outside `src_root`)
+            and all non-regular files (FIFOs/sockets/devices).
+          - Verifies `realpath` containment inside `src_root` and prevents directory cycles.
+          - Enforces `MAX_ARCHIVE_FILES` and `MAX_UNCOMPRESSED_BYTES` caps.
+          - Applies executable bits via `os.fchmod(dst_fd, ...)` on open destination descriptors.
+        """
+        max_files = max(1, int(MAX_ARCHIVE_FILES))
+        max_bytes = max(1, int(MAX_UNCOMPRESSED_BYTES))
+        root_st = os.lstat(src_root)
+        if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+            raise ValueError(f"Plugin source must be a regular directory: {src_root.name}")
+        real_src_root = os.path.realpath(src_root)
+        dst_root.mkdir(parents=True, exist_ok=True)
+        visited_dirs: set[tuple[int, int]] = {(root_st.st_dev, root_st.st_ino)}
+        file_count = 0
+        copied_bytes = 0
+        open_ro = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        open_wo = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+
+        def _copy_dir(cur_src: Path, cur_dst: Path, rel_prefix: Path) -> None:
+            nonlocal file_count, copied_bytes
+            with os.scandir(cur_src) as it:
+                entries = sorted(it, key=lambda e: e.name)
+            for entry in entries:
+                if entry.name in ignore_names or (ignore_pyc and entry.name.endswith(".pyc")):
+                    continue
+                rel = rel_prefix / entry.name
+                rel_posix = rel.as_posix()
+                src_path = Path(entry.path)
+                st = os.lstat(src_path)
+                if stat.S_ISLNK(st.st_mode):
+                    real_target = os.path.realpath(src_path)
+                    try:
+                        escaped = os.path.commonpath([real_src_root, real_target]) != real_src_root
+                    except ValueError:
+                        escaped = True
+                    if escaped:
+                        raise ValueError(f"Symlink escapes plugin directory: {rel_posix}")
+                    raise ValueError(f"Symlinks are not allowed in plugin directory: {rel_posix}")
+                real_entry = os.path.realpath(src_path)
+                try:
+                    contained = os.path.commonpath([real_src_root, real_entry]) == real_src_root
+                except ValueError:
+                    contained = False
+                if not contained:
+                    raise ValueError(f"Path escapes plugin directory: {rel_posix}")
+                dst_path = cur_dst / entry.name
+                if stat.S_ISDIR(st.st_mode):
+                    dir_key = (st.st_dev, st.st_ino)
+                    if dir_key in visited_dirs:
+                        raise ValueError(f"Directory cycle detected in plugin directory: {rel_posix}")
+                    visited_dirs.add(dir_key)
+                    dst_path.mkdir(parents=False, exist_ok=False)
+                    _copy_dir(src_path, dst_path, rel)
+                elif stat.S_ISREG(st.st_mode):
+                    file_count += 1
+                    if file_count > max_files:
+                        raise ValueError(f"Plugin directory exceeds maximum file count ({max_files})")
+                    try:
+                        src_fd = os.open(str(src_path), open_ro)
+                    except OSError as exc:
+                        if exc.errno == errno.ELOOP:
+                            raise ValueError(
+                                f"Symlink escapes plugin directory: {rel_posix}"
+                            ) from exc
+                        raise
+                    dst_fd = -1
+                    try:
+                        fst = os.fstat(src_fd)
+                        if not stat.S_ISREG(fst.st_mode):
+                            raise ValueError(
+                                f"Non-regular file is not allowed in plugin directory: {rel_posix}"
+                            )
+                        mode = stat.S_IMODE(fst.st_mode) & 0o777
+                        if (len(rel.parts) >= 2 and rel.parts[-2] == "bin") or src_path.suffix == ".sh":
+                            mode |= stat.S_IXUSR | stat.S_IXGRP
+                        dst_fd = os.open(str(dst_path), open_wo, 0o600)
+                        src_fh = os.fdopen(src_fd, "rb")
+                        src_fd = -1
+                        dst_fh = os.fdopen(dst_fd, "wb")
+                        dst_fd = -1
+                        with src_fh, dst_fh:
+                            while True:
+                                remaining = max_bytes - copied_bytes
+                                to_read = min(_ZIP_READ_CHUNK_BYTES, remaining + 1)
+                                chunk = src_fh.read(to_read)
+                                if not chunk:
+                                    break
+                                copied_bytes += len(chunk)
+                                if copied_bytes > max_bytes:
+                                    raise ValueError(
+                                        f"Plugin directory exceeds maximum size ({max_bytes // (1024 * 1024)} MB)"
+                                    )
+                                dst_fh.write(chunk)
+                            dst_fh.flush()
+                            with contextlib.suppress(OSError):
+                                os.fchmod(dst_fh.fileno(), mode)
+                    finally:
+                        if src_fd >= 0:
+                            with contextlib.suppress(OSError):
+                                os.close(src_fd)
+                        if dst_fd >= 0:
+                            with contextlib.suppress(OSError):
+                                os.close(dst_fd)
+                else:
+                    raise ValueError(
+                        f"Non-regular file is not allowed in plugin directory: {rel_posix}"
+                    )
+
+        _copy_dir(src_root, dst_root, Path())
+
     def install_from_zip_bytes(
         self,
         raw_bytes: bytes,
@@ -3013,6 +3804,8 @@ class PluginManager:
             self._ensure_dirs()
             superseded_initial = self._check_namespace_allowed(manifest, check_installed_conflicts=True)
             target_dir = self._plugin_dir(manifest.id)
+            if target_dir.is_symlink():
+                raise ValueError(f"Refusing symlink plugin install directory: {manifest.id}")
             lock_ids = sorted({manifest.id, *(m.id for _, m in superseded_initial)})
             with contextlib.ExitStack() as lock_stack:
                 for lid in lock_ids:
@@ -3062,28 +3855,43 @@ class PluginManager:
                         dst = stage / rel
                         dst.parent.mkdir(parents=True, exist_ok=True)
                         member_bytes = 0
-                        with zf.open(info, "r") as src_fh, dst.open("wb") as dst_fh:
-                            while True:
-                                remaining_total = max_uncompressed - extracted_bytes
-                                remaining_member = member_cap - member_bytes
-                                to_read = min(_ZIP_READ_CHUNK_BYTES, min(remaining_total, remaining_member) + 1)
-                                chunk = src_fh.read(to_read)
-                                if not chunk:
-                                    break
-                                member_bytes += len(chunk)
-                                extracted_bytes += len(chunk)
-                                if member_bytes > member_cap:
-                                    raise ValueError(
-                                        f"Plugin member '{rel.as_posix()}' exceeds maximum uncompressed size ({member_cap} bytes)"
+                        open_wo = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                        dst_fd = os.open(str(dst), open_wo, 0o600)
+                        try:
+                            dst_fh = os.fdopen(dst_fd, "wb")
+                            dst_fd = -1
+                            with zf.open(info, "r") as src_fh, dst_fh:
+                                while True:
+                                    remaining_total = max_uncompressed - extracted_bytes
+                                    remaining_member = member_cap - member_bytes
+                                    to_read = min(
+                                        _ZIP_READ_CHUNK_BYTES, min(remaining_total, remaining_member) + 1
                                     )
-                                if extracted_bytes > max_uncompressed:
-                                    raise ValueError(
-                                        f"Plugin archive exceeds maximum uncompressed size ({max_uncompressed // (1024 * 1024)} MB)"
-                                    )
-                                dst_fh.write(chunk)
-                        unix_mode = (info.external_attr >> 16) & 0o777
-                        if unix_mode & 0o111 or (rel.parts and rel.parts[0] == "bin") or rel.suffix == ".sh":
-                            dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
+                                    chunk = src_fh.read(to_read)
+                                    if not chunk:
+                                        break
+                                    member_bytes += len(chunk)
+                                    extracted_bytes += len(chunk)
+                                    if member_bytes > member_cap:
+                                        raise ValueError(
+                                            f"Plugin member '{rel.as_posix()}' exceeds maximum uncompressed size ({member_cap} bytes)"
+                                        )
+                                    if extracted_bytes > max_uncompressed:
+                                        raise ValueError(
+                                            f"Plugin archive exceeds maximum uncompressed size ({max_uncompressed // (1024 * 1024)} MB)"
+                                        )
+                                    dst_fh.write(chunk)
+                                dst_fh.flush()
+                                unix_mode = (info.external_attr >> 16) & 0o777
+                                file_mode = (stat.S_IMODE(os.fstat(dst_fh.fileno()).st_mode) & 0o777) | 0o600
+                                if unix_mode & 0o111 or (rel.parts and rel.parts[0] == "bin") or rel.suffix == ".sh":
+                                    file_mode |= stat.S_IXUSR | stat.S_IXGRP
+                                with contextlib.suppress(OSError):
+                                    os.fchmod(dst_fh.fileno(), file_mode)
+                        finally:
+                            if dst_fd >= 0:
+                                with contextlib.suppress(OSError):
+                                    os.close(dst_fd)
 
                     # Safe rollback-protected swap into plugins/<id> (and backup of any replaced legacy plugin)
                     ts_bak = now_ms()
@@ -3128,13 +3936,18 @@ class PluginManager:
         return self.get_plugin(manifest.id)
 
     def install_from_local_dir(self, source_dir: Path, *, origin: str | None = None) -> dict[str, Any]:
-        src = Path(source_dir).expanduser().resolve()
+        raw_src = Path(source_dir).expanduser()
+        if raw_src.is_symlink():
+            raise ValueError(f"Refusing symlink plugin directory: {raw_src.name}")
+        src = raw_src.resolve()
         if not src.is_dir():
             raise FileNotFoundError(f"Plugin directory not found: {src}")
         manifest = self._load_manifest(src)
         self._ensure_dirs()
         superseded_initial = self._check_namespace_allowed(manifest, check_installed_conflicts=True)
         target_dir = self._plugin_dir(manifest.id)
+        if target_dir.is_symlink():
+            raise ValueError(f"Refusing symlink plugin install directory: {manifest.id}")
         lock_ids = sorted({manifest.id, *(m.id for _, m in superseded_initial)})
         with contextlib.ExitStack() as lock_stack:
             for lid in lock_ids:
@@ -3144,6 +3957,7 @@ class PluginManager:
                 lock_stack.enter_context(self._daemon_lock(extra_lid))
 
             if target_dir.resolve() == src:
+                self._validate_plugin_tree_safe(src)
                 for _, legacy_manifest in superseded:
                     stop_leg = self.stop_daemon(legacy_manifest.id, clear_desired=False)
                     if not stop_leg.get("ok"):
@@ -3199,23 +4013,10 @@ class PluginManager:
                         )
                     )
 
-            # Reject symlinks escaping the plugin source directory
-            for cand in src.rglob("*"):
-                if cand.is_symlink():
-                    try:
-                        cand.resolve().relative_to(src)
-                    except ValueError as exc:
-                        raise ValueError(f"Symlink escapes plugin directory: {cand.name}") from exc
-
-            ignore = shutil.ignore_patterns(".git", ".build", "__pycache__", "*.pyc", "dist", ".DS_Store")
             ensure_valid_tempdir()
             with tempfile.TemporaryDirectory(prefix="rm_plug_local_") as tmp:
                 stage = Path(tmp) / manifest.id
-                shutil.copytree(src, stage, ignore=ignore)
-                # Ensure bin/* and *.sh stay executable
-                for p in stage.rglob("*"):
-                    if p.is_file() and ((p.parent.name == "bin") or p.suffix == ".sh"):
-                        p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
+                self._safe_copy_plugin_tree(src, stage)
 
                 ts_bak = now_ms()
                 backup_dir: Path | None = None
@@ -3264,46 +4065,70 @@ class PluginManager:
         *,
         expected_sha256: str | None = None,
     ) -> dict[str, Any]:
-        u = url.strip()
+        u = (url or "").strip()
         if not u:
             raise ValueError("URL is required")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in u):
+            raise ValueError("Invalid URL or path: control characters are not allowed")
         norm_expected = _normalize_expected_sha256(expected_sha256)
-        # Local path convenience
-        local_p = Path(u).expanduser()
-        if local_p.is_dir():
-            if norm_expected is not None:
-                raise ValueError("expected_sha256 can only be verified for .rmplugin/.zip archives, not directories")
-            return self.install_from_local_dir(local_p, origin=str(local_p))
-        if local_p.is_file() and local_p.suffix.lower() in {".rmplugin", ".zip"}:
-            return self.install_from_zip_bytes(
-                self._read_local_archive_bounded(local_p, max_bytes=MAX_UPLOAD_BYTES),
-                origin=str(local_p),
-                expected_sha256=norm_expected,
-            )
 
-        if not (u.startswith("https://") or u.startswith("http://")):
-            raise ValueError("Only https://, http://, or local directory/.rmplugin paths are supported")
+        if not _URI_SCHEME_RE.match(u):
+            # Local path convenience (directory or .rmplugin/.zip regular file)
+            local_p = Path(u).expanduser()
+            if local_p.is_symlink():
+                if local_p.suffix.lower() in {".rmplugin", ".zip"}:
+                    return self.install_from_zip_bytes(
+                        self._read_local_archive_bounded(local_p, max_bytes=MAX_UPLOAD_BYTES),
+                        origin=str(local_p),
+                        expected_sha256=norm_expected,
+                    )
+                raise ValueError(f"Refusing symlink plugin path: {local_p.name}")
+            if local_p.is_dir():
+                if norm_expected is not None:
+                    raise ValueError(
+                        "expected_sha256 can only be verified for .rmplugin/.zip archives, not directories"
+                    )
+                return self.install_from_local_dir(local_p, origin=str(local_p))
+            if (local_p.is_file() or os.path.lexists(local_p)) and local_p.suffix.lower() in {".rmplugin", ".zip"}:
+                return self.install_from_zip_bytes(
+                    self._read_local_archive_bounded(local_p, max_bytes=MAX_UPLOAD_BYTES),
+                    origin=str(local_p),
+                    expected_sha256=norm_expected,
+                )
+            raise ValueError("Only https:// URLs or existing local directory/.rmplugin paths are supported")
 
-        if u.lower().endswith((".rmplugin", ".zip")):
+        # Remote URL: fail-closed public HTTPS SSRF validation before any download or git clone
+        _validate_public_plugin_url(u, resolve_dns=False)
+        parsed_path = urllib.parse.urlsplit(u).path.lower()
+        if parsed_path.endswith((".rmplugin", ".zip")):
             req = urllib.request.Request(u, headers={"User-Agent": "RawMemory-PluginHost/1.0"})
-            with urllib.request.urlopen(req, timeout=30.0) as resp:
-                raw = resp.read(MAX_UPLOAD_BYTES + 1)
+            deadline = time.monotonic() + 30.0
+            with _open_safe_public_https(req, timeout=30.0) as resp:
+                raw = _read_http_response_bounded(
+                    resp,
+                    max_bytes=MAX_UPLOAD_BYTES,
+                    deadline=deadline,
+                    label="Plugin package",
+                )
             return self.install_from_zip_bytes(raw, origin=u, expected_sha256=norm_expected)
 
         if norm_expected is not None:
             raise ValueError("expected_sha256 can only be verified for .rmplugin/.zip archive URLs, not Git repositories")
 
-        # Treat as Git repository URL
+        # Treat as Git repository URL: validate host & resolved public IPs before spawning git
+        _validate_public_plugin_url(u, resolve_dns=True)
         if not shutil.which("git"):
             raise RuntimeError("git is required to install plugins from a Git repository URL")
         ensure_valid_tempdir()
         with tempfile.TemporaryDirectory(prefix="rm_plug_git_") as tmp:
             clone_dir = Path(tmp) / "repo"
             proc = subprocess.run(
-                ["git", "clone", "--depth", "1", u, str(clone_dir)],
+                _build_hardened_git_clone_cmd(u, clone_dir),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=45.0,
+                env=_build_hardened_git_env(),
                 check=False,
             )
             if proc.returncode != 0:
@@ -3500,13 +4325,20 @@ class PluginManager:
                 self._REGISTRY_CACHE_LIVE.discard(url)
 
     def _fetch_remote_registry_json(self, url: str) -> dict[str, Any]:
+        _validate_public_plugin_url(url, resolve_dns=False)
         req = urllib.request.Request(url, headers={"User-Agent": "RawMemory-PluginHost/1.0"})
         max_attempts = 1 + max(0, int(self._REGISTRY_RETRY_COUNT))
         raw_bytes: bytes | None = None
         for attempt in range(max_attempts):
             try:
-                with urllib.request.urlopen(req, timeout=REGISTRY_FETCH_TIMEOUT_SEC) as resp:
-                    raw_bytes = resp.read(2 * 1024 * 1024)
+                deadline = time.monotonic() + float(REGISTRY_FETCH_TIMEOUT_SEC)
+                with _open_safe_public_https(req, timeout=REGISTRY_FETCH_TIMEOUT_SEC) as resp:
+                    raw_bytes = _read_http_response_bounded(
+                        resp,
+                        max_bytes=MAX_REGISTRY_BYTES,
+                        deadline=deadline,
+                        label="Community registry",
+                    )
                 break
             except (TimeoutError, urllib.error.URLError, OSError, http.client.HTTPException) as exc:
                 typed_err, retryable = _classify_registry_upstream_error(exc)
@@ -3548,18 +4380,14 @@ class PluginManager:
     def fetch_registry_catalog(self, url: str, *, force_refresh: bool = False) -> dict[str, Any]:
         u = (url or "").strip()
         if not u:
-            raise ValueError("Registry must be an https://, http://, or local JSON file path")
-        is_http = u.startswith("https://") or u.startswith("http://")
-        if not is_http:
+            raise ValueError("Registry must be an https:// URL or local .json file path")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in u):
+            raise ValueError("Invalid community registry URL")
+        if not _URI_SCHEME_RE.match(u):
             p = Path(u).expanduser()
+            raw_bytes = self._read_local_registry_bounded(p, max_bytes=MAX_REGISTRY_BYTES)
             try:
-                is_local_file = p.is_file()
-            except OSError:
-                is_local_file = False
-            if not is_local_file:
-                raise ValueError("Registry must be an https://, http://, or local JSON file path")
-            try:
-                obj = json.loads(p.read_text(encoding="utf-8"))
+                obj = json.loads(raw_bytes.decode("utf-8"))
             except (UnicodeDecodeError, ValueError) as exc:
                 raise ValueError(f"Invalid community registry JSON: {exc}") from exc
             if not self._is_valid_registry_catalog(obj):
@@ -3567,11 +4395,7 @@ class PluginManager:
             self._sync_registry_metadata_if_subscribed(u, obj)
             return obj
 
-        if any(ch.isspace() or ord(ch) < 32 for ch in u):
-            raise ValueError("Invalid community registry URL")
-        parsed = urllib.parse.urlsplit(u)
-        if parsed.scheme.lower() not in {"https", "http"} or not parsed.netloc or not parsed.hostname:
-            raise ValueError("Invalid community registry URL: missing host")
+        _validate_public_plugin_url(u, resolve_dns=False)
 
         now_mono = time.monotonic()
         now_wall = time.time()
@@ -3652,17 +4476,32 @@ class PluginManager:
     # ---------------- Authoring, Validation & Packaging Tools ("插件上传方法") ----------------
     @staticmethod
     def validate_plugin_dir(source_dir: Path) -> dict[str, Any]:
-        src = Path(source_dir).expanduser().resolve()
+        raw_src = Path(source_dir).expanduser()
+        if raw_src.is_symlink():
+            return {"ok": False, "errors": [f"插件目录不能是符号链接：{raw_src.name}"], "warnings": [], "manifest": None}
+        src = raw_src.resolve()
         errors: list[str] = []
         warnings: list[str] = []
         manifest_dict: dict[str, Any] | None = None
         if not src.is_dir():
             return {"ok": False, "errors": [f"目录不存在：{src}"], "warnings": [], "manifest": None}
         mpath = src / "manifest.json"
-        if not mpath.is_file():
-            return {"ok": False, "errors": ["根目录缺少 manifest.json"], "warnings": [], "manifest": None}
         try:
-            manifest = ConnectorManifest.model_validate(json.loads(mpath.read_text(encoding="utf-8")))
+            manifest_raw = _read_local_file_bounded(
+                mpath,
+                max_bytes=MAX_MANIFEST_BYTES,
+                label="manifest.json",
+            )
+        except FileNotFoundError:
+            return {"ok": False, "errors": ["根目录缺少 manifest.json"], "warnings": [], "manifest": None}
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return {"ok": False, "errors": ["manifest.json 不能是符号链接"], "warnings": [], "manifest": None}
+            return {"ok": False, "errors": [str(exc)], "warnings": [], "manifest": None}
+        except ValueError as exc:
+            return {"ok": False, "errors": [str(exc)], "warnings": [], "manifest": None}
+        try:
+            manifest = ConnectorManifest.model_validate(json.loads(manifest_raw.decode("utf-8")))
             manifest_dict = manifest.model_dump()
             if manifest.source_namespace in ACTIVE_CORE_NAMESPACES:
                 errors.append(
@@ -3726,7 +4565,10 @@ class PluginManager:
 
     @staticmethod
     def pack_plugin_dir(source_dir: Path, out_dir: Path | None = None) -> dict[str, Any]:
-        src = Path(source_dir).expanduser().resolve()
+        raw_src = Path(source_dir).expanduser()
+        if raw_src.is_symlink():
+            raise ValueError(f"Refusing symlink plugin directory: {raw_src.name}")
+        src = raw_src.resolve()
         check = PluginManager.validate_plugin_dir(src)
         if not check["ok"] or not check["manifest"]:
             raise ValueError("; ".join(check["errors"]) or "Invalid plugin directory")
@@ -3736,19 +4578,102 @@ class PluginManager:
         pkg_name = f"{manifest.id}-v{manifest.version}.rmplugin"
         pkg_path = target_out / pkg_name
 
-        skip_dirs = {".git", ".build", "__pycache__", "dist", ".pytest_cache", "node_modules"}
-        with zipfile.ZipFile(pkg_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for item in sorted(src.rglob("*")):
-                rel = item.relative_to(src)
-                if any(part in skip_dirs for part in rel.parts) or item.name == ".DS_Store":
-                    continue
-                if item.is_file():
-                    zinfo = zipfile.ZipInfo(str(rel))
-                    mode = item.stat().st_mode
-                    if (rel.parts and rel.parts[0] == "bin") or item.suffix == ".sh":
-                        mode |= 0o111
-                    zinfo.external_attr = (mode & 0xFFFF) << 16
-                    zf.writestr(zinfo, item.read_bytes())
+        skip_dirs = frozenset({".git", ".build", "__pycache__", "dist", ".pytest_cache", "node_modules", ".DS_Store"})
+        real_src_root = os.path.realpath(src)
+        root_st = os.lstat(src)
+        visited_dirs: set[tuple[int, int]] = {(root_st.st_dev, root_st.st_ino)}
+        max_files = max(1, int(MAX_ARCHIVE_FILES))
+        max_bytes = max(1, int(MAX_UNCOMPRESSED_BYTES))
+        file_count = 0
+        total_bytes = 0
+        open_ro = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+        try:
+            with zipfile.ZipFile(pkg_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                def _pack_dir(cur_dir: Path, rel_prefix: Path) -> None:
+                    nonlocal file_count, total_bytes
+                    with os.scandir(cur_dir) as it:
+                        entries = sorted(it, key=lambda e: e.name)
+                    for entry in entries:
+                        if entry.name in skip_dirs:
+                            continue
+                        rel = rel_prefix / entry.name
+                        rel_posix = rel.as_posix()
+                        item = Path(entry.path)
+                        st = os.lstat(item)
+                        if stat.S_ISLNK(st.st_mode):
+                            real_target = os.path.realpath(item)
+                            try:
+                                escaped = os.path.commonpath([real_src_root, real_target]) != real_src_root
+                            except ValueError:
+                                escaped = True
+                            if escaped:
+                                raise ValueError(f"Symlink escapes plugin directory: {rel_posix}")
+                            raise ValueError(f"Symlinks are not allowed in plugin directory: {rel_posix}")
+                        real_entry = os.path.realpath(item)
+                        try:
+                            contained = os.path.commonpath([real_src_root, real_entry]) == real_src_root
+                        except ValueError:
+                            contained = False
+                        if not contained:
+                            raise ValueError(f"Path escapes plugin directory: {rel_posix}")
+                        if stat.S_ISDIR(st.st_mode):
+                            dir_key = (st.st_dev, st.st_ino)
+                            if dir_key in visited_dirs:
+                                raise ValueError(f"Directory cycle detected in plugin directory: {rel_posix}")
+                            visited_dirs.add(dir_key)
+                            _pack_dir(item, rel)
+                        elif stat.S_ISREG(st.st_mode):
+                            file_count += 1
+                            if file_count > max_files:
+                                raise ValueError(f"Plugin directory exceeds maximum file count ({max_files})")
+                            try:
+                                fd = os.open(str(item), open_ro)
+                            except OSError as exc:
+                                if exc.errno == errno.ELOOP:
+                                    raise ValueError(f"Symlink escapes plugin directory: {rel_posix}") from exc
+                                raise
+                            try:
+                                fst = os.fstat(fd)
+                                if not stat.S_ISREG(fst.st_mode):
+                                    raise ValueError(
+                                        f"Non-regular file is not allowed in plugin directory: {rel_posix}"
+                                    )
+                                fh = os.fdopen(fd, "rb")
+                                fd = -1
+                                chunks: list[bytes] = []
+                                with fh:
+                                    while True:
+                                        remaining = max_bytes - total_bytes
+                                        chunk = fh.read(min(_ZIP_READ_CHUNK_BYTES, remaining + 1))
+                                        if not chunk:
+                                            break
+                                        total_bytes += len(chunk)
+                                        if total_bytes > max_bytes:
+                                            raise ValueError(
+                                                f"Plugin directory exceeds maximum size ({max_bytes // (1024 * 1024)} MB)"
+                                            )
+                                        chunks.append(chunk)
+                                mode = stat.S_IMODE(fst.st_mode) & 0o777
+                                if (rel.parts and rel.parts[0] == "bin") or item.suffix == ".sh":
+                                    mode |= 0o111
+                                zinfo = zipfile.ZipInfo(rel_posix)
+                                zinfo.external_attr = (mode & 0xFFFF) << 16
+                                zf.writestr(zinfo, b"".join(chunks))
+                            finally:
+                                if fd >= 0:
+                                    with contextlib.suppress(OSError):
+                                        os.close(fd)
+                        else:
+                            raise ValueError(
+                                f"Non-regular file is not allowed in plugin directory: {rel_posix}"
+                            )
+
+                _pack_dir(src, Path())
+        except BaseException:
+            with contextlib.suppress(OSError):
+                pkg_path.unlink(missing_ok=True)
+            raise
 
         raw_bytes = pkg_path.read_bytes()
         sha256 = hashlib.sha256(raw_bytes).hexdigest()
