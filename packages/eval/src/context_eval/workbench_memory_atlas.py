@@ -32,13 +32,21 @@ Performance & Security Red Lines:
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
+import os
 import sqlite3
+import stat
 import time
 from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
@@ -106,6 +114,7 @@ _GRAPH_FLOW_MAX_ARTIFACTS = 60
 _GRAPH_MAX_L1_LINKS = 10
 _GRAPH_MAX_SHARED_EVIDENCE_EDGES = 60
 _GRAPH_MAX_SHARED_ENTITY_EDGES = 36
+_MAX_ADJUDICATIONS_BYTES = 4 * 1024 * 1024  # 4 MiB hard cap on human_adjudications.jsonl
 
 
 def _normalize_privacy(privacy: str) -> Literal["all", "agent", "local_only"]:
@@ -293,16 +302,61 @@ def _scope_display(
     return f"项目 · {project}", expiry_label
 
 
-def _load_adjudications(root: Path) -> dict[str, dict[str, Any]]:
-    path = Path(root).expanduser() / "eval" / "human_adjudications.jsonl"
-    latest: dict[str, dict[str, Any]] = {}
-    if not path.is_file():
-        return latest
+def read_adjudication_records_safe(
+    root: Path,
+    *,
+    max_bytes: int = _MAX_ADJUDICATIONS_BYTES,
+) -> list[dict[str, Any]]:
+    """Read `eval/human_adjudications.jsonl` safely (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`, bounded).
+
+    Returns an empty list if the file is absent, symlinked (including a symlinked `eval/` dir),
+    non-regular (e.g. FIFO/directory/socket), exceeds `max_bytes`, or is unreadable.
+    """
+    eval_dir = Path(root).expanduser() / "eval"
+    cap = max(1, int(max_bytes))
+    read_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dir_fd = -1
+    fd = -1
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        if hasattr(os, "O_DIRECTORY") and os.open in getattr(os, "supports_dir_fd", set()):
+            dir_flags = (
+                os.O_RDONLY
+                | os.O_DIRECTORY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            dir_fd = os.open(eval_dir, dir_flags)
+            fd = os.open("human_adjudications.jsonl", read_flags, dir_fd=dir_fd)
+        else:
+            if eval_dir.is_symlink():
+                return []
+            fd = os.open(eval_dir / "human_adjudications.jsonl", read_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return []
+        if st.st_size > cap:
+            return []
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(cap + 1)
     except OSError:
-        return latest
-    for line in lines:
+        return []
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
+
+    if len(raw) > cap:
+        return []
+
+    records: list[dict[str, Any]] = []
+    for line in raw.decode("utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line:
             continue
@@ -310,8 +364,111 @@ def _load_adjudications(root: Path) -> dict[str, dict[str, Any]]:
             obj = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(obj, dict):
-            continue
+        if isinstance(obj, dict):
+            records.append(obj)
+    return records
+
+
+def append_adjudication_record_safe(root: Path, record: dict[str, Any]) -> None:
+    """Append one JSONL record to `eval/human_adjudications.jsonl` (`O_NOFOLLOW`, `0o600`, `S_ISREG`, `flock`).
+
+    Refuses symlinked `eval/` dirs, symlinked targets, and non-regular files (e.g. FIFOs/dirs).
+    Creates `eval/` as `0o700` and `human_adjudications.jsonl` as `0o600` (atomically tightening
+    existing legacy regular files to `0o600` via `os.fchmod` before writing).
+    """
+    root_dir = Path(root).expanduser()
+    eval_dir = root_dir / "eval"
+    if eval_dir.is_symlink():
+        raise OSError(errno.ELOOP, f"Refusing symlinked eval directory: {eval_dir}")
+    root_dir.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(eval_dir, 0o700)
+    if eval_dir.is_symlink():
+        raise OSError(errno.ELOOP, f"Refusing symlinked eval directory: {eval_dir}")
+
+    encoded = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    append_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dir_fd = -1
+    fd = -1
+    locked = False
+    try:
+        if hasattr(os, "O_DIRECTORY") and os.open in getattr(os, "supports_dir_fd", set()):
+            dir_flags = (
+                os.O_RDONLY
+                | os.O_DIRECTORY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            dir_fd = os.open(eval_dir, dir_flags)
+            if hasattr(os, "fchmod"):
+                dir_st = os.fstat(dir_fd)
+                if stat.S_IMODE(dir_st.st_mode) != 0o700:
+                    with contextlib.suppress(OSError):
+                        os.fchmod(dir_fd, 0o700)
+            # Serialize concurrent `openat(..., O_CREAT | O_NOFOLLOW)` on macOS APFS, which
+            # can otherwise emit spurious ENOENT when two callers create the file simultaneously.
+            dir_locked = False
+            if fcntl is not None:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                dir_locked = True
+            try:
+                for attempt in range(3):
+                    try:
+                        fd = os.open(
+                            "human_adjudications.jsonl", append_flags, 0o600, dir_fd=dir_fd
+                        )
+                        break
+                    except FileNotFoundError:
+                        if attempt == 2:
+                            raise
+            finally:
+                if dir_locked and fcntl is not None:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(dir_fd, fcntl.LOCK_UN)
+        else:
+            target = eval_dir / "human_adjudications.jsonl"
+            if target.is_symlink():
+                raise OSError(errno.ELOOP, f"Refusing symlinked adjudication file: {target}")
+            fd = os.open(target, append_flags, 0o600)
+
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Adjudication target is not a regular file")
+        if hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) != 0o600:
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        view = memoryview(encoded)
+        written = 0
+        while written < len(encoded):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(errno.EIO, "Short write appending adjudication record")
+            written += n
+    finally:
+        if locked and fcntl is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        if fd >= 0:
+            os.close(fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
+
+
+def _load_adjudications(
+    root: Path, *, max_bytes: int = _MAX_ADJUDICATIONS_BYTES
+) -> dict[str, dict[str, Any]]:
+    latest: dict[str, dict[str, Any]] = {}
+    for obj in read_adjudication_records_safe(root, max_bytes=max_bytes):
         key = f"{obj.get('target_kind')}:{obj.get('target_id')}"
         v = str(obj.get("verdict") or "")
         latest[key] = {
@@ -891,8 +1048,6 @@ def _clear_dismiss_adjudication_if_needed(
     fb = adjs.get(f"{target_kind}:{target_id}")
     if not fb or fb["verdict"] not in _DISMISS_VERDICTS:
         return False
-    path = Path(root).expanduser() / "eval" / "human_adjudications.jsonl"
-    path.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "target_kind": target_kind,
         "target_id": target_id,
@@ -902,8 +1057,7 @@ def _clear_dismiss_adjudication_if_needed(
         "snapshot_summary": "",
         "recorded_at_ms": ts,
     }
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    append_adjudication_record_safe(root, record)
     return True
 
 
@@ -2147,13 +2301,18 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 rolled_back_from = restored
                 was_inactive = dec_row["status"] != "active"
 
-        cleared_dismiss = _clear_dismiss_adjudication_if_needed(
-            root_path,
-            target_kind=artifact_type,
-            target_id=item_id,
-            project=project,
-            ts=ts,
-        )
+        try:
+            cleared_dismiss = _clear_dismiss_adjudication_if_needed(
+                root_path,
+                target_kind=artifact_type,
+                target_id=item_id,
+                project=project,
+                ts=ts,
+            )
+        except OSError:
+            raise HTTPException(
+                status_code=400, detail="Unable to persist adjudication record"
+            ) from None
         if was_inactive or cleared_dismiss:
             with contextlib.suppress(OSError):
                 if project:
