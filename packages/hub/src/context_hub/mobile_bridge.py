@@ -18,6 +18,7 @@ Security boundaries (fail-closed):
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -42,6 +43,7 @@ from .privacy import redact_sensitive_text
 from .store import HubStore, HubStoreError, _has_prompt_injection
 
 _SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_MAX_OUTBOX_RESPONSE_BYTES = 2 * 1024 * 1024
 _MUTATING_OR_VAULT_RE = re.compile(
     r"(?:\b(?:rm\s+-rf|git\s+push|git\s+reset|deploy|delete\s+file|write\s+file|edit\s+file|"
     r"run\s+(?:shell|bash|command)|execute\s+command|send\s+(?:email|mail|message|tweet|post)|"
@@ -217,6 +219,63 @@ def _fingerprint(pack: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(pack, sort_keys=True).encode()).hexdigest()
 
 
+def _read_outbox_response_sha256(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_OUTBOX_RESPONSE_BYTES,
+) -> str | None:
+    """Hash an outbox response via O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC + S_ISREG + hard byte cap.
+
+    Raises `HubStoreError(..., 400)` if a symlink is encountered (including TOCTOU swap).
+    Returns `None` for missing, non-regular (e.g. FIFO), evicted placeholder, oversized, or
+    transiently unreadable cloud files without blocking or allocating unbounded memory.
+    """
+    assert_no_symlink(path)
+    cap = max(0, int(max_bytes))
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, getattr(errno, "EMLINK", -1)}:
+            raise HubStoreError("Refusing to follow symlink in mobile path", 400) from exc
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if is_placeholder(path, st):
+            return None
+        if st.st_size > cap:
+            return None
+        hasher = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            while True:
+                remaining = (cap + 1) - total
+                if remaining <= 0:
+                    return None
+                chunk = fh.read(min(65536, remaining))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > cap:
+                    return None
+                hasher.update(chunk)
+        return hasher.hexdigest()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _withdraw_stale(
     conn: sqlite3.Connection,
     directory: Path,
@@ -242,7 +301,11 @@ def _withdraw_stale(
                 continue
             is_evicted_placeholder = is_placeholder(path, info)
         except FileNotFoundError:
-            if stub.exists() and not stub.is_symlink():
+            try:
+                stub_info = stub.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(stub_info.st_mode):
                 is_evicted_placeholder = True
             else:
                 continue
@@ -255,11 +318,9 @@ def _withdraw_stale(
             and now_ms() - row["created_at"] < 7 * 86_400_000
         ):
             continue
-        if (
-            not is_evicted_placeholder
-            and hashlib.sha256(path.read_bytes()).hexdigest() != row["response_sha"]
-        ):
+        if not is_evicted_placeholder and _read_outbox_response_sha256(path) != row["response_sha"]:
             continue
+        assert_no_symlink(path)
         atomic_write_json(
             path,
             {
