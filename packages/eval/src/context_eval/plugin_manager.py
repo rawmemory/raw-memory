@@ -169,12 +169,23 @@ NON_OK_ACTION_STATUSES = frozenset(
         "failed",
         "auth_required",
         "cli_missing",
+        "not_configured",
+        "permission_required",
+        "needs_permission",
         "permission_denied",
         "timeout",
         "degraded",
         "exec_error",
     }
 )
+
+
+def capture_counters(raw: Any) -> dict[str, int]:
+    """Copy only optional counts and observation times, never plugin text or identifiers."""
+    if not isinstance(raw, dict):
+        return {}
+    fields = ("eligible", "fetched", "limited", "last_complete_ms", "first_incomplete_ms")
+    return {k: raw[k] for k in fields if type(raw.get(k)) is int and 0 <= raw[k] < 2**53}
 
 
 def _coerce_ts_ms(value: Any) -> int:
@@ -1638,8 +1649,16 @@ class PluginManager:
                 last_success = (
                     previous.get("at_ms") if previous.get("ok") else previous.get("last_success_at_ms")
                 )
+                # A recovery clears the run. Do not guess earlier failures from a counter
+                # when upgrading a state file that had no first-failure timestamp.
+                first_failure = None
+                if not rec_ok:
+                    if prev_failures:
+                        first_failure = _coerce_ts_ms(previous.get("first_failure_at_ms"))
+                    first_failure = first_failure or clean_record.get("at_ms")
                 enriched = {
                     **clean_record,
+                    "first_failure_at_ms": first_failure,
                     "last_success_at_ms": clean_record.get("at_ms") if rec_ok else last_success,
                     "consecutive_failures": consecutive_failures,
                     "consecutive_degraded": consecutive_degraded,
@@ -2478,6 +2497,9 @@ class PluginManager:
                 "duration_ms": dur_ms,
                 "trigger": trigger,
             }
+            metrics = capture_counters((parsed or {}).get("capture_health"))
+            if metrics and action_id in DELIVERY_ACTION_IDS:
+                last_run["capture_health"] = metrics
             last_run = self._record_last_run(plugin_id, last_run)
 
             log_parts = [

@@ -228,6 +228,25 @@ Neither a workspace hit nor a reference in a different project changes
 assignment. Reuse one hidden signal, link to existing cards, and require
 owner review for a new quote. A source lookup never dispatches a task.
 
+The local Workbench opens `GET /api/todos/sources/health` on demand from
+Data Sources. It shares the owner's same-origin checks, audit lock and
+disconnect handling. `workbench_capture_health.py` uses one read-only
+SQLite snapshot and a 20-second query budget. Count undeleted index rows,
+including restricted and expired rows, in thirty rolling 24-hour intervals
+by event time. Report recent writes separately, including older imports
+and future appointments. Never return event payloads, names of private
+applications, domains, free-form plugin output or unregistered source names.
+
+A run of ten or more missing window titles is a field warning. Ignore
+malformed samples when calculating the run and count them separately.
+Only a previous good sample establishes a transition. For paired streams,
+require three prior active intervals, a silent 48 hours, and a recently
+active peer in the same source before suggesting a check. Browser visits
+and structured conversation turns are different units. None of these
+signals can establish the number of missing records. A comparison with
+a local source still requires an explicit owner action.
+See `tests/test_capture_health.py` and `tests/test_plugin_sync_health.py`.
+
 `POST /api/todos/sources/audit` accepts only an empty object. It runs at
 most one 30-day comparison per Workbench at a time. The owner UI and
 `scripts/audit_raw_context.py` share `context_hub/context_audit.py`.

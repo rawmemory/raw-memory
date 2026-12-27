@@ -967,7 +967,7 @@
   const chatProviders={codex:"Codex",antigravity:"Antigravity",antigravity_cli:"Antigravity CLI",claude:"Claude Code",cursor:"Cursor",
     opencode:"OpenCode",gemini_cli:"Gemini CLI",workbuddy:"WorkBuddy",qclaw:"QClaw",deepseek:"DeepSeek Harness"};
   let selectedChat="codex";
-  function sourceChecks(windows={}) {
+  function sourceChecks(windows={},selectId="td-compare-provider") {
     const action=(id,label)=>button("compare",label+" · "+windows[id]+" 天","outlined",
       `data-collector="${id}" data-days="${windows[id]}"`);
     const actions=Object.entries(captureNames)
@@ -975,8 +975,8 @@
       .map(([id,name])=>action(id,name)).join("");
     const chat=Number.isInteger(windows.ai_chat)?`
       <div class="td-compare-chat">
-        <label for="td-compare-provider">本机对话</label>
-        <select id="td-compare-provider">${Object.entries(chatProviders).map(([k,v])=>
+        <label for="${selectId}">本机对话</label>
+        <select id="${selectId}">${Object.entries(chatProviders).map(([k,v])=>
           `<option value="${k}"${k===selectedChat?" selected":""}>${v}</option>`).join("")}</select>
         ${action("ai_chat","核对")}
       </div>`:"";
@@ -1392,6 +1392,12 @@
     else if (key==="status") { filter=value; if (value) mode="all"; }
     else return;
     paintList({reset:true});
+  });
+  window.openCaptureHealth=()=>showCaptureHealth({
+    checks: windows=>sourceChecks(windows,"ch-provider"),
+    result: captureResult,
+    providers: chatProviders,
+    compare: (body,signal)=>api("/sources/compare",body,signal)
   });
   window.openWorkInventory=()=>{
     if (!$(".td-bar")) layout();

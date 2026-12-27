@@ -6831,6 +6831,8 @@ function _bindWarehouseEvents(host) {
         const w = actEl.dataset.win || "auto";
         STATE.warehouseWindow = (w === "24h" || w === "7d" || w === "30d") ? w : "auto";
         renderWarehouse();
+      } else if (act === "capture-health") {
+        window.openCaptureHealth();
       } else if (act === "open-plugins") {
         STATE.pluginsSub = "market";
         switchTab("plugins");
@@ -7302,6 +7304,7 @@ function renderWarehouse() {
           <div class="wh-sub">${subParts.join(" · ")}</div>
         </div>
         <div class="wh-acts">
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-wh-action="capture-health" aria-haspopup="dialog">采集健康</button>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-action="open-plugins">管理插件</button>
           <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-action="sync-all">全部同步</button>
         </div>

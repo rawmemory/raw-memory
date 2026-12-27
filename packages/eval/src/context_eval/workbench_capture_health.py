@@ -1,0 +1,251 @@
+"""Bounded, local-owner observations. No polling, source discovery or raw payloads."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+from threading import Event
+from typing import Any
+
+from context_collectors.ai_chat.web_capture import WEB_HOSTS
+from context_collectors.capture_conversations import PROVIDERS
+from context_collectors.registry import list_channel_specs
+
+from .plugin_manager import capture_counters
+
+DAY = 86_400_000
+# Fixed product concepts only. A connector may put arbitrary private strings in its kind.
+_KINDS = frozenset(
+    [
+        "page_visit",
+        "page_read",
+        "reading_progress",
+        "feed_view",
+        "search_query",
+        "bookmark",
+        "notification_message",
+        "visible_message",
+        "transcript_segment",
+        "window_focus",
+        "calendar_event",
+        "reminder",
+        "task",
+        "note",
+        "commit",
+        "issue",
+        "pull_request",
+        "workflow_run",
+        "release",
+        "chat_turn",
+        "copy",
+        "email",
+        "message",
+        "meeting_record",
+        "cloud_doc",
+        "wiki_node",
+        "star",
+        "agent_memory_quote",
+        "link_follow",
+        "excerpt",
+        "feed_reaction",
+        "moment_post",
+        "article_read",
+        "document",
+    ]
+)
+_PROVIDERS = {key.replace("_", "-"): key for key in PROVIDERS}
+_PROVIDERS.update({key: key for key in WEB_HOSTS})
+_PROVIDERS.update({"gemini": "gemini_cli", "deepseek-harness": "deepseek"})
+
+
+def _syncs(plugins: list[dict]) -> list[dict]:
+    result = []
+    for plugin in plugins:
+        last = plugin.get("last_run") or {}
+        times = {
+            key: last[key]
+            for key in ("at_ms", "first_failure_at_ms", "last_success_at_ms")
+            if type(last.get(key)) is int and 0 < last[key] < 2**53
+        }
+        result.append(
+            {
+                "source": plugin["source_namespace"],
+                "enabled": plugin.get("enabled") is True,
+                "ok": last.get("ok") if type(last.get("ok")) is bool else None,
+                **times,
+                "scan": capture_counters(last.get("capture_health")),
+            }
+        )
+    return result
+
+
+def _web_activity(db: sqlite3.Connection, start: int, end: int, channels: list[dict]) -> list[dict]:
+    """Compare two different signals, never a ratio. Never return domains or URLs."""
+    turns = {
+        r["provider"]: r["count_30d"]
+        for r in channels
+        if r["kind"] == "chat_turn" and r["provider"] in WEB_HOSTS
+    }
+    hosts = {hostname: provider for provider, names in WEB_HOSTS.items() for hostname in names}
+    visits = dict.fromkeys(WEB_HOSTS, 0)
+    for (domain,) in db.execute(
+        """SELECT CASE WHEN json_valid(event_json) THEN json_extract(event_json,'$.context.domain') END
+           FROM raw_events WHERE deleted=0 AND source='browser' AND kind='page_visit'
+           AND t_start>=? AND t_start<? AND created_at<?""",
+        (start, end, end),
+    ):
+        if isinstance(domain, str) and (provider := hosts.get(domain.lower())):
+            visits[provider] += 1
+    return [
+        {"provider": key, "visits": n, "turns": turns.get(key, 0)}
+        for key, n in visits.items()
+        if n or key in turns
+    ]
+
+
+def _titles(db: sqlite3.Connection, start: int, end: int) -> dict[str, Any]:
+    """A run starts at the first empty sample *after* the most recent good timestamp."""
+    rows = db.execute(
+        """WITH sample AS (
+            SELECT t_start, CASE WHEN json_valid(event_json) THEN event_json END AS doc
+            FROM raw_events WHERE source='window' AND kind='window_focus' AND deleted=0
+            AND t_start>=? AND t_start<? AND created_at<?
+        )
+        SELECT t_start,
+            CASE WHEN json_type(doc,'$.context.window_title')='text'
+                THEN length(trim(json_extract(doc,'$.context.window_title'),char(9,10,13,32)))>0
+                ELSE 0 END,
+            json_type(doc,'$.context.accessibility_trusted'), doc IS NULL
+        FROM sample ORDER BY t_start""",
+        (start, end, end),
+    )
+    good = missing = denied = malformed = 0
+    last_good = first_blank = None
+    trusted = None
+    for timestamp, present, permission, invalid in rows:
+        if invalid:
+            malformed += 1
+            continue
+        if present:
+            good += 1
+            last_good = timestamp
+            first_blank = trusted = None
+            missing = denied = 0
+        elif timestamp != last_good:
+            first_blank = first_blank or timestamp
+            missing += 1
+            if permission in ("true", "false"):
+                trusted = permission == "true"
+                denied += int(not trusted)
+    return {
+        "present": good,
+        "last_good_ms": last_good,
+        "empty_run": missing,
+        "first_empty_ms": first_blank,
+        "denied_in_run": denied,
+        "last_trusted": trusted,
+        "invalid_json": malformed,
+    }
+
+
+def _channels(
+    db: sqlite3.Connection, start: int, end: int, sources: set[str]
+) -> list[dict[str, Any]]:
+    # Collect rowids from the partial time index and visit in physical order. Avoid
+    # random reads of large payloads when multiple historical imports are interleaved.
+    buckets = db.execute(
+        """WITH sample AS MATERIALIZED (
+               SELECT rowid AS pos FROM raw_events WHERE deleted=0 AND t_start>=? AND t_start<?
+               ORDER BY rowid
+           )
+           SELECT source, kind, CASE WHEN source='ai_chat' THEN connector ELSE '' END,
+               CAST((t_start-?)/86400000 AS INTEGER), count(*), max(t_start), max(created_at)
+           FROM sample CROSS JOIN raw_events AS raw ON raw.rowid=sample.pos WHERE created_at<?
+           GROUP BY 1,2,3,4""",
+        (start, end, start, end),
+    )
+    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for source, kind, connector, index, count, latest, written in buckets:
+        source = source if source in sources else "other"
+        kind = kind if kind in _KINDS else "other"
+        provider = ""
+        if isinstance(connector, str) and connector.startswith("chat-history/"):
+            provider = _PROVIDERS.get(connector.removeprefix("chat-history/"), "")
+        key = source, kind, provider
+        if key not in grouped:
+            if len(grouped) >= 512:
+                raise ValueError("Too many groups")
+            grouped[key] = {
+                "source": source,
+                "kind": kind,
+                "provider": provider,
+                "days": [0] * 30,
+                "last_event_ms": 0,
+                "last_write_ms": 0,
+            }
+        row = grouped[key]
+        row["days"][index] += count
+        row["last_event_ms"] = max(row["last_event_ms"], latest)
+        row["last_write_ms"] = max(row["last_write_ms"], written)
+    result = list(grouped.values())
+    active = {(row["source"], row["kind"]) for row in result if sum(row["days"][-2:])}
+    peers = {
+        "notification_message": "visible_message",
+        "visible_message": "notification_message",
+        "page_read": "page_visit",
+    }
+    for row in result:
+        days = row["days"]
+        row.update(count_30d=sum(days), count_7d=sum(days[-7:]), count_48h=sum(days[-2:]))
+        row["status"] = "observed" if row["count_48h"] else "quiet"
+        if row["kind"] == "window_focus" and row["source"] == "window":
+            title = row["title"] = _titles(db, start, end)
+            if title["empty_run"] >= 10:
+                row["status"] = "title_gap" if title["last_good_ms"] else "no_title_baseline"
+        # Inactivity by itself is never evidence of lost events. Compare only related streams.
+        if (
+            row["source"] != "other"
+            and row["status"] == "quiet"
+            and sum(n > 0 for n in days[:-2]) >= 3
+            and (row["source"], peers.get(row["kind"])) in active
+        ):
+            row["status"] = "check_gap"
+    return sorted(result, key=lambda r: (-r["count_30d"], r["source"], r["kind"], r["provider"]))
+
+
+def snapshot(
+    path: Path, end: int, *, plugins: list[dict] | None = None, stopped: Event | None = None
+) -> dict[str, Any]:
+    """Separate when an event happened from when a row was inserted, in one snapshot."""
+    deadline = time.monotonic() + 20
+    start = end - 30 * DAY
+    syncs = _syncs(plugins or [])
+    sources = {s["source"] for s in list_channel_specs()} | {"notes.manual", "actions.local"}
+    sources.update(row["source"] for row in syncs)
+
+    def stop() -> int:
+        return int(time.monotonic() >= deadline or bool(stopped and stopped.is_set()))
+
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.set_progress_handler(stop, 10_000)
+        db.execute("BEGIN")
+        channels = _channels(db, start, end, sources)
+        written, older, future = db.execute(
+            """SELECT count(*), count(*) FILTER (WHERE t_start<?), count(*) FILTER (WHERE t_start>=?)
+               FROM raw_events WHERE deleted=0 AND created_at>=? AND created_at<?""",
+            (start, end, end - 2 * DAY, end),
+        ).fetchone()
+        return {
+            "as_of_ms": end,
+            "channels": channels,
+            "syncs": syncs,
+            "web": _web_activity(db, start, end, channels),
+            "writes_48h": written,
+            "older_than_30d": older,
+            "future": future,
+        }
