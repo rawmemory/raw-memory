@@ -10625,9 +10625,10 @@
   }
   @media (max-width: 860px) {
     .kn-shell {
-      min-height: calc(100dvh - 54px);
+      min-height: 0;
     }
     .kn-atlas-stage {
+      flex: none;
       min-height: 460px;
       height: max(460px, calc(100dvh - 184px));
       margin: 8px 12px 12px;

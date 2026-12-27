@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import datetime
+import errno
 import os
 import posixpath
 import re
 import shutil
+import stat
 import tempfile
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import markdown_ownership as ownership
+from .atomic_io import read_regular_bytes_bounded
 from .privacy import redact_sensitive_text
+
+MAX_MANAGED_MARKDOWN_READ_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap per managed .md read
 
 
 def _slug(value: str, max_len: int = 48) -> str:
@@ -807,11 +812,55 @@ class MarkdownSync:
         results.sort(key=lambda r: r["updated_at"], reverse=True)
         return results
 
-    def read_file(self, relative_path: str) -> str:
-        target = self.managed_path(Path(relative_path))
-        if target is None or target.suffix.lower() != ".md" or not target.is_file():
+    def read_file(self, relative_path: str, *, max_bytes: int = MAX_MANAGED_MARKDOWN_READ_BYTES) -> str:
+        rel = Path(relative_path)
+        target = self.managed_path(rel)
+        if target is None or target.suffix.lower() != ".md" or not rel.parts:
             raise FileNotFoundError("Markdown artifact not found")
-        return target.read_text(encoding="utf-8")
+        cap = max(1, int(max_bytes))
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        o_nonblock = getattr(os, "O_NONBLOCK", 0)
+        o_directory = getattr(os, "O_DIRECTORY", 0)
+        o_cloexec = getattr(os, "O_CLOEXEC", 0)
+
+        if os.open in getattr(os, "supports_dir_fd", set()) and o_directory:
+            dir_flags = os.O_RDONLY | o_directory | o_nofollow | o_cloexec
+            file_flags = os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec
+            dir_fd: int | None = None
+            fd = -1
+            try:
+                dir_fd = os.open(str(self.root), dir_flags)
+                for part in rel.parts[:-1]:
+                    next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                    os.close(dir_fd)
+                    dir_fd = next_fd
+                fd = os.open(rel.parts[-1], file_flags, dir_fd=dir_fd)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise FileNotFoundError("Markdown artifact not found")
+                if st.st_size > cap:
+                    raise ValueError(f"Markdown artifact exceeds maximum size ({cap} bytes)")
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw = fh.read(cap + 1)
+            except FileNotFoundError:
+                raise
+            except OSError as exc:
+                raise FileNotFoundError("Markdown artifact not found") from exc
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+                if dir_fd is not None:
+                    os.close(dir_fd)
+            if len(raw) > cap:
+                raise ValueError(f"Markdown artifact exceeds maximum size ({cap} bytes)")
+            return raw.decode("utf-8")
+
+        try:
+            raw, _st = read_regular_bytes_bounded(target, max_bytes=cap)
+        except OSError as exc:
+            raise FileNotFoundError("Markdown artifact not found") from exc
+        return raw.decode("utf-8")
 
 
 # ------------------------------------------------------------------
@@ -945,7 +994,19 @@ def verify_static_bundle(
             if fpath.is_symlink():
                 issues.append(f"Symlink file forbidden in bundle: {rel_posix}")
                 continue
-            raw_bytes = fpath.read_bytes()
+            try:
+                raw_bytes, _st = read_regular_bytes_bounded(
+                    fpath, max_bytes=max(MAX_MANAGED_MARKDOWN_READ_BYTES, max_bytes)
+                )
+            except ValueError:
+                issues.append(f"Oversized file forbidden in bundle: {rel_posix}")
+                continue
+            except OSError as exc:
+                if exc.errno in {errno.ELOOP, getattr(errno, "EMLINK", -1)}:
+                    issues.append(f"Symlink file forbidden in bundle: {rel_posix}")
+                else:
+                    issues.append(f"Non-regular or unreadable file forbidden in bundle: {rel_posix}")
+                continue
             total_bytes += len(raw_bytes)
             try:
                 text = raw_bytes.decode("utf-8", errors="strict")

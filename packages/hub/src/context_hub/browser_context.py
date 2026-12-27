@@ -14,14 +14,19 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .blob_store import BlobStore
+from .blob_store import (
+    FTS_CHUNK_SIZE,
+    MAX_BLOB_FTS_CHUNKS,
+    MAX_FTS_CHUNKS_PER_EVENT,
+    BlobStore,
+)
 from .browser_discovery import signal as _browser_signal
 from .browser_evidence import browser_evidence, digest
 from .browser_ingest import OBJECT_KINDS, observation_only
 from .browser_quality import preview
 from .models import now_ms
 from .privacy import redact_sensitive_text, scrub_inline_urls
-from .tokenizer import _WORD_RUN, _en_stem, extract_salient_query_units, normalize_text
+from .tokenizer import _CJK_RUN, _WORD_RUN, _en_stem, extract_salient_query_units, normalize_text
 
 _VIEW = ("object_view", "feed_view")
 _ITEM = (*OBJECT_KINDS, "feed_view", "feed_reaction")
@@ -546,6 +551,583 @@ def _public(row: sqlite3.Row) -> _J:
     }
 
 
+_ALNUM_RUN = re.compile(r"[a-z0-9]+")
+_RAW_FTS_CHAR_CAP = MAX_FTS_CHUNKS_PER_EVENT * FTS_CHUNK_SIZE
+_RAW_CHUNKS_CHAR_CAP = MAX_BLOB_FTS_CHUNKS * FTS_CHUNK_SIZE
+_FTS_DIRECT_CAP = 4500
+_OBS_AUTHOR_ITEM_KINDS_SQL = (
+    "('object_view', 'object_action', 'media_progress', 'feed_view', "
+    "'feed_reaction', 'page_read', 'content_note', 'page_pin', 'excerpt')"
+)
+_OBS_LOCATOR_KINDS_SQL = (
+    "('object_view', 'object_action', 'media_progress', 'feed_view', "
+    "'feed_reaction', 'content_note', 'reading_progress', 'link_follow', "
+    "'bookmark_change', 'bookmark_reconcile')"
+)
+_OBS_SIDE_KINDS_SQL = (
+    "('object_view', 'object_action', 'media_progress', 'feed_view', "
+    "'feed_reaction', 'page_read', 'content_note', 'page_pin', 'excerpt', "
+    "'reading_progress', 'link_follow', 'bookmark_change', 'bookmark_reconcile')"
+)
+_NO_JSON_META_KINDS_SQL = (
+    "('page_visit', 'search_query', 'bookmark', 'reading_progress', "
+    "'link_follow', 'bookmark_change', 'bookmark_reconcile', 'page_activity')"
+)
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    try:
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (name,),
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.Error:
+        return False
+
+
+def _browser_fts_query(q: str) -> str:
+    """Build a sanitized FTS5 AND query aligned with `tokenizer.index_tokens()`.
+
+    Returns `""` for punctuation-only, non-ASCII/non-CJK, or 1-char ASCII queries
+    so callers cleanly fall back to bounded SQL verification without FTS errors.
+    """
+    norm = normalize_text(q).strip()
+    if not norm:
+        return ""
+    clauses: list[str] = []
+    seen: set[str] = set()
+    for match in _CJK_RUN.finditer(norm):
+        run = match.group(0)
+        if len(run) == 1:
+            expr = f'"{run}"'
+            if expr not in seen:
+                seen.add(expr)
+                clauses.append(expr)
+        else:
+            for idx in range(len(run) - 1):
+                expr = f'"{run[idx : idx + 2]}"'
+                if expr not in seen:
+                    seen.add(expr)
+                    clauses.append(expr)
+
+    alnum_matches = list(_ALNUM_RUN.finditer(norm))
+    has_strong_clause = bool(clauses) or any(len(m.group(0)) >= 2 for m in alnum_matches)
+    for match in alnum_matches:
+        tok = match.group(0)
+        at_start = match.start() == 0
+        at_end = match.end() == len(norm)
+        if len(tok) == 1 and (at_start or at_end):
+            if has_strong_clause:
+                continue
+            return ""
+        expr = f'"{tok}"*' if (at_end and len(tok) >= 2) else f'"{tok}"'
+        if expr not in seen:
+            seen.add(expr)
+            clauses.append(expr)
+    if not clauses:
+        return ""
+    return " AND ".join(clauses[:32])
+
+
+def _blob_matches_query(
+    blobs: BlobStore | None,
+    sha: str,
+    q_low: str,
+    blob_cache: dict[str, bool],
+) -> bool:
+    """Fail-closed on-demand SHA-256 blob verification for a single candidate digest."""
+    if blobs is None or not sha:
+        return False
+    cached = blob_cache.get(sha)
+    if cached is not None:
+        return cached
+    verified = blobs.verify_blob_text(sha)
+    matched = verified is not None and q_low in verified.lower()
+    blob_cache[sha] = matched
+    return matched
+
+
+def _browser_fts_side_oids(
+    conn: sqlite3.Connection,
+    *,
+    q: str,
+    q_low: str,
+    fts_expr: str,
+    blobs: BlobStore | None,
+    blob_cache: dict[str, bool],
+) -> tuple[set[str], set[str]]:
+    """Collect exact-matched `side_oids` and candidate `chunk_oids` not covered by `raw_fts`.
+
+    Returns `(exact_side_oids, chunk_candidate_oids)`:
+      - `exact_side_oids`: already verified matches for `content.author`, `context.item_url`,
+        observation-only `locator`, enriched `page_visit` authors, and uncovered over-length
+        L0.5 blobs (`local_only` > 57.6k chars or any tier > 614.4k chars).
+      - `chunk_candidate_oids`: browser objects with `body_char_len > 57.6k` (`shareable`) whose
+        `raw_chunks_fts` entries matched `fts_expr`, intersected via `raw_fts_rowids` without
+        ever scanning `raw_chunks_fts_content` across non-browser channels.
+    """
+    side_oids: set[str] = set()
+    chunk_cand_oids: set[str] = set()
+
+    if q_low.isascii():
+        obs_sql = f"""
+            SELECT DISTINCT f.oid
+            FROM raw_events x
+            CROSS JOIN browser_fact f ON f.raw_id = x.id
+            WHERE x.deleted = 0 AND x.source = 'browser'
+              AND x.kind IN {_OBS_SIDE_KINDS_SQL}
+              AND f.meta IS NOT NULL
+              AND (
+                  (x.kind IN {_OBS_LOCATOR_KINDS_SQL}
+                   AND instr(lower(COALESCE(x.locator, '')), lower(?)) > 0)
+                  OR (x.kind IN {_OBS_AUTHOR_ITEM_KINDS_SQL}
+                      AND instr(lower(COALESCE(x.event_json, '')), lower(?)) > 0
+                      AND (
+                          instr(lower(COALESCE(json_extract(x.event_json, '$.content.author'), '')), lower(?)) > 0
+                          OR instr(lower(COALESCE(json_extract(x.event_json, '$.context.item_url'), '')), lower(?)) > 0
+                      ))
+              )
+        """
+        obs_args: tuple[Any, ...] = (q, q, q, q)
+    else:
+        obs_sql = f"""
+            SELECT DISTINCT f.oid
+            FROM raw_events x
+            CROSS JOIN browser_fact f ON f.raw_id = x.id
+            WHERE x.deleted = 0 AND x.source = 'browser'
+              AND x.kind IN {_OBS_SIDE_KINDS_SQL}
+              AND f.meta IS NOT NULL
+              AND (
+                  (x.kind IN {_OBS_LOCATOR_KINDS_SQL}
+                   AND instr(lower(COALESCE(x.locator, '')), lower(?)) > 0)
+                  OR (x.kind IN {_OBS_AUTHOR_ITEM_KINDS_SQL}
+                      AND (
+                          instr(lower(COALESCE(json_extract(x.event_json, '$.content.author'), '')), lower(?)) > 0
+                          OR instr(lower(COALESCE(json_extract(x.event_json, '$.context.item_url'), '')), lower(?)) > 0
+                      ))
+              )
+        """
+        obs_args = (q, q, q)
+    for row in conn.execute(obs_sql, obs_args).fetchall():
+        side_oids.add(str(row["oid"]))
+
+    # Single covering-index pass over `idx_raw_active_browser_breakdown_cov` for:
+    #   (a) enriched/non-history `page_visit` rows that may carry `content.author`
+    #   (b) over-length browser rows (`body_char_len > 57,600`) beyond `raw_fts` truncation.
+    cov_rows = conn.execute(
+        """
+        SELECT f.oid, f.raw_id, cov.kind, cov.body_char_len
+        FROM (
+            SELECT r.id, r.kind, r.body_char_len
+            FROM raw_events r
+            WHERE r.deleted = 0 AND r.source = 'browser'
+              AND (
+                  r.body_char_len > ?
+                  OR (r.kind = 'page_visit'
+                      AND (r.connector NOT LIKE 'read-for-agent/%' OR r.body_char_len > 512))
+              )
+        ) cov
+        CROSS JOIN browser_fact f ON f.raw_id = cov.id
+        WHERE f.meta IS NOT NULL AND (f.fields & 2) != 0
+        """,
+        (_RAW_FTS_CHAR_CAP,),
+    ).fetchall()
+    if not cov_rows:
+        return side_oids, chunk_cand_oids
+
+    pv_ids = [str(r["raw_id"]) for r in cov_rows if str(r["kind"]) == "page_visit"]
+    if pv_ids:
+        pv_author_cond = (
+            "instr(lower(COALESCE(x.event_json, '')), lower(?)) > 0 "
+            "AND instr(lower(COALESCE(json_extract(x.event_json, '$.content.author'), '')), lower(?)) > 0"
+            if q_low.isascii()
+            else "instr(lower(COALESCE(json_extract(x.event_json, '$.content.author'), '')), lower(?)) > 0"
+        )
+        pv_args: tuple[Any, ...] = (json.dumps(pv_ids), q, q) if q_low.isascii() else (json.dumps(pv_ids), q)
+        for row in conn.execute(
+            f"""
+            SELECT DISTINCT f.oid
+            FROM json_each(?) j
+            CROSS JOIN browser_fact f ON f.raw_id = j.value
+            CROSS JOIN raw_events x ON x.id = j.value
+            WHERE x.deleted = 0 AND x.source = 'browser' AND {pv_author_cond}
+            """,
+            pv_args,
+        ).fetchall():
+            side_oids.add(str(row["oid"]))
+
+    long_ids = [str(r["raw_id"]) for r in cov_rows if int(r["body_char_len"] or 0) > _RAW_FTS_CHAR_CAP]
+    if long_ids:
+        long_meta = conn.execute(
+            """
+            SELECT f.oid, x.id, x.privacy_tier, x.body_char_len, x.body_blob_sha256
+            FROM json_each(?) j
+            CROSS JOIN browser_fact f ON f.raw_id = j.value
+            CROSS JOIN raw_events x ON x.id = j.value
+            WHERE x.deleted = 0 AND x.source = 'browser'
+              AND NULLIF(x.body_blob_sha256, '') IS NOT NULL
+            """,
+            (json.dumps(long_ids),),
+        ).fetchall()
+        has_chunks_fts = _has_table(conn, "raw_chunks_fts")
+        has_rowid_map = has_chunks_fts and _has_table(conn, "raw_fts_rowids")
+        chunk_check_pairs: list[tuple[str, str]] = []
+        direct_blob_pairs: list[tuple[str, str]] = []
+        for lm in long_meta:
+            oid = str(lm["oid"])
+            if oid in side_oids:
+                continue
+            tier = str(lm["privacy_tier"] or "")
+            clen = int(lm["body_char_len"] or 0)
+            sha = str(lm["body_blob_sha256"] or "")
+            if has_chunks_fts and tier != "local_only" and clen <= _RAW_CHUNKS_CHAR_CAP:
+                chunk_check_pairs.append((str(lm["id"]), oid))
+            else:
+                direct_blob_pairs.append((oid, sha))
+
+        if chunk_check_pairs:
+            # Intersect only these few (> 57.6k) shareable browser rows against `raw_chunks_fts`
+            # using `raw_fts_rowids` (zero `raw_chunks_fts_content` reads).
+            if has_rowid_map:
+                pair_rids = [rid for rid, _ in chunk_check_pairs]
+                rid_to_oid = dict(chunk_check_pairs)
+                tracked = conn.execute(
+                    """
+                    SELECT m.raw_id, m.fts_rowid
+                    FROM json_each(?) j
+                    CROSS JOIN raw_fts_rowids m ON m.raw_id = j.value AND m.tbl = 'raw_chunks_fts'
+                    """,
+                    (json.dumps(pair_rids),),
+                ).fetchall()
+                if tracked:
+                    chunk_rowid_to_oid: dict[int, str] = {
+                        int(t["fts_rowid"]): rid_to_oid[str(t["raw_id"])] for t in tracked
+                    }
+                    try:
+                        for mr in conn.execute(
+                            "SELECT rowid FROM raw_chunks_fts WHERE raw_chunks_fts MATCH ?",
+                            (fts_expr,),
+                        ).fetchall():
+                            hit_oid = chunk_rowid_to_oid.get(int(mr[0]))
+                            if hit_oid is not None:
+                                chunk_cand_oids.add(hit_oid)
+                    except sqlite3.OperationalError:
+                        chunk_cand_oids.update(oid for _, oid in chunk_check_pairs)
+                else:
+                    chunk_cand_oids.update(oid for _, oid in chunk_check_pairs)
+            else:
+                chunk_cand_oids.update(oid for _, oid in chunk_check_pairs)
+
+        if blobs is not None:
+            for oid, sha in direct_blob_pairs:
+                if oid not in side_oids and _blob_matches_query(blobs, sha, q_low, blob_cache):
+                    side_oids.add(oid)
+
+    return side_oids, chunk_cand_oids
+
+
+def _batch_verify_oids(
+    conn: sqlite3.Connection,
+    oids: list[str],
+    *,
+    q: str,
+    q_low: str,
+    blobs: BlobStore | None,
+    blob_cache: dict[str, bool],
+) -> set[str]:
+    """Batch inline substring check + lazy fail-closed SHA-256 blob verification for bounded `oids`."""
+    if not oids:
+        return set()
+    oids_json = json.dumps(oids)
+    matched = {
+        str(r["oid"])
+        for r in conn.execute(
+            f"""
+            SELECT DISTINCT f.oid
+            FROM json_each(?) j
+            CROSS JOIN browser_fact f ON f.oid = j.value
+            CROSS JOIN raw_events x ON x.id = f.raw_id
+            WHERE f.meta IS NOT NULL AND x.deleted = 0 AND x.source = 'browser' AND (
+                (f.fields & 1 AND instr(lower(x.title), lower(?))) OR
+                (f.fields & 2 AND instr(lower(x.body_text), lower(?))) OR
+                instr(lower(x.locator), lower(?)) OR
+                ((f.kind NOT IN {_NO_JSON_META_KINDS_SQL} OR (f.fields & 2) != 0)
+                 AND (instr(lower(json_extract(x.event_json, '$.content.author')), lower(?)) OR
+                      instr(lower(json_extract(x.event_json, '$.context.item_url')), lower(?)))))
+            """,
+            (oids_json, q, q, q, q, q),
+        ).fetchall()
+    }
+    if blobs is not None and len(matched) < len(oids):
+        remaining = [oid for oid in oids if oid not in matched]
+        for br in conn.execute(
+            """
+            SELECT DISTINCT f.oid, x.body_blob_sha256
+            FROM json_each(?) j
+            CROSS JOIN browser_fact f ON f.oid = j.value
+            CROSS JOIN raw_events x ON x.id = f.raw_id
+            WHERE f.meta IS NOT NULL AND (f.fields & 2) != 0
+              AND x.deleted = 0 AND x.source = 'browser'
+              AND NULLIF(x.body_blob_sha256, '') IS NOT NULL
+            """,
+            (json.dumps(remaining),),
+        ).fetchall():
+            oid = str(br["oid"])
+            if oid in matched:
+                continue
+            if _blob_matches_query(blobs, str(br["body_blob_sha256"]), q_low, blob_cache):
+                matched.add(oid)
+    return matched
+
+
+def _hydrate_object_rows(
+    conn: sqlite3.Connection,
+    ordered_oids: list[str],
+) -> list[sqlite3.Row]:
+    """Fetch full `browser_object` + `raw_events` payload ONLY for the final winning `oid`s."""
+    if not ordered_oids:
+        return []
+    rows = conn.execute(
+        """
+        SELECT o.*, r.event_json, r.body_blob_sha256, r.body_char_len
+        FROM json_each(?) j
+        CROSS JOIN browser_object o ON o.oid = j.value
+        CROSS JOIN raw_events r ON r.id = o.best_id
+        WHERE o.best_id IS NOT NULL AND r.deleted = 0 AND r.source = 'browser'
+        """,
+        (json.dumps(ordered_oids),),
+    ).fetchall()
+    by_oid = {str(r["oid"]): r for r in rows}
+    return [by_oid[oid] for oid in ordered_oids if oid in by_oid]
+
+
+def _search_object_rows(
+    conn: sqlite3.Connection,
+    *,
+    q: str,
+    col: str,
+    where: list[str],
+    args: list[Any],
+    limit: int,
+    blobs: BlobStore | None,
+) -> list[sqlite3.Row]:
+    """Indexed FTS5-backed text search over `browser_object` without full scans or disk-wide blob sweeps."""
+    target = limit + 1
+    q_low = q.lower()
+    blob_cache: dict[str, bool] = {}
+    where_sql = " AND ".join(where)
+    fts_expr = _browser_fts_query(q)
+
+    has_raw_fts = bool(fts_expr) and _has_table(conn, "raw_fts")
+    if has_raw_fts:
+        has_raw_fts = conn.execute("SELECT 1 FROM raw_fts LIMIT 1").fetchone() is not None
+
+    fts_rowids: set[int] | None = None
+    if has_raw_fts:
+        try:
+            fts_rowids = {
+                int(r[0])
+                for r in conn.execute(
+                    "SELECT rowid FROM raw_fts WHERE raw_fts MATCH ?",
+                    (fts_expr,),
+                ).fetchall()
+            }
+        except sqlite3.OperationalError:
+            fts_rowids = None
+
+    if fts_rowids is not None:
+        side_oids, chunk_cand_oids = _browser_fts_side_oids(
+            conn,
+            q=q,
+            q_low=q_low,
+            fts_expr=fts_expr,
+            blobs=blobs,
+            blob_cache=blob_cache,
+        )
+        if not fts_rowids and not side_oids and not chunk_cand_oids:
+            return []
+
+        if len(fts_rowids) <= _FTS_DIRECT_CAP:
+            cand_oids = set(side_oids) | set(chunk_cand_oids)
+            if fts_rowids:
+                if _has_table(conn, "raw_fts_content"):
+                    for row in conn.execute(
+                        """
+                        SELECT DISTINCT f.oid
+                        FROM json_each(?) j
+                        CROSS JOIN raw_fts_content c ON c.id = j.value
+                        CROSS JOIN browser_fact f ON f.raw_id = c.c0
+                        WHERE f.meta IS NOT NULL
+                        """,
+                        (json.dumps(sorted(fts_rowids)),),
+                    ).fetchall():
+                        cand_oids.add(str(row["oid"]))
+                else:
+                    for row in conn.execute(
+                        """
+                        SELECT DISTINCT f.oid
+                        FROM raw_fts ft
+                        CROSS JOIN browser_fact f ON f.raw_id = ft.raw_id
+                        WHERE raw_fts MATCH ? AND f.meta IS NOT NULL
+                        """,
+                        (fts_expr,),
+                    ).fetchall():
+                        cand_oids.add(str(row["oid"]))
+            if not cand_oids:
+                return []
+            # Select ONLY key columns while filtering + sorting; hydrate `event_json` for <= target winners.
+            ordered_oids = [
+                str(row["oid"])
+                for row in conn.execute(
+                    f"""
+                    SELECT o.oid
+                    FROM json_each(?) j
+                    CROSS JOIN browser_object o ON o.oid = j.value
+                    CROSS JOIN raw_events r ON r.id = o.best_id
+                    WHERE {where_sql}
+                    ORDER BY o.level DESC, o.{col} DESC, o.oid DESC
+                    """,
+                    (json.dumps(sorted(cand_oids)), *args),
+                ).fetchall()
+            ]
+            winning_oids: list[str] = []
+            verify_batch_size = max(target, 64)
+            for idx in range(0, len(ordered_oids), verify_batch_size):
+                chunk = ordered_oids[idx : idx + verify_batch_size]
+                to_verify = [oid for oid in chunk if oid not in side_oids]
+                verified = _batch_verify_oids(
+                    conn, to_verify, q=q, q_low=q_low, blobs=blobs, blob_cache=blob_cache
+                )
+                for oid in chunk:
+                    if oid in side_oids or oid in verified:
+                        winning_oids.append(oid)
+                        if len(winning_oids) >= target:
+                            return _hydrate_object_rows(conn, winning_oids)
+            return _hydrate_object_rows(conn, winning_oids)
+
+        # High-frequency term path (> _FTS_DIRECT_CAP FTS postings): stream `browser_object`
+        # key columns via covering `idx_raw_citation_state` (zero `r.event_json` reads) and
+        # intersect against `fts_rowids` via covering `raw_fts_rowids`.
+        has_rowid_map = (
+            _has_table(conn, "raw_fts_rowids")
+            and conn.execute("SELECT 1 FROM raw_fts_rowids LIMIT 1").fetchone() is not None
+        )
+        if has_rowid_map:
+            winning_oids = []
+            last_key: tuple[int, int, str] | None = None
+            batch_size = 256
+            always_cand = side_oids | chunk_cand_oids
+            while len(winning_oids) < target:
+                if last_key is None:
+                    batch = conn.execute(
+                        f"""
+                        SELECT o.oid, o.level, o.{col}
+                        FROM browser_object o
+                        CROSS JOIN raw_events r ON r.id = o.best_id
+                        WHERE {where_sql}
+                        ORDER BY o.level DESC, o.{col} DESC, o.oid DESC
+                        LIMIT ?
+                        """,
+                        (*args, batch_size),
+                    ).fetchall()
+                else:
+                    batch = conn.execute(
+                        f"""
+                        SELECT o.oid, o.level, o.{col}
+                        FROM browser_object o
+                        CROSS JOIN raw_events r ON r.id = o.best_id
+                        WHERE {where_sql} AND (o.level, o.{col}, o.oid) < (?, ?, ?)
+                        ORDER BY o.level DESC, o.{col} DESC, o.oid DESC
+                        LIMIT ?
+                        """,
+                        (*args, *last_key, batch_size),
+                    ).fetchall()
+                if not batch:
+                    break
+                tail_row = batch[-1]
+                last_key = (int(tail_row["level"]), int(tail_row[col]), str(tail_row["oid"]))
+                batch_oids = [str(r["oid"]) for r in batch]
+                hit_oids: set[str] = {oid for oid in batch_oids if oid in always_cand}
+                for fr in conn.execute(
+                    """
+                    SELECT f.oid, m.fts_rowid
+                    FROM json_each(?) j
+                    CROSS JOIN browser_fact f ON f.oid = j.value
+                    CROSS JOIN raw_fts_rowids m ON m.raw_id = f.raw_id AND m.tbl = 'raw_fts'
+                    WHERE f.meta IS NOT NULL
+                    """,
+                    (json.dumps(batch_oids),),
+                ).fetchall():
+                    if int(fr["fts_rowid"]) in fts_rowids:
+                        hit_oids.add(str(fr["oid"]))
+                need_verify = [oid for oid in batch_oids if oid in hit_oids and oid not in side_oids]
+                verified = _batch_verify_oids(
+                    conn, need_verify, q=q, q_low=q_low, blobs=blobs, blob_cache=blob_cache
+                )
+                for oid in batch_oids:
+                    if oid not in hit_oids:
+                        continue
+                    if oid in side_oids or oid in verified:
+                        winning_oids.append(oid)
+                        if len(winning_oids) >= target:
+                            break
+                if len(batch) < batch_size:
+                    break
+                batch_size = min(1024, batch_size * 2)
+            return _hydrate_object_rows(conn, winning_oids)
+
+    # Bounded streaming fallback (punctuation-only / 1-char ASCII / non-FTS DBs):
+    # streams key columns only, evaluates inline predicates per batch, and verifies blobs lazily.
+    winning_oids = []
+    last_key = None
+    batch_size = 256
+    while len(winning_oids) < target:
+        if last_key is None:
+            batch = conn.execute(
+                f"""
+                SELECT o.oid, o.level, o.{col}
+                FROM browser_object o
+                CROSS JOIN raw_events r ON r.id = o.best_id
+                WHERE {where_sql}
+                ORDER BY o.level DESC, o.{col} DESC, o.oid DESC
+                LIMIT ?
+                """,
+                (*args, batch_size),
+            ).fetchall()
+        else:
+            batch = conn.execute(
+                f"""
+                SELECT o.oid, o.level, o.{col}
+                FROM browser_object o
+                CROSS JOIN raw_events r ON r.id = o.best_id
+                WHERE {where_sql} AND (o.level, o.{col}, o.oid) < (?, ?, ?)
+                ORDER BY o.level DESC, o.{col} DESC, o.oid DESC
+                LIMIT ?
+                """,
+                (*args, *last_key, batch_size),
+            ).fetchall()
+        if not batch:
+            break
+        tail_row = batch[-1]
+        last_key = (int(tail_row["level"]), int(tail_row[col]), str(tail_row["oid"]))
+        batch_oids = [str(r["oid"]) for r in batch]
+        verified = _batch_verify_oids(
+            conn, batch_oids, q=q, q_low=q_low, blobs=blobs, blob_cache=blob_cache
+        )
+        for oid in batch_oids:
+            if oid in verified:
+                winning_oids.append(oid)
+                if len(winning_oids) >= target:
+                    break
+        if len(batch) < batch_size:
+            break
+        batch_size = min(1024, batch_size * 2)
+    return _hydrate_object_rows(conn, winning_oids)
+
+
 def list_objects(
     conn: sqlite3.Connection, *, limit: int = 30, cursor: str | None = None, q: str = "", domain: str = "",
     days: int = 0, state: str = "", action: str = "", sort: str = "recent",
@@ -592,51 +1174,24 @@ def list_objects(
         args.extend((since, action))
 
     def load():
-        q_where = list(where)
-        q_args = list(args)
         if q:
-            blob_matched_oids: set[str] = set()
-            blobs = _blobs_for_conn(conn)
-            if blobs is not None:
-                q_low = q.lower()
-                blob_rows = conn.execute(
-                    """SELECT DISTINCT f.oid, x.body_blob_sha256
-                       FROM browser_fact f JOIN raw_events x ON x.id=f.raw_id
-                       WHERE f.meta IS NOT NULL AND (f.fields & 2) != 0
-                         AND x.deleted=0 AND x.source='browser'
-                         AND NULLIF(x.body_blob_sha256, '') IS NOT NULL"""
-                ).fetchall()
-                blob_cache: dict[str, bool] = {}
-                for br in blob_rows:
-                    oid = str(br["oid"])
-                    if oid in blob_matched_oids:
-                        continue
-                    sha = str(br["body_blob_sha256"])
-                    matched = blob_cache.get(sha)
-                    if matched is None:
-                        try:
-                            txt = str(blobs.get_text(sha).get("text") or "")
-                            matched = q_low in txt.lower()
-                        except (FileNotFoundError, ValueError, OSError, UnicodeDecodeError):
-                            matched = False
-                        blob_cache[sha] = matched
-                    if matched:
-                        blob_matched_oids.add(oid)
-            q_where.append("""(EXISTS (
-                SELECT 1 FROM browser_fact f JOIN raw_events x ON x.id=f.raw_id
-                WHERE f.oid=o.oid AND f.meta IS NOT NULL AND x.deleted=0 AND (
-                    (f.fields & 1 AND instr(lower(x.title), lower(?))) OR
-                    (f.fields & 2 AND instr(lower(x.body_text),lower(?))) OR
-                    instr(lower(x.locator),lower(?)) OR instr(lower(json_extract(x.event_json,'$.content.author')), lower(?)) OR
-                    instr(lower(json_extract(x.event_json,'$.context.item_url')),lower(?))))
-                OR o.oid IN (SELECT value FROM json_each(?)))""")
-            q_args.extend([q] * 5 + [json.dumps(sorted(blob_matched_oids))])
-        rows = conn.execute(f"""
-            SELECT o.*,r.event_json,r.body_blob_sha256,r.body_char_len
-            FROM browser_object o JOIN raw_events r ON r.id=o.best_id
-            WHERE {' AND '.join(q_where)} ORDER BY o.level DESC,o.{col} DESC,o.oid DESC LIMIT ?""",
-            (*q_args, limit + 1),
-        ).fetchall()
+            rows = _search_object_rows(
+                conn,
+                q=q,
+                col=col,
+                where=where,
+                args=args,
+                limit=limit,
+                blobs=_blobs_for_conn(conn),
+            )
+        else:
+            rows = conn.execute(
+                f"""
+                SELECT o.*,r.event_json,r.body_blob_sha256,r.body_char_len
+                FROM browser_object o JOIN raw_events r ON r.id=o.best_id
+                WHERE {' AND '.join(where)} ORDER BY o.level DESC,o.{col} DESC,o.oid DESC LIMIT ?""",
+                (*args, limit + 1),
+            ).fetchall()
         tail = rows[limit - 1] if len(rows) > limit else None
         quality = dict(conn.execute("SELECT * FROM browser_quality_v3").fetchone())
         quality["total_objects"] = sum(quality[k] for k in ("hidden_objects", "title_only_objects", "content_objects"))
@@ -1134,13 +1689,14 @@ def _build_high_signal_queries(
         "(r.valid_until IS NULL OR r.valid_until > ?)",
     ]
     base_args: list[Any] = [cur_ms]
+    inferred_guard_sql = ""
     if project:
         base_where.append("r.project = ?")
         base_where.append("r.project IS NOT NULL")
         base_args.append(project)
         if exclude_inferred_project:
-            base_where.append(
-                "(CASE WHEN json_valid(r.event_json) "
+            inferred_guard_sql = (
+                " AND (CASE WHEN json_valid(r.event_json) "
                 "THEN COALESCE(json_extract(r.event_json, '$.context.project_inferred'), 0) "
                 "ELSE 1 END) = 0"
             )
@@ -1163,7 +1719,7 @@ def _build_high_signal_queries(
         for kind_lit in _AGENT_DELIBERATE_KINDS_ORDERED:
             delib_branches.append(
                 f"SELECT * FROM (SELECT r.* FROM raw_events r "
-                f"WHERE {where_sql} AND r.kind = '{kind_lit}' "
+                f"WHERE {where_sql} AND r.kind = '{kind_lit}'{inferred_guard_sql} "
                 f"ORDER BY r.t_start DESC, r.id DESC LIMIT ?)"
             )
             delib_params.extend(base_args)
@@ -1173,22 +1729,28 @@ def _build_high_signal_queries(
     else:
         delib_sql = (
             f"SELECT r.* FROM raw_events r "
-            f"WHERE {where_sql} AND r.kind IN ('page_pin', 'excerpt', 'bookmark', 'page_read') "
+            f"WHERE {where_sql} AND r.kind IN ('page_pin', 'excerpt', 'bookmark', 'page_read')"
+            f"{inferred_guard_sql} "
             f"{order_sql} LIMIT ?"
         )
         delib_query = (delib_sql, (*base_args, scan_cap))
 
+    # History collectors (`read-for-agent/*`) never emit `content.excerpts`; short-circuiting on
+    # inline `connector` avoids deserializing column 21 (`event_json` overflow pages) on tens of
+    # thousands of metadata-only `page_visit` stubs, and running `visit_stub_guard` before
+    # `inferred_guard_sql` avoids JSON parsing on rejected stubs when filtering by project.
+    excerpt_guard = "(r.connector NOT LIKE 'read-for-agent/%' AND instr(r.event_json, '\"excerpts\"') > 0)"
     visit_stub_guard = (
         "(NULLIF(r.body_blob_sha256, '') IS NOT NULL "
         "OR r.body_text NOT IN (r.title || char(10) || COALESCE(r.locator, ''), COALESCE(r.locator, '')) "
-        "OR instr(r.event_json, '\"excerpts\"') > 0)"
+        f"OR {excerpt_guard})"
         if has_blob
         else "(r.body_text NOT IN (r.title || char(10) || COALESCE(r.locator, ''), COALESCE(r.locator, '')) "
-        "OR instr(r.event_json, '\"excerpts\"') > 0)"
+        f"OR {excerpt_guard})"
     )
     visit_sql = (
         f"SELECT r.* FROM raw_events r "
-        f"WHERE {where_sql} AND r.kind = 'page_visit' AND {visit_stub_guard} "
+        f"WHERE {where_sql} AND r.kind = 'page_visit' AND {visit_stub_guard}{inferred_guard_sql} "
         f"{order_sql} LIMIT ?"
     )
     visit_query = (visit_sql, (*base_args, scan_cap))
