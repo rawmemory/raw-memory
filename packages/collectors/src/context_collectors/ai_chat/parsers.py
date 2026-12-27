@@ -22,11 +22,15 @@ Supported export archives:
 
 from __future__ import annotations
 
+import contextlib
 import datetime
+import errno
 import hashlib
 import json
 import math
+import os
 import re
+import stat
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Iterator
@@ -35,6 +39,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+from context_hub.atomic_io import read_regular_bytes_bounded
 from context_hub.conversation_envelopes import strip_blocks
 from context_hub.conversation_signals import project_reply
 from context_hub.conversation_signals import (
@@ -45,6 +50,135 @@ from context_hub.privacy import SECRET_PATTERNS
 from context_hub.project_resolver import normalize_project_slug, project_from_path
 
 from ..runtime import default_device_id, open_maybe_zstd, open_readonly_sqlite
+
+_STREAM_READ_CHUNK_BYTES = 64 * 1024
+MAX_JSON_OR_JSONL_BYTES = 64 * 1024 * 1024  # 64 MiB
+MAX_MARKER_FILE_BYTES = 1 * 1024 * 1024  # 1 MiB
+MAX_CODEX_LINE_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_CODEX_DECOMPRESSED_BYTES = 128 * 1024 * 1024  # 128 MiB
+
+
+def _assert_regular_non_symlink(path: Path) -> os.stat_result:
+    """Fail closed on symlinks and non-regular files (FIFOs, directories, sockets)."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, f"Refusing symlink: {path.name}")
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, f"Refusing non-regular file: {path.name}")
+    return st
+
+
+@contextmanager
+def _open_regular_file_readonly(path: Path) -> Iterator[tuple[Any, os.stat_result]]:
+    """Open a regular non-symlink file once with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC and verify S_ISREG."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Refusing non-regular file: {path.name}")
+        fh = os.fdopen(fd, "rb")
+        fd = -1
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    with fh:
+        yield fh, st
+
+
+def _read_stream_bounded(stream: Any, *, max_bytes: int, label: str) -> bytes:
+    """Read a stream in bounded chunks, rejecting payloads larger than `max_bytes` (+1 sentinel)."""
+    cap = max(0, int(max_bytes))
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = (cap + 1) - total
+        if remaining <= 0:
+            with contextlib.suppress(OSError):
+                stream.close()
+            raise ValueError(f"Input exceeds maximum allowed size ({cap} bytes): {label}")
+        chunk = stream.read(min(_STREAM_READ_CHUNK_BYTES, remaining))
+        if not chunk:
+            break
+        raw_chunk = (
+            bytes(chunk) if isinstance(chunk, (bytes, bytearray)) else str(chunk).encode("utf-8")
+        )
+        total += len(raw_chunk)
+        if total > cap:
+            with contextlib.suppress(OSError):
+                stream.close()
+            raise ValueError(f"Input exceeds maximum allowed size ({cap} bytes): {label}")
+        chunks.append(raw_chunk)
+    return b"".join(chunks)
+
+
+def _iter_lines_bounded(
+    stream: Any,
+    *,
+    max_bytes: int,
+    max_line_bytes: int | None = None,
+    label: str,
+) -> Iterator[bytes]:
+    """Yield lines from `stream` in bounded chunks, rejecting total > `max_bytes` or line > `max_line_bytes`."""
+    total_cap = max(0, int(max_bytes))
+    line_cap = total_cap if max_line_bytes is None else min(total_cap, max(0, int(max_line_bytes)))
+    total = 0
+    while True:
+        line_parts: list[bytes] = []
+        line_len = 0
+        while True:
+            rem_total = (total_cap + 1) - total
+            rem_line = (line_cap + 1) - line_len
+            step = min(_STREAM_READ_CHUNK_BYTES, rem_total, rem_line)
+            if step <= 0:
+                with contextlib.suppress(OSError):
+                    stream.close()
+                raise ValueError(f"Input exceeds maximum allowed size ({total_cap} bytes): {label}")
+            piece = stream.readline(step)
+            if not piece:
+                break
+            raw_piece = (
+                bytes(piece) if isinstance(piece, (bytes, bytearray)) else str(piece).encode("utf-8")
+            )
+            total += len(raw_piece)
+            line_len += len(raw_piece)
+            if total > total_cap:
+                with contextlib.suppress(OSError):
+                    stream.close()
+                raise ValueError(f"Input exceeds maximum allowed size ({total_cap} bytes): {label}")
+            if line_len > line_cap:
+                with contextlib.suppress(OSError):
+                    stream.close()
+                raise ValueError(f"Line exceeds maximum allowed size ({line_cap} bytes): {label}")
+            line_parts.append(raw_piece)
+            if raw_piece.endswith(b"\n"):
+                break
+        if not line_parts:
+            break
+        yield line_parts[0] if len(line_parts) == 1 else b"".join(line_parts)
+
+
+def _load_jsonl_records_bounded(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+) -> list[tuple[int, dict[str, Any]]]:
+    """Load newline-delimited JSON objects with O_NOFOLLOW, S_ISREG, and bounded decompression."""
+    cap = max(1, int(MAX_JSON_OR_JSONL_BYTES if max_bytes is None else max_bytes))
+    st = _assert_regular_non_symlink(path)
+    if path.suffix not in {".zst", ".zstd"} and st.st_size > cap:
+        raise ValueError(f"Input exceeds maximum allowed size ({cap} bytes): {path.name}")
+    records: list[tuple[int, dict[str, Any]]] = []
+    with open_maybe_zstd(path, allow_early_close=True) as fh:
+        for i, line in enumerate(_iter_lines_bounded(fh, max_bytes=cap, label=path.name), 1):
+            if line.strip():
+                records.append((i, json.loads(line)))
+    return records
 
 _ABS_PATH_RE = re.compile(r"(/(?:Users|home|workspace|Volumes)/[^\s\"'`<>|()]+)")
 _QUOTED_ABS_PATH_RE = re.compile(
@@ -1604,24 +1738,57 @@ def parse_codex_file(
 
     cursor_offset = 0
     if is_compressed:
+        st = _assert_regular_non_symlink(path)
         line_no = 0
-        with open_maybe_zstd(path) as stream:
-            for number, raw_line in enumerate(stream, 1):
+        with open_maybe_zstd(path, allow_early_close=True) as stream:
+            for number, raw_line in enumerate(
+                _iter_lines_bounded(
+                    stream,
+                    max_bytes=MAX_CODEX_DECOMPRESSED_BYTES,
+                    max_line_bytes=MAX_CODEX_LINE_BYTES,
+                    label=path.name,
+                ),
+                1,
+            ):
                 line_no = number
                 _consume_line(raw_line, number)
-        cursor_offset = path.stat().st_size
+        cursor_offset = st.st_size
     else:
         start_offset = max(0, int(byte_offset)) if resume_state else 0
         if start_offset == 0:
             line_no = 0
         cursor_offset = start_offset
-        with path.open("rb") as fh:
+        with _open_regular_file_readonly(path) as (fh, _st):
             if start_offset > 0:
                 fh.seek(start_offset)
             while True:
-                raw_line = fh.readline()
+                raw_line = fh.readline(MAX_CODEX_LINE_BYTES + 1)
                 if not raw_line:
                     break
+                if len(raw_line) > MAX_CODEX_LINE_BYTES:
+                    skipped_len = len(raw_line)
+                    found_nl = raw_line.endswith(b"\n")
+                    while not found_nl:
+                        if skipped_len > MAX_CODEX_DECOMPRESSED_BYTES:
+                            raise ValueError(
+                                f"Codex line exceeds maximum allowed size ({MAX_CODEX_LINE_BYTES} bytes): {path.name}"
+                            )
+                        step = min(
+                            _STREAM_READ_CHUNK_BYTES,
+                            max(1, (MAX_CODEX_DECOMPRESSED_BYTES + 1) - skipped_len),
+                        )
+                        more = fh.readline(step)
+                        if not more:
+                            break
+                        skipped_len += len(more)
+                        if more.endswith(b"\n"):
+                            found_nl = True
+                    if state_out is not None and not found_nl:
+                        break
+                    cursor_offset += skipped_len
+                    line_no += 1
+                    malformed += 1
+                    continue
                 # Guard against partial concurrent writes during incremental tailing
                 if state_out is not None and not raw_line.endswith(b"\n"):
                     break
@@ -2194,14 +2361,20 @@ def sqlite_chat_progress(previous: dict[str, Any]) -> Iterator[dict[str, Any]]:
 
 def _cursor_workspace_map(workspaces_dir: Path | None) -> dict[str, set[str]]:
     links: dict[str, set[str]] = defaultdict(set)
-    if not workspaces_dir or not workspaces_dir.is_dir():
+    if not workspaces_dir or workspaces_dir.is_symlink() or not workspaces_dir.is_dir():
         return links
     for marker in sorted(workspaces_dir.glob("*/workspace.json")):
         db = marker.with_name("state.vscdb")
-        if marker.is_symlink() or not db.is_file() or db.is_symlink():
+        if (
+            marker.parent.is_symlink()
+            or marker.is_symlink()
+            or not db.is_file()
+            or db.is_symlink()
+        ):
             continue
         try:
-            meta = json.loads(marker.read_bytes())
+            marker_bytes, _st = read_regular_bytes_bounded(marker, max_bytes=MAX_MARKER_FILE_BYTES)
+            meta = json.loads(marker_bytes)
             uri = meta.get("folder") or meta.get("workspace")
             if not uri:
                 continue
@@ -2586,22 +2759,31 @@ def parse_gemini_session_file(
     cwd: str | None = None,
     project: str | None = None,
     seen_source_ids: set[str] | list[str] | None = None,
+    max_bytes: int | None = None,
 ) -> tuple[list[RawEventIn], list[str]]:
     """Parse a local Gemini CLI `chats/session-*.json` file with optional `.project_root` & incremental ID filter."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    cap = max(1, int(MAX_JSON_OR_JSONL_BYTES if max_bytes is None else max_bytes))
+    raw_bytes, _st = read_regular_bytes_bounded(path, max_bytes=cap)
+    raw = json.loads(raw_bytes.decode("utf-8"))
     resolved_cwd = cwd
     if not resolved_cwd:
         proj_root_marker = path.parent.parent / ".project_root"
-        if proj_root_marker.is_file() and not proj_root_marker.is_symlink():
-            try:
-                first_line = next(
-                    (ln.strip() for ln in proj_root_marker.read_text(encoding="utf-8").splitlines() if ln.strip()),
-                    "",
-                )
-                if first_line:
-                    resolved_cwd = first_line
-            except OSError:
-                pass
+        try:
+            marker_bytes, _marker_st = read_regular_bytes_bounded(
+                proj_root_marker, max_bytes=MAX_MARKER_FILE_BYTES
+            )
+            first_line = next(
+                (
+                    ln.strip()
+                    for ln in marker_bytes.decode("utf-8").splitlines()
+                    if ln.strip()
+                ),
+                "",
+            )
+            if first_line:
+                resolved_cwd = first_line
+        except (OSError, ValueError, UnicodeDecodeError):
+            pass
     all_events = parse_gemini_export(raw, project=project, cwd=resolved_cwd)
     all_source_ids = [ev.provenance.source_id for ev in all_events]
     if not seen_source_ids:
@@ -2611,10 +2793,14 @@ def parse_gemini_session_file(
     return new_events, all_source_ids
 
 
-def _load_json_or_jsonl(path: Path) -> Any:
-    """Load either a JSON document or a JSONL stream (supports optional zstd compression)."""
-    with open_maybe_zstd(path) as fh:
-        raw_bytes = fh.read()
+def _load_json_or_jsonl(path: Path, *, max_bytes: int | None = None) -> Any:
+    """Load either a JSON document or a JSONL stream with O_NOFOLLOW, S_ISREG, and bounded zstd decompression."""
+    cap = max(1, int(MAX_JSON_OR_JSONL_BYTES if max_bytes is None else max_bytes))
+    st = _assert_regular_non_symlink(path)
+    if path.suffix not in {".zst", ".zstd"} and st.st_size > cap:
+        raise ValueError(f"Input exceeds maximum allowed size ({cap} bytes): {path.name}")
+    with open_maybe_zstd(path, allow_early_close=True) as fh:
+        raw_bytes = _read_stream_bounded(fh, max_bytes=cap, label=path.name)
     text = raw_bytes.decode("utf-8") if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes)
     stripped = text.strip()
     if not stripped:
@@ -3621,32 +3807,23 @@ def parse_export_file(
     if source == "codex":
         return parse_codex_file(path, project=project)
     if source == "claude":
-        records: list[tuple[int, dict[str, Any]]] = []
-        with open_maybe_zstd(path) as fh:
-            for i, line in enumerate(fh, 1):
-                if line.strip():
-                    records.append((i, json.loads(line)))
+        records = _load_jsonl_records_bounded(path)
         events, _ = parse_claude_code_records(records, path=path, project=project)
         return events
     if source == "deepseek":
-        records = []
-        with open_maybe_zstd(path) as fh:
-            for i, line in enumerate(fh, 1):
-                if line.strip():
-                    records.append((i, json.loads(line)))
+        records = _load_jsonl_records_bounded(path)
         events, _ = parse_deepseek_records(records, path=path, project=project)
         return events
     if source in ("antigravity", "antigravity_cli"):
         cli = source == "antigravity_cli"
         if cli and (
-            path.resolve() != path.absolute() or not path.is_file() or path.stat().st_nlink != 1
+            path.is_symlink()
+            or path.resolve() != path.absolute()
+            or not path.is_file()
+            or path.lstat().st_nlink != 1
         ):
             raise ValueError("Select a regular local transcript without links.")
-        records = []
-        with open_maybe_zstd(path) as fh:
-            for i, line in enumerate(fh, 1):
-                if line.strip():
-                    records.append((i, json.loads(line)))
+        records = _load_jsonl_records_bounded(path)
         conv_id = path.parent.parent.parent.name if path.name == "transcript.jsonl" else path.stem
         events, _ = parse_antigravity_records(
             records, conversation_id=conv_id, path=path, project=project, cli=cli
