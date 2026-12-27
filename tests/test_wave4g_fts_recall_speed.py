@@ -25,9 +25,12 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -123,6 +126,39 @@ def test_ro_pool_reuse_zero_wal_read_mark_and_close(tmp_path: Path) -> None:
     with store._ro_pool_lock:
         assert store._ro_pool == []
         assert store._ro_exec_box[0] is None
+
+
+def test_pooled_recall_after_another_process_withdraws_evidence(tmp_path: Path) -> None:
+    from context_hub.mcp_server import execute_recall
+
+    root = tmp_path / "library"
+    store = HubStore(root, initialize_memory=True)
+    try:
+        store.ingest_event(_make_ev("ev-withdraw", text="GardenLedger verify AutumnFinch before release."))
+
+        def recall() -> str:
+            return json.dumps(execute_recall(store, query="GardenLedger", max_tokens=1800))
+
+        assert "AutumnFinch" in recall()
+        assert "AutumnFinch" in recall()
+        with store._ro_pool_lock:
+            assert store._ro_pool
+        subprocess.run(
+            [
+                sys.executable, "-c",
+                "import sys; from pathlib import Path; from context_hub.store import HubStore; "
+                "hub = HubStore(Path(sys.argv[1])); "
+                "hub.update_raw_privacy('ev-withdraw', 'local_only'); hub.close()",
+                str(root),
+            ],
+            check=True, timeout=60,
+        )
+        for _ in range(2):
+            result = recall()
+            assert "AutumnFinch" not in result and "ev-withdraw" not in result
+        assert "AutumnFinch" in json.dumps(store.get_raw("ev-withdraw", agent=False))
+    finally:
+        store.close()
 
 
 def test_ro_pool_invalidates_on_db_inode_replace(tmp_path: Path) -> None:

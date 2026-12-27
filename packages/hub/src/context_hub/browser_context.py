@@ -7,7 +7,6 @@ identifiers and measurements, never titles, bodies, URLs, form fields or labels.
 from __future__ import annotations
 
 import contextlib
-import errno
 import json
 import os
 import re
@@ -33,6 +32,7 @@ from .browser_ingest import OBJECT_KINDS, observation_only
 from .browser_quality import preview
 from .models import now_ms
 from .privacy import redact_sensitive_text, scrub_inline_urls
+from .sqlite_generation import file_token_for_conn as _file_token_for_conn
 from .tokenizer import _CJK_RUN, _WORD_RUN, _en_stem, extract_salient_query_units, normalize_text
 
 _VIEW = ("object_view", "feed_view")
@@ -1824,91 +1824,6 @@ def clear_high_signal_recall_cache() -> None:
     """Clear the bounded high-signal browser recall candidate LRU cache."""
     with _HIGH_SIGNAL_RECALL_CACHE_LOCK:
         _HIGH_SIGNAL_RECALL_CACHE.clear()
-
-
-def _pread_bytes(fd: int, length: int, offset: int) -> bytes:
-    if length <= 0:
-        return b""
-    if hasattr(os, "pread"):
-        return os.pread(fd, length, offset)
-    os.lseek(fd, offset, os.SEEK_SET)
-    return os.read(fd, length)
-
-
-def _regular_file_sig_nofollow(
-    path: str,
-    *,
-    head_start: int = 0,
-    head_len: int = 0,
-    tail_len: int = 0,
-    include_inode_mtime: bool = True,
-    treat_empty_as_absent: bool = False,
-) -> tuple[Any, ...] | None:
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
-    try:
-        fd = os.open(path, flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return ("nonreg", int(st.st_mode))
-        if treat_empty_as_absent and st.st_size == 0:
-            return None
-        head = _pread_bytes(fd, head_len, head_start) if (head_len > 0 and st.st_size > head_start) else b""
-        tail = (
-            _pread_bytes(fd, min(tail_len, st.st_size), max(0, st.st_size - tail_len))
-            if (tail_len > 0 and st.st_size > 0)
-            else b""
-        )
-        if include_inode_mtime:
-            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, head, tail)
-        return (st.st_size, head, tail)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        return ("oserr", int(exc.errno or errno.EIO))
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-
-def _file_token_for_conn(conn: sqlite3.Connection, db_resolved: str) -> tuple[Any, ...] | None:
-    """Compute `(schema_version, db_sig, wal_sig, shm_sig)` for an already-resolved file DB."""
-    try:
-        sv = int(conn.execute("PRAGMA schema_version").fetchone()[0] or 0)
-    except sqlite3.Error:
-        return None
-    db_sig = _regular_file_sig_nofollow(
-        db_resolved,
-        head_start=24,
-        head_len=20,
-        include_inode_mtime=True,
-    )
-    if db_sig is None or (db_sig and isinstance(db_sig[0], str)):
-        return None
-    wal_sig = _regular_file_sig_nofollow(
-        f"{db_resolved}-wal",
-        head_start=0,
-        head_len=32,
-        tail_len=32,
-        include_inode_mtime=True,
-        treat_empty_as_absent=True,
-    )
-    if wal_sig is not None and isinstance(wal_sig[0], str):
-        return None
-    shm_sig = _regular_file_sig_nofollow(
-        f"{db_resolved}-shm",
-        head_start=0,
-        head_len=48,
-        include_inode_mtime=False,
-    )
-    if shm_sig is not None and isinstance(shm_sig[0], str):
-        return None
-    return (sv, db_sig, wal_sig, shm_sig)
 
 
 def _open_fresh_ro_conn(db_resolved: str) -> sqlite3.Connection | None:

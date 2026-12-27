@@ -171,6 +171,7 @@ from .raw_log import REVISION as ARCHIVE_REVISION
 from .raw_log import RawLog
 from .scene_location import agent_voice_record
 from .speaker_review import automatic, spoken_notes, unconfirmed_words
+from .sqlite_generation import database_generation
 from .tokenizer import (
     _WORD_RUN,
     _en_stem,
@@ -205,7 +206,7 @@ def _fast_normalize_text(text: str) -> str:
 
 def _cleanup_ro_pool_and_executor(
     pool_lock: threading.Lock,
-    pool: list[tuple[tuple[int, int], sqlite3.Connection]],
+    pool: list[tuple[tuple[int, ...], sqlite3.Connection]],
     exec_box: list[ThreadPoolExecutor | None],
 ) -> None:
     """Best-effort cleanup of pooled RO connections and worker executor on close/GC."""
@@ -1227,7 +1228,7 @@ class HubStore:
         self._has_raw_chunks_fts_cache: bool | None = None
         self._closed: bool = False
         self._ro_pool_lock = threading.Lock()
-        self._ro_pool: list[tuple[tuple[int, int], sqlite3.Connection]] = []
+        self._ro_pool: list[tuple[tuple[int, ...], sqlite3.Connection]] = []
         self._ro_exec_box: list[ThreadPoolExecutor | None] = [None]
         self._ro_worker_depth = threading.local()
         self._is_wal_cache: tuple[tuple[int, int], bool] | None = None
@@ -1569,18 +1570,18 @@ class HubStore:
         except OSError:
             return None
 
-    def _acquire_ro_conn(self) -> tuple[sqlite3.Connection, tuple[int, int] | None]:
+    def _acquire_ro_conn(self) -> tuple[sqlite3.Connection, tuple[int, ...] | None]:
         """Check out a warm read-only SQLite connection (never holding a WAL read-mark while idle)."""
         # A portable read uses a connection-local view of raw_events. Never
         # inherit a device connection or lend this view to the next reader.
-        cur_fid = None if delivery.is_external() else self._db_file_id()
+        cur_fid = None if self.in_memory or delivery.is_external() else database_generation(self.db_path)
         stale: list[sqlite3.Connection] = []
         chosen: sqlite3.Connection | None = None
         if cur_fid is not None and not self._closed:
             with self._ro_pool_lock:
                 while self._ro_pool:
                     fid, cand = self._ro_pool.pop()
-                    if fid == cur_fid:
+                    if fid[:-1] == cur_fid:
                         chosen = cand
                         break
                     stale.append(cand)
@@ -1591,27 +1592,25 @@ class HubStore:
             try:
                 if chosen.in_transaction:
                     chosen.rollback()
-                return chosen, cur_fid
+                # FTS5 caches segments per handle. Never carry them across a
+                # writer's commit (including withdrawals by another process).
+                if chosen.execute("PRAGMA data_version").fetchone()[0] == fid[-1]:
+                    return chosen, fid
             except sqlite3.Error:
-                with suppress(Exception):
-                    chosen.close()
-        try:
-            conn = sqlite3.connect(
-                f"{self.db_path.resolve().as_uri()}?mode=ro",
-                uri=True,
-                timeout=30,
-                isolation_level=None,
-                check_same_thread=False,
-            )
-        except sqlite3.OperationalError:
-            if self.read_only:
-                raise
-            conn = sqlite3.connect(
-                str(self.db_path),
-                timeout=30,
-                isolation_level=None,
-                check_same_thread=False,
-            )
+                pass
+            with suppress(Exception):
+                chosen.close()
+        # Writable stores must let SQLite checkpoint and unlink the WAL when
+        # the last pooled reader closes. Keep SQL read-only via query_only.
+        # Strictly read-only stores still open the file with mode=ro.
+        mode = "ro" if self.read_only else "rw"
+        conn = sqlite3.connect(
+            f"{self.db_path.resolve().as_uri()}?mode={mode}",
+            uri=True,
+            timeout=30,
+            isolation_level=None,
+            check_same_thread=False,
+        )
         try:
             conn.row_factory = sqlite3.Row
             _register_read_functions(conn, blobs=self.blobs)
@@ -1624,14 +1623,17 @@ class HubStore:
                 conn.execute(f"PRAGMA cache_size=-{int(self.SQLITE_READ_CACHE_SIZE_KIB)}")
             with suppress(sqlite3.OperationalError):
                 conn.execute(f"PRAGMA mmap_size={int(self.SQLITE_READ_MMAP_SIZE_BYTES)}")
-            return conn, cur_fid
+            if cur_fid is None:
+                return conn, None
+            version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+            return conn, (*cur_fid, version)
         except BaseException:
             with suppress(Exception):
                 conn.close()
             raise
 
     def _release_ro_conn(
-        self, conn: sqlite3.Connection, fid: tuple[int, int] | None
+        self, conn: sqlite3.Connection, fid: tuple[int, ...] | None
     ) -> None:
         """Roll back any open read snapshot and return connection to pool if still valid."""
         healthy = True
@@ -1642,7 +1644,7 @@ class HubStore:
                 conn.rollback()
         except Exception:
             healthy = False
-        if healthy and not self._closed and fid is not None and fid == self._db_file_id():
+        if healthy and not self._closed and fid is not None and fid[:-1] == database_generation(self.db_path):
             with self._ro_pool_lock:
                 if not self._closed and len(self._ro_pool) < self._RO_POOL_MAX_CONNS:
                     self._ro_pool.append((fid, conn))
@@ -12181,42 +12183,8 @@ class HubStore:
         wg = int(getattr(self, "_write_tx_gen", 0))
         if self.in_memory:
             return (wg, dv, tc)
-        db_sig: tuple[Any, ...] = (0, 0, 0, 0, b"")
-        wal_sig: tuple[Any, ...] = (0, 0, 0, 0, b"")
-        shm_hdr = b""
-        try:
-            st = os.stat(self.db_path)
-            with open(self.db_path, "rb") as fh:
-                fh.seek(24)
-                # SQLite header bytes 24..32: 4-byte file change counter + 4-byte page count.
-                hdr = fh.read(8)
-            # Include `st_dev/st_ino/st_mtime_ns` because SQLite WAL-mode checkpoints update
-            # `db_path` pages without necessarily incrementing the rollback-journal counter,
-            # and DB replacement swaps inodes.
-            db_sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, hdr)
-        except OSError:
-            pass
-        try:
-            wal_path = f"{self.db_path}-wal"
-            wst = os.stat(wal_path)
-            # Ignore empty 0-byte `-wal` files recreated when fresh connections open/close a
-            # clean WAL DB (their mtime changes even though zero transactions were committed).
-            if wst.st_size > 0:
-                with open(wal_path, "rb") as wfh:
-                    # First 32 bytes include WAL checkpoint sequence & salt values.
-                    whdr = wfh.read(32)
-                wal_sig = (wst.st_dev, wst.st_ino, wst.st_mtime_ns, wst.st_size, whdr)
-        except OSError:
-            pass
-        try:
-            shm_path = f"{self.db_path}-shm"
-            with open(shm_path, "rb") as sfh:
-                # First 48 bytes are SQLite's `WalIndexHdr` (`iChange`, `mxFrame`, checksums).
-                # Catches same-size WAL appends even when `-wal` size/header/mtime do not advance.
-                shm_hdr = sfh.read(48)
-        except OSError:
-            pass
-        return (wg, dv, tc, db_sig, wal_sig, shm_hdr)
+        # If the file cannot be identified, do not reuse any cached result.
+        return (wg, dv, tc, database_generation(self.db_path) or object())
 
     def _semantic_kind_coverage(
         self,
