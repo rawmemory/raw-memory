@@ -10,6 +10,7 @@ import os
 import random
 import re
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -1100,6 +1101,7 @@ class HubStore:
     _HEALTH_RAW_FULL_RECONCILE_TTL_SEC: float = 900.0
     _HEALTH_RAW_MAX_DELTA_ROWS: int = 5000
     _HEALTH_RAW_MAX_CHANGE_ROWS: int = 64
+    _STATS_FS_FULL_RECONCILE_TTL_S: float = 60.0
 
     def __init__(
         self,
@@ -1134,6 +1136,10 @@ class HubStore:
         self._health_raw_cache: dict[str, Any] | None = None
         self._health_raw_dirty: bool = False
         self._health_raw_gen: int = 0
+        self._stats_cache_lock = threading.Lock()
+        self._stats_db_cache: tuple[tuple[Any, ...], dict[str, Any]] | None = None
+        self._stats_blob_cache: dict[str, Any] | None = None
+        self._stats_md_cache: dict[str, Any] | None = None
         self._tx_pure_raw_insert = threading.local()
         self._mem_cols_cache: set[str] | None = None
         self._has_raw_chunks_fts_cache: bool | None = None
@@ -10862,8 +10868,12 @@ class HubStore:
 
         # Large `ai_chat` corpus (> 2,000 shareable rows): stratified time-quantile sample via
         # `idx_raw_source_time` (`<= 256` rows) instead of scanning tens of thousands of tool rows.
+        # Split MIN/MAX into two scalar subqueries so SQLite performs two O(log N) covering
+        # index-endpoint seeks (`~0.02 ms`) instead of scanning all `ai_chat` index entries (`~310 ms`).
         bounds = conn.execute(
-            "SELECT MIN(t_start), MAX(t_start) FROM raw_events WHERE source='ai_chat'"
+            "SELECT "
+            "(SELECT MIN(t_start) FROM raw_events WHERE source='ai_chat'), "
+            "(SELECT MAX(t_start) FROM raw_events WHERE source='ai_chat')"
         ).fetchone()
         min_t = int(bounds[0] or 0) if bounds else 0
         max_t = int(bounds[1] or 0) if bounds else 0
@@ -10910,23 +10920,25 @@ class HubStore:
         return min(raw_cap, non_ai_total + ai_est)
 
     def _db_change_token(self, conn: sqlite3.Connection) -> tuple[Any, ...]:
-        """Cheap (~0.02 ms) DB mutation fingerprint valid even across fresh `sqlite3.connect()` calls."""
+        """Cheap (~0.03 ms) DB mutation fingerprint valid even across fresh `sqlite3.connect()` calls."""
         dv = int(conn.execute("PRAGMA data_version").fetchone()[0] or 0)
         tc = int(conn.total_changes)
         wg = int(getattr(self, "_write_tx_gen", 0))
         if self.in_memory:
             return (wg, dv, tc)
-        db_sig: tuple[Any, ...] = (0, b"")
-        wal_sig: tuple[Any, ...] = (0, 0, b"")
+        db_sig: tuple[Any, ...] = (0, 0, 0, 0, b"")
+        wal_sig: tuple[Any, ...] = (0, 0, 0, 0, b"")
+        shm_hdr = b""
         try:
             st = os.stat(self.db_path)
             with open(self.db_path, "rb") as fh:
                 fh.seek(24)
                 # SQLite header bytes 24..32: 4-byte file change counter + 4-byte page count.
                 hdr = fh.read(8)
-            # Include `st_mtime_ns` because SQLite WAL-mode checkpoints update `db_path` pages
-            # without necessarily incrementing the rollback-journal change counter at bytes 24..28.
-            db_sig = (st.st_mtime_ns, st.st_size, hdr)
+            # Include `st_dev/st_ino/st_mtime_ns` because SQLite WAL-mode checkpoints update
+            # `db_path` pages without necessarily incrementing the rollback-journal counter,
+            # and DB replacement swaps inodes.
+            db_sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, hdr)
         except OSError:
             pass
         try:
@@ -10938,10 +10950,18 @@ class HubStore:
                 with open(wal_path, "rb") as wfh:
                     # First 32 bytes include WAL checkpoint sequence & salt values.
                     whdr = wfh.read(32)
-                wal_sig = (wst.st_mtime_ns, wst.st_size, whdr)
+                wal_sig = (wst.st_dev, wst.st_ino, wst.st_mtime_ns, wst.st_size, whdr)
         except OSError:
             pass
-        return (wg, dv, tc, db_sig, wal_sig)
+        try:
+            shm_path = f"{self.db_path}-shm"
+            with open(shm_path, "rb") as sfh:
+                # First 48 bytes are SQLite's `WalIndexHdr` (`iChange`, `mxFrame`, checksums).
+                # Catches same-size WAL appends even when `-wal` size/header/mtime do not advance.
+                shm_hdr = sfh.read(48)
+        except OSError:
+            pass
+        return (wg, dv, tc, db_sig, wal_sig, shm_hdr)
 
     def _semantic_kind_coverage(
         self,
@@ -22456,34 +22476,42 @@ class HubStore:
             out.sort(key=lambda x: x["last_activity_ms"], reverse=True)
             return out
 
-    def stats(self) -> dict[str, Any]:
-        with self._tx(False) as conn:
-            raw_total = conn.execute("SELECT COUNT(*) FROM raw_events WHERE deleted=0").fetchone()[0]
-            raw_shareable = conn.execute(
-                "SELECT COUNT(*) FROM raw_events WHERE deleted=0 AND privacy_tier != 'local_only'"
-            ).fetchone()[0]
-            ep_total = conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
-            ep_pending = conn.execute(
+    @staticmethod
+    def _compute_stats_db(conn: sqlite3.Connection) -> dict[str, Any]:
+        """Compute all SQLite-backed counters for `stats()` with a single covering raw scan."""
+        raw_total = 0
+        raw_shareable = 0
+        by_source: dict[Any, int] = {}
+        for src, tier, cnt in conn.execute(
+            "SELECT source, privacy_tier, COUNT(*) "
+            "FROM raw_events WHERE deleted=0 "
+            "GROUP BY source, privacy_tier"
+        ).fetchall():
+            n = int(cnt or 0)
+            raw_total += n
+            if tier is not None and tier != "local_only":
+                raw_shareable += n
+            by_source[src] = by_source.get(src, 0) + n
+        ep_total = int(conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0] or 0)
+        ep_pending = int(
+            conn.execute(
                 "SELECT COUNT(*) FROM episodes WHERE status='pending_curation'"
             ).fetchone()[0]
-            dec_active = conn.execute(
-                "SELECT COUNT(*) FROM decisions WHERE status='active'"
-            ).fetchone()[0]
-            mem_total = conn.execute("SELECT COUNT(*) FROM memories WHERE deleted=0").fetchone()[0]
-            links_total = conn.execute("SELECT COUNT(*) FROM links").fetchone()[0]
-            by_source = {
-                r[0]: r[1]
-                for r in conn.execute(
-                    "SELECT source, COUNT(*) FROM raw_events WHERE deleted=0 GROUP BY source"
-                ).fetchall()
-            }
-            recent_runs = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM curation_runs ORDER BY created_at DESC LIMIT 10"
-                ).fetchall()
-            ]
-        blob_stats = self.blobs.stats()
+            or 0
+        )
+        dec_active = int(
+            conn.execute("SELECT COUNT(*) FROM decisions WHERE status='active'").fetchone()[0] or 0
+        )
+        mem_total = int(
+            conn.execute("SELECT COUNT(*) FROM memories WHERE deleted=0").fetchone()[0] or 0
+        )
+        links_total = int(conn.execute("SELECT COUNT(*) FROM links").fetchone()[0] or 0)
+        recent_runs = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM curation_runs ORDER BY created_at DESC LIMIT 10"
+            ).fetchall()
+        ]
         return {
             "raw_total": raw_total,
             "raw_agent_visible": raw_shareable,
@@ -22493,10 +22521,262 @@ class HubStore:
             "memories_total": mem_total,
             "links_total": links_total,
             "by_source": by_source,
-            "markdown_files": len(self.markdown.list_files()),
+            "recent_curation_runs": recent_runs,
+        }
+
+    def _cached_blob_stats(self) -> dict[str, int]:
+        """Exact `blob_count`/`blob_bytes` with per-bucket directory-signature caching.
+
+        Always preserves `BlobStore._assert_safe_root(allow_missing=True)` symlink checks, scans
+        only top-level bucket directory metadata (`~0.6 ms` across 256 buckets), and re-scans only
+        buckets whose directory signature changed (plus periodic full-reconcile TTL expiry).
+        """
+        blobs = self.blobs
+        if type(blobs) is not BlobStore or "stats" in getattr(blobs, "__dict__", {}):
+            return blobs.stats()
+
+        try:
+            root_exists = blobs._assert_safe_root(allow_missing=True)
+        except Exception:
+            with self._stats_cache_lock:
+                self._stats_blob_cache = None
+            raise
+        if not root_exists:
+            with self._stats_cache_lock:
+                self._stats_blob_cache = None
+            return {"blob_count": 0, "blob_bytes": 0}
+
+        try:
+            root_st = os.lstat(blobs.root)
+        except FileNotFoundError:
+            with self._stats_cache_lock:
+                self._stats_blob_cache = None
+            return {"blob_count": 0, "blob_bytes": 0}
+        if stat.S_ISLNK(root_st.st_mode):
+            with self._stats_cache_lock:
+                self._stats_blob_cache = None
+            raise ValueError(f"Symlinked blob store root is forbidden: {blobs.root}")
+        if not stat.S_ISDIR(root_st.st_mode):
+            with self._stats_cache_lock:
+                self._stats_blob_cache = None
+            raise ValueError(f"Non-directory blob store root is forbidden: {blobs.root}")
+
+        root_key = (str(blobs.root), int(root_st.st_dev), int(root_st.st_ino))
+        now_mono = time.monotonic()
+
+        with self._stats_cache_lock:
+            prev = self._stats_blob_cache
+
+        force_full = (
+            prev is None
+            or prev.get("root_key") != root_key
+            or (now_mono - float(prev.get("full_reconciled_at") or 0.0))
+            >= self._STATS_FS_FULL_RECONCILE_TTL_S
+        )
+        prev_buckets: dict[str, tuple[tuple[int, int, int, int, int, int], int, int]] = (
+            {} if force_full else dict(prev["buckets"])
+        )
+        full_reconciled_at = now_mono if force_full else float(prev["full_reconciled_at"])
+
+        new_buckets: dict[str, tuple[tuple[int, int, int, int, int, int], int, int]] = {}
+        total_count = 0
+        total_bytes = 0
+
+        try:
+            root_it = os.scandir(blobs.root)
+        except FileNotFoundError:
+            with self._stats_cache_lock:
+                self._stats_blob_cache = None
+            return {"blob_count": 0, "blob_bytes": 0}
+
+        with root_it:
+            for bucket in root_it:
+                if bucket.is_symlink() or not bucket.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    bst = bucket.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISDIR(bst.st_mode):
+                    continue
+                b_sig = (
+                    int(bst.st_dev),
+                    int(bst.st_ino),
+                    int(bst.st_mtime_ns),
+                    int(bst.st_ctime_ns),
+                    int(bst.st_size),
+                    int(bst.st_nlink),
+                )
+                b_name = bucket.name
+                cached_bucket = prev_buckets.get(b_name)
+                if cached_bucket is not None and cached_bucket[0] == b_sig:
+                    new_buckets[b_name] = cached_bucket
+                    total_count += cached_bucket[1]
+                    total_bytes += cached_bucket[2]
+                    continue
+
+                b_cnt = 0
+                b_bytes = 0
+                try:
+                    with os.scandir(bucket.path) as bucket_it:
+                        for entry in bucket_it:
+                            if not entry.name.endswith(".txt") or entry.is_symlink():
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            try:
+                                est = entry.stat(follow_symlinks=False)
+                            except FileNotFoundError:
+                                continue
+                            if stat.S_ISREG(est.st_mode):
+                                b_cnt += 1
+                                b_bytes += int(est.st_size)
+                except FileNotFoundError:
+                    continue
+
+                try:
+                    bst_after = os.lstat(bucket.path)
+                except FileNotFoundError:
+                    bst_after = None
+                if (
+                    bst_after is not None
+                    and stat.S_ISDIR(bst_after.st_mode)
+                    and (
+                        int(bst_after.st_dev),
+                        int(bst_after.st_ino),
+                        int(bst_after.st_mtime_ns),
+                        int(bst_after.st_ctime_ns),
+                        int(bst_after.st_size),
+                        int(bst_after.st_nlink),
+                    )
+                    == b_sig
+                ):
+                    new_buckets[b_name] = (b_sig, b_cnt, b_bytes)
+                total_count += b_cnt
+                total_bytes += b_bytes
+
+        with self._stats_cache_lock:
+            self._stats_blob_cache = {
+                "root_key": root_key,
+                "full_reconciled_at": full_reconciled_at,
+                "buckets": new_buckets,
+            }
+        return {"blob_count": total_count, "blob_bytes": total_bytes}
+
+    def _cached_markdown_file_count(self) -> int:
+        """Exact `len(self.markdown.list_files())` cached by directory-tree metadata signature."""
+        md = self.markdown
+        if type(md) is not MarkdownSync or "list_files" in getattr(md, "__dict__", {}):
+            return len(md.list_files())
+
+        root = md.root
+        try:
+            root_st = os.lstat(root)
+        except FileNotFoundError:
+            with self._stats_cache_lock:
+                self._stats_md_cache = None
+            return 0
+        except OSError:
+            return len(md.list_files())
+
+        if not stat.S_ISDIR(root_st.st_mode):
+            with self._stats_cache_lock:
+                self._stats_md_cache = None
+            return len(md.list_files())
+
+        dir_sigs: list[tuple[str, int, int, int, int, int, int]] = []
+        stack: list[tuple[str, Path]] = [("", root)]
+        seen_dirs: set[tuple[int, int]] = set()
+        while stack:
+            rel_dir, cur = stack.pop()
+            try:
+                dst = os.lstat(cur)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(dst.st_mode):
+                continue
+            dev_ino = (int(dst.st_dev), int(dst.st_ino))
+            if dev_ino in seen_dirs:
+                continue
+            seen_dirs.add(dev_ino)
+            dir_sigs.append(
+                (
+                    rel_dir,
+                    int(dst.st_dev),
+                    int(dst.st_ino),
+                    int(dst.st_mtime_ns),
+                    int(dst.st_ctime_ns),
+                    int(dst.st_size),
+                    int(dst.st_nlink),
+                )
+            )
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            child_rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
+                            stack.append((child_rel, Path(entry.path)))
+            except OSError:
+                continue
+
+        dir_sigs.sort()
+        tree_sig = (str(root), tuple(dir_sigs))
+        now_mono = time.monotonic()
+
+        with self._stats_cache_lock:
+            prev = self._stats_md_cache
+        if (
+            prev is not None
+            and prev.get("tree_sig") == tree_sig
+            and (now_mono - float(prev.get("computed_at") or 0.0))
+            < self._STATS_FS_FULL_RECONCILE_TTL_S
+        ):
+            return int(prev["count"])
+
+        count = len(md.list_files())
+        with self._stats_cache_lock:
+            self._stats_md_cache = {
+                "tree_sig": tree_sig,
+                "computed_at": now_mono,
+                "count": count,
+            }
+        return count
+
+    def stats(self) -> dict[str, Any]:
+        use_db_cache = self._batch.conn is None and self._read_snapshot.conn is None
+        with self._tx(False) as conn:
+            if use_db_cache:
+                db_tok_before = self._db_change_token(conn)
+                with self._stats_cache_lock:
+                    cached_db = self._stats_db_cache
+                if cached_db is not None and cached_db[0] == db_tok_before:
+                    db_stats = cached_db[1]
+                else:
+                    db_stats = self._compute_stats_db(conn)
+                    db_tok_after = self._db_change_token(conn)
+                    if db_tok_after == db_tok_before:
+                        with self._stats_cache_lock:
+                            self._stats_db_cache = (db_tok_before, db_stats)
+            else:
+                db_stats = self._compute_stats_db(conn)
+
+        blob_stats = self._cached_blob_stats()
+        markdown_files = self._cached_markdown_file_count()
+        return {
+            "raw_total": db_stats["raw_total"],
+            "raw_agent_visible": db_stats["raw_agent_visible"],
+            "episodes_total": db_stats["episodes_total"],
+            "episodes_pending_curation": db_stats["episodes_pending_curation"],
+            "decisions_active": db_stats["decisions_active"],
+            "memories_total": db_stats["memories_total"],
+            "links_total": db_stats["links_total"],
+            "by_source": dict(db_stats["by_source"]),
+            "markdown_files": markdown_files,
             "blob_count": blob_stats["blob_count"],
             "blob_bytes": blob_stats["blob_bytes"],
-            "recent_curation_runs": recent_runs,
+            "recent_curation_runs": [dict(r) for r in db_stats["recent_curation_runs"]],
         }
 
     def get_collector_checkpoint(self, collector: str, source_key: str) -> dict[str, Any] | None:
