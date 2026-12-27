@@ -58,7 +58,7 @@ npm --prefix extensions/browser run package
 
 The packager checks the manifest name, description and version. It copies the reviewed runtime assets (ten for desktop including `ai_metadata_main.js`, nine for `--store`) into a temporary folder, checks for linked files, and normalizes their times and modes. Unrelated development files stay out of the archive.
 
-Check the ZIP and its SHA-256 sidecar in `extensions/browser/dist-release/`. The browser numeric version is `0.5.0` and the display version is `0.5.0-beta.10`.
+Check the ZIP and its SHA-256 sidecar in `extensions/browser/dist-release/`. The browser numeric version is `0.5.0` and the display version is `0.5.0-beta.11`.
 
 ## Manual desktop edition
 

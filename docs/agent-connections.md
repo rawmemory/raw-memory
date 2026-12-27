@@ -1,6 +1,6 @@
 # 在 Codex 和其他本机助手之间接续工作
 
-本说明适用于带有 `raw-memory agent verify` 的开发版本。先执行 `raw-memory agent --help` 确认安装版本。使用源码时，在本仓库的开发环境中用 `uv run raw-memory` 代替 `raw-memory`。
+本说明适用于 0.5.0-beta.11 及后续版本。先执行 `raw-memory agent --help` 确认安装版本。使用源码时，在本仓库的开发环境中用 `uv run raw-memory` 代替 `raw-memory`。
 
 假设你在 Codex 里确定了展台布置，第二天想在 Gemini 中接着做。让两个客户端连接同一个本机资料库。第一端保存你明确要求记住的原句，第二端凭关键词找出对应的 Markdown 卡片，再展开原始证据。未保存的终端内容、登录信息和内部推理不会通过这个流程自动传递。
 

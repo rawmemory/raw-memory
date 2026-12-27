@@ -1,6 +1,6 @@
 # Bundled connector delivery
 
-The beta.10 candidate uses 13 approved connector namespaces. Listing the catalog
+The beta.11 candidate uses 13 approved connector namespaces. Listing the catalog
 performs no installation, source query, login or permission prompt. The owner
 must confirm a scope before activation. Existing installations and settings are
 never silently replaced.
