@@ -11,20 +11,24 @@ Captures focused application & window dwell blocks with strict privacy filtering
 from __future__ import annotations
 
 import datetime
+import errno
 import hashlib
 import json
 import os
 import platform
 import re
+import stat
 import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from context_hub.cloud_files import is_placeholder
 from context_hub.models import RawEventIn, now_ms
 from context_hub.privacy import detect_secrets, sanitize_origin_path_url
 
@@ -39,9 +43,76 @@ from .runtime import (
 )
 
 MAX_ACTIVITYWATCH_RESPONSE_BYTES: int = 16 * 1024 * 1024  # 16 MiB
+MAX_WINDOW_SAMPLE_LOG_BYTES: int = 32 * 1024 * 1024  # 32 MiB cap for local JSONL sample spool
+_SAMPLE_LOG_READ_CHUNK_BYTES: int = 256 * 1024
 _ACTIVITYWATCH_ALLOWED_HOSTS_ENV = "CONTEXT_ACTIVITYWATCH_ALLOWED_HOSTS"
 
 _MAX_GAP_MS = 45_000
+
+
+def _read_window_sample_log(
+    path: Path, *, max_bytes: int = MAX_WINDOW_SAMPLE_LOG_BYTES
+) -> str:
+    """Read a regular non-symlink window sample log with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC and byte cap."""
+    cap = max(1, int(max_bytes))
+    lst = path.stat(follow_symlinks=False)
+    if stat.S_ISLNK(lst.st_mode):
+        raise OSError(errno.ELOOP, f"Refusing symlinked window sample log: {path.name}")
+    if not stat.S_ISREG(lst.st_mode):
+        raise OSError(errno.EINVAL, f"Refusing non-regular window sample log: {path.name}")
+    if is_placeholder(path, lst):
+        raise OSError(errno.EAGAIN, f"Refusing cloud placeholder window sample log: {path.name}")
+    if lst.st_size > cap:
+        raise ValueError(
+            f"Window sample log exceeds maximum allowed size ({cap} bytes): {path.name}"
+        )
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Refusing non-regular window sample log: {path.name}")
+        if is_placeholder(path, st):
+            raise OSError(
+                errno.EAGAIN, f"Refusing cloud placeholder window sample log: {path.name}"
+            )
+        if st.st_size > cap:
+            raise ValueError(
+                f"Window sample log exceeds maximum allowed size ({cap} bytes): {path.name}"
+            )
+        fh = os.fdopen(fd, "rb")
+        fd = -1
+    finally:
+        if fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
+
+    chunks: list[bytes] = []
+    total = 0
+    with fh:
+        while True:
+            remaining = (cap + 1) - total
+            if remaining <= 0:
+                raise ValueError(
+                    f"Window sample log exceeds maximum allowed size ({cap} bytes): {path.name}"
+                )
+            chunk = fh.read(min(_SAMPLE_LOG_READ_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(
+                    f"Window sample log exceeds maximum allowed size ({cap} bytes): {path.name}"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8")
+
 _BLOCKED_APP_TOKENS = (
     "1password",
     "bitwarden",
@@ -1362,59 +1433,75 @@ class WindowFocusCollector:
                 report.errors.append(f"activitywatch: {exc}")
 
         # 2. Optional JSONL sample spool or single native macOS point sample
-        if self._sample_log_path and self._sample_log_path.is_file():
-            report.sources_scanned += 1
-            for line in self._sample_log_path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                    if not isinstance(obj, dict):
-                        raise ValueError("Invalid window sample")
-                    trusted = obj.get("accessibility_trusted")
-                    if obj.get("window_title_status") in ("permission_denied", "access_revoked"):
-                        trusted = False
-                    elif trusted is not None and not isinstance(trusted, bool):
-                        raise ValueError("Invalid window permission")
-                    raw_doc = obj.get("document_url") or obj.get("ax_document") or obj.get("document_path")
-                    raw_doc_str = str(raw_doc).strip() if raw_doc is not None else ""
-                    doc_meta = sanitize_ax_document(raw_doc_str) if raw_doc_str else None
-                    # Fail-closed: if a path/URL was supplied and rejected by sanitize_ax_document,
-                    # NEVER fall back to unsanitized document_name/ext/project fields!
-                    if raw_doc_str and doc_meta is None:
-                        doc_path = doc_name = doc_ext = doc_proj = ""
-                    else:
-                        doc_path = (doc_meta or {}).get("document_path", "")
-                        cand_name = (doc_meta or {}).get("document_name") or str(obj.get("document_name") or "").strip()
-                        doc_name = "" if (cand_name and is_sensitive_document_name(cand_name)) else cand_name[:160]
-                        doc_ext = (doc_meta or {}).get("document_ext") or (
-                            str(obj.get("document_ext") or "").strip()[:16] if doc_name else ""
+        sample_log_present = False
+        if self._sample_log_path is not None:
+            sample_log_text: str | None = None
+            try:
+                sample_log_text = _read_window_sample_log(
+                    self._sample_log_path,
+                    max_bytes=MAX_WINDOW_SAMPLE_LOG_BYTES,
+                )
+                sample_log_present = True
+            except FileNotFoundError:
+                sample_log_present = False
+            except (OSError, ValueError) as exc:
+                sample_log_present = True
+                report.sources_scanned += 1
+                report.skipped_errors += 1
+                report.errors.append(f"sample_log: {exc}")
+            if sample_log_text is not None:
+                report.sources_scanned += 1
+                for line in sample_log_text.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        if not isinstance(obj, dict):
+                            raise ValueError("Invalid window sample")
+                        trusted = obj.get("accessibility_trusted")
+                        if obj.get("window_title_status") in ("permission_denied", "access_revoked"):
+                            trusted = False
+                        elif trusted is not None and not isinstance(trusted, bool):
+                            raise ValueError("Invalid window permission")
+                        raw_doc = obj.get("document_url") or obj.get("ax_document") or obj.get("document_path")
+                        raw_doc_str = str(raw_doc).strip() if raw_doc is not None else ""
+                        doc_meta = sanitize_ax_document(raw_doc_str) if raw_doc_str else None
+                        # Fail-closed: if a path/URL was supplied and rejected by sanitize_ax_document,
+                        # NEVER fall back to unsanitized document_name/ext/project fields!
+                        if raw_doc_str and doc_meta is None:
+                            doc_path = doc_name = doc_ext = doc_proj = ""
+                        else:
+                            doc_path = (doc_meta or {}).get("document_path", "")
+                            cand_name = (doc_meta or {}).get("document_name") or str(obj.get("document_name") or "").strip()
+                            doc_name = "" if (cand_name and is_sensitive_document_name(cand_name)) else cand_name[:160]
+                            doc_ext = (doc_meta or {}).get("document_ext") or (
+                                str(obj.get("document_ext") or "").strip()[:16] if doc_name else ""
+                            )
+                            doc_proj = (doc_meta or {}).get("document_project") or (
+                                str(obj.get("document_project") or "").strip()[:80] if doc_name else ""
+                            )
+                        samples.append(
+                            WindowSample(
+                                app_name=str(obj["app_name"]),
+                                app_bundle=str(obj.get("app_bundle") or ""),
+                                window_title=str(obj.get("window_title") or ""),
+                                t_start=int(obj["t_start"]),
+                                t_end=int(obj.get("t_end") or obj["t_start"]),
+                                idle_seconds=float(obj.get("idle_seconds") or 0.0),
+                                idle_ms=max(0, int(obj.get("idle_ms") or 0)),
+                                document_path=doc_path,
+                                document_name=doc_name,
+                                document_ext=doc_ext,
+                                document_project=doc_proj,
+                                source_kind=str(obj.get("source_kind") or "macos_native"),
+                                legacy_capture=obj.get("device_bound") is not True,
+                                accessibility_trusted=trusted,
+                            )
                         )
-                        doc_proj = (doc_meta or {}).get("document_project") or (
-                            str(obj.get("document_project") or "").strip()[:80] if doc_name else ""
-                        )
-                    samples.append(
-                        WindowSample(
-                            app_name=str(obj["app_name"]),
-                            app_bundle=str(obj.get("app_bundle") or ""),
-                            window_title=str(obj.get("window_title") or ""),
-                            t_start=int(obj["t_start"]),
-                            t_end=int(obj.get("t_end") or obj["t_start"]),
-                            idle_seconds=float(obj.get("idle_seconds") or 0.0),
-                            idle_ms=max(0, int(obj.get("idle_ms") or 0)),
-                            document_path=doc_path,
-                            document_name=doc_name,
-                            document_ext=doc_ext,
-                            document_project=doc_proj,
-                            source_kind=str(obj.get("source_kind") or "macos_native"),
-                            legacy_capture=obj.get("device_bound") is not True,
-                            accessibility_trusted=trusted,
-                        )
-                    )
-                except (ValueError, KeyError):
-                    report.skipped_errors += 1
-        elif not aw_has_samples and platform.system() == "Darwin":
+                    except (ValueError, KeyError, TypeError, OverflowError):
+                        report.skipped_errors += 1
+        if not sample_log_present and not aw_has_samples and platform.system() == "Darwin":
             report.sources_scanned += 1
             cp = checkpoints.get(self.name, "macos_native:active")
             cursor = dict((cp or {}).get("cursor") or {})

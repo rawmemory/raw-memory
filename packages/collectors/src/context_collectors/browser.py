@@ -27,7 +27,8 @@ import sqlite3
 import stat
 import tempfile
 import time
-from contextlib import closing, suppress
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import islice
@@ -52,7 +53,79 @@ from .web_reader import fetch_public_article
 _LOGGER = logging.getLogger(__name__)
 MAX_BROWSER_DB_COPY_BYTES: int = 512 * 1024 * 1024  # 512 MiB cap for History DB + WAL copy
 MIN_BROWSER_TMP_FREE_HEADROOM_BYTES: int = 512 * 1024 * 1024  # 512 MiB free headroom in tmp_dir
+MAX_BROWSER_BOOKMARKS_BYTES: int = 64 * 1024 * 1024  # 64 MiB cap for Chromium Bookmarks JSON
 _BROWSER_COPY_CHUNK_BYTES: int = 1024 * 1024
+_BROWSER_BOOKMARKS_READ_CHUNK_BYTES: int = 256 * 1024
+
+
+def _is_regular_non_symlink(path: Path) -> bool:
+    """Return True only when `path` is a regular file (never following a final symlink)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+@contextmanager
+def _open_regular_browser_readonly(path: Path) -> Iterator[tuple[Any, os.stat_result]]:
+    """Open a regular non-symlink browser file with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC and S_ISREG."""
+    lst = os.lstat(path)
+    if stat.S_ISLNK(lst.st_mode):
+        raise OSError(errno.ELOOP, f"Refusing symlinked browser file: {path.name}")
+    if not stat.S_ISREG(lst.st_mode):
+        raise OSError(errno.EINVAL, f"Non-regular browser file: {path.name}")
+    if is_placeholder(path, lst):
+        raise OSError(errno.EAGAIN, "Unavailable browser file")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or not os.path.samestat(lst, st) or is_placeholder(path, st):
+            raise OSError(errno.EINVAL, f"Non-regular browser file: {path.name}")
+        fh = os.fdopen(fd, "rb")
+        fd = -1
+    finally:
+        if fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
+    with fh:
+        yield fh, st
+
+
+def _read_regular_browser_bytes(path: Path, *, max_bytes: int) -> tuple[bytes, os.stat_result]:
+    """Read a regular non-symlink browser file in bounded chunks up to `max_bytes` (+1 sentinel)."""
+    cap = max(1, int(max_bytes))
+    with _open_regular_browser_readonly(path) as (fh, st):
+        if st.st_size > cap:
+            raise ValueError(
+                f"Browser file exceeds maximum allowed size ({cap} bytes): {path.name}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            remaining = (cap + 1) - total
+            if remaining <= 0:
+                raise ValueError(
+                    f"Browser file exceeds maximum allowed size ({cap} bytes): {path.name}"
+                )
+            chunk = fh.read(min(_BROWSER_BOOKMARKS_READ_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(
+                    f"Browser file exceeds maximum allowed size ({cap} bytes): {path.name}"
+                )
+            chunks.append(chunk)
+        if _bookmark_signature(st) != _bookmark_signature(os.fstat(fh.fileno())):
+            raise OSError("Bookmark file changed")
+        return b"".join(chunks), st
 
 _POSITION_WINDOW = 32
 _CHROMIUM_EPOCH_OFFSET_MS = 11_644_473_600_000
@@ -282,7 +355,7 @@ def _discover_chromium_profiles(base: Path) -> list[Path]:
     if not base.is_dir():
         return []
     dirs: list[Path] = []
-    if (base / "History").is_file():
+    if _is_regular_non_symlink(base / "History"):
         dirs.append(base)
     default_dir = base / "Default"
     if default_dir.is_dir():
@@ -338,7 +411,7 @@ def discover_browser_sources(
             if raw.strip():
                 custom_roots.append(Path(raw.strip()).expanduser())
     for cpath in custom_roots:
-        base = cpath.parent if cpath.name == "History" and cpath.is_file() else cpath
+        base = cpath.parent if cpath.name == "History" and _is_regular_non_symlink(cpath) else cpath
         chromium_candidates.append((base.name.lower().replace(" ", "-") or "custom", base))
 
     found: list[BrowserProfileSource] = []
@@ -347,7 +420,7 @@ def discover_browser_sources(
     for browser, base in chromium_candidates:
         for pdir in _discover_chromium_profiles(base):
             db = pdir / "History"
-            if not db.is_file():
+            if not _is_regular_non_symlink(db):
                 continue
             try:
                 resolved = db.resolve()
@@ -363,12 +436,12 @@ def discover_browser_sources(
                     engine="chromium",
                     profile=pdir.name if pdir != base else "Default",
                     db_path=db,
-                    bookmarks_path=bm if bm.is_file() else None,
+                    bookmarks_path=bm if _is_regular_non_symlink(bm) else None,
                 )
             )
 
     safari_db = root / "Library/Safari/History.db"
-    if safari_db.is_file():
+    if _is_regular_non_symlink(safari_db):
         seen_dbs.add(safari_db.resolve())
         found.append(
             BrowserProfileSource(
@@ -391,7 +464,7 @@ def discover_browser_sources(
             if not pdir.is_dir():
                 continue
             places = pdir / "places.sqlite"
-            if places.is_file():
+            if _is_regular_non_symlink(places):
                 try:
                     resolved = places.resolve()
                 except OSError:
@@ -413,7 +486,7 @@ def discover_browser_sources(
     for custom in custom_roots:
         for filename, engine in (("places.sqlite", "firefox"), ("History.db", "safari")):
             db = custom if custom.name == filename else custom / filename
-            if not db.is_file() or db.resolve() in seen_dbs:
+            if not _is_regular_non_symlink(db) or db.resolve() in seen_dbs:
                 continue
             seen_dbs.add(db.resolve())
             found.append(BrowserProfileSource(engine, engine, db.parent.name, db))
@@ -558,7 +631,11 @@ def _page_visit_signal_meta(
 
 def _db_freshness_signature(db_path: Path) -> dict[str, int] | None:
     """Combine main DB + WAL sidecar stats; fail closed (None) if `-wal` stat errors."""
-    st = db_path.stat()
+    st = os.lstat(db_path)
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, f"Refusing symlinked browser database: {db_path.name}")
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, f"Non-regular browser database: {db_path.name}")
     wal = Path(f"{db_path}-wal")
     wal_ino = 0
     wal_size = 0
@@ -612,8 +689,10 @@ def _snapshot_sqlite_run(
 
     ensure_valid_tempdir()
     db_before = os.lstat(db_path)
+    if stat.S_ISLNK(db_before.st_mode):
+        raise OSError(errno.ELOOP, "Non-regular browser database (symlink)")
     if not stat.S_ISREG(db_before.st_mode):
-        raise OSError("Non-regular browser database")
+        raise OSError(errno.EINVAL, "Non-regular browser database")
     wal_side = Path(f"{db_path}-wal")
     wal_size = 0
     try:
@@ -651,19 +730,27 @@ def _snapshot_sqlite_run(
 
     def copy_regular(src: Path, dest: Path, *, remaining_budget: int) -> int:
         before = os.lstat(src)
+        if stat.S_ISLNK(before.st_mode):
+            raise OSError(errno.ELOOP, "Non-regular browser database (symlink)")
         if not stat.S_ISREG(before.st_mode) or is_placeholder(src, before):
-            raise OSError("Non-regular browser database")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            raise OSError(errno.EINVAL, "Non-regular browser database")
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         fd = os.open(src, flags)
         try:
             actual = os.fstat(fd)
             if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(before, actual):
-                raise OSError("Browser database replaced")
+                raise OSError(errno.EINVAL, "Browser database replaced")
             reader = os.fdopen(fd, "rb")
-        except BaseException:
-            with suppress(OSError):
-                os.close(fd)
-            raise
+            fd = -1
+        finally:
+            if fd >= 0:
+                with suppress(OSError):
+                    os.close(fd)
         copied = 0
         with reader, dest.open("xb") as writer:
             while True:
@@ -925,8 +1012,10 @@ def _bookmark_stat(path: Path) -> os.stat_result:
     if not safe_directory(path.parent):
         raise OSError("Unsafe bookmark directory")
     st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, "Symlinked bookmark file")
     if not stat.S_ISREG(st.st_mode) or is_placeholder(path, st):
-        raise OSError("Unavailable bookmark file")
+        raise OSError(errno.EINVAL, "Unavailable bookmark file")
     return st
 
 
@@ -947,16 +1036,17 @@ def _parse_chromium_bookmarks(
     root_names: set[str] | None = None,
     namespace: str = "",
     requested: set[str] | None = None,
+    max_bytes: int | None = None,
 ) -> list[RawEventIn]:
     """Parse Chromium `Bookmarks` JSON into high-intent `kind='bookmark'` RawEventIn records."""
     before = _bookmark_stat(bookmarks_path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(bookmarks_path, flags), "rb") as reader:
-        if _bookmark_signature(os.fstat(reader.fileno())) != _bookmark_signature(before):
-            raise OSError("Bookmark file replaced")
-        raw = json.loads(reader.read().decode("utf-8"))
-        if _bookmark_signature(os.fstat(reader.fileno())) != _bookmark_signature(before):
-            raise OSError("Bookmark file changed")
+    eff_max_bytes = max(
+        1, int(MAX_BROWSER_BOOKMARKS_BYTES if max_bytes is None else max_bytes)
+    )
+    raw_bytes, bm_stat = _read_regular_browser_bytes(bookmarks_path, max_bytes=eff_max_bytes)
+    if _bookmark_signature(before) != _bookmark_signature(bm_stat):
+        raise OSError("Bookmark file replaced")
+    raw = json.loads(raw_bytes.decode("utf-8"))
     roots = raw.get("roots") if isinstance(raw, dict) else None
     if not isinstance(roots, dict) or not roots:
         raise ValueError("Incomplete bookmark roots")
@@ -1108,7 +1198,7 @@ def _markdown_body(kind: str, content: dict, context: dict) -> bool:
 def summarize_browser_markdown_coverage(hub_db_path: Path | None) -> dict[str, Any]:
     """Inspect live page records only. A history receipt alone proves no body."""
     empty = dict(markdown_events=0, total_events=0, coverage_ratio=0.0, extractor_counts={})
-    if hub_db_path is None or not hub_db_path.is_file():
+    if hub_db_path is None or not _is_regular_non_symlink(hub_db_path):
         return empty
     total_events = markdown_events = 0
     extractor_counts: dict[str, int] = {}
@@ -1431,14 +1521,13 @@ class BrowserHistoryCollector:
             err = None
             mtime_ms = 0
             try:
-                st = src.db_path.stat()
-                mtime_ms = st.st_mtime_ns // 1_000_000
-                wal = Path(f"{src.db_path}-wal")
-                with suppress(OSError):
-                    wst = os.stat(wal)
-                    if stat.S_ISREG(wst.st_mode) and wst.st_size > 0:
-                        mtime_ms = max(mtime_ms, wst.st_mtime_ns // 1_000_000)
-                with src.db_path.open("rb") as fh:
+                with _open_regular_browser_readonly(src.db_path) as (fh, st):
+                    mtime_ms = st.st_mtime_ns // 1_000_000
+                    wal = Path(f"{src.db_path}-wal")
+                    with suppress(OSError):
+                        wst = os.lstat(wal)
+                        if stat.S_ISREG(wst.st_mode) and wst.st_size > 0:
+                            mtime_ms = max(mtime_ms, wst.st_mtime_ns // 1_000_000)
                     ok = fh.read(16) == b"SQLite format 3\x00"
                 if ok:
                     readable += 1
@@ -1453,7 +1542,9 @@ class BrowserHistoryCollector:
                     "profile": src.profile,
                     "profile_ref": src.profile_ref,
                     "path": str(src.db_path),
-                    "bookmarks_available": bool(src.bookmarks_path and src.bookmarks_path.is_file()),
+                    "bookmarks_available": bool(
+                        src.bookmarks_path and _is_regular_non_symlink(src.bookmarks_path)
+                    ),
                     "last_modified_ms": mtime_ms,
                     "readable": ok,
                     "error": err,

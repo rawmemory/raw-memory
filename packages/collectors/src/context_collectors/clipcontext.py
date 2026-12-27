@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import base64
 import datetime
+import errno
 import hashlib
 import html
 import json
 import os
 import platform
 import re
+import stat
 import subprocess
 import time
 import urllib.request
@@ -35,6 +37,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from context_hub.cloud_files import is_placeholder
 from context_hub.device_identity import equivalent_device_ids, is_local_device_id
 from context_hub.models import EventLinkInput, Provenance, RawEventIn, now_ms
 from context_hub.privacy import (
@@ -141,6 +144,9 @@ _UTF16_UTIS = {
 }
 
 _MAX_BASE64_TEXT_CHARS = 2_000_000
+MAX_CLIPBOARD_INVENTORY_BYTES: int = 64 * 1024 * 1024  # 64 MiB cap for clipboard.json / manifest.json
+MAX_CLIPBOARD_CHUNK_BYTES: int = 64 * 1024 * 1024  # 64 MiB cap per Raw/chunks/* archive file
+_CLIPBOARD_READ_CHUNK_BYTES: int = 256 * 1024
 _HTTP_URL_RE = re.compile(r"^https?://\S+$", re.I)
 _URL_ONLY_RE = _HTTP_URL_RE
 _CODE_HINT_RE = re.compile(
@@ -215,8 +221,128 @@ def _checked_items(obj: Any) -> list[dict[str, Any]]:
     return items
 
 
-def _read_inventory(path: Path) -> dict[str, Any]:
-    obj = json.loads(path.read_text(encoding="utf-8"))
+def _stat_local_regular_file(path: Path) -> os.stat_result:
+    """Stat a local regular non-symlink, non-placeholder clipboard file without following symlinks."""
+    st = path.stat(follow_symlinks=False)
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, f"Refusing symlinked clipboard file: {path.name}")
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, f"Refusing non-regular clipboard file: {path.name}")
+    if is_placeholder(path, st):
+        raise OSError(errno.EAGAIN, f"Refusing cloud placeholder clipboard file: {path.name}")
+    return st
+
+
+def _read_clipboard_regular_bytes(
+    path: Path,
+    *,
+    max_bytes: int,
+    reject_parent_symlink: bool = False,
+) -> tuple[bytes, os.stat_result]:
+    """Read a regular non-symlink clipboard file with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC and byte cap."""
+    cap = max(1, int(max_bytes))
+    read_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dir_fd: int | None = None
+    fd = -1
+    try:
+        if reject_parent_symlink:
+            if os.open in os.supports_dir_fd and os.lstat in os.supports_dir_fd:
+                dir_flags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                dir_fd = os.open(path.parent, dir_flags)
+                dst = os.fstat(dir_fd)
+                if not stat.S_ISDIR(dst.st_mode):
+                    raise OSError(errno.ENOTDIR, f"Not a directory: {path.parent.name}")
+                lst = os.lstat(path.name, dir_fd=dir_fd)
+                if stat.S_ISLNK(lst.st_mode):
+                    raise OSError(errno.ELOOP, f"Refusing symlinked clipboard file: {path.name}")
+                if not stat.S_ISREG(lst.st_mode):
+                    raise OSError(
+                        errno.EINVAL, f"Refusing non-regular clipboard file: {path.name}"
+                    )
+                if is_placeholder(path, lst):
+                    raise OSError(
+                        errno.EAGAIN, f"Refusing cloud placeholder clipboard file: {path.name}"
+                    )
+                if lst.st_size > cap:
+                    raise ValueError(
+                        f"Clipboard file exceeds maximum allowed size ({cap} bytes): {path.name}"
+                    )
+                fd = os.open(path.name, read_flags, dir_fd=dir_fd)
+            else:
+                if path.parent.is_symlink():
+                    raise OSError(
+                        errno.ELOOP, f"Refusing symlinked clipboard directory: {path.parent.name}"
+                    )
+                lst = _stat_local_regular_file(path)
+                if lst.st_size > cap:
+                    raise ValueError(
+                        f"Clipboard file exceeds maximum allowed size ({cap} bytes): {path.name}"
+                    )
+                fd = os.open(path, read_flags)
+        else:
+            lst = _stat_local_regular_file(path)
+            if lst.st_size > cap:
+                raise ValueError(
+                    f"Clipboard file exceeds maximum allowed size ({cap} bytes): {path.name}"
+                )
+            fd = os.open(path, read_flags)
+
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Refusing non-regular clipboard file: {path.name}")
+        if is_placeholder(path, st):
+            raise OSError(errno.EAGAIN, f"Refusing cloud placeholder clipboard file: {path.name}")
+        if st.st_size > cap:
+            raise ValueError(
+                f"Clipboard file exceeds maximum allowed size ({cap} bytes): {path.name}"
+            )
+        fh = os.fdopen(fd, "rb")
+        fd = -1
+    finally:
+        if fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
+        if dir_fd is not None:
+            with suppress(OSError):
+                os.close(dir_fd)
+
+    chunks: list[bytes] = []
+    total = 0
+    with fh:
+        while True:
+            remaining = (cap + 1) - total
+            if remaining <= 0:
+                raise ValueError(
+                    f"Clipboard file exceeds maximum allowed size ({cap} bytes): {path.name}"
+                )
+            chunk = fh.read(min(_CLIPBOARD_READ_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(
+                    f"Clipboard file exceeds maximum allowed size ({cap} bytes): {path.name}"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks), st
+
+
+def _read_inventory(
+    path: Path, *, max_bytes: int | None = None
+) -> dict[str, Any]:
+    eff_max = MAX_CLIPBOARD_INVENTORY_BYTES if max_bytes is None else max_bytes
+    raw, _st = _read_clipboard_regular_bytes(path, max_bytes=eff_max)
+    obj = json.loads(raw.decode("utf-8"))
     if not isinstance(obj, dict):
         raise ValueError("Invalid clipboard archive")
     revision = obj.get("revision", 0)
@@ -256,10 +382,16 @@ def _unsupported_ids(cursor: dict[str, Any]) -> set[str]:
     return result
 
 
-def _verified_chunk(path: Path, expected_sha: str | None) -> tuple[list[dict[str, Any]], str]:
-    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
-        raise ValueError("Clipboard chunk unavailable, retry after sync")
-    data = path.read_bytes()
+def _verified_chunk(
+    path: Path, expected_sha: str | None, *, max_bytes: int | None = None
+) -> tuple[list[dict[str, Any]], str]:
+    eff_max = MAX_CLIPBOARD_CHUNK_BYTES if max_bytes is None else max_bytes
+    try:
+        data, _st = _read_clipboard_regular_bytes(
+            path, max_bytes=eff_max, reject_parent_symlink=True
+        )
+    except OSError:
+        raise ValueError("Clipboard chunk unavailable, retry after sync") from None
     digest = hashlib.sha256(data).hexdigest()
     if expected_sha is not None and digest != expected_sha:
         raise ValueError("Clipboard chunk digest mismatch, retry after sync")
@@ -276,7 +408,7 @@ def _matches_checkpoint(cp: dict[str, Any] | None, st: os.stat_result) -> bool:
 
 
 def _check_unchanged(path: Path, before: os.stat_result) -> None:
-    after = path.stat()
+    after = _stat_local_regular_file(path)
     if (before.st_ino, before.st_size, before.st_mtime_ns) != (
         after.st_ino, after.st_size, after.st_mtime_ns,
     ):
@@ -590,21 +722,21 @@ def _read_collections_sidecar(
     if manifest_path is None:
         return set(), {}, ""
     sidecar = manifest_path.parent / "collections.json"
-    if sidecar.parent.is_symlink() or sidecar.is_symlink():
-        return None
-    if not sidecar.exists():
+    try:
+        raw_bytes, st = _read_clipboard_regular_bytes(
+            sidecar,
+            max_bytes=_MAX_COLLECTIONS_SIDECAR_BYTES,
+            reject_parent_symlink=True,
+        )
+    except FileNotFoundError:
+        if sidecar.parent.is_symlink():
+            return None
         return set(), {}, ""
-    if not sidecar.is_file():
+    except (OSError, ValueError):
         return None
     try:
-        st = sidecar.stat()
-        if st.st_size > _MAX_COLLECTIONS_SIDECAR_BYTES:
-            return None
-        raw_bytes = sidecar.read_bytes()
-        if len(raw_bytes) > _MAX_COLLECTIONS_SIDECAR_BYTES:
-            return None
         data = json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
@@ -1408,9 +1540,9 @@ class ClipContextCollector:
     def _archive_freshness(self) -> tuple[int | None, float | None]:
         newest_mtime_ns: int | None = None
         for p in (self.snapshot_path, self.raw_manifest_path):
-            if p and p.is_file():
+            if p:
                 with suppress(OSError):
-                    mt = p.stat().st_mtime_ns
+                    mt = _stat_local_regular_file(p).st_mtime_ns
                     if newest_mtime_ns is None or mt > newest_mtime_ns:
                         newest_mtime_ns = mt
         if newest_mtime_ns is None:
@@ -1551,8 +1683,22 @@ class ClipContextCollector:
         )
 
     def doctor(self) -> dict[str, Any]:
-        snap_ok = bool(self.snapshot_path and self.snapshot_path.is_file())
-        manifest_ok = bool(self.raw_manifest_path and self.raw_manifest_path.is_file())
+        snap_ok = False
+        snap_err: str | None = None
+        if self.snapshot_path and os.path.lexists(self.snapshot_path):
+            try:
+                _stat_local_regular_file(self.snapshot_path)
+                snap_ok = True
+            except OSError as exc:
+                snap_err = str(exc)
+        manifest_ok = False
+        manifest_err: str | None = None
+        if self.raw_manifest_path and os.path.lexists(self.raw_manifest_path):
+            try:
+                _stat_local_regular_file(self.raw_manifest_path)
+                manifest_ok = True
+            except OSError as exc:
+                manifest_err = str(exc)
         archive_mtime_ms, archive_age_s = self._archive_freshness()
         producer = self._probe_producer()
         stale = bool(
@@ -1577,6 +1723,10 @@ class ClipContextCollector:
                 "available": manifest_ok,
             },
         }
+        if snap_err is not None:
+            info["snapshot"]["error"] = snap_err
+        if manifest_err is not None:
+            info["raw_manifest"]["error"] = manifest_err
         if snap_ok and self.snapshot_path:
             try:
                 data = _read_inventory(self.snapshot_path)
@@ -1604,10 +1754,14 @@ class ClipContextCollector:
         """Only a current inventory for the originating stream can authorize replay."""
         inventories: dict[str, tuple[str, str, set[str]]] = {}
         for kind, path in (("snapshot", self.snapshot_path), ("manifest", self.raw_manifest_path)):
-            if not path or not path.is_file():
+            if not path:
+                continue
+            try:
+                cur_st = _stat_local_regular_file(path)
+            except OSError:
                 continue
             cp = checkpoints.get(self.name, f"{kind}:{path}")
-            if not cp or not _matches_checkpoint(cp, path.stat()):
+            if not cp or not _matches_checkpoint(cp, cur_st):
                 continue
             cursor = cp.get("cursor") or {}
             key = "fingerprints" if kind == "snapshot" else "chunk_item_ids"
@@ -1662,7 +1816,7 @@ class ClipContextCollector:
         report.sources_scanned += 1
         source_key = f"snapshot:{path}"
         cp = checkpoints.get(self.name, source_key)
-        st = path.stat()
+        st = _stat_local_regular_file(path)
         prev_cursor = (cp or {}).get("cursor") or {}
         has_proposal_target = (
             self.api_key_proposer is not None or self._resolve_proposal_endpoint(sink) is not None
@@ -1797,7 +1951,7 @@ class ClipContextCollector:
         report.sources_scanned += 1
         source_key = f"manifest:{manifest_path}"
         cp = checkpoints.get(self.name, source_key)
-        st = manifest_path.stat()
+        st = _stat_local_regular_file(manifest_path)
         sidecar_res = _read_collections_sidecar(manifest_path)
         prev_cursor = (cp or {}).get("cursor") or {}
         prev_collections_sig = str(prev_cursor.get("collections_sig") or "")
@@ -1945,9 +2099,12 @@ class ClipContextCollector:
             if chunk_path.name in seen_manifest_names:
                 raise ValueError("Duplicate clipboard chunk")
             seen_manifest_names.add(chunk_path.name)
-            if chunks_dir.is_symlink() or chunk_path.is_symlink() or not chunk_path.is_file():
+            if chunks_dir.is_symlink():
                 raise ValueError("Clipboard chunk unavailable, retry after sync")
-            cst = chunk_path.stat()
+            try:
+                cst = _stat_local_regular_file(chunk_path)
+            except OSError:
+                raise ValueError("Clipboard chunk unavailable, retry after sync") from None
             stats[chunk_path] = cst
             chunk_sig = f"{declared_sha}:{cst.st_ino}:{cst.st_size}:{cst.st_mtime_ns}"
             resolved_chunks.append((chunk_path, spec, declared_sha, chunk_sig))
@@ -2244,11 +2401,11 @@ class ClipContextCollector:
         report = SyncReport(collector=self.name, source=self.source)
         found_any = False
 
-        if self.snapshot_path and self.snapshot_path.is_file():
+        if self.snapshot_path and os.path.lexists(self.snapshot_path):
             found_any = True
             self._sync_snapshot_json(self.snapshot_path, sink, checkpoints, report)
 
-        if self.raw_manifest_path and self.raw_manifest_path.is_file():
+        if self.raw_manifest_path and os.path.lexists(self.raw_manifest_path):
             found_any = True
             self._sync_raw_manifest(self.raw_manifest_path, sink, checkpoints, report)
 
