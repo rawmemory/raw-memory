@@ -6589,11 +6589,19 @@ class HubStore:
                         scoped_slim_sql,
                         [fts_or, cur_cap, *params, fetch_cap],
                     ).fetchall()
+                    strictly_before_boundary = (
+                        bool(slim_rows) and slim_rows[-1][col] < slim_rows[0]["_boundary"]
+                    )
                     if slim_rows and (
                         slim_rows[0]["_pool_size"] < cur_cap
-                        or (len(slim_rows) == fetch_cap and slim_rows[-1][col] < slim_rows[0]["_boundary"])
-                        or len(slim_rows) >= sufficient_or
-                        or (chunks and existing_or_count >= sufficient_or)
+                        or (
+                            strictly_before_boundary
+                            and (
+                                len(slim_rows) == fetch_cap
+                                or len(slim_rows) >= sufficient_or
+                                or (chunks and existing_or_count >= sufficient_or)
+                            )
+                        )
                     ):
                         is_exhausted = slim_rows[0]["_pool_size"] < cur_cap and len(slim_rows) < fetch_cap
                         return _supplement_non_tool_rows(
