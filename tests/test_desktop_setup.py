@@ -55,9 +55,9 @@ def test_disposable_sample_never_opens_existing_hub(tmp_path):
 
 
 @pytest.mark.parametrize("fixture", ["symlink", "custom", "paused", "broken", "mcp", "new"])
-def test_standalone_codex_connection_respects_existing_files(tmp_path, monkeypatch, fixture):
+def test_standalone_codex_connection_respects_existing_files(tmp_path, use_default_agent_home, fixture):
     home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(home))
+    use_default_agent_home(home)
     hub = home / "hub"
     codex = home / ".codex"
     skills = codex / "skills"
@@ -96,10 +96,10 @@ def test_standalone_codex_connection_respects_existing_files(tmp_path, monkeypat
         assert not skill.exists()
 
 
-def test_standalone_codex_skill_rewrites_bundled_runtime_commands(tmp_path, monkeypatch):
+def test_standalone_codex_skill_rewrites_bundled_runtime_commands(tmp_path, monkeypatch, use_default_agent_home):
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
+    use_default_agent_home(home)
     runtime = tmp_path / "本地 Mac's Applications" / "Raw Memory Preview.app" / "Contents/Resources/runtime"
     bin_dir = runtime / "bin"
     bin_dir.mkdir(parents=True)
