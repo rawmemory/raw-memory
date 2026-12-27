@@ -6,8 +6,9 @@ import datetime
 import json
 import sqlite3
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from .blob_store import _is_valid_sha256_hex
 from .markdown_sync import _slug
 from .models import new_ulid, strictest_tier
 from .tokenizer import index_tokens
@@ -103,6 +104,7 @@ def plan_updates(
     *,
     tombstone: bool,
     withdraw_md: bool | None = None,
+    gc_blobs: bool | None = None,
 ) -> None:
     """Queue only metadata in the same transaction as the source change.
 
@@ -113,6 +115,20 @@ def plan_updates(
         return
     root = store.markdown.root
     updates = {("tombstone", rid) for rid in ids} if tombstone else set()
+
+    # Queue post-commit unreferenced blob cleanup for deleted events so withdrawn
+    # verbatim payloads never linger in `<data_dir>/blobs/` once no active row references them.
+    should_gc_blobs = (bool(tombstone) or withdraw_md is True) if gc_blobs is None else bool(gc_blobs)
+    if should_gc_blobs:
+        for row in conn.execute(
+            """SELECT DISTINCT body_blob_sha256 FROM raw_events
+               WHERE id IN (SELECT value FROM json_each(?))
+                 AND body_blob_sha256 IS NOT NULL AND body_blob_sha256 != ''""",
+            (json.dumps(ids),),
+        ).fetchall():
+            sha = str(row[0] or "").strip().lower()
+            if _is_valid_sha256_hex(sha):
+                updates.add(("blob_gc", sha))
 
     # Queue atomic Markdown-First withdrawal whenever L0 evidence is deleted, corrected, or restricted.
     from .md_memory_bridge import is_markdown_memory_active
@@ -252,6 +268,88 @@ def _enqueue(
         store._withdrawal_pending.add(conn)
 
 
+def cleanup_unreferenced_blobs_for_shas(store: HubStore, shas: list[str] | set[str]) -> dict[str, int]:
+    """Delete candidate content-addressed blobs strictly AFTER commit iff zero active rows reference them.
+
+    Never holds a SQLite write lock during the DB refcount check and refuses symlinks/non-regular files.
+    """
+    candidates = sorted(
+        {
+            s.strip().lower()
+            for s in shas
+            if isinstance(s, str) and _is_valid_sha256_hex(s.strip().lower())
+        }
+    )
+    if not candidates:
+        return {"checked": 0, "still_referenced": 0, "deleted": 0}
+
+    # Skip disk/DB work for SHAs that are not present as regular files on disk.
+    present = [sha for sha in candidates if store.blobs.has_blob(sha)]
+    if not present:
+        return {"checked": len(candidates), "still_referenced": 0, "deleted": 0}
+
+    still_referenced: set[str] = set()
+    with store._tx(False) as conn:
+        if len(present) == 1:
+            sha = present[0]
+            ref = conn.execute(
+                "SELECT 1 FROM raw_events WHERE deleted = 0 AND body_blob_sha256 = ? LIMIT 1",
+                (sha,),
+            ).fetchone()
+            if ref is not None:
+                still_referenced.add(sha)
+        else:
+            for start in range(0, len(present), 400):
+                batch = present[start : start + 400]
+                for row in conn.execute(
+                    """SELECT DISTINCT body_blob_sha256 FROM raw_events
+                       WHERE deleted = 0
+                         AND body_blob_sha256 IN (SELECT value FROM json_each(?))""",
+                    (json.dumps(batch),),
+                ).fetchall():
+                    if row[0]:
+                        still_referenced.add(str(row[0]).strip().lower())
+
+    deleted = 0
+    for sha in present:
+        if sha in still_referenced:
+            continue
+        if store.blobs.delete_blob(sha):
+            deleted += 1
+    return {
+        "checked": len(candidates),
+        "still_referenced": len(still_referenced),
+        "deleted": deleted,
+    }
+
+
+def gc_unreferenced_blobs(
+    store: HubStore,
+    *,
+    min_age_seconds: float = 3600.0,
+    max_delete: int = 2000,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Collect active `body_blob_sha256` references (read-only) and run bounded orphan blob GC."""
+    if store.read_only and not dry_run:
+        raise PermissionError("Cannot delete orphan blobs on a read-only HubStore (use dry_run=True).")
+    with store._tx(False) as conn:
+        referenced_shas = {
+            str(row[0]).strip().lower()
+            for row in conn.execute(
+                "SELECT DISTINCT body_blob_sha256 FROM raw_events "
+                "WHERE deleted = 0 AND body_blob_sha256 IS NOT NULL AND body_blob_sha256 != ''"
+            ).fetchall()
+            if row[0]
+        }
+    return store.blobs.gc_orphan_blobs(
+        referenced_shas,
+        min_age_seconds=min_age_seconds,
+        max_delete=max_delete,
+        dry_run=dry_run,
+    )
+
+
 def flush_updates(store: HubStore) -> None:
     """Replay committed work only. A failure leaves the queue for the next writable open."""
     with store._tx(False) as conn:
@@ -333,11 +431,26 @@ def flush_updates(store: HubStore) -> None:
         if is_markdown_memory_active(store.data_dir):
             MarkdownMemoryStore(memory_root_dir(store.data_dir)).withdraw_evidence(md_withdraw_ids)
 
+    blob_gc_shas = [
+        str(r["item"]).strip().lower()
+        for r in rows
+        if r["kind"] == "blob_gc" and str(r["item"] or "").strip()
+    ]
+    if blob_gc_shas:
+        cleanup_unreferenced_blobs_for_shas(store, blob_gc_shas)
+
     from . import wiki_projection
 
     with store._tx(True) as conn:
         # Serialize changes to system-generated cards and their backups with publication.
         wiki_projection.withdraw_projections(md.root, {key for kind, key in pending if kind == "wiki"})
+        if tombstones:
+            # Clear stale blob pointer on soft-deleted rows via O(1) primary-key update.
+            conn.executemany(
+                "UPDATE raw_events SET body_blob_sha256 = NULL "
+                "WHERE id = ? AND deleted != 0 AND body_blob_sha256 IS NOT NULL",
+                [(r["item"],) for r in tombstones],
+            )
         # Do not acknowledge a newer withdrawal enqueued during materialization.
         conn.executemany(
             "DELETE FROM withdrawal_jobs WHERE kind=? AND item=? AND ticket=?",
@@ -371,7 +484,7 @@ def correct_evidence(
     store: HubStore, conn: sqlite3.Connection, raw_id: str, now: int, *, live_episode: str | None = None
 ) -> None:
     """The same source ID now refers to different words. Keep the provenance, revoke old conclusions."""
-    plan_updates(store, conn, [raw_id], now, tombstone=False, withdraw_md=True)
+    plan_updates(store, conn, [raw_id], now, tombstone=False, withdraw_md=True, gc_blobs=False)
     episodes = conn.execute(
         """SELECT ee.episode_id,e.status FROM episode_events ee JOIN episodes e ON e.id=ee.episode_id
            WHERE ee.raw_id=?""", (raw_id,),
