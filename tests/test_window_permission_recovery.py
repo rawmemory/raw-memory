@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -130,3 +132,105 @@ def test_explicit_denial_scrubs_stale_metadata_before_project_and_text() -> None
     assert "stale-label" not in str(event)
     assert event.context["window_title"] == ""
     assert "document_ext" not in event.context
+
+
+@pytest.mark.parametrize(
+    "denial",
+    [
+        {"accessibility_trusted": False},
+        {"window_title_status": "permission_denied"},
+        {"window_title_status": "access_revoked", "accessibility_trusted": True},
+    ],
+)
+def test_sample_log_denial_scrubs_before_coalescing_and_preserves_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, denial: dict
+) -> None:
+    path = tmp_path / "samples.jsonl"
+    records = []
+    for i, state in enumerate(
+        [{"accessibility_trusted": True}, denial, {"accessibility_trusted": True}]
+    ):
+        start = 1_766_100_000_000 + i * 12_000
+        records.append(
+            json.dumps(
+                {
+                    "app_name": "Preview",
+                    "app_bundle": "app.example",
+                    "window_title": "Fixture",
+                    "document_name": "Fixture.txt",
+                    "document_project": "Fixture",
+                    "t_start": start,
+                    "t_end": start + 12_000,
+                    "device_bound": True,
+                    **state,
+                }
+            )
+        )
+    path.write_text("\n".join(records))
+    collector = window.WindowFocusCollector(sample_log_path=path)
+    monkeypatch.setattr(collector, "_activitywatch_available", lambda: False)
+    with closing(HubStore(tmp_path / "hub")) as store:
+        report = collector.sync(DirectHubSink(store), HubCheckpointStore(store))
+        assert report.created == 3
+        events = sorted(store.list_raw(sources=["window"], agent=False), key=lambda r: r["t_start"])
+        assert [row["context"]["window_title_status"] for row in events] == [
+            "present",
+            "permission_denied",
+            "present",
+        ]
+        assert all(row["privacy"]["device_bound"] for row in events)
+        assert "Fixture" not in str(events[1])
+        assert events[1]["context"]["window_title"] == ""
+
+
+def test_sample_log_blocks_private_title_before_scrubbing_and_rejects_ambiguous_trust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "samples.jsonl"
+    states = [
+        {"window_title": "Private Browsing", "accessibility_trusted": False},
+        {"window_title": "stale", "accessibility_trusted": "false"},
+        {"window_title": "stale", "accessibility_trusted": 0},
+        {"window_title": "legacy"},
+    ]
+    records = []
+    for i, fields in enumerate(states):
+        start = 1_766_100_000_000 + i * 12_000
+        records.append(
+            json.dumps(
+                {
+                    "app_name": "Preview",
+                    "app_bundle": "app.example",
+                    "t_start": start,
+                    "t_end": start + 12_000,
+                    **fields,
+                }
+            )
+        )
+    path.write_text("\n".join(records))
+    collector = window.WindowFocusCollector(sample_log_path=path)
+    monkeypatch.setattr(collector, "_activitywatch_available", lambda: False)
+    with closing(HubStore(tmp_path / "hub")) as store:
+        report = collector.sync(DirectHubSink(store), HubCheckpointStore(store))
+        assert report.skipped_errors == 2 and report.created == 1
+        (event,) = store.list_raw(sources=["window"], agent=False)
+        assert event["context"]["window_title"] == "legacy"
+        assert "accessibility_trusted" not in event["context"]
+
+
+def test_denied_fragments_coalesce_by_app_without_stale_label_keys() -> None:
+    fragments = [
+        window.WindowSample(
+            "Preview",
+            "app.example",
+            title,
+            i * 6_000,
+            (i + 1) * 6_000,
+            document_path=f"~/Projects/{title}/sample.txt",
+            accessibility_trusted=False,
+        )
+        for i, title in enumerate(("fixture-one", "fixture-two"))
+    ]
+    (sample,) = window.coalesce_window_samples(fragments)
+    assert sample.wall_dwell_ms == 12_000
+    assert sample.window_title == sample.document_path == ""

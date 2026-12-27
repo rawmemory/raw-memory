@@ -960,6 +960,9 @@ def coalesce_window_samples(
         if is_blocked_window(s.app_name, s.app_bundle, s.window_title):
             interrupted = True
             continue
+        # Check exclusions against the original title first. Do not use stale
+        # metadata as a grouping key or a transition label after a denial.
+        s = s.without_denied_labels()
         if s.wall_dwell_ms > 0 and s.active_dwell_ms == 0:
             interrupted = True
             continue
@@ -1367,6 +1370,13 @@ class WindowFocusCollector:
                     continue
                 try:
                     obj = json.loads(line)
+                    if not isinstance(obj, dict):
+                        raise ValueError("Invalid window sample")
+                    trusted = obj.get("accessibility_trusted")
+                    if obj.get("window_title_status") in ("permission_denied", "access_revoked"):
+                        trusted = False
+                    elif trusted is not None and not isinstance(trusted, bool):
+                        raise ValueError("Invalid window permission")
                     raw_doc = obj.get("document_url") or obj.get("ax_document") or obj.get("document_path")
                     raw_doc_str = str(raw_doc).strip() if raw_doc is not None else ""
                     doc_meta = sanitize_ax_document(raw_doc_str) if raw_doc_str else None
@@ -1399,6 +1409,7 @@ class WindowFocusCollector:
                             document_project=doc_proj,
                             source_kind=str(obj.get("source_kind") or "macos_native"),
                             legacy_capture=obj.get("device_bound") is not True,
+                            accessibility_trusted=trusted,
                         )
                     )
                 except (ValueError, KeyError):
