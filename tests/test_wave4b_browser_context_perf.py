@@ -634,6 +634,231 @@ def test_p1_h1_synthetic_scale_latency_and_eqp(tmp_path: Path) -> None:
             assert miss_ms < 50.0, f"Zero-hit too slow: {miss_ms:.2f}ms"
 
 
+def test_p1_h1_observation_only_locator_parity_all_ten_kinds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every `observation_only` browser kind skips anchor extraction (`store.py:2508`), so its
+    `locator` URL is not indexed in `raw_fts`. Verify `_OBS_LOCATOR_KINDS_SQL` covers all 10
+    observation-only kinds (`#796`) and achieves exact parity for `link_follow`,
+    `reading_progress`, `bookmark_change`, and `bookmark_reconcile`."""
+    from context_hub.browser_ingest import observation_only
+
+    # Static invariant: every observation_only kind in browser_context._KINDS must be covered.
+    obs_kinds = {k for k in browser_context._KINDS if observation_only("browser", k)}
+    assert obs_kinds == {
+        "content_note",
+        "object_view",
+        "object_action",
+        "media_progress",
+        "reading_progress",
+        "feed_view",
+        "feed_reaction",
+        "link_follow",
+        "bookmark_change",
+        "bookmark_reconcile",
+    }
+    for kind in obs_kinds:
+        assert f"'{kind}'" in browser_context._OBS_LOCATOR_KINDS_SQL, f"Missing {kind} in _OBS_LOCATOR_KINDS_SQL"
+        assert f"'{kind}'" in browser_context._OBS_SIDE_KINDS_SQL, f"Missing {kind} in _OBS_SIDE_KINDS_SQL"
+
+    hub_dir = tmp_path / "hub_p1_h1_obs_loc"
+    with closing(HubStore(hub_dir)) as store:
+        ts = now_ms() - 120_000
+        lf_url = "https://linkfollow-uniq77.example.org/dest"
+        rp_url = "https://readprog-uniq88.example.org/article"
+        bc_url = "https://bmchange-uniq99.example.org/saved"
+        br_url = "https://bmrec-uniq11.example.org/reconciled"
+
+        # 1. link_follow with empty title/text (locator-only, level=0 -> visible via action="link_follow")
+        store.ingest_event(
+            {
+                "source": "browser",
+                "kind": "link_follow",
+                "actor": "self",
+                "t_start": ts,
+                "t_end": ts,
+                "context": {
+                    "capture_method": "mv3",
+                    "engine": "chromium",
+                    "profile_ref": "profObs",
+                    "visit_id": "v_lf_1",
+                    "parent_source_id": "mv3:v_lf_1",
+                    "page_ref": "dest_pg",
+                    "capture_seq": 1,
+                    "curation_tier": "raw",
+                    "duration_source": "unknown",
+                    "dwell_ms": 0,
+                    "word_count": 0,
+                    "scroll_depth": 0.0,
+                    "content_source": "none",
+                    "from_visit": "v_src_1",
+                    "from_page": "src_pg",
+                    "clicked_at_ms": ts - 10,
+                    "navigation_source": "same_tab",
+                    "target_match": "href",
+                },
+                "content": {
+                    "title": "",
+                    "text": "",
+                    "url": lf_url,
+                    "url_norm": lf_url,
+                    "source_url": "https://origin.example.org/list",
+                },
+                "privacy": {"tier": "local_only"},
+                "provenance": {
+                    "connector": "browser-mv3",
+                    "source_id": "mv3:v_lf_1#follow",
+                    "locator": lf_url,
+                },
+            },
+            write_l0=False,
+            sync_md=False,
+        )
+
+        # 2. reading_progress with empty title/text (locator-only, level=0) + scroll step on same page
+        store.ingest_event(
+            {
+                "source": "browser",
+                "kind": "reading_progress",
+                "actor": "self",
+                "t_start": ts + 1_000,
+                "t_end": ts + 11_000,
+                "context": {
+                    "capture_method": "mv3",
+                    "engine": "chromium",
+                    "profile_ref": "profObs",
+                    "visit_id": "v_rp_1",
+                    "parent_source_id": "mv3:v_rp_1",
+                    "page_ref": "rp_pg",
+                    "capture_seq": 2,
+                    "curation_tier": "raw",
+                    "duration_source": "foreground",
+                    "dwell_ms": 10_000,
+                    "word_count": 0,
+                    "scroll_depth": 0.75,
+                    "viewport_coverage": 0.5,
+                    "content_source": "none",
+                },
+                "content": {"title": "", "text": "", "url": rp_url, "url_norm": rp_url},
+                "privacy": {"tier": "local_only"},
+                "provenance": {
+                    "connector": "browser-mv3",
+                    "source_id": "mv3:v_rp_1#reading",
+                    "locator": rp_url,
+                },
+            },
+            write_l0=False,
+            sync_md=False,
+        )
+
+        # 3. bookmark_change (level=2 action="added", observation_only -> locator not in raw_fts)
+        store.ingest_event(
+            {
+                "source": "browser",
+                "kind": "bookmark_change",
+                "actor": "unknown",
+                "t_start": ts + 2_000,
+                "t_end": ts + 2_000,
+                "context": {
+                    "capture_method": "history",
+                    "engine": "chromium",
+                    "profile_ref": "profObs",
+                    "bookmark_ref": "bm_ref_99",
+                    "bookmark_change": "added",
+                    "time_source": "snapshot_diff",
+                },
+                "content": {"title": "Added bookmark", "text": ""},
+                "privacy": {"tier": "local_only"},
+                "provenance": {
+                    "connector": "read-for-agent/chrome",
+                    "source_id": "bmchg:99",
+                    "locator": bc_url,
+                },
+            },
+            write_l0=False,
+            sync_md=False,
+        )
+
+        # 4. bookmark_reconcile (level=2, observation_only -> locator not in raw_fts)
+        store.ingest_event(
+            {
+                "source": "browser",
+                "kind": "bookmark_reconcile",
+                "actor": "unknown",
+                "t_start": ts + 3_000,
+                "t_end": ts + 3_000,
+                "context": {
+                    "capture_method": "history",
+                    "engine": "chromium",
+                    "profile_ref": "profObs",
+                    "bookmark_ref": "bm_ref_11",
+                    "bookmark_state": "present",
+                    "time_source": "snapshot_resume",
+                },
+                "content": {"title": "Reconciled bookmark", "text": ""},
+                "privacy": {"tier": "local_only"},
+                "provenance": {
+                    "connector": "read-for-agent/chrome",
+                    "source_id": "bmrec:11",
+                    "locator": br_url,
+                },
+            },
+            write_l0=False,
+            sync_md=False,
+        )
+
+        with closing(_open_rw(store.db_path)) as db:
+            # Materialize browser_object / browser_fact
+            browser_context.list_objects(db)
+
+            # Verify raw_fts indeed does NOT contain these observation-only locator hosts
+            for host in (
+                "linkfollow-uniq77",
+                "readprog-uniq88",
+                "bmchange-uniq99",
+                "bmrec-uniq11",
+            ):
+                fts_hits = db.execute(
+                    "SELECT COUNT(*) FROM raw_fts WHERE raw_fts MATCH ?",
+                    (f'"{host.replace("-", " ")}"',),
+                ).fetchone()[0]
+                assert fts_hits == 0, f"Fixture assumption violated: {host} appeared in raw_fts"
+
+            # A. link_follow with action="link_follow" (minimum=0)
+            lf_res = browser_context.list_objects(db, q="linkfollow-uniq77.example.org", action="link_follow")
+            assert len(lf_res["items"]) == 1
+            assert lf_res["items"][0]["url"] == lf_url
+            lf_path = browser_context.list_objects(db, q="linkfollow-uniq77.example.org/dest", action="link_follow")
+            assert [it["id"] for it in lf_path["items"]] == [lf_res["items"][0]["id"]]
+
+            # B. reading_progress at minimum=0 via _search_object_rows (exact parity vs legacy)
+            min0_where = ["o.best_id IS NOT NULL", "r.deleted=0", "r.source='browser'", "o.level>=?"]
+            rp_rows = browser_context._search_object_rows(
+                db, q="readprog-uniq88.example.org", col="latest", where=min0_where, args=[0], limit=30, blobs=store.blobs
+            )
+            assert len(rp_rows) == 1
+
+            # C. bookmark_change (level=2, state="bookmarked") & bookmark_reconcile (level=2)
+            bc_res = browser_context.list_objects(db, q="bmchange-uniq99.example.org", state="bookmarked")
+            assert len(bc_res["items"]) == 1
+            assert [it["id"] for it in bc_res["items"]] == _legacy_list_objects_oids(
+                db, q="bmchange-uniq99.example.org", blobs=store.blobs
+            )
+
+            br_rows = browser_context._search_object_rows(
+                db, q="bmrec-uniq11.example.org", col="latest", where=min0_where, args=[0], limit=30, blobs=store.blobs
+            )
+            assert len(br_rows) == 1
+
+            # D. Streaming path parity (`_FTS_DIRECT_CAP = 0`)
+            with monkeypatch.context() as mp:
+                mp.setattr(browser_context, "_FTS_DIRECT_CAP", 0)
+                lf_stream = browser_context.list_objects(db, q="linkfollow-uniq77.example.org", action="link_follow")
+                assert [it["id"] for it in lf_stream["items"]] == [lf_res["items"][0]["id"]]
+                bc_stream = browser_context.list_objects(db, q="bmchange-uniq99.example.org", state="bookmarked")
+                assert [it["id"] for it in bc_stream["items"]] == [bc_res["items"][0]["id"]]
+
+
 # ---------------------------------------------------------------------------
 # 2. P1-H2: Browser High-Signal Recall (`_build_high_signal_queries`) Parity, EQP & Scale
 # ---------------------------------------------------------------------------

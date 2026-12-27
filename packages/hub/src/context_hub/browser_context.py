@@ -561,10 +561,17 @@ _OBS_AUTHOR_ITEM_KINDS_SQL = (
 )
 _OBS_LOCATOR_KINDS_SQL = (
     "('object_view', 'object_action', 'media_progress', 'feed_view', "
-    "'feed_reaction', 'content_note')"
+    "'feed_reaction', 'content_note', 'reading_progress', 'link_follow', "
+    "'bookmark_change', 'bookmark_reconcile')"
+)
+_OBS_SIDE_KINDS_SQL = (
+    "('object_view', 'object_action', 'media_progress', 'feed_view', "
+    "'feed_reaction', 'page_read', 'content_note', 'page_pin', 'excerpt', "
+    "'reading_progress', 'link_follow', 'bookmark_change', 'bookmark_reconcile')"
 )
 _NO_JSON_META_KINDS_SQL = (
-    "('page_visit', 'search_query', 'bookmark', 'reading_progress', 'link_follow')"
+    "('page_visit', 'search_query', 'bookmark', 'reading_progress', "
+    "'link_follow', 'bookmark_change', 'bookmark_reconcile', 'page_activity')"
 )
 
 
@@ -671,15 +678,17 @@ def _browser_fts_side_oids(
             FROM raw_events x
             CROSS JOIN browser_fact f ON f.raw_id = x.id
             WHERE x.deleted = 0 AND x.source = 'browser'
-              AND x.kind IN {_OBS_AUTHOR_ITEM_KINDS_SQL}
+              AND x.kind IN {_OBS_SIDE_KINDS_SQL}
               AND f.meta IS NOT NULL
               AND (
                   (x.kind IN {_OBS_LOCATOR_KINDS_SQL}
                    AND instr(lower(COALESCE(x.locator, '')), lower(?)) > 0)
-                  OR (instr(lower(COALESCE(x.event_json, '')), lower(?)) > 0 AND (
-                      instr(lower(COALESCE(json_extract(x.event_json, '$.content.author'), '')), lower(?)) > 0
-                      OR instr(lower(COALESCE(json_extract(x.event_json, '$.context.item_url'), '')), lower(?)) > 0
-                  ))
+                  OR (x.kind IN {_OBS_AUTHOR_ITEM_KINDS_SQL}
+                      AND instr(lower(COALESCE(x.event_json, '')), lower(?)) > 0
+                      AND (
+                          instr(lower(COALESCE(json_extract(x.event_json, '$.content.author'), '')), lower(?)) > 0
+                          OR instr(lower(COALESCE(json_extract(x.event_json, '$.context.item_url'), '')), lower(?)) > 0
+                      ))
               )
         """
         obs_args: tuple[Any, ...] = (q, q, q, q)
@@ -689,13 +698,16 @@ def _browser_fts_side_oids(
             FROM raw_events x
             CROSS JOIN browser_fact f ON f.raw_id = x.id
             WHERE x.deleted = 0 AND x.source = 'browser'
-              AND x.kind IN {_OBS_AUTHOR_ITEM_KINDS_SQL}
+              AND x.kind IN {_OBS_SIDE_KINDS_SQL}
               AND f.meta IS NOT NULL
               AND (
                   (x.kind IN {_OBS_LOCATOR_KINDS_SQL}
                    AND instr(lower(COALESCE(x.locator, '')), lower(?)) > 0)
-                  OR instr(lower(COALESCE(json_extract(x.event_json, '$.content.author'), '')), lower(?)) > 0
-                  OR instr(lower(COALESCE(json_extract(x.event_json, '$.context.item_url'), '')), lower(?)) > 0
+                  OR (x.kind IN {_OBS_AUTHOR_ITEM_KINDS_SQL}
+                      AND (
+                          instr(lower(COALESCE(json_extract(x.event_json, '$.content.author'), '')), lower(?)) > 0
+                          OR instr(lower(COALESCE(json_extract(x.event_json, '$.context.item_url'), '')), lower(?)) > 0
+                      ))
               )
         """
         obs_args = (q, q, q)
