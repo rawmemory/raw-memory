@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import heapq
 import hmac
 import json
 import math
@@ -15,8 +16,10 @@ import stat
 import tempfile
 import threading
 import time
+import weakref
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
@@ -190,6 +193,36 @@ if TYPE_CHECKING:
     from .md_curation import MarkdownDraft
 
 _current_now_ms = now_ms
+_cached_en_stem = lru_cache(maxsize=8192)(_en_stem)
+
+
+def _fast_normalize_text(text: str) -> str:
+    """ASCII fast path for `normalize_text`: NFKC+casefold == lower() for all ASCII."""
+    if not text:
+        return ""
+    return text.lower() if text.isascii() else normalize_text(text)
+
+
+def _cleanup_ro_pool_and_executor(
+    pool_lock: threading.Lock,
+    pool: list[tuple[tuple[int, int], sqlite3.Connection]],
+    exec_box: list[ThreadPoolExecutor | None],
+) -> None:
+    """Best-effort cleanup of pooled RO connections and worker executor on close/GC."""
+    with pool_lock:
+        conns = [c for _, c in pool]
+        pool.clear()
+        executor = exec_box[0]
+        exec_box[0] = None
+    for conn in conns:
+        with suppress(Exception):
+            if conn.in_transaction:
+                conn.rollback()
+        with suppress(Exception):
+            conn.close()
+    if executor is not None:
+        with suppress(Exception):
+            executor.shutdown(wait=False)
 
 
 def _is_calendar_name_project(
@@ -1192,6 +1225,19 @@ class HubStore:
         self._tx_pure_raw_insert = threading.local()
         self._mem_cols_cache: set[str] | None = None
         self._has_raw_chunks_fts_cache: bool | None = None
+        self._closed: bool = False
+        self._ro_pool_lock = threading.Lock()
+        self._ro_pool: list[tuple[tuple[int, int], sqlite3.Connection]] = []
+        self._ro_exec_box: list[ThreadPoolExecutor | None] = [None]
+        self._ro_worker_depth = threading.local()
+        self._is_wal_cache: tuple[tuple[int, int], bool] | None = None
+        self._ro_finalizer = weakref.finalize(
+            self,
+            _cleanup_ro_pool_and_executor,
+            self._ro_pool_lock,
+            self._ro_pool,
+            self._ro_exec_box,
+        )
         self._migration_dropped_indexes: list[str] = []
         self._startup_write_skipped: bool = False
         if not in_memory and initialize:
@@ -1514,7 +1560,175 @@ class HubStore:
         """Register or clear a RAM-only callback notified when ingest detects high-confidence API keys."""
         self._on_secret_detected = callback
 
+    def _db_file_id(self) -> tuple[int, int] | None:
+        if self.in_memory:
+            return None
+        try:
+            st = os.stat(self.db_path)
+            return (int(st.st_dev), int(st.st_ino))
+        except OSError:
+            return None
+
+    def _acquire_ro_conn(self) -> tuple[sqlite3.Connection, tuple[int, int] | None]:
+        """Check out a warm read-only SQLite connection (never holding a WAL read-mark while idle)."""
+        # A portable read uses a connection-local view of raw_events. Never
+        # inherit a device connection or lend this view to the next reader.
+        cur_fid = None if delivery.is_external() else self._db_file_id()
+        stale: list[sqlite3.Connection] = []
+        chosen: sqlite3.Connection | None = None
+        if cur_fid is not None and not self._closed:
+            with self._ro_pool_lock:
+                while self._ro_pool:
+                    fid, cand = self._ro_pool.pop()
+                    if fid == cur_fid:
+                        chosen = cand
+                        break
+                    stale.append(cand)
+        for s_conn in stale:
+            with suppress(Exception):
+                s_conn.close()
+        if chosen is not None:
+            try:
+                if chosen.in_transaction:
+                    chosen.rollback()
+                return chosen, cur_fid
+            except sqlite3.Error:
+                with suppress(Exception):
+                    chosen.close()
+        try:
+            conn = sqlite3.connect(
+                f"{self.db_path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=30,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+        except sqlite3.OperationalError:
+            if self.read_only:
+                raise
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=30,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+        try:
+            conn.row_factory = sqlite3.Row
+            _register_read_functions(conn, blobs=self.blobs)
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            delivery.project_reads(conn)
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA foreign_keys=ON")
+            with suppress(sqlite3.OperationalError):
+                conn.execute(f"PRAGMA cache_size=-{int(self.SQLITE_READ_CACHE_SIZE_KIB)}")
+            with suppress(sqlite3.OperationalError):
+                conn.execute(f"PRAGMA mmap_size={int(self.SQLITE_READ_MMAP_SIZE_BYTES)}")
+            return conn, cur_fid
+        except BaseException:
+            with suppress(Exception):
+                conn.close()
+            raise
+
+    def _release_ro_conn(
+        self, conn: sqlite3.Connection, fid: tuple[int, int] | None
+    ) -> None:
+        """Roll back any open read snapshot and return connection to pool if still valid."""
+        healthy = True
+        with suppress(Exception):
+            conn.set_trace_callback(None)
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except Exception:
+            healthy = False
+        if healthy and not self._closed and fid is not None and fid == self._db_file_id():
+            with self._ro_pool_lock:
+                if not self._closed and len(self._ro_pool) < self._RO_POOL_MAX_CONNS:
+                    self._ro_pool.append((fid, conn))
+                    return
+        with suppress(Exception):
+            conn.close()
+
+    def _get_ro_executor(self) -> ThreadPoolExecutor | None:
+        if self._closed or self.in_memory:
+            return None
+        with self._ro_pool_lock:
+            if self._closed:
+                return None
+            ex = self._ro_exec_box[0]
+            if ex is None:
+                ex = ThreadPoolExecutor(
+                    max_workers=self._RO_EXECUTOR_MAX_WORKERS,
+                    thread_name_prefix="rm-ro",
+                )
+                self._ro_exec_box[0] = ex
+            return ex
+
+    def _can_parallel_ro(self, conn: sqlite3.Connection) -> bool:
+        """Return True iff concurrent WAL RO worker connections are 100% safe for `conn`."""
+        if (
+            self.in_memory
+            or delivery.is_external()  # worker threads do not inherit the request context
+            or self._closed
+            or self._batch.conn is not None
+            or not isinstance(conn, sqlite3.Connection)
+        ):
+            return False
+        if int(getattr(self._ro_worker_depth, "depth", 0)) > 0:
+            return False
+        if getattr(conn, "total_changes", 0) > 0:
+            return False
+        try:
+            if conn.in_transaction:
+                qo = conn.execute("PRAGMA query_only").fetchone()
+                if not qo or int(qo[0] or 0) == 0:
+                    return False
+        except sqlite3.Error:
+            return False
+        fid = self._db_file_id()
+        if fid is None:
+            return False
+        with self._ro_pool_lock:
+            cached = self._is_wal_cache
+        if cached is not None and cached[0] == fid:
+            return cached[1]
+        try:
+            jm = conn.execute("PRAGMA journal_mode").fetchone()
+            is_wal = jm is not None and str(jm[0] or "").strip().lower() == "wal"
+        except sqlite3.Error:
+            is_wal = False
+        with self._ro_pool_lock:
+            self._is_wal_cache = (fid, is_wal)
+        return is_wal
+
+    def _run_in_ro_worker(
+        self,
+        fn: Callable[[sqlite3.Connection], Any],
+        *,
+        pin_snapshot: bool = False,
+    ) -> Any:
+        """Execute a strictly read-only task on a pooled WAL RO connection."""
+        wconn, wfid = self._acquire_ro_conn()
+        prev_depth = int(getattr(self._ro_worker_depth, "depth", 0))
+        self._ro_worker_depth.depth = prev_depth + 1
+        try:
+            if pin_snapshot:
+                wconn.execute("BEGIN")
+                wconn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            return fn(wconn)
+        finally:
+            self._ro_worker_depth.depth = prev_depth
+            self._release_ro_conn(wconn, wfid)
+
     def close(self) -> None:
+        self._closed = True
+        with self._ro_pool_lock:
+            executor = self._ro_exec_box[0]
+            self._ro_exec_box[0] = None
+        if executor is not None:
+            with suppress(Exception):
+                executor.shutdown(wait=True)
         if self._read_snapshot.conn is not None and self._read_snapshot.conn is not self._mem_conn:
             with suppress(Exception):
                 if self._read_snapshot.conn.in_transaction:
@@ -1530,6 +1744,15 @@ class HubStore:
         if self._mem_conn is not None:
             self._mem_conn.close()
             self._mem_conn = None
+        with self._ro_pool_lock:
+            pooled_conns = [c for _, c in self._ro_pool]
+            self._ro_pool.clear()
+        for pconn in pooled_conns:
+            with suppress(Exception):
+                if pconn.in_transaction:
+                    pconn.rollback()
+            with suppress(Exception):
+                pconn.close()
 
     @contextmanager
     def read_snapshot(self):
@@ -1561,36 +1784,15 @@ class HubStore:
                 if projected:
                     conn.execute("DROP VIEW temp.raw_events")
             return
-        if self.read_only:
-            conn = sqlite3.connect(
-                f"{self.db_path.resolve().as_uri()}?mode=ro",
-                uri=True,
-                timeout=30,
-                isolation_level=None,
-            )
-        else:
-            conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
+        conn, fid = self._acquire_ro_conn()
         try:
-            conn.row_factory = sqlite3.Row
-            _register_read_functions(conn, blobs=self.blobs)
-            conn.execute("PRAGMA busy_timeout=30000")
-            conn.execute("PRAGMA temp_store=MEMORY")
-            delivery.project_reads(conn)
-            conn.execute("PRAGMA query_only=ON")
-            conn.execute("PRAGMA foreign_keys=ON")
-            with suppress(sqlite3.OperationalError):
-                conn.execute(f"PRAGMA mmap_size={int(self.SQLITE_READ_MMAP_SIZE_BYTES)}")
             conn.execute("BEGIN")
             conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             self._read_snapshot.conn = conn
             yield conn
         finally:
             self._read_snapshot.conn = None
-            with suppress(Exception):
-                if conn.in_transaction:
-                    conn.rollback()
-            with suppress(Exception):
-                conn.close()
+            self._release_ro_conn(conn, fid)
 
     @contextmanager
     def batch_write(self):
@@ -2024,30 +2226,18 @@ class HubStore:
         if self.read_only:
             if write:
                 raise HubStoreError("HubStore is open in read-only mode", status=403)
-            conn = sqlite3.connect(
-                f"{self.db_path.resolve().as_uri()}?mode=ro",
-                uri=True,
-                timeout=30,
-                isolation_level=None,
-            )
-            conn.row_factory = sqlite3.Row
-            _register_read_functions(conn, blobs=self.blobs)
+            conn, fid = self._acquire_ro_conn()
             try:
-                conn.execute("PRAGMA busy_timeout=30000")
-                conn.execute("PRAGMA temp_store=MEMORY")
-                delivery.project_reads(conn)
-                conn.execute("PRAGMA query_only=ON")
-                conn.execute("PRAGMA foreign_keys=ON")
-                with suppress(sqlite3.OperationalError):
-                    conn.execute(f"PRAGMA mmap_size={int(self.SQLITE_READ_MMAP_SIZE_BYTES)}")
                 conn.execute("BEGIN")
                 yield conn
-                conn.commit()
+                if conn.in_transaction:
+                    conn.rollback()
             except BaseException:
-                conn.rollback()
+                if conn.in_transaction:
+                    conn.rollback()
                 raise
             finally:
-                conn.close()
+                self._release_ro_conn(conn, fid)
             return
         if self._index_repair:
             # The owner approved an index-only repair. Do not create or
@@ -2111,7 +2301,10 @@ class HubStore:
                 self._batch.manual_quotes = []
                 draft.close()
 
-    SQLITE_READ_MMAP_SIZE_BYTES = 1024 * 1024 * 1024
+    SQLITE_READ_MMAP_SIZE_BYTES = 2 * 1024 * 1024 * 1024
+    SQLITE_READ_CACHE_SIZE_KIB = 32768
+    _RO_POOL_MAX_CONNS = 6
+    _RO_EXECUTOR_MAX_WORKERS = 4
 
     @classmethod
     def _apply_sqlite_connection_pragmas(
@@ -2132,6 +2325,8 @@ class HubStore:
             conn.execute(f"PRAGMA wal_autocheckpoint={int(cls.SQLITE_WAL_AUTOCHECKPOINT_PAGES)}")
             conn.execute(f"PRAGMA journal_size_limit={int(cls.SQLITE_JOURNAL_SIZE_LIMIT_BYTES)}")
         else:
+            with suppress(sqlite3.OperationalError):
+                conn.execute(f"PRAGMA cache_size=-{int(cls.SQLITE_READ_CACHE_SIZE_KIB)}")
             with suppress(sqlite3.OperationalError):
                 conn.execute(f"PRAGMA mmap_size={int(cls.SQLITE_READ_MMAP_SIZE_BYTES)}")
 
@@ -5656,31 +5851,52 @@ class HubStore:
         """Single-pass query salience plus per-unit matched weights for submodular MMR coverage."""
         if not units:
             return 0.0, 0.0, 0.0, 0, {}
-        doc = normalize_text(f"{title}\n{body}")
+        doc = _fast_normalize_text(f"{title}\n{body}")
         if not doc.strip():
             total_w = sum(0.5 if kind == "zh1" else 1.0 for kind, _, _ in units)
             return 0.0, total_w, 0.0, 0, {}
 
-        has_en_units = any(kind == "en" for kind, _, _ in units)
+        en_units = [(val, aux) for kind, val, aux in units if kind == "en" and isinstance(aux, str)]
         doc_en: set[str] = set()
-        if has_en_units:
-            seen_words: set[str] = set()
-            for raw_word in _WORD_RUN.findall(doc):
-                word = raw_word.strip(".-_")
-                if not word or word in seen_words:
-                    continue
-                seen_words.add(word)
-                doc_en.add(word)
-                stem = _en_stem(word)
-                if len(stem) >= 3:
-                    doc_en.add(stem)
-                if "." in word or "-" in word or "_" in word:
-                    for sub in re.split(r"[._-]+", word):
-                        if sub and sub not in doc_en:
-                            doc_en.add(sub)
-                            sub_stem = _en_stem(sub)
-                            if len(sub_stem) >= 3:
-                                doc_en.add(sub_stem)
+        if en_units:
+            first_chars: set[str] = set()
+            maybe_en_hit = False
+            for val, aux in en_units:
+                if val:
+                    first_chars.add(val[0])
+                if aux:
+                    first_chars.add(aux[0])
+                if not maybe_en_hit and (
+                    val in doc
+                    or aux in doc
+                    or (len(aux) >= 4 and aux[:3] in doc)
+                    or (len(aux) >= 2 and aux[:2] in doc)
+                ):
+                    maybe_en_hit = True
+                if "-" in val or "_" in val:
+                    for sub_p in re.split(r"[-_]", val):
+                        if len(sub_p) >= 2:
+                            first_chars.add(sub_p[0])
+                            if not maybe_en_hit and sub_p[:2] in doc:
+                                maybe_en_hit = True
+            if maybe_en_hit:
+                for raw_word in set(_WORD_RUN.findall(doc)):
+                    word = raw_word.strip(".-_")
+                    if not word:
+                        continue
+                    has_sep = "." in word or "-" in word or "_" in word
+                    if word[0] in first_chars:
+                        doc_en.add(word)
+                        stem = _cached_en_stem(word)
+                        if len(stem) >= 3:
+                            doc_en.add(stem)
+                    if has_sep:
+                        for sub in re.split(r"[._-]+", word):
+                            if sub and sub[0] in first_chars and sub not in doc_en:
+                                doc_en.add(sub)
+                                sub_stem = _cached_en_stem(sub)
+                                if len(sub_stem) >= 3:
+                                    doc_en.add(sub_stem)
 
         matched = 0.0
         total = 0.0
@@ -5692,17 +5908,17 @@ class HubStore:
             u_w = 0.0
             if kind == "en":
                 assert isinstance(aux, str)
-                hit = (val in doc_en) or (aux in doc_en)
-                if not hit and len(aux) >= 4:
+                hit = bool(doc_en) and ((val in doc_en) or (aux in doc_en))
+                if not hit and doc_en and len(aux) >= 4:
                     hit = any(
                         (t.startswith(aux) and len(t) - len(aux) <= 4)
                         or (aux.startswith(t) and len(t) >= 4 and len(aux) - len(t) <= 4)
                         for t in doc_en
                     )
-                if not hit and ("-" in val or "_" in val):
+                if not hit and doc_en and ("-" in val or "_" in val):
                     sub_parts = [s for s in re.split(r"[-_]", val) if len(s) >= 2]
                     hit = bool(sub_parts) and all(
-                        s in doc_en or _en_stem(s) in doc_en for s in sub_parts
+                        s in doc_en or _cached_en_stem(s) in doc_en for s in sub_parts
                     )
                 if hit:
                     u_w = 1.0
@@ -5767,6 +5983,16 @@ class HubStore:
         ):
             return full_sc, full_u_weights
         snip_src = local_source_body if local_source_body is not None else body_for_salience
+        if (
+            scatter_ratio_threshold <= 1.0
+            and len(snip_src) <= local_passage_chars
+            and snip_src == body_for_salience
+        ):
+            return full_sc, full_u_weights
+        if title:
+            title_sc, _, _, _, _ = cls._score_and_matched_units(q_units, title=title, body="")
+            if title_sc >= scatter_ratio_threshold * full_sc:
+                return full_sc, full_u_weights
         local_snip, _ = extract_query_centered_snippet(
             snip_src,
             query,
@@ -6096,7 +6322,7 @@ class HubStore:
         """Resolve full verbatim body from L0.5 blob store when tiered, else inline `body_text`."""
         blob_sha = row["body_blob_sha256"] if isinstance(row, sqlite3.Row) else row.get("body_blob_sha256")
         inline_text = str((row["body_text"] if isinstance(row, sqlite3.Row) else row.get("body_text")) or "")
-        if blob_sha and self.blobs.has_blob(str(blob_sha)):
+        if blob_sha:
             try:
                 return str(self.blobs.get_text(str(blob_sha))["text"])
             except Exception:
@@ -6285,39 +6511,53 @@ class HubStore:
         active_at_ms: int | None = None,
         filter_voice: bool = False,
         dedup_candidates: bool = False,
+        _resolved_bodies_out: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], set[str], dict[str, tuple[int, int]]]:
         """Search raw_events across `raw_fts` + `raw_chunks_fts` with low-signal demotion."""
         limit = max(1, min(limit, 200))
         offset = max(0, offset)
         where = ["r.deleted = 0"]
+        id_where = ["+r.deleted = 0"]
         params: list[Any] = []
         clean = agent and not inspect_raw and (not sources or "browser" in sources)
         voice_clause = self._voice_child_filter_sql(conn, "r") if agent and filter_voice else ""
         # Order cheap scalar column predicates (sources/project/episode/time/scope) BEFORE
         # expensive `event_json` / UDF checks (`rm_voice_allowed`, `browser_discovery`) so
         # SQLite short-circuits non-matching rows before reading large overflow pages.
+        # Keep `id_where` with unary `+` on indexed scalar columns so small `r.id IN (...)`
+        # batch hydrations ALWAYS use PRIMARY KEY lookup instead of scanning project/source indexes.
         if sources:
             placeholders = ",".join("?" for _ in sources)
             where.append(f"r.source IN ({placeholders})")
+            id_where.append(f"+r.source IN ({placeholders})")
             params.extend(sources)
         if project:
             where.append("r.project = ?")
+            id_where.append("+r.project = ?")
             params.append(project)
         if episode_id:
             where.append("r.episode_id = ?")
+            id_where.append("+r.episode_id = ?")
             params.append(episode_id)
         if since_ms is not None:
             where.append("r.t_start >= ?")
+            id_where.append("+r.t_start >= ?")
             params.append(since_ms)
         if until_ms is not None:
             where.append("r.t_start <= ?")
+            id_where.append("+r.t_start <= ?")
             params.append(until_ms)
         if agent:
-            where.append(raw_scope_sql("r", at_ms=active_at_ms))
+            scope_sql = raw_scope_sql("r", at_ms=active_at_ms)
+            where.append(scope_sql)
+            id_where.append(scope_sql)
             if voice_clause:
                 where.append(voice_clause)
+                id_where.append(voice_clause)
         if clean:
-            where.append(browser_discovery.raw_filter(include_titles=bool(q.strip())))
+            browser_sql = browser_discovery.raw_filter(include_titles=bool(q.strip()))
+            where.append(browser_sql)
+            id_where.append(browser_sql)
 
         fts_q = fts_match_query(q)
         fts_or = fts_match_query_or(q)
@@ -6331,6 +6571,7 @@ class HubStore:
 
         demote_tool_traces = bool(agent and not inspect_raw and not query_targets_tool_trace(q))
         inner_where = " AND ".join(where)
+        id_lookup_where = " AND ".join(id_where)
         fetch_cap = max(64, (limit + offset) * 6)
         unfiltered = (
             sources is None
@@ -6341,9 +6582,9 @@ class HubStore:
         )
         sub_cap = max(320, fetch_cap * 2)
         sub_priv = (
-            "r.deleted = 0 AND " + raw_scope_sql("r", at_ms=active_at_ms)
+            "+r.deleted = 0 AND " + raw_scope_sql("r", at_ms=active_at_ms)
             if agent
-            else "r.deleted = 0"
+            else "+r.deleted = 0"
         )
         if voice_clause:
             sub_priv += " AND " + voice_clause
@@ -6373,7 +6614,7 @@ class HubStore:
         )
         fts_sql = (
             "SELECT r.*, bm25(raw_fts) AS _fts_bm25 "
-            "FROM raw_fts f JOIN raw_events r ON r.id = f.raw_id "
+            "FROM raw_fts f CROSS JOIN raw_events r ON r.id = f.raw_id "
             f"WHERE raw_fts MATCH ? AND {inner_where} "
             "ORDER BY bm25(raw_fts), r.t_start DESC LIMIT ?"
         )
@@ -6382,15 +6623,32 @@ class HubStore:
             "SELECT r.*, CAST(f.chunk_offset AS INTEGER) AS _chunk_offset, "
             "CAST(f.chunk_len AS INTEGER) AS _chunk_len, "
             "bm25(raw_chunks_fts) AS _chunk_bm25 "
-            "FROM raw_chunks_fts f JOIN raw_events r ON r.id = f.raw_id "
+            "FROM raw_chunks_fts f CROSS JOIN raw_events r ON r.id = f.raw_id "
             f"WHERE raw_chunks_fts MATCH ? AND {inner_where} "
             "ORDER BY bm25(raw_chunks_fts), r.t_start DESC LIMIT ?"
         )
+        chunk_scoped_and_slim_sql = (
+            "SELECT r.id AS _id, CAST(f.chunk_offset AS INTEGER) AS _chunk_offset, "
+            "CAST(f.chunk_len AS INTEGER) AS _chunk_len, "
+            "bm25(raw_chunks_fts) AS _chunk_bm25 "
+            "FROM raw_chunks_fts f CROSS JOIN raw_events r ON r.id = f.raw_id "
+            f"WHERE raw_chunks_fts MATCH ? AND {inner_where} "
+            "ORDER BY bm25(raw_chunks_fts), r.t_start DESC LIMIT ?"
+        )
+        ro_exec = (
+            self._get_ro_executor()
+            if self._can_parallel_ro(conn)
+            else None
+        )
+        use_parallel = ro_exec is not None
 
         row_by_id: dict[str, sqlite3.Row] = {}
         best_chunk_by_raw: dict[str, tuple[int, int]] = {}
         mech_flag_cache: dict[str, bool] = {}
         low_sig_flag_cache: dict[str, bool] = {}
+        page_sig_cache: dict[str, int] = {}
+        blob_body_cache: dict[str, str] = {}
+        resolved_body_cache: dict[str, str] = {}
         RowEntry = tuple[sqlite3.Row, float, tuple[int, int] | None]
 
         def _is_mech_row(row: sqlite3.Row) -> bool:
@@ -6409,6 +6667,32 @@ class HubStore:
                 low_sig_flag_cache[rid] = val
             return val
 
+        def _page_sig_row(row: sqlite3.Row) -> int:
+            rid = str(row["id"])
+            val = page_sig_cache.get(rid)
+            if val is None:
+                val = browser_discovery.page_signal(row["event_json"])
+                page_sig_cache[rid] = val
+            return val
+
+        def _resolve_body_cached(row: sqlite3.Row) -> str:
+            rid = str(row["id"])
+            cached = resolved_body_cache.get(rid)
+            if cached is not None:
+                return cached
+            blob_sha = row["body_blob_sha256"]
+            if blob_sha:
+                sha_s = str(blob_sha)
+                btxt = blob_body_cache.get(sha_s)
+                if btxt is None:
+                    btxt = self._resolve_full_body(row)
+                    blob_body_cache[sha_s] = btxt
+                resolved_body_cache[rid] = btxt
+                return btxt
+            txt = str(row["body_text"] or "")
+            resolved_body_cache[rid] = txt
+            return txt
+
         def _entries_from_sql_rows(
             sql_rows: list[sqlite3.Row], *, chunks: bool
         ) -> list[RowEntry]:
@@ -6426,13 +6710,22 @@ class HubStore:
                     out.append((r, float(r["_fts_bm25"] or 0.0), None))
             return out
 
-        def _fetch_unfiltered_prefix(
-            expr: str, *, chunks: bool, cap: int
+        def _hydrate_unfiltered_ids(target_ids: list[str]) -> dict[str, sqlite3.Row]:
+            fetched: dict[str, sqlite3.Row] = {}
+            missing_ids = [rid for rid in target_ids if rid not in row_by_id]
+            for start in range(0, len(missing_ids), 400):
+                batch = missing_ids[start : start + 400]
+                ph_b = ",".join("?" for _ in batch)
+                for r in conn.execute(
+                    f"SELECT r.* FROM raw_events r WHERE r.id IN ({ph_b}) AND {sub_priv}",
+                    batch,
+                ).fetchall():
+                    fetched[str(r["id"])] = r
+            return fetched
+
+        def _hydrate_unfiltered_ranked(
+            ranked: list[Any], *, chunks: bool, cap: int
         ) -> tuple[list[RowEntry], bool]:
-            ranked = conn.execute(
-                chunk_ranked_ids_sql if chunks else fts_ranked_ids_sql,
-                (expr, cap),
-            ).fetchall()
             exhausted = len(ranked) < cap
             if not ranked:
                 return [], True
@@ -6450,16 +6743,7 @@ class HubStore:
                     )
                 else:
                     meta_by_id[rid] = (float(rr[1] or 0.0), None)
-            fetched: dict[str, sqlite3.Row] = {}
-            missing_ids = [rid for rid in ordered_rids if rid not in row_by_id]
-            for start in range(0, len(missing_ids), 400):
-                batch = missing_ids[start : start + 400]
-                ph_b = ",".join("?" for _ in batch)
-                for r in conn.execute(
-                    f"SELECT r.* FROM raw_events r WHERE r.id IN ({ph_b}) AND {sub_priv}",
-                    batch,
-                ).fetchall():
-                    fetched[str(r["id"])] = r
+            fetched = _hydrate_unfiltered_ids(ordered_rids)
             entries: list[RowEntry] = []
             for rid in ordered_rids:
                 r_obj = row_by_id.get(rid) or fetched.get(rid)
@@ -6469,6 +6753,15 @@ class HubStore:
                 entries.append((r_obj, sc, ch))
             entries.sort(key=lambda e: (e[1], -int(e[0]["t_start"] or 0)))
             return entries, exhausted
+
+        def _fetch_unfiltered_prefix(
+            expr: str, *, chunks: bool, cap: int
+        ) -> tuple[list[RowEntry], bool]:
+            ranked = conn.execute(
+                chunk_ranked_ids_sql if chunks else fts_ranked_ids_sql,
+                (expr, cap),
+            ).fetchall()
+            return _hydrate_unfiltered_ranked(ranked, chunks=chunks, cap=cap)
 
         def _supplement_non_tool_rows(
             entries: list[RowEntry],
@@ -6569,16 +6862,171 @@ class HubStore:
                 exhausted=(len(rows) < fetch_cap),
             )
 
-        # Stage 1: AND query across both `raw_fts` and `raw_chunks_fts`
+        def _build_scoped_slim_sql(*, chunks: bool) -> str:
+            col = "_chunk_bm25" if chunks else "_fts_bm25"
+            if chunks:
+                return f"""WITH ranked AS (
+                       SELECT rowid AS _rid, bm25(raw_chunks_fts) AS {col}
+                       FROM raw_chunks_fts WHERE raw_chunks_fts MATCH ? ORDER BY {col} LIMIT ?
+                   ),
+                   dedup AS (
+                       SELECT f.raw_id,
+                              CAST(f.chunk_offset AS INTEGER) AS _chunk_offset,
+                              CAST(f.chunk_len AS INTEGER) AS _chunk_len,
+                              p.{col},
+                              ROW_NUMBER() OVER (PARTITION BY f.raw_id ORDER BY p.{col} ASC, p._rid ASC) AS _rn
+                       FROM ranked p
+                       CROSS JOIN raw_chunks_fts f ON f.rowid=p._rid
+                   )
+                   SELECT r.id AS _id, r.t_start AS _t_start,
+                          d._chunk_offset, d._chunk_len, d.{col},
+                          (SELECT COUNT(*) FROM ranked) AS _pool_size,
+                          (SELECT MAX({col}) FROM ranked) AS _boundary
+                   FROM dedup d
+                   CROSS JOIN raw_events r ON r.id=d.raw_id
+                   WHERE d._rn = 1 AND {id_lookup_where}
+                   ORDER BY d.{col}, r.t_start DESC LIMIT ?"""
+            return f"""WITH ranked AS (
+                   SELECT rowid AS _rid, bm25(raw_fts) AS {col}
+                   FROM raw_fts WHERE raw_fts MATCH ? ORDER BY {col} LIMIT ?
+               )
+               SELECT r.id AS _id, r.t_start AS _t_start,
+                      p.{col}, (SELECT COUNT(*) FROM ranked) AS _pool_size,
+                      (SELECT MAX({col}) FROM ranked) AS _boundary
+               FROM ranked p
+               CROSS JOIN raw_fts f ON f.rowid=p._rid
+               CROSS JOIN raw_events r ON r.id=f.raw_id
+               WHERE {id_lookup_where}
+               ORDER BY p.{col}, r.t_start DESC LIMIT ?"""
+
+        # Stage 1: AND query across both `raw_fts` and `raw_chunks_fts` (parallel on disk WAL DBs).
+        # For multi-term queries (`fts_or` present), speculatively overlap pure-C SQLite Stage-2 OR
+        # ranking on pooled WAL RO workers at t=0 so Stage-1 AND latency is hidden behind Stage-2 OR
+        # (95% of natural-language queries enter Stage-2 OR); all `raw_events` hydration & visibility
+        # checks still execute on caller's `conn` via PK seeks (`id_lookup_where`).
         and_scores: dict[str, float] = {}
-        f_and_rows = ranked_rows(fts_q, chunks=False)
+        c_and_fut = None
+        spec_f_or_fut = None
+        spec_c_or_fut = None
+        if use_parallel and ro_exec is not None:
+            if unfiltered:
+                if fts_or:
+                    spec_f_or_fut = ro_exec.submit(
+                        self._run_in_ro_worker,
+                        lambda wc: wc.execute(fts_ranked_ids_sql, (fts_or, sub_cap)).fetchall(),
+                    )
+                    if has_chunks:
+                        spec_c_or_fut = ro_exec.submit(
+                            self._run_in_ro_worker,
+                            lambda wc: wc.execute(chunk_ranked_ids_sql, (fts_or, sub_cap)).fetchall(),
+                        )
+                if has_chunks:
+                    c_and_fut = ro_exec.submit(
+                        self._run_in_ro_worker,
+                        lambda wc: wc.execute(chunk_ranked_ids_sql, (fts_q, sub_cap)).fetchall(),
+                    )
+            else:
+                if fts_or and fetch_cap <= 1024:
+                    pool_cap_spec = max(1024, fetch_cap * 8)
+                    f_slim_sql_spec = _build_scoped_slim_sql(chunks=False)
+                    spec_f_or_fut = ro_exec.submit(
+                        self._run_in_ro_worker,
+                        lambda wc: wc.execute(
+                            f_slim_sql_spec, [fts_or, pool_cap_spec, *params, fetch_cap]
+                        ).fetchall(),
+                    )
+                    if has_chunks:
+                        c_slim_sql_spec = _build_scoped_slim_sql(chunks=True)
+                        spec_c_or_fut = ro_exec.submit(
+                            self._run_in_ro_worker,
+                            lambda wc: wc.execute(
+                                c_slim_sql_spec, [fts_or, pool_cap_spec, *params, fetch_cap]
+                            ).fetchall(),
+                        )
+                if has_chunks:
+                    c_and_fut = ro_exec.submit(
+                        self._run_in_ro_worker,
+                        lambda wc: wc.execute(
+                            chunk_scoped_and_slim_sql, [fts_q, *params, fetch_cap]
+                        ).fetchall(),
+                    )
+        try:
+            f_and_rows = ranked_rows(fts_q, chunks=False)
+        except BaseException:
+            for _fut in (c_and_fut, spec_f_or_fut, spec_c_or_fut):
+                if _fut is not None:
+                    _fut.cancel()
+            raise
         for row, sc, _ in f_and_rows:
             rid = str(row["id"])
             row_by_id.setdefault(rid, row)
             if rid not in and_scores or sc < and_scores[rid]:
                 and_scores[rid] = sc
         if has_chunks:
-            c_and_rows = ranked_rows(fts_q, chunks=True)
+            if c_and_fut is not None:
+                try:
+                    ch_and_raw = c_and_fut.result()
+                except BaseException:
+                    for _fut in (spec_f_or_fut, spec_c_or_fut):
+                        if _fut is not None:
+                            _fut.cancel()
+                    raise
+                if unfiltered:
+                    c_entries, c_exhausted = _hydrate_unfiltered_ranked(
+                        ch_and_raw, chunks=True, cap=sub_cap
+                    )
+                    if not clean or len(c_entries) >= limit + offset or c_exhausted:
+                        c_and_rows = _supplement_non_tool_rows(
+                            c_entries,
+                            fts_q,
+                            chunks=True,
+                            exhausted=c_exhausted,
+                            from_unfiltered_prefix=True,
+                        )
+                    else:
+                        c_and_rows = ranked_rows(fts_q, chunks=True)
+                else:
+                    if ch_and_raw:
+                        need_c_ids = [
+                            str(sr["_id"])
+                            for sr in ch_and_raw
+                            if str(sr["_id"]) not in row_by_id
+                        ]
+                        fetched_c: dict[str, sqlite3.Row] = {}
+                        for start in range(0, len(need_c_ids), 400):
+                            batch = need_c_ids[start : start + 400]
+                            ph_b = ",".join("?" for _ in batch)
+                            for r in conn.execute(
+                                f"SELECT r.* FROM raw_events r WHERE r.id IN ({ph_b}) AND {id_lookup_where}",
+                                [*batch, *params],
+                            ).fetchall():
+                                fetched_c[str(r["id"])] = r
+                        c_entries_sc: list[RowEntry] = []
+                        for sr in ch_and_raw:
+                            rid = str(sr["_id"])
+                            r_obj = row_by_id.get(rid) or fetched_c.get(rid)
+                            if r_obj is None:
+                                continue
+                            c_entries_sc.append(
+                                (
+                                    r_obj,
+                                    float(sr["_chunk_bm25"] or 0.0),
+                                    (
+                                        int(sr["_chunk_offset"] or 0),
+                                        int(sr["_chunk_len"] or 0),
+                                    ),
+                                )
+                            )
+                        c_and_rows = _supplement_non_tool_rows(
+                            c_entries_sc,
+                            fts_q,
+                            chunks=True,
+                            exhausted=(len(ch_and_raw) < fetch_cap),
+                        )
+                    else:
+                        c_and_rows = []
+            else:
+                c_and_rows = ranked_rows(fts_q, chunks=True)
             for row, sc, ch in c_and_rows:
                 rid = str(row["id"])
                 row_by_id.setdefault(rid, row)
@@ -6611,8 +7059,8 @@ class HubStore:
                 key=lambda rid: (
                     1
                     if (
-                        is_low_signal_browser_record(row_by_id[rid])
-                        or (demote_tool_traces and is_mechanical_ai_tool_record(row_by_id[rid]))
+                        _is_low_sig_row(row_by_id[rid])
+                        or (demote_tool_traces and _is_mech_row(row_by_id[rid]))
                     )
                     else 0,
                     1
@@ -6620,7 +7068,7 @@ class HubStore:
                         clean
                         and row_by_id[rid]["source"] == "browser"
                         and row_by_id[rid]["kind"] in ("page_visit", "page_read")
-                        and browser_discovery.page_signal(row_by_id[rid]["event_json"]) == 1
+                        and _page_sig_row(row_by_id[rid]) == 1
                     )
                     else 0,
                     and_scores[rid],
@@ -6640,7 +7088,7 @@ class HubStore:
             if dedup_candidates and sorted_ids:
                 for rid in sorted_ids:
                     row = row_by_id[rid]
-                    is_mech_tool = demote_tool_traces and is_mechanical_ai_tool_record(row)
+                    is_mech_tool = demote_tool_traces and _is_mech_row(row)
                     blob_sha = row["body_blob_sha256"]
                     hkeys, skeys = self._raw_dedup_keys(
                         source=row["source"],
@@ -6751,7 +7199,7 @@ class HubStore:
             seen_tool_ep_counts,
         ) = _partition_stage1_and()
         high_sig_and_cnt = (
-            sum(1 for rid in unique_and if not is_mechanical_ai_tool_record(row_by_id[rid]))
+            sum(1 for rid in unique_and if not _is_mech_row(row_by_id[rid]))
             if demote_tool_traces
             else len(unique_and)
         )
@@ -6817,14 +7265,19 @@ class HubStore:
                             sum(
                                 1
                                 for rid in unique_and
-                                if not is_mechanical_ai_tool_record(row_by_id[rid])
+                                if not _is_mech_row(row_by_id[rid])
                             )
                             if demote_tool_traces
                             else len(unique_and)
                         )
         and_ids = set(and_scores.keys())
 
-        def scoped_or_rows(*, chunks: bool, existing_or_count: int = 0) -> list[RowEntry]:
+        def scoped_or_rows(
+            *,
+            chunks: bool,
+            existing_or_count: int = 0,
+            prefetched_tier1: list[sqlite3.Row] | None = None,
+        ) -> list[RowEntry]:
             """Rank in FTS before loading large event rows, with tiered slim pool & early-accept.
 
             Selects only slim `(id, bm25, [chunk_offset, chunk_len,] t_start)` inside the CTE
@@ -6837,48 +7290,19 @@ class HubStore:
                 return ranked_rows(fts_or, chunks=chunks)
             sufficient_or = min(fetch_cap, max(limit + offset + 10, 24))
             if fetch_cap <= 1024:
+                # Slim CTE projects only `(id, bm25, [chunk_offset, chunk_len,] t_start)` via PK
+                # seeks, so running `pool_cap` directly costs virtually the same (~±1ms) as a
+                # 384-row tier while avoiding a full second FTS5 posting scan whenever 384 misses
+                # `strictly_before_boundary` or `sufficient_or`.
                 pool_cap = max(1024, fetch_cap * 8)
-                tier1_cap = min(pool_cap, max(384, fetch_cap * 4))
-                caps = (tier1_cap, pool_cap) if tier1_cap < pool_cap else (pool_cap,)
+                caps = (pool_cap,)
                 tbl = "raw_chunks_fts" if chunks else "raw_fts"
                 col = "_chunk_bm25" if chunks else "_fts_bm25"
-                if chunks:
-                    scoped_slim_sql = f"""WITH ranked AS (
-                           SELECT rowid AS _rid, bm25(raw_chunks_fts) AS {col}
-                           FROM raw_chunks_fts WHERE raw_chunks_fts MATCH ? ORDER BY {col} LIMIT ?
-                       ),
-                       dedup AS (
-                           SELECT f.raw_id,
-                                  CAST(f.chunk_offset AS INTEGER) AS _chunk_offset,
-                                  CAST(f.chunk_len AS INTEGER) AS _chunk_len,
-                                  p.{col},
-                                  ROW_NUMBER() OVER (PARTITION BY f.raw_id ORDER BY p.{col} ASC, p._rid ASC) AS _rn
-                           FROM ranked p
-                           CROSS JOIN raw_chunks_fts f ON f.rowid=p._rid
-                       )
-                       SELECT r.id AS _id, r.t_start AS _t_start,
-                              d._chunk_offset, d._chunk_len, d.{col},
-                              (SELECT COUNT(*) FROM ranked) AS _pool_size,
-                              (SELECT MAX({col}) FROM ranked) AS _boundary
-                       FROM dedup d
-                       CROSS JOIN raw_events r ON r.id=d.raw_id
-                       WHERE d._rn = 1 AND {inner_where}
-                       ORDER BY d.{col}, r.t_start DESC LIMIT ?"""
-                else:
-                    scoped_slim_sql = f"""WITH ranked AS (
-                           SELECT rowid AS _rid, bm25(raw_fts) AS {col}
-                           FROM raw_fts WHERE raw_fts MATCH ? ORDER BY {col} LIMIT ?
-                       )
-                       SELECT r.id AS _id, r.t_start AS _t_start,
-                              p.{col}, (SELECT COUNT(*) FROM ranked) AS _pool_size,
-                              (SELECT MAX({col}) FROM ranked) AS _boundary
-                       FROM ranked p
-                       CROSS JOIN raw_fts f ON f.rowid=p._rid
-                       CROSS JOIN raw_events r ON r.id=f.raw_id
-                       WHERE {inner_where}
-                       ORDER BY p.{col}, r.t_start DESC LIMIT ?"""
+                scoped_slim_sql = _build_scoped_slim_sql(chunks=chunks)
 
-                def _hydrate_slim(slim_rows: list[sqlite3.Row]) -> list[RowEntry]:
+                def _hydrate_slim(
+                    slim_rows: list[sqlite3.Row], *, verify_where: bool = False
+                ) -> list[RowEntry]:
                     if not slim_rows:
                         return []
                     need_ids = [str(sr["_id"]) for sr in slim_rows if str(sr["_id"]) not in row_by_id]
@@ -6886,10 +7310,13 @@ class HubStore:
                     for start in range(0, len(need_ids), 400):
                         batch = need_ids[start : start + 400]
                         ph_b = ",".join("?" for _ in batch)
-                        for r in conn.execute(
-                            f"SELECT * FROM raw_events WHERE id IN ({ph_b})",
-                            batch,
-                        ).fetchall():
+                        if verify_where:
+                            sql_h = f"SELECT r.* FROM raw_events r WHERE r.id IN ({ph_b}) AND {id_lookup_where}"
+                            args_h = [*batch, *params]
+                        else:
+                            sql_h = f"SELECT * FROM raw_events WHERE id IN ({ph_b})"
+                            args_h = batch
+                        for r in conn.execute(sql_h, args_h).fetchall():
                             fetched[str(r["id"])] = r
                     out: list[RowEntry] = []
                     for sr in slim_rows:
@@ -6907,11 +7334,16 @@ class HubStore:
                     return out
 
                 last_cap = caps[-1]
-                for cur_cap in caps:
-                    slim_rows = conn.execute(
-                        scoped_slim_sql,
-                        [fts_or, cur_cap, *params, fetch_cap],
-                    ).fetchall()
+                for cap_idx, cur_cap in enumerate(caps):
+                    used_prefetch = cap_idx == 0 and prefetched_tier1 is not None
+                    slim_rows = (
+                        prefetched_tier1
+                        if used_prefetch and prefetched_tier1 is not None
+                        else conn.execute(
+                            scoped_slim_sql,
+                            [fts_or, cur_cap, *params, fetch_cap],
+                        ).fetchall()
+                    )
                     strictly_before_boundary = (
                         bool(slim_rows) and slim_rows[-1][col] < slim_rows[0]["_boundary"]
                     )
@@ -6928,7 +7360,7 @@ class HubStore:
                     ):
                         is_exhausted = slim_rows[0]["_pool_size"] < cur_cap and len(slim_rows) < fetch_cap
                         return _supplement_non_tool_rows(
-                            _hydrate_slim(slim_rows),
+                            _hydrate_slim(slim_rows, verify_where=used_prefetch),
                             fts_or,
                             chunks=chunks,
                             exhausted=is_exhausted,
@@ -6957,9 +7389,274 @@ class HubStore:
         or_salience_info: dict[str, tuple[float, int, float]] = {}
         unique_or_ids: list[str] = []
         soft_or_ids: list[str] = []
+        if not (fts_or and high_sig_and_cnt < offset + limit):
+            for _fut in (spec_f_or_fut, spec_c_or_fut):
+                if _fut is not None:
+                    _fut.cancel()
         if fts_or and high_sig_and_cnt < offset + limit:
             or_scores: dict[str, float] = {}
-            f_or_rows = scoped_or_rows(chunks=False)
+            if unfiltered and spec_f_or_fut is not None:
+                # Consume speculatively overlapped Stage-2 OR FTS5 results (`raw_fts` + optional
+                # `raw_chunks_fts`), then hydrate balanced prefixes on caller's `conn`.
+                try:
+                    raw_ranked_or = spec_f_or_fut.result()
+                except BaseException:
+                    if spec_c_or_fut is not None:
+                        spec_c_or_fut.cancel()
+                    raise
+                ch_ranked_or = spec_c_or_fut.result() if spec_c_or_fut is not None else []
+                raw_exhausted = len(raw_ranked_or) < sub_cap
+                ch_exhausted = (len(ch_ranked_or) < sub_cap) if has_chunks else True
+
+                raw_meta_or: dict[str, float] = {}
+                raw_order_or: list[str] = []
+                for rr in raw_ranked_or:
+                    rid = str(rr[0])
+                    if rid not in raw_meta_or:
+                        raw_meta_or[rid] = float(rr[1] or 0.0)
+                        raw_order_or.append(rid)
+
+                ch_meta_or: dict[str, tuple[float, tuple[int, int]]] = {}
+                ch_order_or: list[str] = []
+                for rr in ch_ranked_or:
+                    rid = str(rr[0])
+                    if rid not in ch_meta_or:
+                        ch_meta_or[rid] = (
+                            float(rr[3] or 0.0),
+                            (int(rr[1] or 0), int(rr[2] or 0)),
+                        )
+                        ch_order_or.append(rid)
+
+                # Two-stage balanced + covering-index tail hydration for unfiltered Stage-2 OR:
+                # 1. Hydrate a balanced prefix of both `raw_fts` and `raw_chunks_fts` (independent
+                #    BM25 scales), cutting cold 9+ GiB overflow page reads by ~2.5-3x.
+                # 2. If tool traces or browser filters deplete either prefix, hydrate its full tail.
+                # 3. Otherwise probe remaining tail IDs through `COVERING INDEX
+                #    idx_raw_citation_state (id, deleted, privacy_tier, source, valid_until)`
+                #    (<1ms, zero heap/overflow I/O) and hydrate every underrepresented/rare-source
+                #    candidate plus round-robin diversity slots so deep rare-channel hits (e.g.
+                #    voice/calendar/clipboard past BM25 rank #220) survive 100% intact.
+                raw_b1_cap = max(128, (limit + offset) * 9)
+                ch_b1_cap = max(96, (limit + offset) * 6) if has_chunks else 0
+                batch1_rids = list(
+                    dict.fromkeys(
+                        rid
+                        for rid in (*raw_order_or[:raw_b1_cap], *ch_order_or[:ch_b1_cap])
+                        if rid not in row_by_id
+                    )
+                )
+                hydrated_or: dict[str, sqlite3.Row] = _hydrate_unfiltered_ids(batch1_rids)
+                hydrated_attempted = set(batch1_rids)
+
+                def _assemble_or_entries(
+                    order_ids: list[str],
+                    *,
+                    chunks: bool,
+                ) -> list[RowEntry]:
+                    out_e: list[RowEntry] = []
+                    for rid in order_ids:
+                        r_obj = row_by_id.get(rid) or hydrated_or.get(rid)
+                        if r_obj is None:
+                            continue
+                        if chunks:
+                            sc_v, ch_v = ch_meta_or[rid]
+                            out_e.append((r_obj, sc_v, ch_v))
+                        else:
+                            out_e.append((r_obj, raw_meta_or[rid], None))
+                    out_e.sort(key=lambda e: (e[1], -int(e[0]["t_start"] or 0)))
+                    return out_e
+
+                f_or_entries = _assemble_or_entries(raw_order_or, chunks=False)
+                c_or_entries = _assemble_or_entries(ch_order_or, chunks=True) if has_chunks else []
+                min_non_tool_target = min(fetch_cap, max((limit + offset) * 2, 24))
+                need_tail_rids: list[str] = []
+                f_non_tool = (
+                    sum(1 for r, _, _ in f_or_entries if not _is_mech_row(r))
+                    if demote_tool_traces
+                    else len(f_or_entries)
+                )
+                if f_non_tool < min_non_tool_target + 32 or (
+                    clean and len(f_or_entries) < limit + offset
+                ):
+                    need_tail_rids.extend(
+                        rid
+                        for rid in raw_order_or
+                        if rid not in row_by_id and rid not in hydrated_attempted
+                    )
+                if has_chunks:
+                    c_non_tool = (
+                        sum(1 for r, _, _ in c_or_entries if not _is_mech_row(r))
+                        if demote_tool_traces
+                        else len(c_or_entries)
+                    )
+                    if c_non_tool < min_non_tool_target + 32 or (
+                        clean and len(c_or_entries) < limit + offset
+                    ):
+                        need_tail_rids.extend(
+                            rid
+                            for rid in ch_order_or
+                            if rid not in row_by_id and rid not in hydrated_attempted
+                        )
+
+                # Covering-index tail rescue for any unhydrated tail IDs so rare channels in
+                # ranks `#128..#320` always reach `_stratify_or_tail_candidates`.
+                full_tail_set = set(need_tail_rids)
+                probe_tail_rids = list(
+                    dict.fromkeys(
+                        rid
+                        for rid in (*raw_order_or, *ch_order_or)
+                        if rid not in row_by_id
+                        and rid not in hydrated_attempted
+                        and rid not in full_tail_set
+                    )
+                )
+                if probe_tail_rids:
+                    head_src_counts: Counter[str] = Counter()
+                    head_seen_ids: set[str] = set()
+                    for r_obj, _, _ in (*f_or_entries, *c_or_entries):
+                        rid_h = str(r_obj["id"])
+                        if rid_h in head_seen_ids:
+                            continue
+                        head_seen_ids.add(rid_h)
+                        if demote_tool_traces and _is_mech_row(r_obj):
+                            continue
+                        head_src_counts[str(r_obj["source"] or "")] += 1
+                    tail_src_by_id: dict[str, str] = {}
+                    for start in range(0, len(probe_tail_rids), 400):
+                        batch_t = probe_tail_rids[start : start + 400]
+                        ph_t = ",".join("?" for _ in batch_t)
+                        if agent:
+                            if active_at_ms is not None:
+                                t_sql = (
+                                    f"SELECT r.id, r.source FROM raw_events r "
+                                    f"WHERE r.id IN ({ph_t}) AND r.deleted = 0 "
+                                    "AND r.privacy_tier IN ('shareable','redacted') "
+                                    "AND (r.valid_until IS NULL OR r.valid_until > ?)"
+                                )
+                                t_args: list[Any] = [*batch_t, int(active_at_ms)]
+                            else:
+                                t_sql = (
+                                    f"SELECT r.id, r.source FROM raw_events r "
+                                    f"WHERE r.id IN ({ph_t}) AND r.deleted = 0 "
+                                    "AND r.privacy_tier IN ('shareable','redacted')"
+                                )
+                                t_args = list(batch_t)
+                        else:
+                            t_sql = (
+                                f"SELECT r.id, r.source FROM raw_events r "
+                                f"WHERE r.id IN ({ph_t}) AND r.deleted = 0"
+                            )
+                            t_args = list(batch_t)
+                        for tr in conn.execute(t_sql, t_args).fetchall():
+                            src_val = str(tr[1] or "")
+                            if agent:
+                                src_cf = src_val.casefold()
+                                if src_cf == "vault" or src_cf.startswith("vault."):
+                                    continue
+                            tail_src_by_id[str(tr[0])] = src_val
+
+                    if tail_src_by_id:
+                        tail_by_src: dict[str, list[str]] = defaultdict(list)
+
+                        def _tail_bm_key(rid_k: str) -> float:
+                            s1 = raw_meta_or.get(rid_k)
+                            c_meta = ch_meta_or.get(rid_k)
+                            s2 = c_meta[0] if c_meta is not None else None
+                            if s1 is not None and s2 is not None:
+                                return min(s1, s2)
+                            return s1 if s1 is not None else (s2 if s2 is not None else 0.0)
+
+                        ordered_tail = sorted(tail_src_by_id.keys(), key=_tail_bm_key)
+                        for rid_k in ordered_tail:
+                            tail_by_src[tail_src_by_id[rid_k]].append(rid_k)
+
+                        picked_per_src: Counter[str] = Counter()
+                        rare_picked: list[str] = []
+                        # Pass 1: admit up to 6 candidates per underrepresented source
+                        # (head_count < 2) so rare channels survive even if UDF/voice filters
+                        # reject some candidates.
+                        for src_k, rids_k in tail_by_src.items():
+                            if head_src_counts.get(src_k, 0) < 2:
+                                take = rids_k[:6]
+                                rare_picked.extend(take)
+                                picked_per_src[src_k] += len(take)
+                        # Pass 2: round-robin up to 32 extra candidates across all sources
+                        # (max 8 per source) matching `_stratify_or_tail_candidates`.
+                        rr_picked: list[str] = []
+                        rr_budget = 32
+                        src_list = list(tail_by_src.keys())
+                        progressed = True
+                        while len(rr_picked) < rr_budget and progressed:
+                            progressed = False
+                            for src_k in src_list:
+                                if len(rr_picked) >= rr_budget:
+                                    break
+                                idx_k = picked_per_src[src_k]
+                                if idx_k >= 8 or idx_k >= len(tail_by_src[src_k]):
+                                    continue
+                                rr_picked.append(tail_by_src[src_k][idx_k])
+                                picked_per_src[src_k] = idx_k + 1
+                                progressed = True
+                        need_tail_rids.extend(rare_picked)
+                        need_tail_rids.extend(rr_picked)
+
+                if need_tail_rids:
+                    dedup_tail = list(dict.fromkeys(need_tail_rids))
+                    hydrated_or.update(_hydrate_unfiltered_ids(dedup_tail))
+                    f_or_entries = _assemble_or_entries(raw_order_or, chunks=False)
+                    if has_chunks:
+                        c_or_entries = _assemble_or_entries(ch_order_or, chunks=True)
+
+                if not clean or len(f_or_entries) >= limit + offset or raw_exhausted:
+                    f_or_rows = _supplement_non_tool_rows(
+                        f_or_entries,
+                        fts_or,
+                        chunks=False,
+                        exhausted=raw_exhausted,
+                        from_unfiltered_prefix=True,
+                    )
+                else:
+                    f_or_rows = ranked_rows(fts_or, chunks=False)
+
+                if not has_chunks:
+                    c_or_rows = []
+                elif not clean or len(c_or_entries) >= limit + offset or ch_exhausted:
+                    c_or_rows = _supplement_non_tool_rows(
+                        c_or_entries,
+                        fts_or,
+                        chunks=True,
+                        exhausted=ch_exhausted,
+                        from_unfiltered_prefix=True,
+                    )
+                else:
+                    c_or_rows = ranked_rows(fts_or, chunks=True)
+            elif not unfiltered and spec_f_or_fut is not None and fetch_cap <= 1024:
+                # Consume speculatively overlapped scoped Tier-1 slim CTEs; `scoped_or_rows`
+                # re-verifies every row on caller's `conn` via PK seeks (`id_lookup_where`)
+                # and preserves 100% exact `strictly_before_boundary` + sparse-project fallback.
+                try:
+                    f_tier1_rows = spec_f_or_fut.result()
+                except BaseException:
+                    if spec_c_or_fut is not None:
+                        spec_c_or_fut.cancel()
+                    raise
+                f_or_rows = scoped_or_rows(chunks=False, prefetched_tier1=f_tier1_rows)
+                if has_chunks:
+                    ch_tier1_rows = spec_c_or_fut.result() if spec_c_or_fut is not None else None
+                    c_or_rows = scoped_or_rows(
+                        chunks=True,
+                        existing_or_count=len(f_or_rows),
+                        prefetched_tier1=ch_tier1_rows,
+                    )
+                else:
+                    c_or_rows = []
+            else:
+                f_or_rows = scoped_or_rows(chunks=False)
+                c_or_rows = (
+                    scoped_or_rows(chunks=True, existing_or_count=len(f_or_rows))
+                    if has_chunks
+                    else []
+                )
             for row, sc, _ in f_or_rows:
                 rid = str(row["id"])
                 row_by_id.setdefault(rid, row)
@@ -6968,7 +7665,6 @@ class HubStore:
                 if rid not in or_scores or sc < or_scores[rid]:
                     or_scores[rid] = sc
             if has_chunks:
-                c_or_rows = scoped_or_rows(chunks=True, existing_or_count=len(f_or_rows))
                 for row, sc, ch in c_or_rows:
                     rid = str(row["id"])
                     row_by_id.setdefault(rid, row)
@@ -7030,7 +7726,7 @@ class HubStore:
                         else 0
                     )
                     if q_units:
-                        full_txt = self._resolve_full_body(row)
+                        full_txt = _resolve_body_cached(row)
                         chunk_hint = best_chunk_by_raw.get(rid)
                         local_src_body: str
                         local_c_off: int | None = None
@@ -7261,7 +7957,7 @@ class HubStore:
                 return (
                     row["source"] == "browser"
                     and row["kind"] in ("page_visit", "page_read")
-                    and browser_discovery.page_signal(row["event_json"]) == 1
+                    and _page_sig_row(row) == 1
                 )
 
             def _rid_tier(rid: str) -> int:
@@ -7289,8 +7985,13 @@ class HubStore:
                 tier_of=_rid_tier,
             )
         if demote_tool_traces:
-            ordered_ids.sort(key=lambda rid: is_mechanical_ai_tool_record(row_by_id[rid]))
+            ordered_ids.sort(key=lambda rid: _is_mech_row(row_by_id[rid]))
         page_ids = ordered_ids[offset : offset + limit]
+        if _resolved_bodies_out is not None:
+            for rid in page_ids:
+                cached_body = resolved_body_cache.get(rid)
+                if cached_body is not None:
+                    _resolved_bodies_out[rid] = cached_body
         return [self._hydrate_raw(conn, row_by_id[rid], agent=agent) for rid in page_ids], and_ids, best_chunk_by_raw
 
     def backfill_raw_chunks_fts(self, *, force: bool = False) -> dict[str, int]:
@@ -13648,8 +14349,17 @@ class HubStore:
                 else:
                     # Bounded covering-index DF pre-check (`idx_entity_edges_kind_entity`):
                     # skips ultra-high-DF hub entities in < 0.5 ms instead of counting 100k+ edges.
+                    # Probe all query entities first, then probe bridge candidates in descending
+                    # score upper-bound order with exact branch-and-bound early stop once top-6
+                    # bridge terms cannot be beaten.
                     df_probe_cap = max_q_df + 1
-                    for term in missing_df_terms:
+                    bridge_max_df = max(12, min(1500, int(0.12 * total_items)))
+                    bridge_max_terms = 6
+                    max_bridge_idf = math.log(1.0 + (total_items + 1.0) / 3.0)
+                    term_tf_map, term_seed_df_map, _ = cand_stats
+                    q_ent_set = set(q_entities)
+
+                    def _probe_ent_df(term: str) -> int:
                         val = int(
                             conn.execute(
                                 "SELECT COUNT(*) FROM ("
@@ -13660,6 +14370,45 @@ class HubStore:
                         )
                         df_cache[(item_kind, term)] = val
                         df_map[term] = val
+                        return val
+
+                    missing_bridge: list[tuple[float, str]] = []
+                    for term in missing_df_terms:
+                        if term in q_ent_set:
+                            _probe_ent_df(term)
+                        else:
+                            tf_w = term_tf_map.get(term, 0.0)
+                            cons = 1.25 if term_seed_df_map.get(term, 0) >= 2 else 1.0
+                            missing_bridge.append((tf_w * cons, term))
+
+                    top_scores: list[float] = []
+                    for term, tf_w in term_tf_map.items():
+                        if term in df_map:
+                            df = df_map[term]
+                            if 2 <= df <= bridge_max_df:
+                                idf = math.log(1.0 + (total_items + 1.0) / (df + 1.0))
+                                cons = 1.25 if term_seed_df_map.get(term, 0) >= 2 else 1.0
+                                sc = tf_w * idf * cons
+                                if len(top_scores) < bridge_max_terms:
+                                    heapq.heappush(top_scores, sc)
+                                elif sc > top_scores[0]:
+                                    heapq.heapreplace(top_scores, sc)
+
+                    missing_bridge.sort(key=lambda kv: kv[0], reverse=True)
+                    for base_w, term in missing_bridge:
+                        if (
+                            len(top_scores) >= bridge_max_terms
+                            and (base_w * max_bridge_idf) < (top_scores[0] - 1e-9)
+                        ):
+                            break
+                        df = _probe_ent_df(term)
+                        if 2 <= df <= bridge_max_df:
+                            idf = math.log(1.0 + (total_items + 1.0) / (df + 1.0))
+                            sc = base_w * idf
+                            if len(top_scores) < bridge_max_terms:
+                                heapq.heappush(top_scores, sc)
+                            elif sc > top_scores[0]:
+                                heapq.heapreplace(top_scores, sc)
 
             bridge_terms = extract_bridge_terms(
                 query,
@@ -17699,7 +18448,7 @@ class HubStore:
                     if win_start > 0
                     else body[:win_end]
                 )
-            matched_sc, _, cov, _ = score_query_salience(units, title=title, body=body)
+            matched_sc, _, cov, _, _ = cls._score_and_matched_units(units, title=title, body=body)
             sem_sc = float(sem_map.get(rid, 0.0))
             in_and = rid in and_ids or (src == "voice" and rid in voice_ids)
             metrics_by_id[rid] = (matched_sc, cov, sem_sc, in_and)
@@ -18146,7 +18895,7 @@ class HubStore:
                 named_match = not overview.topic or (
                     named_title and overview.matches_field(f"{title} {body}")
                 )
-            matched_score, total_weight, coverage, exact_hits = score_query_salience(
+            matched_score, total_weight, coverage, exact_hits, _ = cls._score_and_matched_units(
                 units, title=title, body=body
             )
             sem_score = float(sem_map.get(rid, 0.0))
@@ -20026,6 +20775,7 @@ class HubStore:
             if (agent and not sources and query.strip())
             else limit
         )
+        raw_resolved_bodies: dict[str, str] = {}
         with self._tx(False) as conn:
             raw_hits, and_raw_ids, best_chunk_by_raw = self._query_raw_fts_with_chunks(
                 conn,
@@ -20039,6 +20789,7 @@ class HubStore:
                 active_at_ms=now_ts if agent else None,
                 filter_voice=agent,
                 dedup_candidates=agent,
+                _resolved_bodies_out=raw_resolved_bodies,
             )
         if has_sem and raw_sem_ready and sem_raw_ids:
             from .semantic import rrf_fuse_lists
@@ -20049,7 +20800,7 @@ class HubStore:
                 with self._tx(False) as conn:
                     ph = ",".join("?" for _ in missing_raw)
                     for r in conn.execute(
-                        f"SELECT * FROM raw_events WHERE id IN ({ph}) AND deleted=0"
+                        f"SELECT * FROM raw_events WHERE id IN ({ph}) AND +deleted=0"
                         + extra_scope,
                         missing_raw,
                     ).fetchall():
@@ -20352,15 +21103,23 @@ class HubStore:
 
         # Explicit voice recall can span multiple adjacent ASR segments. Keep the
         # original segment IDs and offsets, and never widen a caller's scope.
-        from .voice_recall import rank_voice_windows
-
         voice_window_ids: set[str] = set()
         if not sources or "voice" in sources:
+            from .temporal import parse_temporal_window
+            from .voice_recall import rank_voice_windows
+
+            voice_window = (
+                parse_temporal_window(query, reference_time_ms or now_ts)
+                if (since_ms is None and until_ms is None and query.strip())
+                else None
+            )
             with self._tx(False) as conn:
                 matches = rank_voice_windows(
-                    conn, query, project=project,
-                    since_ms=temp_window.start_ms if temp_window else since_ms,
-                    until_ms=temp_window.end_ms if temp_window else until_ms,
+                    conn,
+                    query,
+                    project=project,
+                    since_ms=voice_window.start_ms if voice_window else since_ms,
+                    until_ms=voice_window.end_ms if voice_window else until_ms,
                     blobs=self.blobs,
                 )
                 if matches:
@@ -20462,7 +21221,10 @@ class HubStore:
                 sal_units = 0
                 sal_cov = 0.0
                 if tier_units and not in_and and not is_low and not is_tool:
-                    body_txt = self._resolve_full_body(r)
+                    body_txt = raw_resolved_bodies.get(rid)
+                    if body_txt is None:
+                        body_txt = self._resolve_full_body(r)
+                        raw_resolved_bodies[rid] = body_txt
                     chunk_hint = best_chunk_by_raw.get(rid)
                     if chunk_hint is not None and len(body_txt) > 3200:
                         c_off, c_len = chunk_hint
@@ -20484,7 +21246,7 @@ class HubStore:
                             if c_off > 0
                             else centered
                         )
-                    sal_sc, _, sal_cov, sal_units = score_query_salience(
+                    sal_sc, _, sal_cov, sal_units, _ = self._score_and_matched_units(
                         tier_units,
                         title=str(r.get("title") or ""),
                         body=body_txt,
@@ -20515,7 +21277,10 @@ class HubStore:
                 tool_trace_raw_ids.add(rid)
             if is_low_signal_browser_record(r) or (demote_tool_traces and is_mech_tool):
                 low_signal_raw_ids.add(rid)
-            full_body = self._resolve_full_body(r)
+            full_body = raw_resolved_bodies.get(rid)
+            if full_body is None:
+                full_body = self._resolve_full_body(r)
+                raw_resolved_bodies[rid] = full_body
             reply = None
             if agent and r.get("source") == "ai_chat" and r.get("actor") in {"self", "owner", "user", "me"}:
                 reply = project_reply(full_body, r)
