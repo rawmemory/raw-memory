@@ -76,7 +76,7 @@ def test_partial_views_repeated_text_overlapping_windows_and_branches(tmp_path):
     assert save(store, row(2, role="assistant")) == {"created": 1}
     assert save(store, row(2, text="Alternative", role="assistant")) == {"created": 1}
     records = store.list_raw(agent=False)
-    assert len(records) == 4 and not store.list_raw(agent=True)
+    assert len(records) == len(store.list_raw(agent=True)) == 4
     assert {
         (r["context"]["turn_index"], r["context"]["role"], r["content"]["text"]) for r in records
     } == {
@@ -86,7 +86,7 @@ def test_partial_views_repeated_text_overlapping_windows_and_branches(tmp_path):
         (2, "assistant", "Alternative"),
     }
     for r in records:
-        assert r["privacy"]["locked"] and r["privacy"]["tier"] == "local_only"
+        assert r["privacy"]["device_bound"] and r["privacy"]["tier"] == "shareable"
         assert r["context"]["identity_source"] == "rendered_position"
         proof = web_proof(r["context"])
         assert proof["web_observed"] and proof["web_message_id"] is None

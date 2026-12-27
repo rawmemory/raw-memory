@@ -1,6 +1,7 @@
 """A successful settings action is neither a sync nor a cure for a failed sync."""
 
 import json
+import subprocess
 import sys
 
 import pytest
@@ -43,6 +44,45 @@ def manager(tmp_path):
     manager.install_from_local_dir(source)
     manager.set_enabled(PLUGIN, True)
     return manager
+
+
+def test_unconfigured_source_is_not_a_successful_sync(manager, monkeypatch):
+    # A missing workspace path or a signed-out meeting client is a normal
+    # connector exit. Neither one has actually checked the requested source.
+    previous = now_ms() - DAY
+    manager._record_last_run(PLUGIN, {"action": "sync", "ok": True, "at_ms": previous})
+    report = {"status": "not_configured", "notes": ["Select a folder"], "ingest": {"created": 0}}
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, json.dumps(report), ""
+        ))
+        result = manager.run_action(PLUGIN, "sync")
+    assert result["ok"] is False and result["status"] == "not_configured"
+    assert result["notes"] == report["notes"]
+    last = manager.list_plugins_health_summary()[0]["last_run"]
+    assert not last["ok"] and last["last_success_at_ms"] == previous
+    assert last["consecutive_failures"] == 1
+    assert manager.run_action(PLUGIN, "sync")["ok"]
+    assert manager.list_plugins_health_summary()[0]["last_run"]["consecutive_failures"] == 0
+
+
+@pytest.mark.parametrize("separate_sync_history", [False, True])
+def test_previous_version_unconfigured_receipts_do_not_refresh_health(manager, separate_sync_history):
+    now = now_ms()
+    old = {"action": "sync", "at_ms": now, "ok": True, "status": "not_configured",
+           "consecutive_failures": 0, "last_success_at_ms": now}
+    state = manager._load_state()
+    state["last_runs"][PLUGIN] = old
+    if separate_sync_history:
+        state["last_syncs"][PLUGIN] = old
+    manager._save_state(state)
+    before = manager.state_path.read_bytes()
+    for summary in (manager.list_plugins_health_summary()[0], manager.get_plugin(PLUGIN)):
+        last = summary["last_run"]
+        assert last["ok"] is False and last["status"] == "not_configured"
+        assert not last.get("last_success_at_ms")
+        assert last["consecutive_failures"] == 1
+    assert manager.state_path.read_bytes() == before
 
 
 def test_diagnostics_cannot_delay_delivery_or_mask_a_failed_sync(manager):
@@ -149,3 +189,56 @@ def test_update_and_deleted_receipts_survive_local_and_http_delivery(tmp_path, m
     assert [
         totals[k] for k in ("created", "updated", "existing", "deleted_skipped", "spooled")
     ] == [1, 1, 1, 1, 0]
+
+
+def test_owner_sync_streak_counts_and_recovery(manager):
+    from context_eval.plugin_manager import NON_OK_ACTION_STATUSES, capture_counters
+    from context_eval.workbench_capture_health import _syncs
+
+    assert {"not_configured", "needs_permission", "permission_required"} <= NON_OK_ACTION_STATUSES
+    now = now_ms()
+    failure = {"action": "sync", "ok": False, "status": "not_configured"}
+    counters = {
+        "fetched": 4,
+        "limited": 1,
+        "first_incomplete_ms": now,
+        "name": "SECRET",
+        "eligible": True,
+        "last_complete_ms": -1,
+    }
+    assert capture_counters(counters) == {"fetched": 4, "limited": 1, "first_incomplete_ms": now}
+    manager._record_last_run(PLUGIN, {**failure, "at_ms": now})
+    manager._record_last_run(PLUGIN, {**failure, "at_ms": now + 1, "capture_health": counters})
+    manager._record_last_run(PLUGIN, {"action": "diagnose", "ok": True, "at_ms": now + 2})
+    (row,) = _syncs(manager.list_plugins_health_summary())
+    assert row["first_failure_at_ms"] == now and row["at_ms"] == now + 1
+    assert row["scan"] == capture_counters(counters) and "SECRET" not in json.dumps(row)
+    manager._record_last_run(PLUGIN, {"action": "sync", "ok": True, "at_ms": now + 3})
+    (row,) = _syncs(manager.list_plugins_health_summary())
+    assert row["last_success_at_ms"] == now + 3 and "first_failure_at_ms" not in row
+    assert not row["scan"]
+
+
+def test_plugin_capture_projection_survives_real_sync_action(manager):
+    manifest_path = manager.plugins_dir / PLUGIN / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    payload = {
+        "status": "degraded",
+        "capture_health": {
+            "eligible": 8,
+            "fetched": 3,
+            "limited": 1,
+            "first_incomplete_ms": now_ms(),
+            "anything_else": "DROP",
+        },
+    }
+    action = next(row for row in manifest["actions"] if row["id"] == "sync")
+    action["command"] = [sys.executable, "-c", "print(" + repr(json.dumps(payload)) + ")"]
+    manifest_path.write_text(json.dumps(manifest))
+    result = manager.run_action(PLUGIN, "sync")
+    assert result["ok"] is False
+    row = manager.list_plugins_health_summary()[0]["last_run"]
+    assert row["first_failure_at_ms"] == row["at_ms"]
+    assert row["capture_health"] == {
+        k: v for k, v in payload["capture_health"].items() if k != "anything_else"
+    }

@@ -347,10 +347,11 @@ def test_p0_5_and_p3_standalone_api_localhost_security_token_mode_and_neutral_se
 
 
 def test_p0_7_and_p1_11_knowledge_cards_local_only_gate_openai_compat_redaction_blobs_and_md_mirror(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, connect_test_agents
 ) -> None:
     hub_dir = tmp_path / "hub_kc_audit"
     store = HubStore(hub_dir)
+    connect_test_agents(store.data_dir, "claude_code")
     now = now_ms()
 
     # 1. Local-only episode with secret + vault.* event + expired event + ambient voice
@@ -548,33 +549,19 @@ def test_p0_7_and_p1_11_knowledge_cards_local_only_gate_openai_compat_redaction_
     assert web_card_res["ok"] is True
     promoted_ids = kstore._promote_to_ai_memory(str(web_card_res["card"]["id"]))
     assert promoted_ids
-    assert any(c.project == "apollo" for c in ms.list_cards())
+    promoted = ms.get_card(promoted_ids[0])
+    assert promoted and promoted.project == "apollo" and promoted.kind == "decision"
+    assert promoted.status == "needs_review"  # Web evidence is untrusted until reviewed.
+    assert not any(c.id == promoted.id for c in ms.list_cards())
+    assert ev_long_web in promoted.evidence_ids
 
-    # P1-10 (cross-lane dedup): if commit_curation_batch already mirrored created_ids into memory/,
-    # _promote_to_ai_memory MUST NOT write a duplicate card or append a bogus second ID.
-    cards_before = list(ms.list_cards())
-    orig_commit = store.commit_curation_batch
-
-    def _mirroring_commit(batch, *, allow_local_only=False):
-        res = orig_commit(batch, allow_local_only=allow_local_only)
-        for did in res.get("committed", {}).get("decisions") or []:
-            ms.upsert_card(
-                title="Pre-mirrored Decision",
-                body="Mirrored by commit_curation_batch",
-                kind="decision",
-                scope="project",
-                project="apollo",
-                evidence_ids=[ev_long_web],
-                card_id=str(did),
-                reindex=True,
-            )
-        return res
-
-    monkeypatch.setattr(store, "commit_curation_batch", _mirroring_commit)
+    # Retry of a successful write must return the existing file without a second
+    # (manually promoted) copy that would defeat the review requirement.
+    cards_before = {c.id: c.sha256 for c in ms.list_cards(include_archived=True)}
     promoted_dedup = kstore._promote_to_ai_memory(str(web_card_res["card"]["id"]))
-    assert len(promoted_dedup) == 1
-    assert ms.get_card(promoted_dedup[0]) is not None
-    assert len(ms.list_cards()) == len(cards_before) + 1
+    assert promoted_dedup == promoted_ids
+    assert {c.id: c.sha256 for c in ms.list_cards(include_archived=True)} == cards_before
+    assert not any(c.id == promoted.id for c in ms.list_cards())
 
     # P3: Neutralized browser suffix regex contains zero third-party media brand names
     pat = knowledge_cards._BROWSER_SITE_SUFFIX_RE.pattern

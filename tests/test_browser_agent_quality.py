@@ -122,7 +122,19 @@ def test_expired_snapshot_cannot_promote_an_empty_episode_or_raw_hit(hub):
     assert not hub.what_was_i_doing(agent=True)["episodes"]
     assert not hub.list_raw(agent=True)
     assert not hub.search_context("Expired", agent=True, use_semantic=False)["raw_matches"]
-    assert len(hub.list_raw(sources=["browser"], agent=True)) == 2
+    owner = {e["context"]["visit_id"]: e for e in hub.list_raw(sources=["browser"])}
+    assert set(owner) == {1, 2}
+    old_id = owner[1]["id"]
+    assert hub.get_raw_content(old_id)["text"] == "Expired sample body"
+    # Explicit history can include placeholder pages, but cannot extend an expired lease.
+    visible = hub.list_raw(sources=["browser"], agent=True)
+    assert [e["id"] for e in visible] == [owner[2]["id"]]
+    assert visible[0]["title"] == "请稍候…"
+    assert old_id not in str(visible) and "Expired sample body" not in str(visible)
+    assert not hub.list_raw(sources=["browser"], q="Expired", agent=True)
+    for read in (hub.get_raw, hub.get_raw_content):
+        with pytest.raises(HubStoreError):
+            read(old_id, agent=True)
     hub.ingest_event(visit(3, "Active article", text="Current sample", episode="fresh"))
     episode, = hub.what_was_i_doing(agent=True)["episodes"]
     assert episode["title"] == "Active article" and episode["event_count"] == 1

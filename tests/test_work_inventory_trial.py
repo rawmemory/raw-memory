@@ -83,12 +83,20 @@ def test_filtered_handoff_keeps_the_result_on_the_selected_card(tmp_path):
         path = "/api/todos/" + task["id"]
         detail = client.get(path).json()
         original = next(t for t in detail["targets"]["items"] if t["mode"] == "original")
+        leads = client.post("/api/todos/leads/search", json={"query": "打样"}).json()
+        lead_path = "/api/todos/leads/" + leads["items"][0]["key"]
+        assert client.get(lead_path, params={"nearby": False}).status_code == 422
+        reads = {
+            answer: client.get(lead_path, params={"answer": answer, "offset": 0}).json()
+            for answer in ("false", "true")
+        }
         preview = client.post(path + "/preview", json={
             "handle": original["handle"], "version": task["version"],
         }).json()
         data = {
             "html": client.get("/").text, "script": client.get("/trial.js").text,
             "listing": listing, "detail": detail, "preview": preview,
+            "leads": leads, "leadPath": lead_path, "reads": reads,
         }
     app.state.board.hub.close()
     root = Path(__file__).resolve().parents[1]
@@ -109,7 +117,13 @@ w.fetch = async path => {
   if (received) card.attempts = [{status:"review", artifact:"approved sample?", accepted:true}];
   let value;
   if (path.endsWith("?history=true")) value = {...f.listing, items:[card]};
-  else if (path.endsWith("/preview")) value = f.preview;
+  else if (path.endsWith("/leads/search")) value = f.leads;
+  else if (path.startsWith(f.leadPath+"?")) {
+    const args=new URLSearchParams(path.split("?")[1]);
+    assert.deepEqual([...args.keys()].sort(),["answer","offset"]);
+    assert.equal(args.get("offset"),"0");
+    value=f.reads[args.get("answer")];
+  } else if (path.endsWith("/preview")) value = f.preview;
   else if (path.endsWith("/discard")) value = {discarded:true};
   else if (path.endsWith("/"+card.id)) value = card;
   else throw Error("Unexpected request");
@@ -149,6 +163,13 @@ const flush = () => new Promise(r=>setImmediate(r));
   assert(!originals.open);
   originals.querySelector("summary").click();
   assert(originals.open && originals.querySelector("[data-td=evidence]"));
+  for (const [op,text] of [["lead-raw","纸张颜色为什么还偏暗？"],["lead-reply","可以先比对打样记录。"]]) {
+    await press("tools");
+    await press("leads");
+    await press(op);
+    assert.equal(find("dialog pre")?.textContent,text);
+    await press("close");
+  }
   const fetch=w.fetch;
   let finishPreview,discarded=0;
   w.fetch=async (path,opts)=>{

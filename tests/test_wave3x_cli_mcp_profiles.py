@@ -285,9 +285,14 @@ def test_cli_remember_mid_call_toctou_pause_drops_output(
 ) -> None:
     hub_dir = tmp_path / f"hub_rem_toctou_{with_markdown}_{dry_run}"
     with closing(HubStore(hub_dir)) as store:
-        _seed_event(store, title="Seed", text="Baseline event", source_id="w3x_toctou_1")
+        ev_id = _seed_event(store, title="Seed", text="Baseline event", source_id="w3x_toctou_1")
         if with_markdown:
             _init_markdown_store(hub_dir)
+        else:
+            # Empty hubs now opt into Markdown on their first CLI write.
+            store.save_manual_memory(MemoryCurationIn(
+                title="Legacy seed", body="Baseline event", kind="fact", evidence_ids=[ev_id],
+            ))
 
     pause_file = hub_dir / PAUSE_SNAPSHOT_FILENAME
 
@@ -505,7 +510,11 @@ def test_cli_remember_redacts_hub_store_error_message(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     hub_dir = tmp_path / "hub_rem_err_redact"
-    HubStore(hub_dir).close()
+    with closing(HubStore(hub_dir)) as store:
+        ev_id = _seed_event(store, title="Seed", text="Legacy note", source_id="w3x_err_seed")
+        store.save_manual_memory(MemoryCurationIn(
+            title="Legacy seed", body="Legacy note", kind="fact", evidence_ids=[ev_id],
+        ))
 
     def _raise_leaky(*args: Any, **kwargs: Any):
         raise HubStoreError(f"Rejected quote containing {SYNTH_GHP} and {SYNTH_EMAIL}", 403)

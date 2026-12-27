@@ -815,6 +815,60 @@ def test_wheel_install_uv_fallback_pip_fallback_relative_data_dir_and_all_cli_sy
     assert exc.value.code == "NO_ISOLATED_RUNTIME"
 
 
+def test_verified_private_uv_is_consistent_with_installer_pins() -> None:
+    script = (Path(__file__).resolve().parents[1] / "scripts/install-beta.sh").read_text()
+    assert f'UV_BOOTSTRAP_VERSION="{hub_upgrade._PRIVATE_UV_VERSION}"' in script
+    for machine, digest in hub_upgrade._PRIVATE_UV_SHA256.items():
+        case = script.split(f"    {machine})", 1)[1].split(";;", 1)[0]
+        assert f'UV_EXEC_SHA="{digest}"' in case
+
+
+@pytest.mark.parametrize("case", ["verified", "tampered", "link", "folder-link", "non-executable"])
+def test_cli_upgrade_validates_installer_managed_uv_before_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    root = tmp_path / "hub"
+    runtime = root / "runtime"
+    (runtime / "bin").mkdir(parents=True)
+    python = runtime / "bin/python"
+    python.touch(mode=0o700)
+    private = runtime / f".rawmemory-uv-{hub_upgrade._PRIVATE_UV_VERSION}"
+    private.mkdir()
+    binary = private / "uv"
+    binary.write_bytes(b"synthetic executable")
+    binary.chmod(0o700)
+    expected = hashlib.sha256(binary.read_bytes()).hexdigest()
+    monkeypatch.setattr(hub_upgrade, "_find_uv", lambda: None)
+    monkeypatch.setattr(hub_upgrade.platform, "machine", lambda: "arm64")
+    monkeypatch.setitem(hub_upgrade._PRIVATE_UV_SHA256, "arm64", expected)
+    if case == "tampered":
+        binary.write_bytes(b"different")
+    elif case == "link":
+        binary.symlink_to(binary.rename(tmp_path / "elsewhere"))
+    elif case == "folder-link":
+        private.symlink_to(private.rename(tmp_path / "elsewhere"))
+    elif case == "non-executable":
+        binary.chmod(0o600)
+
+    calls = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(hub_upgrade.subprocess, "run", fake_run)
+    wheel, _ = _make_fake_wheel(tmp_path / "sample-1.0.0-py3-none-any.whl")
+    if case == "verified":
+        result = hub_upgrade._install_python_wheel(wheel, data_dir=root, offline=True)
+        assert result["installer"] == "uv"
+        assert calls[0][0] == str(binary)
+        assert "--offline" in calls[0] and "--only-binary" in calls[0]
+    else:
+        with pytest.raises(hub_upgrade.UpgradeError):
+            hub_upgrade._install_python_wheel(wheel, data_dir=root, offline=True)
+        assert not calls
+
+
 def test_end_to_end_loopback_http_upgrade_backs_up_sqlite_and_merges_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

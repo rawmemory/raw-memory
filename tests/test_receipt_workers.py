@@ -276,7 +276,7 @@ def test_worker_reply_is_bounded_to_valid_identity_facts(invalid):
     from context_collectors.capture_rollouts import _validate
 
     with pytest.raises(ValueError):
-        _validate(json.dumps(invalid).encode(), 2, 10)
+        _validate(json.dumps([*invalid, 0, 0]).encode(), 2, 10)
 
 
 def test_buffered_result_is_rechecked_before_counting(archive, monkeypatch):
@@ -357,12 +357,33 @@ def test_reader_group_releases_a_blocked_decoder(tmp_path, exit_mode):
     )
     decoder.chmod(0o700)
     controller = """
-import json, os, signal, sys
+import json, os, signal, subprocess, sys
 from pathlib import Path
 from context_collectors.capture_rollouts import _reader
 base = Path(sys.argv[1])
 path = base / 'rollout-blocked.jsonl.zst'
 st = path.stat()
+# Production uses an in-process decoder. Inject one stuck descendant to
+# exercise process group cleanup without making the production reader run
+# an executable from PATH.
+original = subprocess.Popen
+def spawn(command, **kwargs):
+    program = '''
+import subprocess, sys
+from contextlib import contextmanager
+from context_collectors.ai_chat import parsers
+from context_collectors.capture_rollouts import _worker
+@contextmanager
+def blocked(path):
+    subprocess.run([sys.executable, str(path.parent / "zstd")], check=True,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    yield ()
+parsers.open_maybe_zstd = blocked
+_worker()
+'''
+    assert command[-2:] == ['-m', 'context_collectors.capture_rollouts']
+    return original(command[:-2] + ['-c', program], **kwargs)
+subprocess.Popen = spawn
 with _reader() as proc:
     print(proc.pid, flush=True)
     request = [str(base / 'data'), 0, 1, st.st_mtime_ns, st.st_ino, st.st_size, str(path)]

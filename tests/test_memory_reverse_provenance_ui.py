@@ -483,6 +483,7 @@ const dom = new JSDOM(html, {
       if (u.startsWith('/api/channels/source/notes.obsidian/events')) return ok(data.obsidianEvents);
       if (u.startsWith('/api/channels/ai_chat/sessions')) return ok(data.aiSessions);
       if (u.startsWith('/api/channels/ai_chat/session/sess_alpha/turns')) return ok(data.aiTurns);
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         if (u.includes('offset=260')) return ok(data.atlasPage2);
         return ok(data.atlasPage1);

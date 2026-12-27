@@ -875,3 +875,121 @@ def test_w3w_real_offline_onnx_stepper_produces_vectors_within_budget(tmp_path: 
         assert res["indexed"]["raw"] == 1
         assert res["total_indexed"] == 3
         assert res["elapsed_ms"] < 4500
+
+
+@pytest.mark.parametrize("kind", ["episode", "episode_chunk"])
+@pytest.mark.parametrize("full", [False, True])
+def test_w3w_mixed_episode_hydrates_all_linked_turns_in_order(
+    tmp_path: Path, kind: str, full: bool
+) -> None:
+    """A direct row is not proof that every linked turn still has this primary episode."""
+    base = now_ms() - 400_000
+    with closing(HubStore(tmp_path / "mixed")) as store:
+        ids = []
+        markers = ["EARLY_LINK", "DIRECT_ROW", "LATE_LINK"]
+        if full:
+            # Fill the entire direct prefix. Older links must displace the final two direct rows.
+            cap = 40 if kind == "episode" else 60
+            markers.extend(f"TAIL_{j}" for j in range(3, cap + 2))
+        for i, marker in enumerate(markers):
+            ev = store.ingest_event(
+                _make_ev(
+                    f"ev_mixed_{i}",
+                    title="Short",
+                    text=f"{marker} linked evidence.",
+                    t_start=base + i * 2000,
+                    episode_id="ep_mixed",
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+            ids.append(str(ev["event"]["id"]))
+        with store._tx(True) as conn:
+            conn.execute("UPDATE episodes SET title='Short', summary='', overview='' WHERE id='ep_mixed'")
+            conn.execute("UPDATE raw_events SET episode_id=NULL WHERE id=?", (ids[0],))
+            conn.execute("UPDATE raw_events SET episode_id='ep_other' WHERE id=?", (ids[2],))
+
+        texts: list[str] = []
+
+        def _spy(batch: list[str], **kwargs: Any) -> Any:
+            texts.extend(batch)
+            return _fake_embed_vectors(batch, **kwargs)
+
+        with (
+            patch("context_hub.semantic.semantic_available", return_value=True),
+            patch("context_hub.semantic.embed_texts_direct", side_effect=_spy),
+        ):
+            result = store.index_semantic_incremental(kinds=(kind,), limit=64)
+            expected = 20 if full and kind == "episode_chunk" else 1
+            assert result["total_indexed"] == len(texts) == expected
+            text = "\n".join(texts)
+            if full:
+                assert f"TAIL_{cap - 1} " in text
+                assert f"TAIL_{cap} " not in text
+            assert text.index("EARLY_LINK") < text.index("DIRECT_ROW") < text.index("LATE_LINK")
+            assert text.count("DIRECT_ROW") == 1
+
+            # Restrict a cross-link: the entire dependent vector must disappear.
+            with store._tx(True) as conn:
+                conn.execute("UPDATE raw_events SET privacy_tier='local_only' WHERE id=?", (ids[0],))
+            again = store.index_semantic_incremental(kinds=(kind,), limit=5)
+            assert again["total_indexed"] == 0
+            assert not _vector_ids(store, kind)
+            assert len(texts) == expected
+
+
+@pytest.mark.parametrize("scenario", ["revoked", "collect", "refresh", "error"])
+def test_w3w_first_batch_allowance_is_shared_across_kinds(tmp_path: Path, scenario: str) -> None:
+    """After a real attempt, expiry prevents launching another kind even on a dropped write."""
+    with closing(HubStore(tmp_path / "deadline")) as store:
+        store.ingest_event(
+            _make_ev("ev_budget", episode_id="ep_budget"),
+            write_l0=False,
+            sync_md=False,
+        )
+        if scenario == "refresh":
+            with (
+                patch("context_hub.semantic.semantic_available", return_value=True),
+                patch("context_hub.semantic.embed_texts_direct", side_effect=_fake_embed_vectors),
+            ):
+                assert store.index_semantic_incremental(kinds=("episode",))["total_indexed"] == 1
+            with store._tx(True) as conn:
+                conn.execute("UPDATE semantic_vectors SET updated_at=0 WHERE item_kind='episode'")
+        clock = {"t": 500.0}
+        ordered = store._ordered_semantic_sources
+
+        def _collect(*args: Any, **kwargs: Any) -> Any:
+            result = ordered(*args, **kwargs)
+            if scenario == "refresh" or (scenario == "collect" and kwargs["table"] == "raw_events"):
+                clock["t"] += 5.0
+            return result
+
+        def _embed(texts: list[str], **kwargs: Any) -> Any:
+            if scenario != "collect":
+                clock["t"] += 5.0
+            if scenario == "revoked":
+                with store._tx(True) as conn:
+                    conn.execute("UPDATE episodes SET privacy_tier='local_only' WHERE id='ep_budget'")
+            if scenario == "error":
+                raise RuntimeError("synthetic failure")
+            return _fake_embed_vectors(texts, **kwargs)
+
+        with (
+            patch("context_hub.semantic.semantic_available", return_value=True),
+            patch("context_hub.semantic.embed_texts_direct", side_effect=_embed) as embed,
+            patch("context_hub.store.time.monotonic", side_effect=lambda: clock["t"]),
+            patch.object(store, "_ordered_semantic_sources", side_effect=_collect),
+        ):
+            result = store.index_semantic_incremental(
+                kinds=("episode", "raw"), limit=10, batch_size=2, time_budget_s=2.0
+            )
+        assert embed.call_count == (0 if scenario == "refresh" else 1), result
+        assert result["total_indexed"] == (1 if scenario == "collect" else 0)
+        if scenario == "refresh":
+            assert result["skipped"]["episode"] == 1
+        assert not _vector_ids(store, "raw")
+        assert result["has_more"] is True
+        if scenario == "error":
+            assert result["reason"] == "embedder_error"
+        else:
+            assert result["budget_exhausted"] is True

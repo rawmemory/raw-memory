@@ -67,16 +67,24 @@ def test_rec266_native_swift_permission_center_contracts_and_zero_jargon() -> No
     assert "func isKnownPermissionKey(" in pm_src
     assert "func scheduleBundleRelaunch(" in pm_src
     assert "private static let cachedSigningStatus" in pm_src
-    assert r'while /bin/kill -0 \"$pid\"' in pm_src
-    assert r'/usr/bin/open \"$bundle\" --args --open-workbench' in pm_src
+    assert 'while /bin/kill -0 "$pid"' in pm_src
+    assert '[ "$remaining" -gt 0 ] || exit 1' in pm_src
+    assert '"/usr/bin/open", "-n", bundlePath, "--args", "--open-workbench"' in pm_src
+    assert 'exec "$@"' in pm_src
 
-    # 2. AppState exposes all 5 permissions + monotonic sequence + requestPermission + relaunch after shutdown
+    # 2. Stage the relaunch first. The app delegate cleans up on actual termination.
     assert "func refreshPermissionsAsync()" in state_src
     assert "permissionCheckSeq" in state_src
     assert "appliedPermissionSeq" in state_src
     assert "func requestPermission(" in state_src
     assert "func relaunchSelfForPermissions()" in state_src
     assert "guard !isShuttingDown, PermissionsManager.canScheduleBundleRelaunch()" in state_src
+    relaunch = state_src.split("func relaunchSelfForPermissions()", 1)[1].split("func setPrivacyPause(", 1)[0]
+    assert relaunch.index("guard let helper = PermissionsManager.scheduleBundleRelaunch()") < relaunch.index("NSApp.terminate")
+    assert "shutdown()" not in relaunch
+    assert "permissionRelaunch?.isRunning" in relaunch
+    delegate = (app_dir / "App.swift").read_text(encoding="utf-8")
+    assert "func applicationWillTerminate" in delegate and "appState.shutdown()" in delegate
     assert "func nativeStatusPayloadFresh()" in state_src
     for field in ('"accessibility":', '"fullDiskAccess":', '"screenRecording":', '"calendar":', '"reminders":'):
         assert field in state_src
@@ -85,7 +93,9 @@ def test_rec266_native_swift_permission_center_contracts_and_zero_jargon() -> No
     assert 'case "requestPermission":' in web_src
     assert 'case "relaunchApp":' in web_src
     assert 'case "screenRecording":' in web_src
-    assert "PermissionsManager.canScheduleBundleRelaunch()" in web_src
+    bridge = web_src.split('case "relaunchApp":', 1)[1].split('case "openPermissionsWindow":', 1)[0]
+    assert "let scheduled = state.relaunchSelfForPermissions()" in bridge
+    assert '"ok": scheduled' in bridge
     assert '"unknown_permission_key"' in web_src
     assert '"unknown_pane"' in web_src
     assert "nativeStatusPayloadFresh()" in web_src
@@ -93,8 +103,11 @@ def test_rec266_native_swift_permission_center_contracts_and_zero_jargon() -> No
     # 4. PermissionsWindowView shows all 5 permissions, bounded polling, relaunch error, scroll container, and zero jargon
     win_start = mb_src.index("struct PermissionsWindowView: View")
     win_src = mb_src[win_start:]
-    for label in ("日历（只读）", "提醒事项（只读）", "辅助功能", "完全磁盘访问", "屏幕录制（按需）"):
+    for label in ("日历（只读同步）", "提醒事项（只读同步）", "辅助功能", "完全磁盘访问", "屏幕录制（按需）"):
         assert label in win_src
+    for label in ("完全访问", "只读取未完成的提醒", "手动连接的本机助手", "服务商可能收到检索片段"):
+        assert label in win_src
+    assert "默认仅留本机" not in win_src and "不上传云端" not in win_src
     assert ".task(id: waitingKey)" in win_src
     assert "guard waitingKey == wait" in win_src
     assert "relaunchError" in win_src
@@ -215,6 +228,7 @@ async function runNativeScenario() {
   const modal = doc.getElementById('permissionPrimerModal');
   const primerOpenedBeforeCalSync = !modal.classList.contains('hidden');
   const calBtnBefore = modal.querySelector('[data-perm-action="request-now"]')?.textContent?.trim();
+  const calExplanation = modal.textContent;
 
   // 2. Click "立即授权" -> grants calendar permission -> switches to success banner + continue CTA
   modal.querySelector('[data-perm-action="request-now"]').click();
@@ -299,6 +313,7 @@ async function runNativeScenario() {
     calPrimerStatus: calRes && calRes.status,
     primerOpenedBeforeCalSync,
     calBtnBefore,
+    calExplanation,
     calGrantedState,
     continueText,
     calSyncCalledAfterGrant,
@@ -364,6 +379,10 @@ Promise.all([runNativeScenario(), runBrowserFallbackScenario()])
     assert n["calPrimerStatus"] == "primer_opened"
     assert n["primerOpenedBeforeCalSync"] is True
     assert n["calBtnBefore"] == "立即授权"
+    for text in ("完全访问", "不修改日程", "手动连接的本机助手", "服务商可能收到检索片段"):
+        assert text in n["calExplanation"]
+    assert "远程客户端无法读取新日程" in n["calExplanation"]
+    assert "只读权限" not in n["calExplanation"]
     assert n["calGrantedState"] == "1"
     assert n["continueText"] == "立即同步日历与提醒"
     assert n["calSyncCalledAfterGrant"] is True

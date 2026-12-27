@@ -1099,10 +1099,6 @@ document.addEventListener("click", (ev) => {
     if (typeof setAIProviderFilter === "function") setAIProviderFilter(el.dataset.provider || "all");
   } else if (act === "open-ai-session") {
     if (typeof openAIChatSession === "function") openAIChatSession(el.dataset.sessionId || "", false);
-  } else if (act === "toggle-ai-session-privacy") {
-    if (typeof toggleAIChatSessionPrivacy === "function") {
-      toggleAIChatSessionPrivacy(el.dataset.sessionId || "", el.dataset.tier || "local_only");
-    }
   } else if (act === "load-full-text") {
     if (typeof loadRawEventFullText === "function") loadRawEventFullText(el.dataset.eventId || "");
   } else if (act === "select-raw-item") {
@@ -2498,9 +2494,9 @@ function channelIconSvg(source) {
 }
 
 function privacyLabel(tier) {
-  if (tier === "shareable") return "Agent 可用";
-  if (tier === "redacted") return "脱敏可见";
-  return "仅本机私密";
+  if (tier === "shareable") return "本机 Agent 可用";
+  if (tier === "redacted") return "已脱敏";
+  return "旧版受限记录";
 }
 
 function fmtTimeShort(tsMs) {
@@ -2626,6 +2622,7 @@ function restoreRouteFromHash() {
     const valid = new Set(["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
     if (!valid.has(tab)) return;
     STATE.tab = tab;
+    STATE.aiPairPending = raw === "channels/ai_chat?pair=1";
     if (tab === "channels" && parts[1]) {
       STATE.selectedChannel = decodeURIComponent(parts.slice(1).join("/"));
     }
@@ -2650,6 +2647,11 @@ window.addEventListener("hashchange", () => {
     const valid = new Set(["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
     if (!valid.has(tab)) return;
     const chSrc = tab === "channels" && parts[1] ? decodeURIComponent(parts.slice(1).join("/")) : undefined;
+    if (raw === "channels/ai_chat?pair=1") {
+      switchTab(tab, chSrc);
+      if (STATE.tab===tab && STATE.selectedChannel===chSrc) openAiPairingPanel();
+      return;
+    }
     if (STATE.tab === tab && (!chSrc || STATE.selectedChannel === chSrc)) return;
     switchTab(tab, chSrc);
   } catch (_) {}
@@ -2711,6 +2713,10 @@ function loadDebugBenchmarks(opts = {}) {
 }
 
 function switchTab(name, channelSource) {
+  if (name === "capture-health" && typeof window.openCaptureHealth === "function") {
+    window.openCaptureHealth();
+    return;
+  }
   if (name !== "feedback" && typeof _leaveBrowserSettings === "function" && !_leaveBrowserSettings(name, channelSource)) {
     _syncRouteHash();
     return;
@@ -3050,7 +3056,7 @@ async function reloadAll(announce) {
           scheduleSidebarRender();
           if (STATE.updateModalOpen) renderUpdateModal();
           // Cold-start update check is non-blocking; if background refresh just started, quietly hydrate once.
-          if (!u.checked && !STATE._appUpdateHydrateScheduled) {
+          if (!u.checked && !u.check_disabled && !STATE._appUpdateHydrateScheduled) {
             STATE._appUpdateHydrateScheduled = true;
             setTimeout(() => {
               fetch("/api/v1/app/update")
@@ -3847,7 +3853,9 @@ document.addEventListener("keydown", (ev) => {
     closeTelemetryModal();
   }
   if (ev.key === "Escape" && STATE.updateModalOpen) {
+    ev.preventDefault();
     closeUpdateModal();
+    return;
   }
   if (ev.key === "Escape" && STATE.settingsModalOpen) {
     closeSettingsModal();
@@ -3935,14 +3943,14 @@ function renderSettingsModal() {
   const telUsageOn = tel.usage_stats !== false;
   const telErrOn = tel.auto_error_reports !== false;
   const telSubText = tel.env_disabled
-    ? "已通过环境变量强制保持纯离线"
+    ? "环境变量已关闭使用统计和错误报告"
     : (telOn
       ? (telUsageOn && telErrOn
-        ? "已开启：匿名使用统计 + 脱敏 Bug 堆栈自动上报"
+        ? "已开启匿名使用统计和脱敏错误报告"
         : (telUsageOn
-          ? "已开启：仅匿名使用统计"
-          : (telErrOn ? "已开启：仅脱敏 Bug 堆栈自动上报" : "已加入（两项子开关均已关闭）")))
-      : "未开启（默认关闭）· 匿名使用统计与脱敏报错自动上报");
+          ? "仅发送匿名使用统计"
+          : (telErrOn ? "仅发送脱敏错误报告" : "已加入（两项子开关均已关闭）")))
+      : "默认关闭使用统计和错误报告");
   body.innerHTML = `
     <div class="settings-sec">
       <div class="settings-sec-title">常规与外观</div>
@@ -4128,7 +4136,7 @@ async function updateTelemetryConfig(patch, opts) {
       if (STATE.settingsModalOpen && typeof renderSettingsModal === "function") renderSettingsModal();
       if (patch && patch.reset_id) showToast("已重新生成随机匿名 ID，并重置本地上报记录");
       else if (patch && patch.enabled === true) showToast("已加入用户体验改进计划，感谢支持！");
-      else if (patch && patch.enabled === false) showToast("已退出用户体验改进计划，保持完全离线");
+      else if (patch && patch.enabled === false) showToast("已退出用户体验改进计划");
       else if (patch && typeof patch.usage_stats === "boolean") {
         showToast(patch.usage_stats ? "已开启匿名使用量统计" : "已关闭匿名使用量统计");
       } else if (patch && typeof patch.auto_error_reports === "boolean") {
@@ -4233,7 +4241,7 @@ function renderTelemetryModal() {
             <div class="tel-cap-desc">程序崩溃、接口异常或采集报错时自动带出脱敏调用栈，免去手动填表，帮我们更快定位修复。</div>
           </div>
         </div>
-        ${envDisabled ? `<div class="tel-env-banner"><span class="chip">已通过环境变量强制关闭外发，当前保持纯离线</span></div>` : ""}
+        ${envDisabled ? `<div class="tel-env-banner"><span class="chip">环境变量已关闭使用统计和错误报告</span></div>` : ""}
         <div class="tel-promise">
           <strong>隐私承诺：</strong>绝不采集任何记忆内容、对话、本地路径、URL 或加密资料；随时可一键关闭或重置随机 ID，服务端 90 天自动删除。
         </div>
@@ -4313,12 +4321,25 @@ function renderTelemetryModal() {
 }
 
 // ==================== Release Update Modal & Actions (REC-212) ====================
-function _copyUpdateText(val, msg) {
-  const text = String(val || "");
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-    navigator.clipboard.writeText(text).then(() => showToast(msg || "已复制")).catch(() => showToast("复制失败，请手动复制"));
-  } else {
-    showToast("请手动选中并复制");
+// Release metadata and older cached responses must never become executable text.
+const UPDATE_CHECK_CMD = "raw-memory upgrade --check";
+const UPDATE_AGENT_REQUEST = "请阅读 https://rawmemory.app/agent-install.md，检查当前 Raw Memory 的安装方式和版本。独立版只核对签名发布页，命令行版只检查版本并预览升级计划。请告诉我需要更新哪些文件，等我确认后再安装。";
+const STANDALONE_UPDATE_PAGE = "https://rawmemory.app/zh/beta#standalone";
+let updateModalOpener = null;
+
+async function _copyUpdateText(text, msg) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(msg);
+  } catch (_) {
+    const fallback = document.getElementById("updateCopyFallback");
+    if (!fallback || !STATE.updateModalOpen) return;
+    fallback.value = text;
+    fallback.hidden = false;
+    document.getElementById("updateCopyHint").hidden = false;
+    fallback.focus();
+    fallback.select();
+    fallback.scrollTop = 0;
   }
 }
 
@@ -4328,6 +4349,16 @@ function _bindUpdateModalEvents() {
   _upgradeModalHeaderCloseBtn(modal, "data-upd-action", "close");
   if (modal.dataset.updBound === "1") return;
   modal.dataset.updBound = "1";
+  modal.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Tab") return;
+    const controls = Array.from(modal.querySelectorAll("button:enabled,a[href],textarea:not([hidden])"));
+    const first = controls[0];
+    const last = controls[controls.length - 1];
+    if (first && (ev.shiftKey ? ev.target === first : ev.target === last)) {
+      ev.preventDefault();
+      (ev.shiftKey ? last : first).focus();
+    }
+  });
   modal.addEventListener("click", (ev) => {
     if (ev.target === modal) {
       closeUpdateModal();
@@ -4338,26 +4369,10 @@ function _bindUpdateModalEvents() {
     const act = btn.dataset.updAction;
     if (act === "close") {
       closeUpdateModal();
-    } else if (act === "copy-cmd") {
-      const cmd = (STATE.appUpdate && STATE.appUpdate.install_command) || "curl -fsSL https://rawmemory.app/install | bash";
-      _copyUpdateText(cmd, "已复制更新命令，在终端粘贴运行即可完成升级");
+    } else if (act === "copy-cmd" && STATE.appUpdate?.install_channel !== "standalone") {
+      _copyUpdateText(UPDATE_CHECK_CMD, "已复制版本检查命令，不会安装更新");
     } else if (act === "copy-agent") {
-      const upd = STATE.appUpdate || {};
-      const cmd = upd.install_command || "curl -fsSL https://rawmemory.app/install | bash";
-      const targetVer = upd.latest_version ? `（${_formatVersionTag(upd.latest_version)}）` : "";
-      const prompt = `请帮我将本机的 Raw Memory 升级到最新版本${targetVer}：先阅读 https://rawmemory.app/agent-install.md，然后执行 \`${cmd}\`，完成后确认版本号和本地引擎状态。`;
-      _copyUpdateText(prompt, "已复制升级指令，直接粘贴给你的 AI Agent 即可");
-    } else if (act === "native-update") {
-      if (hasNativeActionBridge()) {
-        callNativeAction("runAppUpdate", {}, 5000).then((res) => {
-          if (res && res.ok) {
-            showToast("已在终端启动更新程序，完成后将自动重启 Raw Memory");
-            closeUpdateModal();
-          } else {
-            showToast("未能自动拉起终端，请复制下方命令手动更新");
-          }
-        });
-      }
+      _copyUpdateText(UPDATE_AGENT_REQUEST, "已复制给助手的检查请求");
     } else if (act === "dismiss") {
       dismissAppUpdateNow();
     } else if (act === "recheck") {
@@ -4370,15 +4385,21 @@ function openUpdateModal() {
   _bindUpdateModalEvents();
   const modal = document.getElementById("updateModal");
   if (!modal) return;
+  if (!STATE.updateModalOpen) updateModalOpener = document.activeElement;
   STATE.updateModalOpen = true;
   modal.classList.remove("hidden");
   renderUpdateModal();
+  modal.querySelector('[data-upd-action="close"]')?.focus();
 }
 
 function closeUpdateModal() {
   STATE.updateModalOpen = false;
   const modal = document.getElementById("updateModal");
   if (modal) modal.classList.add("hidden");
+  const opener = updateModalOpener?.isConnected ? updateModalOpener
+    : document.querySelector('[data-sb-action="check-update"]');
+  opener?.focus();
+  updateModalOpener = null;
 }
 
 function renderUpdateModal() {
@@ -4388,39 +4409,50 @@ function renderUpdateModal() {
   const upd = STATE.appUpdate || {};
   const curVer = _formatVersionTag(upd.current_version) || "当前版本";
   const latestVer = _formatVersionTag(upd.latest_version);
-  const avail = Boolean(upd.update_available && latestVer);
-  const installCmd = upd.install_command || "curl -fsSL https://rawmemory.app/install | bash";
-  const releaseUrl = safeExternalUrl(upd.release_url) || "https://rawmemory.app/beta";
-  const notes = upd.release_notes || "包含最新版本改进与问题修复，升级过程会自动保留全部本地记忆库与加密资料。";
-  const isNative = hasNativeActionBridge();
+  const standalone = upd.install_channel === "standalone";
+  const disabled = Boolean(upd.check_disabled);
+  const avail = !standalone && Boolean(upd.update_available && latestVer);
+  const latestKnown = !disabled && !upd.offline && Boolean(latestVer && upd.checked);
+  const badge = standalone ? "独立版" : disabled ? "检查已关闭"
+    : upd.offline ? "离线" : latestKnown ? "已是最新" : "尚未核对";
+  const release = safeExternalUrl(upd.release_url);
+  const isOfficial = /^https:\/\/(?:rawmemory\.app\/|github\.com\/rawmemory\/raw-memory\/releases\/)/.test(release);
+  const releaseUrl = standalone ? STANDALONE_UPDATE_PAGE : isOfficial ? release : "https://rawmemory.app/zh/beta";
+  const notes = standalone
+    ? "请在下载页核对 Raw Memory Standalone 的版本和签名。若没有可用的独立版，请继续使用当前版本。"
+    : upd.offline ? "无法连接发布服务。上次记录的版本可能已经变化。"
+    : disabled ? "当前环境已关闭在线检查。你可以自行查看发布说明。"
+    : upd.release_notes || "请先核对版本和更新内容，再决定是否升级。";
 
-  if (titleEl) {
-    titleEl.textContent = avail ? `发现新版本 ${latestVer}` : "版本与更新";
-  }
+  if (titleEl) titleEl.textContent = avail && latestKnown ? `发现新版本 ${latestVer}` : "版本与更新";
 
   body.innerHTML = `
     <div class="upd-wrap">
       <div class="upd-ver-row">
-        <span>当前版本</span>
+        <span class="upd-version-label">当前版本</span>
         <span class="upd-ver-chip">${esc(curVer)}</span>
-        ${avail ? `<span>→</span><span class="upd-ver-chip latest">${esc(latestVer)}</span>` : `<span class="upd-ver-chip latest">已是最新</span>`}
+        ${avail && latestKnown ? `<span>→</span><span class="upd-ver-chip latest">${esc(latestVer)}</span>` : `<span class="upd-ver-chip">${badge}</span>`}
       </div>
       <div class="upd-notes">${esc(notes)}</div>
-      <div class="upd-cmd-box">
-        <div class="upd-cmd-label">一键覆盖升级命令（自动校验 SHA-256 并保留全部本地数据）</div>
-        <pre class="upd-cmd-code">${esc(installCmd)}</pre>
-      </div>
+      ${standalone ? "" : `<div class="upd-cmd-box">
+        <div class="upd-cmd-label">命令行版 · 只检查版本，不会安装更新</div>
+        <pre class="upd-cmd-code">${UPDATE_CHECK_CMD}</pre>
+        <div class="upd-cmd-label">使用独立版 Mac 应用时，请在下载页核对独立版安装包。</div>
+      </div>`}
       <div class="upd-actions">
-        ${isNative ? `<button type="button" class="md-btn md-btn--filled" data-upd-action="native-update">立即在终端更新</button>` : ""}
-        <button type="button" class="md-btn ${isNative ? "md-btn--outlined" : "md-btn--filled"}" data-upd-action="copy-cmd">复制更新命令</button>
-        <button type="button" class="md-btn md-btn--outlined" data-upd-action="copy-agent">复制给 AI Agent 更新</button>
+        ${standalone
+          ? `<a class="md-btn md-btn--filled" href="${STANDALONE_UPDATE_PAGE}" target="_blank" rel="noopener noreferrer">查看独立版发布页 ↗</a>`
+          : `<button type="button" class="md-btn md-btn--filled" data-upd-action="copy-cmd">复制检查命令</button>`}
+        <button type="button" class="md-btn md-btn--outlined" data-upd-action="copy-agent">请助手检查</button>
       </div>
-      <div class="upd-foot">
+      <span class="upd-cmd-label" id="updateCopyHint" role="status" hidden>剪贴板不可用，已选中文字，请手动复制。</span>
+      <textarea class="upd-cmd-code" id="updateCopyFallback" aria-label="手动复制检查内容" aria-describedby="updateCopyHint" hidden readonly rows="5"></textarea>
+      ${standalone ? "" : `<div class="upd-foot">
         <a class="upd-link" href="${esc(releaseUrl)}" target="_blank" rel="noopener noreferrer">查看发布详情 ↗</a>
-        <div style="display:flex;align-items:center;gap:8px;">
-          ${avail ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-upd-action="dismiss">忽略此版本</button>` : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-upd-action="recheck">重新检查</button>`}
-        </div>
-      </div>
+        ${avail && !upd.offline && !disabled
+          ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-upd-action="dismiss">忽略此版本</button>`
+          : disabled ? "" : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-upd-action="recheck">重新检查</button>`}
+      </div>`}
     </div>
   `;
 }
@@ -4434,10 +4466,15 @@ async function checkAppUpdateNow(opts = {}) {
     if (!res || !res.ok) throw new Error("检查更新失败");
     const u = await res.json();
     STATE.appUpdate = u;
-    if (u && u.update_available && u.latest_version) {
+    if (u && (u.install_channel === "standalone" || u.check_disabled)) {
       openUpdateModal();
     } else if (u && u.offline) {
       showToast("当前离线或网络受限，暂时无法检查更新");
+      if (STATE.updateModalOpen) renderUpdateModal();
+    } else if (u && u.update_available && u.latest_version) {
+      openUpdateModal();
+    } else if (!u?.checked || !u.latest_version) {
+      showToast("尚未核对最新版本，请稍后重试");
     } else {
       const verTag = u && u.current_version ? ` (${_formatVersionTag(u.current_version)})` : "";
       showToast(`当前已是最新版本${verTag}`);
@@ -4475,24 +4512,25 @@ async function dismissAppUpdateNow() {
 
 // ==================== Unified Just-in-Time System Permission Primer (REC-266) ====================
 const PERM_PRIMER_ORDER = ["calendars", "reminders", "accessibility", "fullDiskAccess", "screenRecording"];
+const PERM_AGENT_ACCESS = "手动连接的本机助手可检索符合条件的新记录。使用云模型时，服务商可能收到检索片段。";
 
 const PERM_PRIMER_CATALOG = {
   calendars: {
     key: "calendars",
     permField: "calendar",
     stateField: "calendarState",
-    title: "日历（只读）",
+    title: "日历（只读同步）",
     shortTitle: "日历",
-    headline: "需要「日历」只读权限",
-    defaultReason: "开启后，Raw Memory 可以只读同步你的近期与未来日程，帮助 AI 了解会议安排与项目节奏。",
-    privacyNote: "仅只读获取，默认仅留本机，绝不修改或删除原日历。",
+    headline: "允许读取日历",
+    defaultReason: "macOS 需要「完全访问」。Raw Memory 只读取近期和未来的日程，不修改日历。",
+    privacyNote: "远程客户端无法读取新日程。" + PERM_AGENT_ACCESS,
     settingsPath: "系统设置 → 隐私与安全性 → 日历",
     requiresRestart: false,
     directPrompt: true,
     iconSvg: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`,
     stepsPrompt: [
       "点击下方「立即授权」，macOS 会弹出原生权限确认框。",
-      "在系统确认框中选择「完全访问」，授权后立即生效并继续同步。",
+      "在系统确认框中选择「完全访问」，允许读取日程。",
     ],
     stepsSettings: [
       "点击下方「前往系统设置」，打开「隐私与安全性 → 日历」。",
@@ -4504,11 +4542,11 @@ const PERM_PRIMER_CATALOG = {
     key: "reminders",
     permField: "reminders",
     stateField: "remindersState",
-    title: "提醒事项（只读）",
+    title: "提醒事项（只读同步）",
     shortTitle: "提醒事项",
-    headline: "需要「提醒事项」只读权限",
-    defaultReason: "开启后，Raw Memory 可以只读归档未完成的待办提醒，让 AI 协助你跟进重要事项。",
-    privacyNote: "仅只读获取，默认仅留本机，不会修改或勾选你的原待办。",
+    headline: "允许读取提醒事项",
+    defaultReason: "macOS 需要完全访问权限。Raw Memory 只读取未完成的提醒，不修改或勾选待办。",
+    privacyNote: "远程客户端无法读取新提醒。" + PERM_AGENT_ACCESS,
     settingsPath: "系统设置 → 隐私与安全性 → 提醒事项",
     requiresRestart: false,
     directPrompt: true,
@@ -4529,8 +4567,8 @@ const PERM_PRIMER_CATALOG = {
     title: "辅助功能",
     shortTitle: "辅助功能",
     headline: "需要「辅助功能」权限",
-    defaultReason: "开启后，可以精准识别当前专注的窗口标题，让你的工作时间线与项目归属更准确。",
-    privacyNote: "自动跳过密码管理器与浏览器无痕窗口，数据仅保存在你的电脑本地。",
+    defaultReason: "读取前台窗口标题和可用的文档路径，用于关联项目。跳过已识别的密码管理器和隐私浏览窗口。",
+    privacyNote: PERM_AGENT_ACCESS,
     settingsPath: "系统设置 → 隐私与安全性 → 辅助功能",
     requiresRestart: false,
     directPrompt: false,
@@ -4548,8 +4586,8 @@ const PERM_PRIMER_CATALOG = {
     title: "完全磁盘访问",
     shortTitle: "完全磁盘访问",
     headline: "需要「完全磁盘访问」权限",
-    defaultReason: "Safari 浏览历史等本地文件受 macOS 系统保护，开启后可按需只读同步，丰富你的阅读上下文。",
-    privacyNote: "仅按你开启的来源只读扫描，绝不上传云端，随时可在系统设置关闭。",
+    defaultReason: "读取 Safari 浏览历史等受 macOS 保护的文件。Raw Memory 按已启用的来源只读同步。",
+    privacyNote: PERM_AGENT_ACCESS,
     settingsPath: "系统设置 → 隐私与安全性 → 完全磁盘访问权限",
     requiresRestart: true,
     directPrompt: false,
@@ -4567,8 +4605,8 @@ const PERM_PRIMER_CATALOG = {
     title: "屏幕录制（按需）",
     shortTitle: "屏幕录制",
     headline: "需要「屏幕录制」权限",
-    defaultReason: "你启用的桌面采集连接器需要读取当前窗口中的可见文字内容，才能为你整理上下文。",
-    privacyNote: "默认不录屏、不保存截图，仅在你主动启用的连接器范围内本地处理。",
+    defaultReason: "启用需要识别窗口文字的连接器时才使用。请先核对它的采集范围。",
+    privacyNote: PERM_AGENT_ACCESS,
     settingsPath: "系统设置 → 隐私与安全性 → 录屏与系统录音",
     requiresRestart: true,
     directPrompt: false,
@@ -4882,7 +4920,7 @@ function renderPermissionPrimerModal() {
     body.innerHTML = `
       <div class="perm-wrap">
         <div class="perm-overview-head">
-          <p class="perm-lead">${esc(PERM_PRIMER_STATE.contextReason || "所有系统权限均为按需选配，不开也能正常使用 AI 对话记忆。数据默认只留在你的电脑本地，随时可在系统设置关闭。")}</p>
+          <p class="perm-lead">${esc(PERM_PRIMER_STATE.contextReason || "系统权限按需开启，可随时在系统设置中关闭。" + PERM_AGENT_ACCESS)}</p>
           ${isNative ? `<span class="chip ${grantedCount === PERM_PRIMER_ORDER.length ? "ok" : ""}">已开启 ${grantedCount} / ${PERM_PRIMER_ORDER.length}</span>` : `<span class="chip">需在桌面端开启</span>`}
         </div>
         <div class="perm-overview-list">

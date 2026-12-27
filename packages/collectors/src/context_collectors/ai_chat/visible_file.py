@@ -15,7 +15,7 @@ from context_hub.store import HubStoreError
 
 from .archive import VISIBLE_SCHEMA
 from .archive_turns import ArchiveError
-from .web_capture import WEB_HOSTS, WebObservation, web_events
+from .web_capture import PRIVATE_SESSIONS, WEB_HOSTS, WebObservation, web_events
 
 _MAX_TURNS = 500
 _MAX_CHARS = 1_000_000
@@ -23,7 +23,7 @@ _HEADER = {"schema", "host", "provider", "session", "title", "observed_at", "tur
 _TURN = {"id", "role", "text", "pair", "rendered_key", "rendered_index", "at", "attachments", "truncated"}
 _RESERVED = {
     "new", "new_chat", "history", "login", "settings", "search", "project", "home", "workbench",
-    "share", "shared", "public", "temp", "temporary", "incognito", "anonymous", "private", "guest",
+    "share", "shared", "public", *PRIVATE_SESSIONS,
     "discover", "start", "undefined", "null",
 }
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -19,13 +20,14 @@ from collections.abc import Callable, Iterable
 from contextlib import contextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from . import (
     archive_references,
     browser_discovery,
     browser_ingest,
+    delivery,
     desktop_context,
     live_state,
     local_turns,
@@ -44,6 +46,7 @@ from .anchors import (
 )
 from .atomic_io import atomic_write_json, read_json_dict_safe
 from .audio_narrative import classify_ambient_media_signal
+from .bilingual import bilingual_concept_ids
 from .blob_store import (
     FTS_CHUNK_SIZE,
     INLINE_BODY_LIMIT,
@@ -95,6 +98,7 @@ from .evidence_visibility import (
     visible_profiles,
     withheld_project_refs,
 )
+from .intake_boundary import masked_identity, protect_capture
 from .markdown_sync import (
     MEMORY_INDEX_MAX_LINES,
     MarkdownSync,
@@ -112,6 +116,15 @@ from .meeting_context import (
     is_meeting_candidate_row,
     is_meeting_source,
 )
+from .memory_layout import (
+    is_markdown_memory_active,
+    mark_withdrawal_pending,
+    markdown_memory_unavailable,
+    markdown_withdrawal_pending,
+    memory_root_dir,
+    recover_unpublished_markdown,
+    register_managed_markdown,
+)
 from .models import (
     CollectorStatusIn,
     CurationBatchIn,
@@ -128,13 +141,15 @@ from .models import (
     now_ms,
     strictest_tier,
 )
+from .overview_query import Agenda, Overview, compact_subject, parse_agenda, parse_overview
 from .privacy import (
-    API_KEY_PATTERNS,
     DEFAULT_CHANNEL_POLICIES,
+    DEVICE_BOUND_CHANNELS,
+    DEVICE_BOUND_SOURCES,
     HARD_SECRET_PII_TAGS,
     PRIVATE_BROWSER_KINDS,
     detect_secrets,
-    extract_high_confidence_api_keys,
+    legacy_capture_default,
     privacy_is_locked,
     redact_sensitive_text,
     resolve_privacy_tier,
@@ -168,8 +183,11 @@ from .tool_signal import (
     mechanical_ai_tool_sql,
     query_targets_tool_trace,
 )
-from .voice_calendar import date_conflicts
+from .voice_calendar import MemoryDateClaim, date_conflicts
 from .voice_quality import RECORDING_TRANSPORTS, capture_score, coverage_by_windows, covered
+
+if TYPE_CHECKING:
+    from .md_curation import MarkdownDraft
 
 _current_now_ms = now_ms
 
@@ -214,7 +232,6 @@ _SECRET_PII_TAGS: tuple[str, ...] = (
     "xai_key",
     "slack_token",
 )
-_API_KEY_PII_TAGS: frozenset[str] = frozenset(tag for tag, _ in API_KEY_PATTERNS)
 _SECRET_PII_TAGS_SQL = " OR ".join(
     f"INSTR(LOWER(COALESCE(json_extract(event_json, '$.privacy.pii_tags'), '')), '{tag}') > 0"
     for tag in _SECRET_PII_TAGS
@@ -234,18 +251,31 @@ class HubStoreError(ValueError):
         self.status = status
 
 
+_HF_OFFLINE_LOCK = threading.Lock()
+_HF_OFFLINE_USERS = 0
+_HF_OFFLINE_PREVIOUS: str | None = None
+
+
 @contextmanager
 def _offline_hf_env():
-    """Force HuggingFace/fastembed offline mode for the duration of a background indexing call."""
-    prev = os.environ.get("HF_HUB_OFFLINE")
-    os.environ["HF_HUB_OFFLINE"] = "1"
+    """Restore the process flag only after the last overlapping indexer exits."""
+    global _HF_OFFLINE_USERS, _HF_OFFLINE_PREVIOUS
+    with _HF_OFFLINE_LOCK:
+        if not _HF_OFFLINE_USERS:
+            _HF_OFFLINE_PREVIOUS = os.environ.get("HF_HUB_OFFLINE")
+            os.environ["HF_HUB_OFFLINE"] = "1"
+        _HF_OFFLINE_USERS += 1
     try:
         yield
     finally:
-        if prev is None:
-            os.environ.pop("HF_HUB_OFFLINE", None)
-        else:
-            os.environ["HF_HUB_OFFLINE"] = prev
+        with _HF_OFFLINE_LOCK:
+            _HF_OFFLINE_USERS -= 1
+            if not _HF_OFFLINE_USERS:
+                if _HF_OFFLINE_PREVIOUS is None:
+                    os.environ.pop("HF_HUB_OFFLINE", None)
+                else:
+                    os.environ["HF_HUB_OFFLINE"] = _HF_OFFLINE_PREVIOUS
+                _HF_OFFLINE_PREVIOUS = None
 
 
 def is_local_semantic_model_ready(
@@ -356,6 +386,17 @@ CREATE TABLE IF NOT EXISTS raw_events (
     updated_at INTEGER NOT NULL,
     UNIQUE(source, connector, source_id)
 );
+-- Reversible browser actions are bound only on first creation. A retry
+-- cannot claim someone else's clip. No receipt is exported to L0 or Markdown.
+CREATE TABLE IF NOT EXISTS browser_undo_receipts (
+    raw_id TEXT PRIMARY KEY REFERENCES raw_events(id) ON DELETE CASCADE,
+    binding TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS browser_undo_pending (
+    action_key TEXT PRIMARY KEY,
+    requested_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_browser_undo_age ON browser_undo_pending(requested_at);
 -- Preserve transport identities of replaced audio even after soft deletion.
 CREATE TABLE IF NOT EXISTS voice_private_windows (
     source_id TEXT COLLATE NOCASE NOT NULL,
@@ -1023,6 +1064,7 @@ def _register_read_functions(
     conn: sqlite3.Connection, *, blobs: BlobStore | None = None
 ) -> None:
     register_evidence_policy(conn, blobs=blobs)
+    conn.create_function("rm_calendar_label", 3, _is_calendar_name_project, deterministic=True)
     conn.create_function("rm_browser_signal", 1, browser_discovery.page_signal, deterministic=True)
     conn.create_function("rm_delivery_label", 2, live_state.delivery_label, deterministic=True)
 
@@ -1041,6 +1083,7 @@ class _WriteBatch(threading.local):
         self.privacy_rules: list[dict[str, Any]] | None = None
         self.publish: list[Callable[[], None]] = []
         self.manual_quotes: list[dict[str, Any]] = []
+        self.md_draft: MarkdownDraft | None = None
 
 
 class _ReadSnapshot(threading.local):
@@ -1109,11 +1152,17 @@ class HubStore:
         *,
         in_memory: bool = False,
         read_only: bool = False,
+        initialize_memory: bool = False,
+        _index_repair: bool = False,
         local_device_aliases: Iterable[str] | None = None,
         on_secret_detected: Callable[[list[dict[str, str]], dict[str, Any]], Any] | None = None,
     ):
         if in_memory and read_only:
             raise ValueError("Cannot combine in_memory=True and read_only=True")
+        if _index_repair and (in_memory or read_only):
+            raise ValueError("Index repair requires an existing writable database")
+        self._index_repair = _index_repair
+        initialize = not read_only and not _index_repair
         self.data_dir = Path(data_dir)
         self.in_memory = in_memory
         self.read_only = read_only
@@ -1145,23 +1194,21 @@ class HubStore:
         self._has_raw_chunks_fts_cache: bool | None = None
         self._migration_dropped_indexes: list[str] = []
         self._startup_write_skipped: bool = False
-        if not in_memory and not read_only:
+        if not in_memory and initialize:
             self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.data_dir / "hub.sqlite3"
-        if read_only and not self.db_path.is_file():
+        if not initialize and not self.db_path.is_file():
             raise FileNotFoundError(f"Hub SQLite database not found: {self.db_path}")
         create_markdown = False
-        if not read_only:
-            from .md_memory_bridge import is_markdown_memory_active
-
-            create_markdown = not is_markdown_memory_active(self.data_dir)
-        self.raw_log = RawLog(self.data_dir / "raw", create=not read_only)
-        self.blobs = BlobStore(self.data_dir / "blobs", create=not read_only)
+        if initialize:
+            create_markdown = not initialize_memory and not is_markdown_memory_active(self.data_dir)
+        self.raw_log = RawLog(self.data_dir / "raw", create=initialize)
+        self.blobs = BlobStore(self.data_dir / "blobs", create=initialize)
         self.markdown = MarkdownSync(
             self.data_dir / "markdown",
             create=create_markdown,
         )
-        self.entity_registry = EntityRegistry(self.data_dir)
+        self.entity_registry = EntityRegistry(self.data_dir, read_only=not initialize)
         self.project_resolver = ProjectResolver(
             self.data_dir / "project_aliases.json",
             registry=self.entity_registry,
@@ -1178,10 +1225,37 @@ class HubStore:
             with self._tx(write=True) as conn:
                 self._seed_default_privacy_rules(conn)
             withdrawal.flush_updates(self)
-        elif not read_only:
+        elif initialize:
             has_pending_withdrawals = self._init_disk_database()
-            if has_pending_withdrawals:
+            if has_pending_withdrawals or markdown_withdrawal_pending(self.data_dir):
                 withdrawal.flush_updates(self)
+            if initialize_memory:
+                self._initialize_memory()
+
+    def _initialize_memory(self) -> None:
+        """Initialize empty product stores. Never hide an existing legacy library."""
+        if markdown_memory_unavailable(self.data_dir):
+            with self._tx(True):
+                recover_unpublished_markdown(self.data_dir)
+            if markdown_memory_unavailable(self.data_dir):
+                return  # Keep the Workbench reachable so the owner can restore the folder.
+        if self.markdown_authority:
+            register_managed_markdown(self.data_dir)
+            return
+        with self._tx(True) as conn:
+            if self.markdown_authority:
+                register_managed_markdown(self.data_dir)
+                return
+            if any(conn.execute(f"SELECT 1 FROM {name} LIMIT 1").fetchone() for name in (
+                "memories", "decisions", "project_profiles", "user_profiles",
+            )):
+                self.markdown = MarkdownSync(self.data_dir / "markdown", create=True)
+                return
+            from .md_memory import MarkdownMemoryStore
+
+            ms = MarkdownMemoryStore(memory_root_dir(self.data_dir))
+            ms.reindex_toc()
+            register_managed_markdown(self.data_dir)
 
     @classmethod
     def _is_schema_and_bootstrap_current(
@@ -1248,7 +1322,9 @@ class HubStore:
 
         if (
             conn.execute(
-                "SELECT 1 FROM context_cursor_key WHERE singleton = 1 LIMIT 1"
+                "SELECT 1 FROM context_cursor_key JOIN aggregate_revisions USING(singleton) "
+                "JOIN privacy_rule_revision USING(singleton) "
+                "WHERE singleton = 1 LIMIT 1"
             ).fetchone()
             is None
         ):
@@ -1264,7 +1340,11 @@ class HubStore:
             if not _REQUIRED_REPLAY_MIGRATION_VERSIONS.issubset(replay_versions):
                 return False
 
-        pr_rows = conn.execute("SELECT id, scope, match_value FROM privacy_rules").fetchall()
+        pr_rows = conn.execute(
+            "SELECT id, scope, match_value, default_tier, priority, description FROM privacy_rules"
+        ).fetchall()
+        if any(legacy_capture_default(tuple(row)) for row in pr_rows):
+            return False
         existing_rule_ids = {str(r[0]) for r in pr_rows}
         existing_rule_pairs = {(str(r[1]), str(r[2])) for r in pr_rows}
         for rule in DEFAULT_CHANNEL_POLICIES:
@@ -1455,13 +1535,16 @@ class HubStore:
     def read_snapshot(self):
         """Bind a single DEFERRED read-only SQLite snapshot reused by nested `_tx(False)` calls."""
         if self._batch.conn is not None:
+            delivery.require_scoped_read(self._batch.conn)
             yield self._batch.conn
             return
         if self._read_snapshot.conn is not None:
+            delivery.require_scoped_read(self._read_snapshot.conn)
             yield self._read_snapshot.conn
             return
         if self._mem_conn is not None:
             conn = self._mem_conn
+            projected = delivery.project_reads(conn)
             try:
                 conn.execute("PRAGMA query_only=ON")
                 conn.execute("BEGIN")
@@ -1475,6 +1558,8 @@ class HubStore:
                         conn.rollback()
                 with suppress(Exception):
                     conn.execute("PRAGMA query_only=OFF")
+                if projected:
+                    conn.execute("DROP VIEW temp.raw_events")
             return
         if self.read_only:
             conn = sqlite3.connect(
@@ -1490,6 +1575,7 @@ class HubStore:
             _register_read_functions(conn, blobs=self.blobs)
             conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("PRAGMA temp_store=MEMORY")
+            delivery.project_reads(conn)
             conn.execute("PRAGMA query_only=ON")
             conn.execute("PRAGMA foreign_keys=ON")
             with suppress(sqlite3.OperationalError):
@@ -1527,17 +1613,81 @@ class HubStore:
             self._batch.privacy_rules = None
             try:
                 yield self
-                # Wait until the replacement and the old row's withdrawal
-                # both succeeded. A log failure still aborts the SQLite commit.
-                for quote in self._batch.manual_quotes:
-                    self.raw_log.append(quote)
+                if self._batch.md_draft is None:
+                    for quote in self._batch.manual_quotes:
+                        self.raw_log.append(quote)
             finally:
-                self._batch.manual_quotes = []
+                if self._batch.md_draft is None:
+                    self._batch.manual_quotes = []
                 self._batch.conn = None
                 self._batch.privacy_rules = None
                 self._batch.publish = []
         for materialize in publish:
             materialize()
+
+    @property
+    def markdown_authority(self) -> bool:
+        if self.in_memory:
+            return False
+        if memory_root_dir(self.data_dir).is_symlink():
+            raise HubStoreError("Unsafe Markdown directory", 409)
+        return is_markdown_memory_active(self.data_dir)
+
+    def markdown_draft(self) -> MarkdownDraft:
+        if self._batch.conn is None or not self.markdown_authority:
+            raise HubStoreError("Markdown changes require an active file-backed curation batch", 409)
+        if self._batch.md_draft is None:
+            from .md_curation import MarkdownDraft
+
+            self._batch.md_draft = MarkdownDraft(self.data_dir)
+        return self._batch.md_draft
+
+    def review_sources(self, conn: sqlite3.Connection, refs: set[str]) -> set[str]:
+        if self.markdown_authority:
+            from .md_curation import review_bound
+            from .md_memory import MarkdownMemoryStore
+
+            draft = self._batch.md_draft
+            ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
+            return review_bound(ms, refs)
+        return review_bound_sources(conn, refs)
+
+    @contextmanager
+    def _legacy_memory_write(self):
+        """Reject legacy requests queued before an owner changed the active library.
+
+        Only SQL memory mutations need this check. A batch already owns the reservation.
+        Raw capture, index repair and evidence withdrawal keep their existing write paths.
+        """
+        with self._tx(True) as conn:
+            if self.markdown_authority:
+                raise HubStoreError("The memory store changed. Retry after migration.", 409)
+            yield conn
+            if self.markdown_authority:
+                raise HubStoreError("The memory store changed during curation. Retry after migration.", 409)
+
+    @contextmanager
+    def _curation_write(self):
+        from .md_memory import MarkdownConflictError
+
+        if not self.markdown_authority:
+            with self._legacy_memory_write() as conn:
+                yield conn, None
+            return
+        try:
+            with self.batch_write():
+                draft = self.markdown_draft()
+                try:
+                    yield self._batch.conn, draft
+                except BaseException:
+                    draft.failed = True
+                    raise
+        except MarkdownConflictError as exc:
+            raise HubStoreError(str(exc), 409) from exc
+        except ValueError as exc:
+            if isinstance(exc, HubStoreError):
+                raise
+            raise HubStoreError(str(exc), 400) from exc
 
     @contextmanager
     def _memory_change(self):
@@ -1561,7 +1711,7 @@ class HubStore:
 
     def _append_raw_event(self, event: dict[str, Any]) -> None:
         if (self._batch.conn is not None and event["source"] == "notes.manual"
-                and event["kind"] == "agent_memory_quote"):
+                and event["kind"] in {"agent_memory_quote", "manual_memory_note"}):
             self._batch.manual_quotes.append(dict(event))
         else:
             self.raw_log.append(event)
@@ -1580,6 +1730,7 @@ class HubStore:
 
     @staticmethod
     def _migrate_schema(conn: sqlite3.Connection) -> list[str]:
+        from .aggregate_changes import install as install_aggregate_changes
         from .context_changes import install as install_context_changes
         cols = {row[1] for row in conn.execute("PRAGMA table_info(raw_events)").fetchall()}
         if "body_blob_sha256" not in cols:
@@ -1770,6 +1921,18 @@ class HubStore:
         cc_relations.ensure_relations_schema(conn)
         desktop_context.install(conn)
         install_context_changes(conn)
+        install_aggregate_changes(conn)
+        # The effective rules can look identical after a restriction was added
+        # and removed between two collector polls. Keep only the change count.
+        conn.execute("""CREATE TABLE IF NOT EXISTS privacy_rule_revision (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL
+        )""")
+        conn.execute("INSERT OR IGNORE INTO privacy_rule_revision VALUES (1, 0)")
+        for op in ("INSERT", "UPDATE", "DELETE"):
+            conn.execute(f"""CREATE TRIGGER IF NOT EXISTS privacy_rules_after_{op.lower()}
+                AFTER {op} ON privacy_rules BEGIN
+                    UPDATE privacy_rule_revision SET revision=revision+1 WHERE singleton=1;
+                END""")
         replay_guards.install(conn)
         return dropped_redundant
 
@@ -1780,6 +1943,7 @@ class HubStore:
             return
         if self._read_snapshot.conn is not None:
             if not write:
+                delivery.require_scoped_read(self._read_snapshot.conn)
                 yield self._read_snapshot.conn
                 return
             if self._mem_conn is not None:
@@ -1787,13 +1951,16 @@ class HubStore:
                     "Cannot start write transaction inside an active in-memory read_snapshot()",
                     status=409,
                 )
-        with self._transaction(write, batch=batch) as conn:
-            try:
+        pending = False
+        tx_conn = None
+        try:
+            with self._transaction(write, batch=batch) as conn:
+                tx_conn = conn
                 yield conn
-            finally:
                 pending = conn in self._withdrawal_pending
-                if pending:
-                    self._withdrawal_pending.discard(conn)
+        finally:
+            if tx_conn is not None:
+                self._withdrawal_pending.discard(tx_conn)
         # Only the outermost committed write may publish a tombstone or
         # materialize the new Markdown. Rolled-back jobs disappear with SQLite.
         if pending:
@@ -1821,16 +1988,26 @@ class HubStore:
     def _note_tx_raw_mutation(self) -> None:
         self._tx_pure_raw_insert.flag = False
 
+    def _commit_with_fence(self, conn: sqlite3.Connection) -> None:
+        # Publish the fence only once all nested work (including file drafts)
+        # succeeds. A rollback before this point cannot hide intact cards.
+        if conn in self._withdrawal_pending and conn.execute(
+            "SELECT 1 FROM withdrawal_jobs WHERE kind='md_memory' LIMIT 1"
+        ).fetchone():
+            mark_withdrawal_pending(self.data_dir)
+        conn.commit()
+
     @contextmanager
     def _transaction(self, write: bool, *, batch: bool):
         if self._mem_conn is not None:
             conn = self._mem_conn
+            projected = not write and delivery.project_reads(conn)
             if write:
                 self._tx_pure_raw_insert.flag = None
             try:
                 conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 yield conn
-                conn.commit()
+                self._commit_with_fence(conn)
                 if write:
                     self._write_tx_gen = int(getattr(self, "_write_tx_gen", 0)) + 1
                     if getattr(self._tx_pure_raw_insert, "flag", None) is not True:
@@ -1841,6 +2018,8 @@ class HubStore:
             finally:
                 if write:
                     self._tx_pure_raw_insert.flag = None
+                if projected:
+                    conn.execute("DROP VIEW temp.raw_events")
             return
         if self.read_only:
             if write:
@@ -1856,6 +2035,7 @@ class HubStore:
             try:
                 conn.execute("PRAGMA busy_timeout=30000")
                 conn.execute("PRAGMA temp_store=MEMORY")
+                delivery.project_reads(conn)
                 conn.execute("PRAGMA query_only=ON")
                 conn.execute("PRAGMA foreign_keys=ON")
                 with suppress(sqlite3.OperationalError):
@@ -1869,7 +2049,15 @@ class HubStore:
             finally:
                 conn.close()
             return
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        if self._index_repair:
+            # The owner approved an index-only repair. Do not create or
+            # migrate a database or flush unrelated withdrawal jobs.
+            conn = sqlite3.connect(
+                self.db_path.resolve().as_uri() + "?mode=rw", uri=True,
+                timeout=5.0, isolation_level=None,
+            )
+        else:
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         _register_read_functions(conn, blobs=self.blobs)
         committed_write = False
@@ -1883,11 +2071,25 @@ class HubStore:
             )
             if write:
                 self._begin_with_retry(conn, budget_s=45.0)
+                if self._index_repair and (
+                    not self._is_schema_and_bootstrap_current(conn)
+                    or conn.execute("SELECT 1 FROM withdrawal_jobs LIMIT 1").fetchone()
+                ):
+                    raise HubStoreError("Index repair requires a current archive", 409)
             else:
+                delivery.project_reads(conn)
                 conn.execute("BEGIN")
             conn.execute("PRAGMA busy_timeout=30000")
             yield conn
-            conn.commit()
+            if batch and self._batch.md_draft is not None:
+                with self._batch.md_draft.publish():
+                    # File publication may still fail on a concurrent edit. Append
+                    # manual evidence only after it succeeded, inside rollback scope.
+                    for quote in self._batch.manual_quotes:
+                        self.raw_log.append(quote)
+                    self._commit_with_fence(conn)
+            else:
+                self._commit_with_fence(conn)
             committed_write = write
             if committed_write:
                 self._write_tx_gen = int(getattr(self, "_write_tx_gen", 0)) + 1
@@ -1898,12 +2100,16 @@ class HubStore:
                 conn.rollback()
             raise
         else:
-            if committed_write:
+            if committed_write and not self._index_repair:
                 self._maybe_passive_wal_checkpoint(conn)
         finally:
             if write:
                 self._tx_pure_raw_insert.flag = None
             conn.close()
+            if batch and self._batch.md_draft is not None:
+                draft, self._batch.md_draft = self._batch.md_draft, None
+                self._batch.manual_quotes = []
+                draft.close()
 
     SQLITE_READ_MMAP_SIZE_BYTES = 1024 * 1024 * 1024
 
@@ -2048,6 +2254,16 @@ class HubStore:
                 time.sleep(min(delay, remaining))
 
     def _seed_default_privacy_rules(self, conn: sqlite3.Connection) -> None:
+        defaults = {rule["id"]: rule for rule in DEFAULT_CHANNEL_POLICIES}
+        for row in conn.execute(
+            "SELECT id, scope, match_value, default_tier, priority, description FROM privacy_rules"
+        ).fetchall():
+            if legacy_capture_default(tuple(row)):
+                replacement = defaults[row[0]]
+                conn.execute(
+                    "UPDATE privacy_rules SET default_tier=?, description=? WHERE id=?",
+                    (replacement["default_tier"], replacement["description"], row[0]),
+                )
         # Always INSERT OR IGNORE missing defaults so upgraded DBs receive new built-in
         # channel rules without ever overwriting user-configured rules.
         now = now_ms()
@@ -2070,6 +2286,16 @@ class HubStore:
     # ------------------------------------------------------------------
     # Privacy Rules
     # ------------------------------------------------------------------
+    def privacy_rules_revision(self) -> int:
+        """Read the transactional generation alongside the current rules."""
+        with self._tx(False) as conn:
+            row = conn.execute(
+                "SELECT revision FROM privacy_rule_revision WHERE singleton=1"
+            ).fetchone()
+            if row is None:
+                raise HubStoreError("Privacy rules revision unavailable", 503)
+            return int(row[0])
+
     def list_privacy_rules(self) -> list[dict[str, Any]]:
         with self._tx(False) as conn:
             rows = conn.execute(
@@ -2274,30 +2500,6 @@ class HubStore:
         return winner, True
 
     @staticmethod
-    def _collect_secret_scan_text(event: dict[str, Any]) -> str:
-        content = event.get("content") or {}
-        context = event.get("context") or {}
-        parts = [
-            str(content.get("text") or ""),
-            str(content.get("summary") or ""),
-            str(content.get("title") or ""),
-        ]
-        src = event.get("source")
-        if src == "browser":
-            parts.append(str(content.get("note") or ""))
-            parts.append(str(context.get("search_query") or ""))
-        elif src == "window":
-            parts.append(str(context.get("window_title") or ""))
-            parts.append(str(context.get("document_path") or ""))
-            parts.append(str(context.get("document_name") or ""))
-        for ex in content.get("excerpts") or []:
-            if isinstance(ex, dict) and ex.get("text"):
-                parts.append(str(ex["text"]))
-            if src == "browser" and isinstance(ex, dict) and ex.get("context"):
-                parts.append(str(ex["context"]))
-        return "\n".join(parts)
-
-    @staticmethod
     def _build_safe_secret_event_meta(
         event: dict[str, Any],
         secret_tags: list[str],
@@ -2370,36 +2572,6 @@ class HubStore:
             "vault_blind_copy": bool(context.get("vault_blind_copy", False)),
         }
 
-    @classmethod
-    def _dispatch_secret_detected_hook(
-        cls,
-        hook: Callable[[list[dict[str, str]], dict[str, Any]], Any],
-        event: dict[str, Any],
-        secret_tags: list[str],
-    ) -> None:
-        """Extract high-confidence API keys strictly in RAM, notify hook safely, and scrub immediately."""
-        combined_text = ""
-        candidates: list[dict[str, str]] = []
-        raw_values: list[str] = []
-        try:
-            combined_text = cls._collect_secret_scan_text(event)
-            candidates = extract_high_confidence_api_keys(combined_text)
-            if not candidates:
-                return
-            raw_values = [str(c.get("value") or "") for c in candidates if c.get("value")]
-            event_meta = cls._build_safe_secret_event_meta(event, secret_tags, raw_values)
-            hook(candidates, event_meta)
-        except Exception:  # noqa: BLE001
-            # Fail-closed security invariant: never disrupt ingest and never log raw secret values.
-            pass
-        finally:
-            for cand in candidates:
-                if isinstance(cand, dict) and "value" in cand:
-                    cand["value"] = ""
-            candidates.clear()
-            raw_values.clear()
-            combined_text = ""
-
     def ingest_event(
         self,
         raw_in: RawEventIn | dict[str, Any],
@@ -2407,39 +2579,37 @@ class HubStore:
         write_l0: bool = True,
         sync_md: bool = False,
         _defer_generated_links: bool = False,
+        _browser_undo: str | None = None,
     ) -> dict[str, Any]:
         secret_hook = self._on_secret_detected
-        secret_capture: list[tuple[dict[str, Any], list[str]]] | None = (
-            []
-            if (secret_hook is not None and (write_l0 or not _defer_generated_links))
-            else None
-        )
+        candidates: list[dict[str, str]] | None = [] if secret_hook and write_l0 else None
         try:
             res = self._ingest_event_impl(
                 raw_in,
                 write_l0=write_l0,
                 sync_md=sync_md,
                 _defer_generated_links=_defer_generated_links,
-                _secret_capture=secret_capture,
+                _candidates=candidates,
+                _browser_undo=_browser_undo,
             )
-            if (
-                secret_hook is not None
-                and secret_capture
-                and res.get("status") in {"created", "updated"}
-            ):
-                ev_ref, detected_tags = secret_capture[-1]
-                persisted_id = (
-                    res["event"].get("id")
-                    if isinstance(res.get("event"), dict)
-                    else None
-                )
-                if persisted_id:
-                    ev_ref["id"] = str(persisted_id)
-                self._dispatch_secret_detected_hook(secret_hook, ev_ref, detected_tags)
+            event = res.get("event") or {}
+            privacy = event.get("privacy") or {}
+            if (candidates and secret_hook and res.get("status") in {"created", "updated"}
+                    and privacy.get("tier") == "local_only" and privacy_is_locked(privacy)):
+                # Only live, committed editions can trigger a RAM-only proposal.
+                # Neither a replay nor a rejected update can resurrect a secret.
+                try:
+                    tags = list(dict.fromkeys(c["tag"] for c in candidates))
+                    meta = self._build_safe_secret_event_meta(event, tags, [c["value"] for c in candidates])
+                    secret_hook(candidates, meta)
+                except Exception:  # Never log candidate data or retry delivery to the proposal broker.
+                    pass
             return res
         finally:
-            if secret_capture is not None:
-                secret_capture.clear()
+            if candidates is not None:
+                for candidate in candidates:
+                    candidate["value"] = ""
+                candidates.clear()
 
     def _ingest_event_impl(
         self,
@@ -2448,9 +2618,12 @@ class HubStore:
         write_l0: bool = True,
         sync_md: bool = False,
         _defer_generated_links: bool = False,
-        _secret_capture: list[tuple[dict[str, Any], list[str]]] | None = None,
+        _candidates: list[dict[str, str]] | None = None,
+        _browser_undo: str | None = None,
     ) -> dict[str, Any]:
         model = raw_in if isinstance(raw_in, RawEventIn) else RawEventIn.model_validate(raw_in)
+        if self._index_repair and write_l0:
+            raise HubStoreError("Index repair cannot append events", 409)
         if model.source == "browser" and write_l0:
             model = browser_ingest.validate_capture(
                 sanitize_raw_event_urls(model) if model.provenance.connector == "browser-mv3" else model
@@ -2461,7 +2634,22 @@ class HubStore:
             and model.provenance.source_id.startswith("mv3:")
             and model.context.get("capture_method") == "mv3"
         )
-        event = model.model_dump(exclude_none=True)
+        event = model.model_dump(mode="json", exclude_none=True)
+        if model.id is not None and (not model.id.strip() or model.id != model.id.strip()):
+            raise HubStoreError("Invalid evidence ID", 400)
+        # The immutable archive may predate the intake firewall. Protect new
+        # index rows and derived blobs on replay too, without Vault proposals.
+        incoming_content = event.get("content") or {}
+        blob_sha = incoming_content.get("body_blob_sha256")
+        if blob_sha:
+            if (len(_extract_title_and_body(event)[1]) <= INLINE_BODY_LIMIT
+                    and self.blobs.has_blob(str(blob_sha))):
+                incoming_content["text"] = self.blobs.get_text(str(blob_sha))["text"]
+            # Redaction may take a full archived body below the blob threshold.
+            # Only the protected body can decide the derived pointer.
+            incoming_content.pop("body_blob_sha256", None)
+            incoming_content.pop("body_char_len", None)
+        protect_capture(event, _candidates if write_l0 else None)
         # Edition numbers are assigned by the local archive writer only.
         event["provenance"].get("extra", {}).pop(ARCHIVE_REVISION, None)
         now = now_ms()
@@ -2549,7 +2737,10 @@ class HubStore:
                 for key in ("self_speaker_present", "verified_by", "verified_at_ms"):
                     context.pop(key, None)
         cloud_chat = event["source"] == "ai_chat" and context.get("capture_method") in {"web_dom", "archive"}
-        if cloud_chat:
+        if self._index_repair:
+            # No new project guesses from surrounding activity during repair.
+            project = event.get("project")
+        elif cloud_chat:
             if write_l0:
                 context["capture_revision"] = 1
             # The page title, body and nearby unrelated sessions are not workspace evidence.
@@ -2567,7 +2758,7 @@ class HubStore:
             # inherit project from a strongly attributed event within ±10 min on the same device.
             # Exclude scheduled `calendar.*`, `tasks.*` and ambient/spoken `voice` events whose timestamps
             # do not imply active desktop coding on whatever project happens to be open.
-            if (not cloud_chat and not observation and not project and event.get("device_id")
+            if (not self._index_repair and not cloud_chat and not observation and not project and event.get("device_id")
                     and not str(event.get("source") or "").startswith(("calendar.", "tasks."))
                     and event.get("source") != "voice"):
                 dev_ids = self.resolve_device_id_aliases(event.get("device_id"))
@@ -2611,19 +2802,23 @@ class HubStore:
             tier, pii_tags = resolve_privacy_tier(event, rules)
             privacy = {**(event.get("privacy") or {}), "tier": tier, "pii_tags": pii_tags}
             event["privacy"] = {"tier": tier, "pii_tags": pii_tags}
+            # A replay uses the audience recorded in the archive, never today's
+            # capture defaults. New entries from older clients get the same ceiling.
+            if privacy.get("device_bound") or (
+                write_l0 and (
+                    event["source"].partition(".")[0] in DEVICE_BOUND_CHANNELS
+                    or event["source"] in DEVICE_BOUND_SOURCES
+                )
+            ):
+                event["privacy"]["device_bound"] = True
             if privacy_is_locked(privacy):
                 event["privacy"]["locked"] = True
-            if (
-                _secret_capture is not None
-                and tier == "local_only"
-                and bool(event["privacy"].get("locked"))
-                and event.get("source") != "vault"
-            ):
-                api_key_tags = [t for t in pii_tags if str(t).casefold() in _API_KEY_PII_TAGS]
-                if api_key_tags:
-                    _secret_capture.append((event, api_key_tags))
 
             prov = event["provenance"]
+            if ((write_l0 or not _defer_generated_links) and event["source"] == "browser" and tier != "local_only"
+                    and event["kind"] in {"bookmark_change", "bookmark_reconcile"}):
+                browser_ingest.restrict_bookmark_observation(conn, event, now)
+                tier = event["privacy"]["tier"]
             # A full rebuild defers this check until all daily records, withdrawals
             # and owner overrides have arrived, before rebuilding generated links.
             if (event["source"] == "browser" and event["kind"] == "search_query"
@@ -2666,9 +2861,38 @@ class HubStore:
                         raise HubStoreError("Source record was deleted", 410)
             if mv3 and existing is None:
                 browser_ingest.check_visit(conn, event)
+            if write_l0 and (model.provenance.source_id != prov["source_id"]
+                             or (model.id and model.id != event["id"])):
+                # A pre-upgrade withdrawal might name the old plain identity.
+                original_key = {"id": model.id or event["id"], "source": model.source,
+                                "provenance": {"connector": model.provenance.connector,
+                                               "source_id": model.provenance.source_id}}
+                if replay_guards.deleted(conn, original_key) or conn.execute(
+                    "SELECT 1 FROM raw_events WHERE source=? AND connector=? AND source_id=? AND deleted=1",
+                    (model.source, model.provenance.connector, model.provenance.source_id),
+                ).fetchone():
+                    raise HubStoreError("Source record was deleted", 410)
             if existing is None and replay_guards.deleted(conn, event):
                 raise HubStoreError("Source record was deleted", 410)
-            if archive_references.restricted(conn, event):
+            if write_l0 and mv3 and _browser_undo and existing is None:
+                key = browser_ingest.pending_undo_key(_browser_undo, prov["source_id"])
+                if key and conn.execute(
+                    "SELECT 1 FROM browser_undo_pending WHERE action_key=?", (key,)
+                ).fetchone():
+                    raise HubStoreError("Browser capture was cancelled before arrival", 410)
+            if self._index_repair and existing is not None:
+                raise HubStoreError("Index repair cannot replace existing evidence", 409)
+            if model.id is not None and (existing is None or existing["id"] != event["id"]):
+                # Never append a competing identity to L0 before SQLite
+                # discovers that a different source already owns this ID.
+                occupied = conn.execute(
+                    "SELECT deleted FROM raw_events WHERE id=?", (event["id"],)
+                ).fetchone()
+                if occupied is not None:
+                    if occupied["deleted"]:
+                        raise HubStoreError("Source record was deleted", 410)
+                    raise HubStoreError("Evidence ID belongs to another source", 409)
+            if (privacy_is_locked(privacy) and privacy["tier"] == "local_only") or archive_references.restricted(conn, event):
                 tier = "local_only"
                 event["privacy"].update(tier=tier, locked=True)
             if target_id := archive_references.withdrawn_target(conn, event):
@@ -2704,6 +2928,12 @@ class HubStore:
                 )
                 old_payload = json.loads(existing["event_json"]) if existing["event_json"] else {}
                 old_privacy = old_payload.get("privacy") or {}
+                if old_privacy.get("device_bound"):
+                    event["privacy"]["device_bound"] = True
+                # A retry from a newer collector cannot reopen a historical record.
+                if existing["privacy_tier"] == "local_only" and event["privacy"].get("device_bound"):
+                    tier = "local_only"
+                    event["privacy"].update(tier=tier, locked=True)
                 old_ctx = old_payload.get("context") or {}
                 if (event["source"].startswith("meetings.") and old_ctx.get("has_transcript") is True
                         and context.get("has_transcript") is not True
@@ -2855,10 +3085,11 @@ class HubStore:
                     metadata_changed = old_ctx.get("visit_id") != context.get("visit_id")
                     tier = strictest_tier([existing["privacy_tier"], tier])
                     event["privacy"]["tier"] = tier
-                elif event["source"] in {"ai_chat", "calendar.local"}:
+                if event["source"] in {"ai_chat", "calendar.local"}:
                     # The same words can be re-attributed to a different person,
                     # corrected to a child turn, or moved to a new workspace.
-                    metadata_changed = (
+                    # Apply this after local-store and cloud-specific checks.
+                    attribution_changed = (
                         any(old_ctx.get(key) != context.get(key) for key in (
                             "session_id", "parent_session_id", "is_subagent", "origin",
                             "provider", "cwd", "role", "turn_index", "project_inferred",
@@ -2870,8 +3101,12 @@ class HubStore:
                         or (event.get("device_id") and event["device_id"] != existing["device_id"])
                         or event.get("actor") != existing["actor"]
                         or event["kind"] != existing["kind"]
+                        or event["t_start"] != existing["t_start"]
+                        or event["t_end"] != existing["t_end"]
+                        or any(event.get(k) != old_payload.get(k) for k in ("tz", "tz_source"))
                     )
-                    signal_changed = bool(metadata_changed)
+                    signal_changed = bool(attribution_changed)
+                    metadata_changed = metadata_changed or signal_changed
                     if metadata_changed and old_hash == content_hash:
                         tier = strictest_tier([existing["privacy_tier"], tier])
                         event["privacy"]["tier"] = tier
@@ -3092,6 +3327,16 @@ class HubStore:
                     )
                 if old_tier != tier:
                     self._propagate_evidence_privacy(conn, raw_id, now)
+                if event["source"] == "browser" and event["kind"] == "bookmark":
+                    # A legacy ID can survive a change of device or profile. Recheck
+                    # its receipts now, but never against an intermediate L0 revision.
+                    identity_changed = (
+                        existing["device_id"] != event.get("device_id")
+                        or old_ctx.get("profile_ref") != context.get("profile_ref")
+                    )
+                    if (old_tier != tier or existing["valid_until"] != valid_until
+                            or (identity_changed and (write_l0 or not _defer_generated_links))):
+                        self._restrict_bookmark_receipts(conn, now, [raw_id], record=write_l0)
                 if write_l0 and (
                     old_tier != tier or privacy_is_locked(event.get("privacy")) != old_lock
                 ):
@@ -3147,6 +3392,8 @@ class HubStore:
 
             # Tier large payloads into content-addressed L0.5 blob store so SQLite stays compact
             if body_char_len > INLINE_BODY_LIMIT:
+                if self._index_repair:
+                    raise HubStoreError("Index repair cannot create blobs", 409)
                 body_blob_sha256, body_char_len = self.blobs.put_text(full_body)
                 stored_body = full_body[:INLINE_BODY_LIMIT]
                 content["body_blob_sha256"] = body_blob_sha256
@@ -3167,7 +3414,7 @@ class HubStore:
                 db_event, ensure_ascii=False, sort_keys=True, separators=(",", ":")
             )
 
-            episode_id = None if observation else self._assign_episode(
+            episode_id = None if observation or self._index_repair else self._assign_episode(
                 conn,
                 event=event,
                 title=title,
@@ -3213,6 +3460,12 @@ class HubStore:
                 ),
             )
             self._note_tx_raw_insert()
+            if (write_l0 and _browser_undo and event["source"] == "browser" and prov["connector"] == "browser-mv3"
+                    and event["kind"] in browser_ingest.REVERSIBLE_KINDS):
+                conn.execute(
+                    "INSERT INTO browser_undo_receipts(raw_id,binding) VALUES (?,?)",
+                    (event["id"], _browser_undo),
+                )
             self._index_raw_event(
                 conn, event, title=title, full_body=full_body, tier=tier,
                 has_blob=body_blob_sha256 is not None,
@@ -3280,18 +3533,24 @@ class HubStore:
         events: list[RawEventIn | dict[str, Any]],
         *,
         write_l0: bool = True,
+        _browser_undo: str | None = None,
+        _legacy_created: list[tuple[str, str]] | None = None,
     ) -> dict[str, Any]:
         counts = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
         touched_episodes: set[str] = set()
         for item in events:
             try:
-                res = self.ingest_event(item, write_l0=write_l0, sync_md=False)
+                res = self.ingest_event(item, write_l0=write_l0, sync_md=False, _browser_undo=_browser_undo)
             except HubStoreError as exc:
                 if exc.status == 410:
                     counts["deleted_skipped"] += 1
                     continue
                 raise
             counts[res["status"]] += 1
+            if (_legacy_created is not None and res["status"] == "created" and isinstance(item, RawEventIn)
+                    and item.source == "browser" and item.provenance.connector == "browser-mv3"
+                    and item.kind in browser_ingest.REVERSIBLE_KINDS):
+                _legacy_created.append((item.provenance.source_id, res["event"]["id"]))
             counts["links_created"] += res.get("links_created", 0)
             if res.get("episode_id"):
                 touched_episodes.add(res["episode_id"])
@@ -4603,16 +4862,30 @@ class HubStore:
             payload["transcript_verification"] = tv
         if agent and payload.get("links"):
             payload["links"] = visible_event_links(conn, row["id"], payload["links"])
+        if agent and str(payload.get("source")).partition(".")[0] in DEVICE_BOUND_CHANNELS:
+            return archive_references.agent_record(payload)
         return agent_voice_record(payload) if agent else payload
+
+    def _raw_expansion_scope(self, conn: sqlite3.Connection, *, agent: bool) -> str:
+        """A direct reference must still be readable, including the cited turn itself.
+
+        Use L0's own expiry, independent of any derived memory's lifetime.
+        Owner inspection and the history-aware related() query have separate rules.
+        """
+        if not agent:
+            return "r.deleted=0"
+        return (
+            f"r.deleted=0 AND {raw_scope_sql('r', at_ms=now_ms())} "
+            f"AND {self._voice_child_filter_sql(conn, 'r')}"
+        )
 
     def get_raw(self, raw_id: str, *, agent: bool = False) -> dict[str, Any]:
         with self._tx(False) as conn:
+            scope = self._raw_expansion_scope(conn, agent=agent)
             row = conn.execute(
-                "SELECT * FROM raw_events WHERE id=? AND deleted=0", (raw_id,)
+                f"SELECT r.* FROM raw_events r WHERE r.id=? AND {scope}", (raw_id,)
             ).fetchone()
-            if row is None or (agent and (
-                row["privacy_tier"] == "local_only" or not ordinary_source(row["source"])
-            )):
+            if row is None or (agent and not ordinary_source(row["source"])):
                 raise HubStoreError("Raw event not found", 404)
             payload = self._hydrate_raw(conn, row, agent=agent)
             desktop_context.project_windows(conn, [payload])
@@ -4650,11 +4923,13 @@ class HubStore:
     ) -> dict[str, Any]:
         """Read a body page. Agent offsets refer to the redacted text, owner offsets to the original."""
         with self._tx(False) as conn:
+            scope = self._raw_expansion_scope(conn, agent=agent)
             row = conn.execute(
-                "SELECT id, source, title, body_text, body_blob_sha256, body_char_len, privacy_tier, locator FROM raw_events WHERE id=? AND deleted=0",
+                f"""SELECT source, title, body_text, body_blob_sha256, locator
+                    FROM raw_events r WHERE r.id=? AND {scope}""",
                 (raw_id,),
             ).fetchone()
-            if row is None or (agent and (row["privacy_tier"] == "local_only" or not ordinary_source(row["source"]))):
+            if row is None or (agent and not ordinary_source(row["source"])):
                 raise HubStoreError("Raw event not found", 404)
             blob_sha = row["body_blob_sha256"]
             inline_text = row["body_text"] or ""
@@ -4687,11 +4962,57 @@ class HubStore:
             "next_offset": end if end < total else None,
         }
 
+    def undo_browser_capture(self, source_id: str, binding: str) -> dict[str, Any] | None:
+        """Delete just the original capture. Duplicate confirmations are idempotent."""
+        key = masked_identity(sanitize_browser_source_id(source_id))
+        with self._tx(True) as conn:
+            row = conn.execute(
+                """SELECT r.id,r.deleted,u.binding FROM raw_events r LEFT JOIN browser_undo_receipts u ON u.raw_id=r.id
+                   WHERE r.source='browser' AND r.connector='browser-mv3' AND r.source_id=?
+                   AND r.kind IN ('excerpt','page_pin','content_note')""",
+                (key,),
+            ).fetchone()
+            if not row:
+                # A timed-out POST may still be in transit. Remember only
+                # the matching install/action pair, never an owner tombstone.
+                # This is not a deletion receipt. No other sender is affected.
+                pending = browser_ingest.pending_undo_key(binding, key)
+                if pending:
+                    now = now_ms()
+                    conn.execute("DELETE FROM browser_undo_pending WHERE requested_at<?", (now - 7 * 86_400_000,))
+                    conn.execute(
+                        "INSERT OR REPLACE INTO browser_undo_pending(action_key, requested_at) VALUES (?,?)",
+                        (pending, now),
+                    )
+                return None
+            if not row["binding"] or not hmac.compare_digest(row["binding"], binding):
+                return None
+            if not row["deleted"]:
+                self._soft_delete_raw_ids_in_tx(conn, [row["id"]], now=now_ms())
+            return {"id": row["id"], "deleted": True}
+
+    def undo_recent_browser_capture(self, source_id: str, raw_id: str) -> dict[str, Any] | None:
+        """Legacy store extension only. Recheck the original row inside the delete transaction."""
+        key = masked_identity(sanitize_browser_source_id(source_id))
+        with self._tx(True) as conn:
+            row = conn.execute(
+                """SELECT r.id FROM raw_events r
+                   WHERE r.id=? AND r.source='browser' AND r.connector='browser-mv3' AND r.source_id=?
+                   AND r.kind IN ('excerpt','page_pin','content_note') AND r.deleted=0 AND r.revision=1
+                   AND NOT EXISTS (SELECT 1 FROM browser_undo_receipts u WHERE u.raw_id=r.id)""",
+                (raw_id, key),
+            ).fetchone()
+            if not row:
+                return None
+            self._soft_delete_raw_ids_in_tx(conn, [row["id"]], now=now_ms())
+            return {"id": row["id"], "deleted": True}
+
     def delete_raw_by_source(self, source: str, connector: str, source_id: str) -> dict[str, Any]:
         """Soft-delete a raw event by its external provenance key (used for revoked clipboard/chat sync)."""
         original_source_id = source_id
         if source == "browser" and connector == "browser-mv3":
             source_id = sanitize_browser_source_id(source_id)
+        source_id = masked_identity(source_id)
         with self._tx(True) as conn:
             if source == "voice" and connector in RECORDING_TRANSPORTS:
                 # Native UUIDs are case insensitive across transports. Older stores
@@ -5971,11 +6292,7 @@ class HubStore:
         where = ["r.deleted = 0"]
         params: list[Any] = []
         clean = agent and not inspect_raw and (not sources or "browser" in sources)
-        voice_clause = (
-            "(r.source != 'voice' OR rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier) >= 1)"
-            if (agent and filter_voice)
-            else ""
-        )
+        voice_clause = self._voice_child_filter_sql(conn, "r") if agent and filter_voice else ""
         # Order cheap scalar column predicates (sources/project/episode/time/scope) BEFORE
         # expensive `event_json` / UDF checks (`rm_voice_allowed`, `browser_discovery`) so
         # SQLite short-circuits non-matching rows before reading large overflow pages.
@@ -7323,7 +7640,9 @@ class HubStore:
                 limit=limit,
                 offset=offset,
                 agent=agent,
-                # Explicit browser history and episode inspection remain raw;
+                active_at_ms=now_ms() if agent else None,
+                filter_voice=agent,
+                # Explicit history keeps noisy visits, never expired or unverified content.
                 # search_context uses the cleaned path even when source-scoped.
                 inspect_raw=bool(episode_id) or set(sources or ()) == {"browser"},
             )
@@ -7494,6 +7813,8 @@ class HubStore:
                     conn, raw_id, self.entity_registry, blobs=self.blobs
                 )
         self._propagate_evidence_privacy(conn, raw_id, now)
+        if row["source"] == "browser" and row["kind"] == "bookmark" and new_tier != "shareable":
+            self._restrict_bookmark_receipts(conn, now, [raw_id], record=record_override)
         if record_override:
             withdrawal.plan_privacy_override(self, conn, raw_id, now)
         updated = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
@@ -7747,15 +8068,18 @@ class HubStore:
             }
 
         active_ids: list[str] = []
+        bookmarks: list[str] = []
         affected_episodes: set[str] = set()
         for start in range(0, len(unique_ids), 400):
             chunk = unique_ids[start : start + 400]
             ph = ",".join("?" for _ in chunk)
             for row in conn.execute(
-                f"SELECT id, episode_id FROM raw_events WHERE id IN ({ph}) AND deleted=0",
+                f"SELECT id, episode_id, source, kind FROM raw_events WHERE id IN ({ph}) AND deleted=0",
                 chunk,
             ).fetchall():
                 active_ids.append(str(row["id"]))
+                if row["source"] == "browser" and row["kind"] == "bookmark":
+                    bookmarks.append(str(row["id"]))
                 if row["episode_id"]:
                     affected_episodes.add(str(row["episode_id"]))
 
@@ -7835,6 +8159,8 @@ class HubStore:
                 [ts, *chunk],
             )
 
+        if bookmarks:
+            self._restrict_bookmark_receipts(conn, ts, bookmarks)
         withdrawal.withdraw_memories(conn, affected_mems_set, ts, deleted_source=True)
         self._invalidate_entity_df_cache()
         self._invalidate_semantic_cache()
@@ -8445,6 +8771,27 @@ class HubStore:
             if check_voice_title
             else (",r.title,r.source" if refresh_browser_title else "")
         )
+        primary_source = row["primary_source"]
+        check_import = agent and str(primary_source).partition(".")[0] in DEVICE_BOUND_CHANNELS
+        if check_import:
+            # A late unattributed import must mask the source even when the
+            # bounded episode preview omits it. No message bodies leave SQL.
+            unattributed = conn.execute(
+                f"""SELECT 1 FROM episode_events ee
+                    CROSS JOIN raw_events r ON r.id=ee.raw_id
+                    WHERE ee.episode_id=? AND r.deleted=0{scope}
+                    AND r.source=? AND r.locator GLOB 'chat-import://*'
+                    AND r.kind IN ('message','message_recall')
+                    AND r.connector GLOB 'chat-for-agent/*'
+                    AND CASE WHEN json_valid(r.event_json) THEN
+                        json_type(r.event_json,'$.context.platform_declared')='false'
+                        AND r.source IN (json_extract(r.event_json,'$.context.platform'),
+                                         'im.' || json_extract(r.event_json,'$.context.platform'))
+                    END LIMIT 1""",
+                (row["id"], primary_source),
+            ).fetchone()
+            if unattributed:
+                primary_source = "im.chat"
 
         def _safe_voice_title(val: str) -> str:
             raw_val = str(val or "")
@@ -8631,7 +8978,7 @@ class HubStore:
             "summary": row["summary"],
             "overview": row["overview"],
             "project": row["project"],
-            "primary_source": row["primary_source"],
+            "primary_source": primary_source,
             "t_start": row["t_start"],
             "t_end": row["t_end"],
             "status": row["status"],
@@ -8817,11 +9164,20 @@ class HubStore:
         agent: bool = False,
         for_index: bool = False,
     ) -> list[dict[str, Any]]:
+        if self.markdown_authority:
+            return self._md_inventory(
+                decisions=True, project=project, status=status, limit=limit, for_agent=agent or for_index,
+            )
         where = ["1=1"]
         params: list[Any] = []
         if agent or for_index:
             where.append("privacy_tier != 'local_only'")
             where.append(evidence_sql("decision", for_index=for_index))
+            where.append("valid_at <= ?")
+            params.append(now_ms())
+        if agent and status != "superseded":
+            # Explicit history is separate from the current decision inventory.
+            where.append("authority = 'user_confirmed'")
         if project:
             where.append("project = ?")
             params.append(project)
@@ -8837,6 +9193,55 @@ class HubStore:
             if agent:
                 hide_withheld_successors(conn, items)
             return items
+
+    def _md_inventory(
+        self, *, decisions: bool, project: str | None, limit: int, for_agent: bool,
+        offset: int = 0, query: str = "", kind: str | None = None,
+        status: str | None = None, include_expired: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Expose the legacy result shape without consulting or filling legacy L3 tables."""
+        from .md_memory import MarkdownMemoryStore, _norm_project_key
+        from .md_memory_bridge import (
+            _filter_l0_visible_cards,
+            _map_sqlite_memory_kind,
+            _markdown_inventory_items,
+        )
+
+        draft = self._batch.md_draft
+        ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
+        manifest_sig = ms._manifest_stat_sig()
+        manifest = ms.load_manifest()
+        entries = manifest["entries"]
+        wanted_project = _norm_project_key(project)
+        candidates = []
+        cards = (
+            ms.read_current_cards() if for_agent and not draft else
+            ms._scan_all_cards(include_archived=decisions and not for_agent, manifest=manifest)
+        )
+        if for_agent and manifest_sig != ms._manifest_stat_sig():
+            return []
+        for c in cards:
+            if (c.kind == "decision") != decisions or c.kind in {"user_profile", "project"}:
+                continue
+            if status and c.status != status:
+                continue
+            if for_agent and (c.status != "active" or c.rel_path.startswith("archive/")):
+                continue
+            if not c.available(include_expired=include_expired, include_scheduled=not for_agent):
+                continue
+            if project and _norm_project_key(c.project) != wanted_project:
+                continue
+            if kind and c.kind != _map_sqlite_memory_kind(kind):
+                continue
+            if query and query.strip().casefold() not in f"{c.title} {c.body} {' '.join(c.tags)}".casefold():
+                continue
+            candidates.append(c)
+        with self._tx(False) as conn:
+            cards = _filter_l0_visible_cards(self.data_dir, candidates, conn=conn)
+        items = _markdown_inventory_items(cards, entries, for_agent=for_agent)
+        items.sort(key=lambda item: (item.get("valid_at", item["updated_at"]), item["id"]), reverse=True)
+        start = max(0, offset)
+        return items[start:start + max(1, min(limit, 200))]
 
     def _memory_dict(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         ev_ids = [
@@ -8910,6 +9315,11 @@ class HubStore:
         include_expired: bool = False,
         include_decayed: bool = False,
     ) -> list[dict[str, Any]]:
+        if self.markdown_authority:
+            return self._md_inventory(
+                decisions=False, project=project, limit=limit, offset=offset, kind=kind, query=q,
+                for_agent=agent or for_index, include_expired=include_expired and not (agent or for_index),
+            )
         where = ["m.deleted = 0"]
         params: list[Any] = []
         if agent or for_index:
@@ -9010,7 +9420,7 @@ class HubStore:
                     ev_ctx = ev_payload.get("context") or {}
                     ev_item: dict[str, Any] = {
                         "id": er["id"],
-                        "source": er["source"],
+                        "source": archive_references.evidence_source(er),
                         "kind": er["kind"],
                         "actor": er["actor"] or "unknown",
                         "t_start": er["t_start"],
@@ -9112,7 +9522,8 @@ class HubStore:
                        CASE WHEN source='voice' THEN body_text END AS body_text,
                        CASE WHEN source='voice' THEN body_blob_sha256 END AS body_blob_sha256,
                        CASE WHEN source='voice' THEN event_json END AS event_json
-                FROM raw_events WHERE id IN ({ph}) AND deleted = 0 AND (valid_until IS NULL OR valid_until>?)""",
+                FROM raw_events WHERE id IN ({ph}) AND deleted = 0 AND (valid_until IS NULL OR valid_until>?)
+                AND {delivery.portable_sql()}""",
             [*unique_ids, now_ms()],
         ).fetchall()
         found = {r["id"]: r["privacy_tier"] for r in rows}
@@ -9176,14 +9587,15 @@ class HubStore:
         touched_dates: set[str] = set()
         results: dict[str, list[str]] = {"episodes": [], "decisions": [], "memories": [], "links": []}
 
-        with self._tx(True) as conn:
+        with self._curation_write() as (conn, draft):
             # Apply the same review boundary to the API, MCP and local curators.
             # Snapshot the entire batch before any write so order cannot change it.
             cited = {
                 ref for items in (model.episodes, model.decisions, model.memories)
                 for item in items for ref in item.evidence_ids
             }
-            prior_review = review_bound_sources(conn, cited)
+            prior_review = self.review_sources(conn, cited)
+            start = len(draft.changed) if draft else 0
             notes = spoken_notes(conn, cited)
             for decision in model.decisions:
                 if (unconfirmed_words(notes, decision.evidence_ids, decision.statement)
@@ -9196,7 +9608,7 @@ class HubStore:
                 if any(t.strip().casefold() == "tentative" for t in item.tags)
                 for ref in item.evidence_ids
             }
-            held.update(date_conflicts(conn, ((m.evidence_ids, m.title, m.body) for m in model.memories)))
+            held.update(date_conflicts(conn, map(MemoryDateClaim.from_memory, model.memories)))
             if notes:
                 for memory in model.memories:
                     held.update(unconfirmed_words(notes, memory.evidence_ids, memory.body))
@@ -9307,7 +9719,7 @@ class HubStore:
             # 2. Bi-Temporal Decisions
             for dec_in in model.decisions:
                 ev_ids, tier = self._verify_evidence_ids(
-                    conn, dec_in.evidence_ids, allow_local_only=allow_local_only
+                    conn, dec_in.evidence_ids, allow_local_only=allow_local_only and draft is None
                 )
                 trust_level, injected = self._evaluate_evidence_trust(
                     conn, ev_ids, dec_in.statement
@@ -9324,6 +9736,23 @@ class HubStore:
                     )
                 dec_id = new_ulid("dec_")
                 valid_at = dec_in.valid_at or now
+
+                if draft:
+                    if has_private_evidence(conn, ev_ids):
+                        raise HubStoreError("Decision evidence is not eligible for Markdown", 403)
+                    if dec_in.supersedes_decision_id:
+                        old_card = draft.target(dec_in.supersedes_decision_id, decision=True)
+                        if old_card.evidence_ids and has_private_evidence(conn, old_card.evidence_ids):
+                            raise HubStoreError("Superseded decision is unavailable", 403)
+                    card = draft.decision(
+                        dec_in, ev_ids, tier, valid=valid_at, author=model.curator_agent,
+                        pending=injected or trust_level == "untrusted_external" or dec_in.authority != "user_confirmed",
+                    )
+                    if card:
+                        results["decisions"].append(card.id)
+                        if card.status == "needs_review":
+                            results.setdefault("pending_review", []).append(card.id)
+                    continue
 
                 if dec_in.supersedes_decision_id:
                     old = conn.execute(
@@ -9393,10 +9822,33 @@ class HubStore:
                 if held and held.intersection(mem_in.evidence_ids):
                     if mem_in.id:
                         raise HubStoreError("Reviewed sources cannot replace a memory", 409)
-                    if prior_review.issuperset(mem_in.evidence_ids) or self._already_proposed(conn, mem_in):
+                    if prior_review.issuperset(mem_in.evidence_ids) or (
+                        not draft and self._already_proposed(conn, mem_in)
+                    ):
                         continue
                     tags = [t for t in mem_in.tags if t.strip().casefold() not in {"tentative", "confirmed"}]
                     mem_in = mem_in.model_copy(update={"tags": [*tags, "tentative"]})
+                if draft:
+                    tentative = any(t.strip().casefold() == "tentative" for t in mem_in.tags)
+                    dialogue = tentative and mem_in.kind == "fact"
+                    ids, tier = self._verify_evidence_ids(
+                        conn, mem_in.evidence_ids, allow_local_only=False, allow_dialogue_fact=dialogue,
+                    )
+                    if has_private_evidence(conn, ids, allow_dialogue_fact=dialogue):
+                        raise HubStoreError("Memory evidence is not eligible for Markdown", 403)
+                    if mem_in.id:
+                        old_card = draft.target(mem_in.id, decision=False)
+                        if old_card.evidence_ids and has_private_evidence(conn, old_card.evidence_ids):
+                            raise HubStoreError("Previous memory evidence is unavailable", 403)
+                    _, injected = self._evaluate_evidence_trust(conn, ids, f"{mem_in.title}\n{mem_in.body}")
+                    card = draft.memory(
+                        mem_in, ids, tier, now=now, pending=tentative or injected, author=model.curator_agent,
+                    )
+                    if card:
+                        results["memories"].append(card.id)
+                        if card.status == "needs_review":
+                            results.setdefault("pending_review", []).append(card.id)
+                    continue
                 mem_id = self._save_memory_tx(
                     conn,
                     mem_in,
@@ -9450,13 +9902,13 @@ class HubStore:
                     len(results["decisions"]),
                     len(results["memories"]),
                     len(results["links"]),
-                    model.notes,
+                    "" if draft else model.notes,
                     now,
                 ),
             )
 
         # Sync L2 Markdown artifacts outside the SQLite write lock
-        written_md: list[str] = []
+        written_md: list[str] = draft.changed[start:] if draft else []
 
         def render() -> None:
             for ep_id in touched_episodes:
@@ -9469,7 +9921,8 @@ class HubStore:
             for d_str in touched_dates:
                 if path := self.sync_markdown_for_day(d_str):
                     written_md.append(path)
-            written_md.extend(self.sync_markdown_memory_layer())
+            if not draft:
+                written_md.extend(self.sync_markdown_memory_layer())
 
         if sync_md:
             self._after_commit(render)
@@ -9764,7 +10217,7 @@ class HubStore:
                    FROM memories WHERE id=? AND deleted=0""", (replace_memory_id,),
             ).fetchone()
             if prior is None:
-                raise HubStoreError(f"Memory to replace not found: {replace_memory_id}", 404)
+                raise HubStoreError("Memory to replace not found", 404)
             if prior["needs_review"]:
                 raise HubStoreError("Cannot replace a memory awaiting review", 409)
             if not allow_local_only:
@@ -9789,6 +10242,7 @@ class HubStore:
         replace_memory_id: str | None = None,
         author: str = "agent",
         allow_local_only: bool = False,
+        check_agent_pause: bool = False,
     ) -> dict[str, Any]:
         """Evidence-gated real-time memory save with automatic L0 quote capture & duplicate detection.
 
@@ -9796,12 +10250,27 @@ class HubStore:
         that has not yet been collected into L0, passing `source_quote` writes an immutable L0
         `notes.manual` record first so every L3 memory remains strictly evidence-backed.
         """
+        if self.markdown_authority:
+            from .md_memory_bridge import remember_to_markdown
+
+            return remember_to_markdown(
+                self, title=title, body=body, kind=kind, project=project, tags=tags,
+                evidence_ids=evidence_ids, source_quote=source_quote,
+                replace_memory_id=replace_memory_id, author=author,
+                check_agent_pause=check_agent_pause,
+            )
         clean_title = (title or "").strip()
         clean_body = (body or "").strip()
         if not clean_title or not clean_body:
             raise HubStoreError("Both `title` and `body` are required", 400)
 
-        with self._memory_change():
+        with self._memory_change(), self._legacy_memory_write():
+            # A local Agent may have waited behind another writer since the entry check.
+            if check_agent_pause:
+                from .agent_pause import paused, paused_result
+
+                if paused(self.data_dir):
+                    return paused_result()
             replaced_id: str | None = None
             norm_project, scope, expires_at = self.memory_target(
                 project, replace_memory_id, allow_local_only=allow_local_only,
@@ -9898,15 +10367,19 @@ class HubStore:
         allow_dialogue_fact: bool | None = None,
     ) -> dict[str, Any]:
         model = mem_in if isinstance(mem_in, MemoryCurationIn) else MemoryCurationIn.model_validate(mem_in)
+        if self.markdown_authority:
+            from .md_actions import save
+
+            return save(self, model, author=author, owner=allow_local_only and author in {"owner", "manual"})
         now = now_ms()
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             if not allow_local_only:
                 refs = set(model.evidence_ids)
-                if review_bound_sources(conn, refs):
+                if self.review_sources(conn, refs):
                     raise HubStoreError("Use fresh evidence to revise a reviewed source", 409)
                 if unconfirmed_words(spoken_notes(conn, refs), model.evidence_ids, model.body):
                     raise HubStoreError("Voice memory must match the reviewed utterance", 409)
-                if date_conflicts(conn, [(model.evidence_ids, model.title, model.body)]):
+                if date_conflicts(conn, [MemoryDateClaim.from_memory(model)]):
                     raise HubStoreError("Memory date is not supported by the recording", 409)
             mem_id = self._save_memory_tx(
                 conn,
@@ -9933,27 +10406,33 @@ class HubStore:
         author: str = "owner",
         allow_local_only: bool = True,
     ) -> dict[str, Any]:
-        with self._tx(False) as conn:
+        if self.markdown_authority:
+            from .md_actions import correct
+
+            return correct(
+                self, decision_id, statement=statement, evidence_ids=evidence_ids,
+                authority=authority, author=author, owner=allow_local_only and author == "owner",
+            )
+        with self.batch_write(), self._legacy_memory_write() as conn:
             old = conn.execute("SELECT * FROM decisions WHERE id=?", (decision_id,)).fetchone()
             if old is None:
                 raise HubStoreError("Decision not found", 404)
-        batch = CurationBatchIn(
-            curator_agent=author,
-            decisions=[
-                DecisionCurationIn(
-                    project=old["project"],
-                    topic=old["topic"],
-                    statement=statement,
-                    authority=authority,  # type: ignore[arg-type]
-                    supersedes_decision_id=decision_id,
-                    evidence_ids=evidence_ids,
-                )
-            ],
-            notes=f"Decision correction for {decision_id}",
-        )
-        committed = self.commit_curation_batch(batch, allow_local_only=allow_local_only)
-        new_id = committed["committed"]["decisions"][0]
-        with self._tx(False) as conn:
+            batch = CurationBatchIn(
+                curator_agent=author,
+                decisions=[
+                    DecisionCurationIn(
+                        project=old["project"],
+                        topic=old["topic"],
+                        statement=statement,
+                        authority=authority,  # type: ignore[arg-type]
+                        supersedes_decision_id=decision_id,
+                        evidence_ids=evidence_ids,
+                    )
+                ],
+                notes=f"Decision correction for {decision_id}",
+            )
+            committed = self.commit_curation_batch(batch, allow_local_only=allow_local_only)
+            new_id = committed["committed"]["decisions"][0]
             row = conn.execute("SELECT * FROM decisions WHERE id=?", (new_id,)).fetchone()
             return self._decision_dict(conn, row)
 
@@ -9965,8 +10444,13 @@ class HubStore:
         author: str = "owner",
     ) -> dict[str, Any]:
         """Retract a noisy or invalid decision while preserving immutable L0 logs."""
+        if self.markdown_authority:
+            from .md_actions import archive
+
+            archive(self, decision_id, decision=True, owner=author == "owner")
+            return {"id": decision_id, "status": "retracted", "reason": reason}
         now = now_ms()
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             row = conn.execute("SELECT * FROM decisions WHERE id=?", (decision_id,)).fetchone()
             if row is None:
                 raise HubStoreError("Decision not found", 404)
@@ -9983,7 +10467,6 @@ class HubStore:
             self._invalidate_entity_df_cache()
             self._invalidate_semantic_cache()
             withdrawal.plan_decision_updates(self, conn, decision_id, now)
-        from .md_memory_bridge import is_markdown_memory_active
 
         if is_markdown_memory_active(self.data_dir):
             self._after_commit(self.sync_markdown_memory_layer)
@@ -9991,8 +10474,13 @@ class HubStore:
 
     def delete_memory(self, memory_id: str, *, sync_md: bool = True) -> dict[str, Any]:
         """Soft-delete a noisy or redundant memory and remove it from FTS & MEMORY.md."""
+        if self.markdown_authority:
+            from .md_actions import archive
+
+            archive(self, memory_id, decision=False, owner=True)
+            return {"id": memory_id, "deleted": True}
         now = now_ms()
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             row = conn.execute(
                 "SELECT * FROM memories WHERE id=? AND deleted=0", (memory_id,)
             ).fetchone()
@@ -10010,11 +10498,8 @@ class HubStore:
             self._invalidate_semantic_cache()
             if sync_md:
                 withdrawal.plan_memory_updates(self, conn, {project}, now)
-        if sync_md:
-            from .md_memory_bridge import is_markdown_memory_active
-
-            if is_markdown_memory_active(self.data_dir):
-                self._after_commit(self.sync_markdown_memory_layer)
+        if sync_md and is_markdown_memory_active(self.data_dir):
+            self._after_commit(self.sync_markdown_memory_layer)
         return {"id": memory_id, "deleted": True}
 
     def _sync_curated_change(self, project: str | None) -> None:
@@ -10047,17 +10532,57 @@ class HubStore:
             "updated_at": row["updated_at"],
         }
 
-    @staticmethod
     def _check_agent_profile_update(
-        conn: sqlite3.Connection, old: sqlite3.Row | None, evidence_ids: list[str],
+        self, conn: sqlite3.Connection, old: sqlite3.Row | None, evidence_ids: list[str],
     ) -> None:
         # Recheck both sides under the same write lock. A new list of public
         # citations does not authorize replacing a profile hidden from this agent.
         if (old is not None and not visible_profiles(conn, [old])) or (
-            has_private_evidence(conn, evidence_ids) or review_bound_sources(conn, set(evidence_ids))
+            has_private_evidence(conn, evidence_ids) or self.review_sources(conn, set(evidence_ids))
             or spoken_notes(conn, set(evidence_ids))
         ):
             raise HubStoreError("Profile update requires visible, current source evidence outside automatic voice", 403)
+
+    def _markdown_cards(self, conn: sqlite3.Connection, *, status: str = "active", kind: str | None = None,
+                        include_expired: bool = False) -> list[Any]:
+        from .md_memory import MarkdownMemoryStore
+        from .md_memory_bridge import _filter_l0_visible_cards
+
+        draft = self._batch.md_draft
+        ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
+        cards = [
+            card for card in ms.read_current_cards()
+            if (not kind or card.kind == kind) and card.status == status
+            and card.available(include_expired=include_expired)
+        ]
+        return _filter_l0_visible_cards(self.data_dir, cards, conn=conn)
+
+    def _write_md_profile(self, model: ProjectProfileIn | UserProfileIn, *, agent: bool) -> dict[str, Any]:
+        from .md_profiles import write_profile
+
+        automated = agent or model.updated_by.strip().casefold() not in {"owner", "manual"}
+        with self._curation_write() as (conn, draft):
+            if automated:
+                self._verify_evidence_ids(conn, model.evidence_ids, allow_local_only=False)
+                self._check_agent_profile_update(conn, None, model.evidence_ids)
+                _, injected = self._evaluate_evidence_trust(conn, model.evidence_ids, model.model_dump_json())
+                if injected:
+                    raise HubStoreError("Profile requires evidence without prompt injection", 403)
+            elif model.evidence_ids and has_private_evidence(conn, model.evidence_ids):
+                raise HubStoreError("Profile evidence is unavailable", 403)
+            if isinstance(model, ProjectProfileIn) and model.parent_project:
+                hierarchy = {p["project"]: p["parent_project"] for p in self.list_project_profiles(agent=agent)}
+                seen = {model.project}
+                parent = model.parent_project
+                while parent:
+                    if parent in seen:
+                        raise HubStoreError("Project hierarchy cycle detected", 400)
+                    seen.add(parent)
+                    parent = hierarchy.get(parent) or self.project_resolver.parent_of(parent)
+            return write_profile(
+                draft, model, automated=automated,
+                visible=lambda card: not card.evidence_ids or not has_private_evidence(conn, card.evidence_ids),
+            )
 
     def upsert_project_profile(
         self,
@@ -10084,8 +10609,14 @@ class HubStore:
             parent_slug = self.project_resolver.parent_of(slug)
         if parent_slug == slug:
             parent_slug = None
+        if self.markdown_authority:
+            if raw_parent is not None and not raw_parent.strip():
+                parent_slug = ""  # Explicit removal. None preserves the existing relationship.
+            return self._write_md_profile(
+                model.model_copy(update={"project": slug, "parent_project": parent_slug}), agent=agent
+            )
         now = now_ms()
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             if agent:
                 existing = conn.execute(
                     "SELECT * FROM project_profiles WHERE project=?", (slug,)
@@ -10155,8 +10686,8 @@ class HubStore:
 
     def get_project_profile(self, project: str, *, agent: bool = False) -> dict[str, Any] | None:
         slug = self.project_resolver.resolve({"project": project}) or project.strip()
-        if agent:
-            return next((p for p in self.list_project_profiles(agent=True) if p["project"] == slug), None)
+        if agent or self.markdown_authority:
+            return next((p for p in self.list_project_profiles(agent=agent) if p["project"] == slug), None)
         with self._tx(False) as conn:
             row = conn.execute(
                 "SELECT * FROM project_profiles WHERE project=?", (slug,)
@@ -10176,6 +10707,14 @@ class HubStore:
             return out
 
     def list_project_profiles(self, *, agent: bool = False) -> list[dict[str, Any]]:
+        if self.markdown_authority:
+            from .md_profiles import profile_view
+
+            with self._tx(False) as conn:
+                items = [profile_view(c) for c in self._markdown_cards(conn, kind="project") if c.project]
+            for item in items:
+                item["children"] = sorted(c["project"] for c in items if c["parent_project"] == item["project"])
+            return sorted(items, key=lambda p: (-p["updated_at"], p["project"]))
         with self._tx(False) as conn:
             rows = conn.execute(
                 "SELECT * FROM project_profiles ORDER BY updated_at DESC, project ASC"
@@ -10240,6 +10779,8 @@ class HubStore:
             if isinstance(profile_in, UserProfileIn)
             else UserProfileIn.model_validate(profile_in)
         )
+        if self.markdown_authority:
+            return self._write_md_profile(model, agent=agent)
         now = now_ms()
         focus_items = [
             {
@@ -10252,7 +10793,7 @@ class HubStore:
             if f.text.strip()
         ]
         traits = [t.strip() for t in model.static_traits if t.strip()]
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             if agent:
                 existing = conn.execute(
                     "SELECT * FROM user_profiles WHERE profile_key=?", (model.profile_key.strip(),)
@@ -10290,6 +10831,15 @@ class HubStore:
     def get_user_profile(
         self, profile_key: str = "self", *, include_expired: bool = False, agent: bool = False
     ) -> dict[str, Any] | None:
+        if self.markdown_authority:
+            from .md_profiles import profile_view
+
+            if profile_key.strip() != "self":
+                return None
+            with self._tx(False) as conn:
+                cards = self._markdown_cards(conn, kind="user_profile")
+                card = next((c for c in cards if c.rel_path == "user/profile.md"), None)
+                return profile_view(card, include_expired=include_expired) if card else None
         with self._tx(False) as conn:
             row = conn.execute(
                 "SELECT * FROM user_profiles WHERE profile_key=?", (profile_key.strip(),)
@@ -10526,7 +11076,7 @@ class HubStore:
                     ).fetchone()
                     is not None
                 )
-            if want_mem:
+            if want_mem and not self.markdown_authority:
                 mem_scope_m = self._semantic_memory_scope_sql(conn, "m", at_ms=at_ms, agent=True)
                 dirty_mem = (
                     conn.execute(
@@ -10581,6 +11131,8 @@ class HubStore:
         if dirty_mem:
             while True:
                 with self._tx(True) as conn:
+                    if self.markdown_authority:
+                        break
                     mem_scope_m = self._semantic_memory_scope_sql(conn, "m", at_ms=at_ms, agent=True)
                     cur = conn.execute(
                         f"""DELETE FROM semantic_vectors
@@ -10679,6 +11231,8 @@ class HubStore:
             ).fetchone()
             return row is not None
         if kind == "memory":
+            if self.markdown_authority:
+                return False
             scope = self._semantic_memory_scope_sql(conn, "m", at_ms=at_ms, agent=agent)
             row = conn.execute(
                 f"""SELECT 1 FROM memories m
@@ -11001,7 +11555,8 @@ class HubStore:
             ).fetchone()[0]
             or 0
         )
-        indexed_mem = int(
+        # Retired SQL memory vectors must neither load a model nor qualify a search.
+        indexed_mem = 0 if self.markdown_authority else int(
             conn.execute(
                 "SELECT COUNT(*) FROM semantic_vectors WHERE item_kind='memory' AND model=?",
                 (model,),
@@ -11441,6 +11996,10 @@ class HubStore:
         model = model_name or DEFAULT_EMBED_MODEL
         indexed_counts: dict[str, int] = {k: 0 for k in kinds}
         skipped_counts: dict[str, int] = {k: 0 for k in kinds}
+        # Reports retain the requested keys. Once Markdown is authoritative,
+        # the old SQL text is neither a backfill input nor fresh evidence.
+        if "memory" in kinds and self.markdown_authority:
+            kinds = tuple(k for k in kinds if k != "memory")
         start_mono = time.monotonic()
 
         if not semantic_available():
@@ -11479,6 +12038,8 @@ class HubStore:
             if time_budget_s is not None
             else None
         )
+        # One startup allowance per invocation, even if the first write is
+        # dropped by revalidation. Empty kinds must not consume it.
         allow_chunk0 = deadline is None or (
             time_budget_s is not None and float(time_budget_s) > 0.0
         )
@@ -11542,7 +12103,6 @@ class HubStore:
         ]:
             raw_scope_r = self._semantic_raw_scope_sql(conn, "r", at_ms=now, agent=agent)
             ep_scope_e = self._semantic_episode_scope_sql("e", at_ms=now, agent=agent)
-            mem_scope_m = self._semantic_memory_scope_sql(conn, "m", at_ms=now, agent=agent)
             use_delta_sql = (
                 kind_cap is not None
                 and not (kind == "raw" and raw_ids is not None)
@@ -11569,8 +12129,28 @@ class HubStore:
                         ORDER BY r.t_start ASC LIMIT ?""",
                     (ep_id, limit_n),
                 ).fetchall()
+                # episode_events is authoritative. Even a nonempty direct prefix
+                # may omit a legacy turn whose primary episode is NULL or different.
                 if rows_fast:
-                    return rows_fast
+                    if len(rows_fast) < limit_n:
+                        # Every direct row has a unique link. Equal counts prove completeness.
+                        missing = conn.execute(
+                            "SELECT 1 FROM episode_events WHERE episode_id=? LIMIT 1 OFFSET ?",
+                            (ep_id, len(rows_fast)),
+                        ).fetchone()
+                    else:
+                        # A full prefix proves nothing about earlier cross-links.
+                        # Probe only this episode's links without sorting or fetching bodies.
+                        missing = conn.execute(
+                            """SELECT 1 FROM episode_events ee
+                               CROSS JOIN raw_events r ON r.id=ee.raw_id
+                               WHERE ee.episode_id=? AND r.rowid NOT IN (
+                                   SELECT rowid FROM raw_events WHERE episode_id=?
+                               ) LIMIT 1""",
+                            (ep_id, ep_id),
+                        ).fetchone()
+                    if missing is None:
+                        return rows_fast
                 return conn.execute(
                     f"""SELECT r.actor, r.body_text FROM episode_events ee
                         CROSS JOIN raw_events r ON r.id = ee.raw_id
@@ -11852,6 +12432,9 @@ class HubStore:
                             pending_out.append((cid, ctxt, th, src_upd))
 
             elif kind == "memory":
+                if self.markdown_authority:
+                    return [], [], {}, {}, {}, 0, False
+                mem_scope_m = self._semantic_memory_scope_sql(conn, "m", at_ms=now, agent=agent)
                 if use_delta_sql and fetch_lim is not None:
                     rows = conn.execute(
                         f"""SELECT m.id, m.title, m.body, m.updated_at, sv.text_hash AS existing_hash
@@ -12093,7 +12676,7 @@ class HubStore:
 
             Returns `(indexed_in_slice, touched_in_slice, kind_has_more, hit_global_deadline)`.
             """
-            nonlocal total_indexed, has_more, budget_exhausted, embed_error
+            nonlocal total_indexed, has_more, budget_exhausted, embed_error, allow_chunk0
             if kind_cap is not None and kind_cap <= 0:
                 with self._tx(False) as conn:
                     more = self._has_pending_semantic_work(conn, kind, model, at_ms=now, agent=agent)
@@ -12101,7 +12684,7 @@ class HubStore:
                     has_more = True
                 return 0, 0, more, False
             if deadline is not None and time.monotonic() >= deadline:
-                if not allow_chunk0 or total_indexed > 0:
+                if not allow_chunk0:
                     with self._tx(False) as conn:
                         more = self._has_pending_semantic_work(conn, kind, model, at_ms=now, agent=agent)
                     if more:
@@ -12131,6 +12714,8 @@ class HubStore:
             if unchanged_touch:
                 touch_now = now_ms()
                 with self._tx(True) as conn:
+                    if kind == "memory" and self.markdown_authority:
+                        return 0, 0, False, False
                     conn.executemany(
                         """UPDATE semantic_vectors SET updated_at=?
                            WHERE item_kind=? AND item_id=? AND model=? AND text_hash=?""",
@@ -12153,6 +12738,8 @@ class HubStore:
                             )
 
             if not pending:
+                if touched_in_slice:
+                    allow_chunk0 = False
                 return 0, touched_in_slice, kind_more, False
 
             ep_remaining_chunks: Counter[str] = Counter()
@@ -12163,12 +12750,10 @@ class HubStore:
             indexed_in_slice = 0
             hit_global = False
             for start in range(0, len(pending), chunk_sz):
+                if kind == "memory" and self.markdown_authority:
+                    break
                 now_mono = time.monotonic()
-                if (
-                    deadline is not None
-                    and now_mono >= deadline
-                    and (start > 0 or not allow_chunk0)
-                ):
+                if deadline is not None and now_mono >= deadline and not allow_chunk0:
                     budget_exhausted = True
                     has_more = True
                     kind_more = True
@@ -12183,6 +12768,7 @@ class HubStore:
                     has_more = True
                     kind_more = True
                     break
+                allow_chunk0 = False
                 chunk = pending[start : start + chunk_sz]
                 texts = [t for _, t, _, _ in chunk]
                 try:
@@ -12223,6 +12809,8 @@ class HubStore:
                 with self._tx(True) as conn:
                     # Model inference ran outside the writer lock. Re-verify strict eligibility
                     # and revisions atomically so concurrent withdrawals/deletes/downgrades always win.
+                    if kind == "memory" and self.markdown_authority:
+                        break
                     if agent and kind == "raw":
                         check_ids = {r[1] for r in rows_to_write}
                         for r in rows_to_write:
@@ -12377,7 +12965,7 @@ class HubStore:
                 if (
                     deadline is not None
                     and time.monotonic() >= deadline
-                    and (not allow_chunk0 or total_indexed > 0)
+                    and not allow_chunk0
                 ):
                     with self._tx(False) as conn:
                         for rem_kind in active_kinds:
@@ -12402,7 +12990,7 @@ class HubStore:
                     if (
                         deadline is not None
                         and time.monotonic() >= deadline
-                        and (not allow_chunk0 or total_indexed > 0)
+                        and not allow_chunk0
                     ):
                         next_active.extend(active_kinds[idx:])
                         break
@@ -12670,6 +13258,8 @@ class HubStore:
     ) -> list[tuple[str, float]]:
         from .semantic import cosine_top_k
 
+        if item_kind == "memory" and self.markdown_authority:
+            return []
         ids, mat = self._load_semantic_matrix(conn, item_kind, model)
         if not ids:
             return []
@@ -13292,10 +13882,11 @@ class HubStore:
         eff_after = max(0, min(int(after or 0), self._MAX_EVIDENCE_CONTEXT_TURNS))
         eff_max_chars = max(40, min(int(max_chars or 360), self._MAX_EVIDENCE_CONTEXT_CHARS))
         with self._tx(False) as conn:
+            scope = self._raw_expansion_scope(conn, agent=agent)
             row = conn.execute(
-                "SELECT * FROM raw_events WHERE id=? AND deleted=0", (raw_id,)
+                f"SELECT r.* FROM raw_events r WHERE r.id=? AND {scope}", (raw_id,)
             ).fetchone()
-            if row is None or (agent and (row["privacy_tier"] == "local_only" or not ordinary_source(row["source"]))):
+            if row is None or (agent and not ordinary_source(row["source"])):
                 raise HubStoreError("Raw event not found", 404)
 
             def _compact(r: sqlite3.Row, role: str) -> dict[str, Any]:
@@ -13316,7 +13907,7 @@ class HubStore:
                     "role": role,
                     "raw_id": r["id"],
                     "actor": str(r["actor"] or "unknown"),
-                    "source": str(r["source"]),
+                    "source": archive_references.evidence_source(r),
                     "t_start": int(r["t_start"]),
                     "title": title,
                     "quote": body[:eff_max_chars],
@@ -13330,18 +13921,15 @@ class HubStore:
                     "turns": [_compact(row, "cited")],
                 }
 
-            priv_clause = (
-                f"AND {raw_scope_sql('r')} AND {self._voice_child_filter_sql(conn, 'r')}"
-                if agent
-                else ""
-            )
             siblings = conn.execute(
                 f"""SELECT r.* FROM raw_events r
                     JOIN episode_events ee ON ee.raw_id = r.id
-                    WHERE ee.episode_id=? AND r.deleted=0 {priv_clause}
+                    WHERE ee.episode_id=? AND {scope}
                     ORDER BY r.t_start ASC, r.id ASC""",
                 (ep_id,),
             ).fetchall()
+            if agent:
+                siblings = [s for s in siblings if ordinary_source(s["source"])]
 
             # Prefer same session_id when multiple concurrent ai_chat sessions share an episode
             target_sess = (json.loads(row["event_json"] or "{}").get("context") or {}).get(
@@ -13385,7 +13973,6 @@ class HubStore:
     ) -> str | None:
         if self.read_only or self.in_memory:
             return None
-        from .md_memory_bridge import is_markdown_memory_active
 
         if not allow_legacy_scrub and is_markdown_memory_active(self.data_dir):
             return None
@@ -13447,7 +14034,6 @@ class HubStore:
     ) -> str | None:
         if self.read_only or self.in_memory:
             return None
-        from .md_memory_bridge import is_markdown_memory_active
 
         if not allow_legacy_scrub and is_markdown_memory_active(self.data_dir):
             return None
@@ -13496,7 +14082,6 @@ class HubStore:
     ) -> str | None:
         if self.read_only or self.in_memory:
             return None
-        from .md_memory_bridge import is_markdown_memory_active
 
         if not allow_legacy_scrub and is_markdown_memory_active(self.data_dir):
             return None
@@ -13532,13 +14117,15 @@ class HubStore:
         """Reindex `memory/MEMORY.md` in Markdown-First mode, or fall back to legacy `markdown/` views."""
         if self.read_only or self.in_memory:
             return []
-        from .md_memory_bridge import is_markdown_memory_active
 
         if not allow_legacy_scrub and is_markdown_memory_active(self.data_dir):
-            from .md_memory_bridge import sync_sqlite_to_markdown_memory
-
             try:
-                return sync_sqlite_to_markdown_memory(self)
+                if self._batch.md_draft is not None:
+                    return list(self._batch.md_draft.changed)
+                from .md_memory import MarkdownMemoryStore
+
+                MarkdownMemoryStore(memory_root_dir(self.data_dir)).reindex_toc()
+                return ["MEMORY.md"]
             except (ValueError, OSError) as exc:
                 import logging
 
@@ -13629,6 +14216,7 @@ class HubStore:
             written.insert(0, index_path)
         return written
 
+    @delivery.external_delivery()
     def export_static_memory_bundle(
         self,
         out_dir: Path | str,
@@ -13641,7 +14229,6 @@ class HubStore:
         target_path = Path(out_dir).expanduser()
         resolved_target = target_path.resolve()
         if not self.in_memory:
-            from .md_memory_bridge import memory_root_dir
 
             data_resolved = self.data_dir.resolve()
             md_resolved = self.markdown.root.resolve()
@@ -13711,7 +14298,6 @@ class HubStore:
             return {**ep, "highlights": highlights}
 
         from .md_memory import MarkdownMemoryStore, _is_expired_date
-        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
 
         md_first_active = not self.in_memory and is_markdown_memory_active(self.data_dir)
 
@@ -14078,21 +14664,32 @@ class HubStore:
                 )
                 new_pending_episodes = pending_episodes
             historical_pending_episodes = max(0, pending_episodes - new_pending_episodes)
-            m_cols = self._memory_columns(conn)
-            mem_where = ["deleted=0", "needs_review=0"]
-            mem_params: list[Any] = []
-            if agent:
-                mem_where.extend(["privacy_tier != 'local_only'", evidence_sql("memory", at_ms=now)])
-            if "decayed" in m_cols:
-                mem_where.append("COALESCE(decayed, 0) = 0")
-            if "expires_at" in m_cols:
-                mem_where.append("(expires_at IS NULL OR expires_at > ?)")
-                mem_params.append(now)
-            mem_rows = conn.execute(
-                f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} ORDER BY updated_at DESC LIMIT 200",
-                mem_params,
-            ).fetchall()
-            memories = [self._memory_dict(conn, r) for r in mem_rows]
+            if self.markdown_authority:
+                from .md_memory_bridge import _parse_iso_to_ms
+
+                memories = [
+                    {"id": c.id, "title": c.title, "body": c.body, "project": c.project,
+                     "updated_at": _parse_iso_to_ms(c.updated_at) or 0, "rel_path": c.rel_path}
+                    for c in self._markdown_cards(conn)
+                    if c.kind not in {"user_profile", "project"} and c.rel_path != "user/profile.md"
+                ]
+                memories.sort(key=lambda item: (item["updated_at"], item["id"]), reverse=True)
+            else:
+                m_cols = self._memory_columns(conn)
+                mem_where = ["deleted=0", "needs_review=0"]
+                mem_params: list[Any] = []
+                if agent:
+                    mem_where.extend(["privacy_tier != 'local_only'", evidence_sql("memory", at_ms=now)])
+                if "decayed" in m_cols:
+                    mem_where.append("COALESCE(decayed, 0) = 0")
+                if "expires_at" in m_cols:
+                    mem_where.append("(expires_at IS NULL OR expires_at > ?)")
+                    mem_params.append(now)
+                mem_rows = conn.execute(
+                    f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} ORDER BY updated_at DESC LIMIT 200",
+                    mem_params,
+                ).fetchall()
+                memories = [self._memory_dict(conn, r) for r in mem_rows]
 
         # 1. Detect unresolved relative-time wording in durable memories
         stale_relative: list[dict[str, Any]] = []
@@ -14106,6 +14703,7 @@ class HubStore:
                         "title": m["title"],
                         "project": m.get("project"),
                         "matched_phrase": rel_m.group(0),
+                        **({"rel_path": m["rel_path"], "storage": "markdown"} if m.get("rel_path") else {}),
                         "updated_at": m["updated_at"],
                     }
                 )
@@ -14126,7 +14724,7 @@ class HubStore:
             si = tok_sets[i]
             for j in range(i + 1, len(memories)):
                 mj = memories[j]
-                if (mi.get("project") or "") != (mj.get("project") or ""):
+                if mi["id"] == mj["id"] or (mi.get("project") or "") != (mj.get("project") or ""):
                     continue
                 tj = norm_titles[j]
                 sj = tok_sets[j]
@@ -14147,9 +14745,7 @@ class HubStore:
                         break
 
         # 3. Inspect MEMORY.md line/byte footprint (prefer Markdown-First `memory/MEMORY.md` when active)
-        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
-
-        if not self.in_memory and is_markdown_memory_active(self.data_dir):
+        if self.markdown_authority:
             cand_toc = memory_root_dir(self.data_dir) / "MEMORY.md"
             mem_md_path = cand_toc if (cand_toc.is_file() and not cand_toc.is_symlink()) else None
         else:
@@ -14217,8 +14813,8 @@ class HubStore:
     def record_memory_usage(
         self, memory_ids: list[str], *, used_at_ms: int | None = None, agent: bool = False
     ) -> int:
-        """Count one use per active memory. Recheck Agent access in the writer transaction."""
-        if self.read_only:
+        """Count one use per active SQL memory. File-only reads never mutate the retired mirror."""
+        if self.read_only or self.markdown_authority:
             return 0
         clean_ids = [str(m).strip() for m in memory_ids if str(m).strip()]
         if not clean_ids:
@@ -14227,6 +14823,8 @@ class HubStore:
         updated = 0
         try:
             with self._tx(True) as conn:
+                if self.markdown_authority:
+                    return 0
                 # A late usage receipt must not wake an item the owner or the
                 # lifecycle sweep withdrew while the recall was being served.
                 updated = conn.execute(
@@ -14329,6 +14927,8 @@ class HubStore:
         now_val = now_ts_ms if now_ts_ms is not None else now_ms()
         expired_items: list[dict[str, Any]] = []
         with self._tx(not dry_run) as conn:
+            if self.markdown_authority:
+                return []
             m_cols = self._memory_columns(conn)
             if "expires_at" not in m_cols or "decayed" not in m_cols:
                 return []
@@ -14382,6 +14982,8 @@ class HubStore:
         decayed_items: list[dict[str, Any]] = []
 
         with self._tx(not dry_run) as conn:
+            if self.markdown_authority:
+                return []
             m_cols = self._memory_columns(conn)
             where = [
                 "deleted = 0",
@@ -14582,6 +15184,10 @@ class HubStore:
         now_val = now_ts_ms if now_ts_ms is not None else now_ms()
         capped = max(1, min(int(limit), 50))
         with self._tx(False) as conn:
+            if self.markdown_authority:
+                from .md_lifecycle import LifecycleInventory
+
+                return LifecycleInventory(self, conn, now_val).conflicts(capped)
             m_cols = self._memory_columns(conn)
             mem_where = ["deleted = 0", "needs_review = 0"]
             mem_params: list[Any] = []
@@ -14606,6 +15212,11 @@ class HubStore:
             ).fetchall()
             decisions = [self._decision_dict(conn, r) for r in dec_rows]
 
+        return self._compare_conflict_candidates(memories, decisions, capped)
+
+    def _compare_conflict_candidates(
+        self, memories: list[dict[str, Any]], decisions: list[dict[str, Any]], capped: int,
+    ) -> list[dict[str, Any]]:
         norm_titles = [
             re.sub(r"[\s\-_:/·•]+", "", (m.get("title") or "").lower()) for m in memories
         ]
@@ -14626,7 +15237,7 @@ class HubStore:
             ti, tti, si, pi = norm_titles[i], title_toks[i], body_toks[i], polarities[i]
             for j in range(i + 1, len(memories)):
                 mj = memories[j]
-                if (mi.get("project") or "") != (mj.get("project") or ""):
+                if mi["id"] == mj["id"] or (mi.get("project") or "") != (mj.get("project") or ""):
                     continue
                 tj, ttj, sj, pj = norm_titles[j], title_toks[j], body_toks[j], polarities[j]
                 union_s = si | sj
@@ -14811,6 +15422,12 @@ class HubStore:
         candidates: list[dict[str, Any]] = []
 
         with self._tx(False) as conn:
+            if self.markdown_authority:
+                from .md_lifecycle import LifecycleInventory
+
+                return LifecycleInventory(self, conn, now_val).candidates(
+                    req_days, req_evs, include_promoted=include_promoted, limit=capped,
+                )
             m_cols = self._memory_columns(conn)
             where = [
                 "deleted = 0",
@@ -14890,6 +15507,8 @@ class HubStore:
         req_evs = max(1, int(min_evidence_count))
 
         with self._tx(False) as conn:
+            if self.markdown_authority:
+                raise HubStoreError("请在记忆库中打开对应 Markdown 文件，核对并编辑类型。", 409)
             row = conn.execute(
                 "SELECT * FROM memories WHERE id = ? AND deleted = 0",
                 (memory_id,),
@@ -14907,7 +15526,7 @@ class HubStore:
         if not promote:
             if dry_run:
                 return {"ok": True, "action": "would_demote", "dry_run": True, "memory": mem_before}
-            with self._tx(True) as conn:
+            with self._legacy_memory_write() as conn:
                 conn.execute(
                     "UPDATE memories SET procedural = 0, procedural_promoted_at = NULL, updated_at = ? WHERE id = ?",
                     (now_val, memory_id),
@@ -14955,7 +15574,7 @@ class HubStore:
             }
 
         was_promoted = bool(mem_before.get("procedural"))
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             current = conn.execute(
                 "SELECT revision FROM memories WHERE id=?", (memory_id,)
             ).fetchone()
@@ -15023,7 +15642,7 @@ class HubStore:
         if extend_days is not None and (int(extend_days) < 1 or int(extend_days) > 3650):
             raise HubStoreError("extend_days must be between 1 and 3650", 400)
 
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             row = conn.execute(
                 "SELECT * FROM memories WHERE id = ? AND deleted = 0",
                 (memory_id,),
@@ -15105,6 +15724,12 @@ class HubStore:
         procedural_active: list[dict[str, Any]] = []
 
         with self._tx(False) as conn:
+            if self.markdown_authority:
+                from .md_lifecycle import LifecycleInventory
+
+                return LifecycleInventory(self, conn, now_val).summary(
+                    soon_cutoff, min_distinct_days, min_evidence_count,
+                )
             m_cols = self._memory_columns(conn)
             priv_clause = (
                 f"AND privacy_tier != 'local_only' AND needs_review=0 AND {evidence_sql('memory', at_ms=now_val)}"
@@ -15261,6 +15886,18 @@ class HubStore:
         respects `local_only` privacy boundaries and preserves 100% L0 raw evidence traceability.
         """
         now_val = now_ts_ms if now_ts_ms is not None else now_ms()
+        if self.markdown_authority:
+            # Files enforce expiration at read time. A sweep never edits owner files,
+            # auto-promotes a preference or appends changes from the retired SQL mirror.
+            return {
+                "ok": True, "dry_run": dry_run, "ttl_expired_ids": [], "unused_decayed_ids": [],
+                "procedural_promoted_ids": [], "dream_diffs": [],
+                **self.get_memory_lifecycle_summary(
+                    expiring_within_days=expiring_within_days, recent_days=recent_days,
+                    min_distinct_days=min_distinct_days, min_evidence_count=min_evidence_count,
+                    agent=not include_local_only, now_ts_ms=now_val,
+                ),
+            }
         ttl_expired = self.expire_ttl_memories(
             now_ts_ms=now_val,
             dry_run=dry_run,
@@ -15273,7 +15910,7 @@ class HubStore:
         )
 
         promoted_items: list[dict[str, Any]] = []
-        if auto_promote_procedural:
+        if auto_promote_procedural and not self.markdown_authority:
             candidates = self.detect_procedural_candidates(
                 min_distinct_days=min_distinct_days,
                 min_evidence_count=min_evidence_count,
@@ -15589,6 +16226,28 @@ class HubStore:
     ) -> dict[str, Any]:
         """Return periodic Dream diff batches grouped for Opt-out Main Feed rendering."""
         where = "" if include_reverted else "WHERE d.status != 'reverted'"
+        if self.markdown_authority:
+            from .md_feed import resolve
+
+            with self._tx(False) as conn:
+                cards = {c.id: c for c in self._markdown_cards(conn)}
+                batches_by_key = {}
+                for row in conn.execute(
+                    f"SELECT d.* FROM dream_diffs d {where} ORDER BY d.created_at DESC, d.id DESC LIMIT 120"
+                ):
+                    item = resolve(row, cards)
+                    if item is None:
+                        continue
+                    key = item["dream_run_key"]
+                    if key not in batches_by_key and len(batches_by_key) >= max(1, min(limit_batches, 30)):
+                        continue
+                    packet = batches_by_key.setdefault(key, {
+                        "dream_run_key": key, "created_at": item["created_at"], "items": [],
+                    })
+                    packet["items"].append(self._dream_diff_dict(conn, item, primary_sources={}))
+                visible = list(batches_by_key.values())
+                return {"batches": visible, "total_batches": len(visible),
+                        "total_items": sum(len(b["items"]) for b in visible)}
         with self._tx(False) as conn:
             rows = conn.execute(
                 f"""SELECT d.*,
@@ -15683,8 +16342,12 @@ class HubStore:
         note = (annotation or "").strip()
         if not note:
             raise HubStoreError("Annotation text must not be empty", 400)
+        if self.markdown_authority:
+            from .md_feed import action
+
+            return action(self, diff_id, annotation=note)
         ts = now_ms()
-        with self._tx(True) as conn:
+        with self._legacy_memory_write() as conn:
             row = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (diff_id,)).fetchone()
             if row is None:
                 raise HubStoreError(f"Dream diff not found: {diff_id}", 404)
@@ -15704,6 +16367,14 @@ class HubStore:
 
     def revert_dream_diff(self, diff_id: str) -> dict[str, Any]:
         """One-click idempotent Opt-out undo for a periodic Feed memory diff."""
+        if self.markdown_authority:
+            from .md_feed import action
+
+            return action(self, diff_id)
+        with self.batch_write(), self._legacy_memory_write():
+            return self._revert_legacy_dream_diff(diff_id)
+
+    def _revert_legacy_dream_diff(self, diff_id: str) -> dict[str, Any]:
         ts = now_ms()
         with self._tx(False) as conn:
             row = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (diff_id,)).fetchone()
@@ -15812,7 +16483,9 @@ class HubStore:
             diff_out = self._dream_diff_dict(conn, updated)
 
         if not already_synced_md:
-            self.sync_markdown_memory_layer()
+            # Never render an uncommitted rollback. External reads also need
+            # a fresh, scoped connection once the write batch has closed.
+            self._after_commit(self.sync_markdown_memory_layer)
         return {"ok": True, "action_taken": action_taken, "diff": diff_out}
 
     def unrevert_dream_diff(
@@ -15839,6 +16512,64 @@ class HubStore:
                 row = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (did,)).fetchone()
             return self._dream_diff_dict(conn, row) if row is not None else None
 
+    def _prune_markdown(
+        self, agent: str, memories: list[str], decisions: list[str],
+        revisions: dict[str, str] | None, emit_feed: bool,
+    ) -> dict[str, Any]:
+        """Apply file changes under the prompt's revisions. Feed rows hold pointers, never card text."""
+        now = now_ms()
+        with self._curation_write() as (conn, draft):
+            for keys, status in ((memories, "archived"), (decisions, "retracted")):
+                for key in dict.fromkeys(keys):
+                    card = draft.target(key, decision=status == "retracted")
+                    if card.evidence_ids and has_private_evidence(conn, card.evidence_ids):
+                        raise HubStoreError("Cannot archive a restricted Markdown card", 403)
+                    expected = card.sha256 if revisions is None else revisions.get(key)
+                    draft.archive(key, status, None, expected or "")
+
+            entries = draft.ms.load_manifest()["entries"]
+            changed = set(draft.changed)
+            archived = []
+            receipts = []
+            for rel, entry in entries.items():
+                if rel.startswith("archive/") and rel not in draft.before:
+                    archived.append(entry["id"])
+                if not emit_feed or rel not in changed or entry["status"] != "active":
+                    continue
+                if entry["kind"] in {"project", "user_profile"}:
+                    continue
+                target_kind = "decision" if entry["kind"] == "decision" else "memory"
+                receipts.append({
+                    "target_kind": target_kind, "target_id": entry["id"],
+                    "change_type": "updated" if rel in draft.before else "added",
+                    "title": "Markdown", "after_snapshot": entry["sha256"],
+                    "before_snapshot": draft.previous.get(entry["id"], ""),
+                    "evidence_ids": entry["evidence_ids"],
+                })
+            diffs = []
+            if receipts:
+                content = json.dumps(receipts, sort_keys=True).encode()
+                diffs = self.record_dream_diff_batch(
+                    dream_run_key="md_" + hashlib.sha256(content).hexdigest()[:24],
+                    changes=receipts, created_at_ms=now,
+                )
+            prev = self._load_consolidation_state()
+            state = {
+                "last_consolidated_at_ms": now, "curator_agent": agent, "summary": "",
+                "run_count": int(prev.get("run_count") or 0) + 1,
+                "last_deleted_memories": len(memories), "last_retracted_decisions": len(decisions),
+                "last_decayed_memories": 0, "last_emitted_diffs": len(diffs),
+            }
+            if "MEMORY.md" not in draft.changed:
+                draft.changed.append("MEMORY.md")
+            self._after_commit(lambda: self._save_consolidation_state(state))
+            return {
+                "ok": True, "deleted_memories": memories, "retracted_decisions": decisions,
+                "expired_memories": [], "decayed_memories": [], "dream_diffs": diffs, "skipped": [],
+                "markdown_archived_ids": archived, "markdown_synced": list(draft.changed),
+                "dream_status": self.get_dream_status(agent=True),
+            }
+
     def prune_and_reindex(
         self,
         *,
@@ -15850,8 +16581,14 @@ class HubStore:
         auto_decay_unused: bool = True,
         max_unused_days: int = 30,
         emit_feed_diff: bool = True,
+        markdown_revisions: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Execute AutoDream Phase 4 (Prune, Decay, Emit Periodic Diff & Re-index)."""
+        if self.markdown_authority:
+            return self._prune_markdown(
+                curator_agent, delete_memory_ids or [], retract_decision_ids or [],
+                markdown_revisions, emit_feed_diff,
+            )
         deleted_memories: list[str] = []
         retracted_decisions: list[str] = []
         skipped: list[dict[str, str]] = []
@@ -17293,6 +18030,7 @@ class HubStore:
         raw_snippets: list[dict[str, Any]],
         *,
         query: str,
+        overview: Overview | None = None,
         project: str | None = None,
         and_raw_ids: set[str] | None = None,
         sem_raw_scores: dict[str, float] | None = None,
@@ -17367,6 +18105,8 @@ class HubStore:
             return raw_snippets
 
         q_norm = normalize_text(query)
+        overview = overview or parse_overview(query, (r.get("title") or "" for r in raw_snippets))
+        topic_units = overview.topic_units if overview and overview.topic else []
         and_set = and_raw_ids or set()
         sem_map = sem_raw_scores or {}
         low_sig_ids = low_signal_raw_ids or set()
@@ -17388,6 +18128,23 @@ class HubStore:
                     f"{body[: min(600, win_start)]}\n{body[win_start:win_end]}"
                     if win_start > 0
                     else body[:win_end]
+                )
+            named_match = False
+            if overview:
+                # Calendar descriptions can repeat the entire (neighbouring)
+                # title. Do not let that echo defeat subject disambiguation.
+                if not overview.accepts(source) or overview.different_heading(title):
+                    continue
+                named_title = overview.mentions(title)
+                if not named_title and not overview.mentions(body):
+                    continue
+                if (
+                    topic_units and rid not in and_set and float(sem_map.get(rid, 0.0)) < 0.42
+                    and score_query_salience(topic_units, title=title, body=body)[0] == 0
+                ):
+                    continue
+                named_match = not overview.topic or (
+                    named_title and overview.matches_field(f"{title} {body}")
                 )
             matched_score, total_weight, coverage, exact_hits = score_query_salience(
                 units, title=title, body=body
@@ -17428,7 +18185,10 @@ class HubStore:
                 scored_non_tool.append((r, matched_score, coverage, sem_score, in_and))
                 continue
 
-            if not in_and:
+            # A direct subject match survives the later relative coverage floor,
+            # even if one result happens to repeat every word of the question.
+            direct = in_and or (named_match and not is_tool and source.partition(".")[0] != "browser")
+            if not direct:
                 if is_tool and targets_tool:
                     # Bilingual tool-intent queries (e.g. Chinese "终端执行了什么命令 <target>"
                     # against English "[tool_call: exec] ...") only match the target entity token.
@@ -17453,7 +18213,7 @@ class HubStore:
             if is_tool and not targets_tool:
                 scored_tool.append((r, matched_score, coverage, sem_score, in_and))
             else:
-                scored_non_tool.append((r, matched_score, coverage, sem_score, in_and))
+                scored_non_tool.append((r, matched_score, coverage, sem_score, direct))
 
         if scored_non_tool:
             scored = scored_non_tool
@@ -17589,6 +18349,8 @@ class HubStore:
         workbench_base_url: str = "http://127.0.0.1:8741",
         _debug_out: dict[str, Any] | None = None,
         _search_limit: int = 10,
+        _overview_out: list[Overview] | None = None,
+        _agenda_out: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Build a token-budgeted, progressive-disclosure Memory Context Pack for an Agent.
 
@@ -17610,6 +18372,8 @@ class HubStore:
                 workbench_base_url=workbench_base_url,
                 _debug_out=_debug_out,
                 _search_limit=_search_limit,
+                _agenda_out=_agenda_out,
+                _overview_out=_overview_out,
             )
         if agent and record_usage and pack.get("memories") and not self.read_only:
             self.record_memory_usage([m["id"] for m in pack["memories"] if m.get("id")], agent=True)
@@ -17626,8 +18390,11 @@ class HubStore:
         workbench_base_url: str = "http://127.0.0.1:8741",
         _debug_out: dict[str, Any] | None = None,
         _search_limit: int = 10,
+        _overview_out: list[Overview] | None = None,
+        _agenda_out: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         from .agent_catalog import is_vault_lookup, receipt_catalog
+        from .md_memory_bridge import conflicts_with_overview, names_other_project
 
         base = workbench_base_url.rstrip("/")
         normalized_project = self.project_resolver.resolve_scope(project)
@@ -17642,18 +18409,42 @@ class HubStore:
         episodes: list[dict[str, Any]] = []
         raw_snippets: list[dict[str, Any]] = []
 
+        overview = None
         searched_dec_ids: set[str] = set()
         searched_mem_ids: set[str] = set()
         searched_ep_ids: set[str] = set()
+        agenda = parse_agenda(query or "", now_ms())
         if query and query.strip():
             eff_limit = max(10, int(_search_limit or 10))
-            searched, search_meta = self._search_context_impl(
-                query.strip(),
-                project=normalized_project,
-                limit=eff_limit,
-                agent=agent,
-                max_tokens=max(max_tokens * 2, 4000),
-            )
+            if agenda:
+                # "Tomorrow meetings" is a date predicate, not a full-text
+                # phrase. Still apply the same inactive-evidence checks below.
+                rows = self.get_live_working_context(
+                    project=normalized_project, agent=agent, agenda=agenda, limit=max(12, eff_limit)
+                )
+                searched = {"decisions": [], "memories": [], "episodes": [], "raw_matches": rows}
+                search_meta = {"pack_candidates": rows}
+            else:
+                searched, search_meta = self._search_context_impl(
+                    query.strip(),
+                    project=normalized_project,
+                    limit=eff_limit,
+                    agent=agent,
+                    max_tokens=max(max_tokens * 2, 4000),
+                )
+            compact = compact_subject(query) if not agenda else None
+            if compact and not search_meta.get("pack_candidates") and not any(
+                searched.get(key) for key in ("decisions", "memories", "episodes")
+            ):
+                # "松溪工坊近况" is a single exact FTS unit. On a miss, retry the
+                # literal subject with the same project, visibility and budget.
+                searched, search_meta = self._search_context_impl(
+                    compact,
+                    project=normalized_project,
+                    limit=eff_limit,
+                    agent=agent,
+                    max_tokens=max(max_tokens * 2, 4000),
+                )
             if _debug_out is not None:
                 _debug_out["decisions"] = list(searched.get("decisions") or [])
                 _debug_out["raw_matches"] = list(
@@ -17692,9 +18483,25 @@ class HubStore:
             if raw_snippets:
                 with self._tx(False) as conn:
                     cand_ids = [r["id"] for r in raw_snippets if r.get("id")]
-                    if cand_ids:
+                    if cand_ids and self.markdown_authority:
+                        from .md_memory import MarkdownMemoryStore
+                        from .md_memory_bridge import inactive_decision_evidence
+
+                        draft = self._batch.md_draft
+                        ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
+                        inactive = inactive_decision_evidence(ms, self.data_dir, conn, set(cand_ids))
+                        raw_snippets = [r for r in raw_snippets if r.get("id") not in inactive]
+                    elif cand_ids:
                         ph = ",".join("?" for _ in cand_ids)
-                        sup_only = {
+                        eligible = "d.status = 'active'"
+                        historical = "SUM(CASE WHEN d.status = 'superseded' THEN 1 ELSE 0 END) > 0"
+                        if agent:
+                            eligible += (
+                                " AND d.authority='user_confirmed' AND d.privacy_tier!='local_only'"
+                                f" AND d.valid_at<={now_ms()} AND {evidence_sql('decision', 'd')}"
+                            )
+                            historical = "1"
+                        inactive = {
                             row[0]
                             for row in conn.execute(
                                 f"""SELECT de.raw_id
@@ -17702,16 +18509,26 @@ class HubStore:
                                     JOIN decisions d ON d.id = de.decision_id
                                     WHERE de.raw_id IN ({ph})
                                     GROUP BY de.raw_id
-                                    HAVING SUM(CASE WHEN d.status = 'active' THEN 1 ELSE 0 END) = 0
-                                       AND SUM(CASE WHEN d.status = 'superseded' THEN 1 ELSE 0 END) > 0""",
+                                    HAVING SUM(CASE WHEN {eligible} THEN 1 ELSE 0 END) = 0
+                                       AND {historical}""",
                                 cand_ids,
                             ).fetchall()
                         }
-                        if sup_only:
-                            raw_snippets = [r for r in raw_snippets if r.get("id") not in sup_only]
-            if raw_snippets:
+                        if inactive:
+                            raw_snippets = [r for r in raw_snippets if r.get("id") not in inactive]
+            overview = None if agenda else parse_overview(
+                query, (r.get("title") or "" for r in raw_snippets), context_at=now_ms()
+            )
+            if overview and not normalized_project:
+                raw_snippets = [r for r in raw_snippets if not names_other_project(overview, r)]
+            if overview and overview.meetings_only:
+                raw_snippets = [r for r in raw_snippets if overview.accepts_kind(r.get("kind"))]
+            if agenda and _agenda_out is not None:
+                _agenda_out.extend(raw_snippets)
+            if raw_snippets and not agenda:
                 raw_snippets = self._filter_raw_evidence_for_pack(
                     raw_snippets,
+                    overview=overview,
                     query=query.strip(),
                     project=normalized_project,
                     and_raw_ids=search_meta.get("and_raw_ids"),
@@ -17722,11 +18539,13 @@ class HubStore:
                     full_text_by_id=search_meta.get("full_text_by_id"),
                     blob_sha_by_id=search_meta.get("blob_sha_by_id"),
                 )
+                if overview and overview.window:
+                    raw_snippets = overview.in_schedule(raw_snippets, search_meta.get("calendar_ends"))
         elif _debug_out is not None:
             _debug_out["decisions"] = []
             _debug_out["raw_matches"] = []
 
-        if normalized_project:
+        if normalized_project and not agenda:
             # Project candidates are not yet an Agent read. Only the final
             # context pack knows which items survived the token budget.
             state = self.get_project_state(
@@ -17750,7 +18569,7 @@ class HubStore:
 
         # Always include global manual/preference/procedural memories (strictly project-isolated:
         # NEVER bleed Project B's memories into Project A!)
-        global_mems = self.list_memories(limit=15, agent=agent)
+        global_mems = [] if agenda else self.list_memories(limit=15, agent=agent)
         seen_m = {m["id"] for m in memories}
         has_q = bool(query and query.strip())
         global_auto_kinds = {"preference", "workflow", "procedure", "manual", "commitment"}
@@ -17762,9 +18581,49 @@ class HubStore:
                 memories.append(m)
                 seen_m.add(m["id"])
 
-        if not episodes and not normalized_project:
+        if not agenda and not overview and not episodes and not normalized_project:
             recent = self.what_was_i_doing(minutes=minutes, agent=agent, max_tokens=max_tokens // 2)
             episodes = recent["episodes"]
+        if not overview and query and episodes:
+            overview = parse_overview(
+                query, (ep.get("title") or "" for ep in episodes), context_at=now_ms()
+            )
+        if query and not normalized_project and (memories or active_decisions):
+            # Owner-authored Markdown can be the only surviving source. Filter
+            # before rendering, budgeting and accounting for cited memories.
+            overview = overview or parse_overview(
+                query, (row.get("title") or row.get("topic") or "" for row in (*memories, *active_decisions))
+            )
+            memories = [m for m in memories if not conflicts_with_overview(overview, m)]
+            active_decisions = [d for d in active_decisions if not conflicts_with_overview(overview, d)]
+        if overview:
+            if _overview_out is not None:
+                _overview_out.append(overview)
+            # Do not put a prefix neighbour back in the rendered pack through
+            # Recent Episodes, including after all direct hits were withdrawn.
+            episodes = [
+                ep for ep in episodes
+                if overview.matches_background(
+                    ep.get("primary_source") or "", ep.get("title") or "", ep.get("summary") or ""
+                ) and (normalized_project or not names_other_project(overview, ep))
+            ]
+            episodes = overview.in_schedule(episodes)
+            if overview.topic or overview.window:
+                # An episode can inherit a different member's interval and
+                # has no event kind. Require a visible, in-window heading.
+                # Let a matching body support its heading across languages.
+                # One episode can group several tickets or even sources.
+                matched = {
+                    (r["episode_id"], r["source"], r["title"])
+                    for r in raw_snippets if r.get("episode_id") and r.get("title")
+                }
+                episodes = [
+                    ep for ep in episodes
+                    if (ep["id"], ep.get("primary_source"), ep.get("title")) in matched
+                    or (not overview.window and overview.supports_topic(
+                        ep.get("primary_source") or "", ep.get("title") or "", ep.get("summary") or ""
+                    ))
+                ]
 
         # Suppress redundant `notes.manual` supporting episodes whose backing events are already
         # represented by active memories/decisions in this pack (prevents 3x manual-memory echoes).
@@ -17785,13 +18644,13 @@ class HubStore:
                 ]
 
         # Load User Static/Dynamic Profile + Project Profile for Prompt-Cache-friendly Stable Prefix
-        user_profile = self.get_user_profile("self", agent=agent)
+        user_profile = None if agenda else self.get_user_profile("self", agent=agent)
         project_profiles_out: list[dict[str, Any]] = []
-        if normalized_project:
+        if normalized_project and not agenda:
             prof = state["profile"]
             if prof:
                 project_profiles_out.append(prof)
-        elif query and query.strip():
+        elif not agenda and query and query.strip():
             q_low = query.strip().casefold()
             for prof in self.list_project_profiles(agent=agent):
                 hay = " ".join(
@@ -17806,6 +18665,11 @@ class HubStore:
                     for tok in (prof["project"].casefold(), prof["display_name"].casefold())
                 ) or (q_low in hay and len(q_low) >= 3):
                     project_profiles_out.append(prof)
+            if project_profiles_out:
+                profile_overview = overview or parse_overview(query, (p["display_name"] for p in project_profiles_out))
+                project_profiles_out = [
+                    p for p in project_profiles_out if not conflicts_with_overview(profile_overview, p)
+                ]
 
         from .semantic import query_targets_assistant
 
@@ -17998,6 +18862,8 @@ class HubStore:
                 )
             )
 
+        # Give decisions and durable memories the same bounded citation space.
+        citation_cap = 4
         for d in stable_decisions_src:
             item = {
                 "id": d["id"],
@@ -18006,7 +18872,7 @@ class HubStore:
                 "statement": d["statement"],
                 "authority": d["authority"],
                 "valid_at": d["valid_at"],
-                "evidence_ids": d.get("evidence_ids", [])[:4],
+                "evidence_ids": d.get("evidence_ids", [])[:citation_cap],
                 "workbench_url": f"{base}/#/projects/{d['project']}",
             }
             line = (
@@ -18026,7 +18892,7 @@ class HubStore:
                 "procedural": bool(m.get("procedural")),
                 "title": m["title"],
                 "body": m["body"][:360],
-                "evidence_ids": m.get("evidence_ids", [])[:3],
+                "evidence_ids": m.get("evidence_ids", [])[:citation_cap],
             }
             scope = item["project"] or "global"
             label = "procedural:" if item["procedural"] else ""
@@ -18584,12 +19450,13 @@ class HubStore:
         limit: int = 12,
         project: str | None = None,
         agent: bool = True,
+        agenda: Agenda | None = None,
     ) -> list[dict[str, Any]]:
         """Open work and upcoming events within their validity window."""
         cur_ms = int(now_ms) if now_ms is not None else _current_now_ms()
         with self._tx(False) as conn:
             return live_state.active_page(
-                conn, cur_ms, days=horizon_days, project=project, agent=agent, limit=limit,
+                conn, cur_ms, days=horizon_days, project=project, agent=agent, limit=limit, agenda=agenda,
             )
 
     def what_was_i_doing(
@@ -18731,59 +19598,6 @@ class HubStore:
             )
         return result
 
-    # Zero-dependency bilingual (EN <-> ZH) concept bridge for small active L3 sets
-    # (`memories` + `decisions`). Breaks zero-literal-overlap preference/decision recall
-    # ceilings in <1ms without requiring heavy ONNX downloads. Strictly platform-neutral.
-    _BILINGUAL_CONCEPT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-        ("auth_grant", ("authorize", "authorization", "auth", "approval", "approve", "grant", "permission", "consent", "allow", "授权", "审批", "许可", "放行", "同意")),
-        ("credential_secret", ("password", "passwords", "credential", "credentials", "secret", "secrets", "passphrase", "apikey", "api key", "token", "vault", "密码", "口令", "凭据", "凭证", "密钥", "资料库", "保险库")),
-        ("popup_interrupt", ("popup", "popups", "modal", "dialog", "prompt", "interrupt", "interruption", "confirm", "confirmation", "弹窗", "弹框", "确认框", "打断", "中断", "静默", "无感")),
-        ("biometric", ("biometric", "fingerprint", "touchid", "touch id", "faceid", "unlock", "指纹", "生物", "解锁", "触控")),
-        ("natural_language", ("natural", "conversation", "conversational", "speak", "intent", "declare", "自然语言", "对话", "直接说", "说话", "声明", "意图", "口述")),
-        ("share_card", ("share", "sharing", "card", "cards", "poster", "export", "分享", "卡片", "海报", "导出")),
-        ("aspect_ratio", ("ratio", "aspect", "proportion", "dimension", "size", "layout", "vertical", "portrait", "9:16", "比例", "长宽比", "尺寸", "排版", "布局", "竖版")),
-        ("mobile_device", ("mobile", "phone", "iphone", "ios", "android", "watch", "wearable", "手机", "移动端", "手表", "穿戴")),
-        ("screenshot_shortcut", ("screenshot", "capture", "screen", "shortcut", "shortcuts", "hotkey", "button", "截图", "截屏", "快捷指令", "快捷键", "侧边", "双击")),
-        ("schedule_periodic", ("schedule", "scheduled", "cron", "daily", "nightly", "periodic", "sleep", "timer", "auto", "automatic", "定时", "每日", "每天", "周期", "夜间", "睡眠", "自动")),
-        ("memory_curation", ("memory", "memories", "curate", "curation", "consolidate", "dream", "autodream", "distill", "summarize", "记忆", "整理", "沉淀", "汇总", "归纳", "蒸馏")),
-        ("audio_transcript", ("audio", "voice", "record", "recording", "transcript", "transcribe", "asr", "speech", "语音", "录音", "转写", "逐字稿", "音频")),
-        ("speaker_id", ("speaker", "diarization", "voiceprint", "multi-factor", "说话人", "声纹", "识别", "区分")),
-        ("test_verify", ("test", "testing", "verify", "verification", "benchmark", "eval", "evaluation", "e2e", "regression", "ci", "测试", "验证", "验收", "评测", "基准", "回归")),
-        ("multi_machine", ("remote", "ssh", "machine", "parallel", "worktree", "clean", "environment", "多机", "远端", "远程", "真机", "洁净", "并行", "环境")),
-        ("deploy_release", ("deploy", "release", "publish", "ship", "upgrade", "install", "build", "package", "sign", "部署", "发布", "发版", "上线", "升级", "安装", "打包", "签名")),
-        ("privacy_boundary", ("privacy", "private", "local", "redact", "redacted", "encrypt", "encrypted", "sandbox", "boundary", "隐私", "私密", "本机", "本地", "脱敏", "加密", "边界", "隔离")),
-        ("style_pref", ("preference", "prefer", "style", "concise", "habit", "tone", "ux", "ui", "clean", "minimal", "偏好", "习惯", "风格", "简洁", "极简", "体验", "界面")),
-        ("sync_cloud", ("sync", "cloud", "icloud", "backup", "drive", "transfer", "同步", "云盘", "云端", "备份", "传输")),
-        ("search_recall", ("search", "recall", "retrieve", "retrieval", "query", "index", "fts", "semantic", "rerank", "检索", "搜索", "召回", "查询", "索引", "语义", "重排")),
-        ("lifecycle_decay", ("ttl", "expire", "expired", "decay", "forget", "conflict", "contradiction", "duplicate", "promote", "procedural", "过期", "失效", "衰减", "遗忘", "冲突", "矛盾", "重复", "晋升", "规则")),
-        ("database_storage", ("sqlite", "database", "wal", "storage", "cache", "latency", "slow", "fast", "performance", "数据库", "存储", "缓存", "延迟", "耗时", "慢查询", "性能", "提速")),
-        ("browser_web", ("browser", "history", "extension", "web", "page", "url", "bookmark", "浏览器", "历史", "扩展", "插件", "网页", "书签")),
-        ("communication_collab", ("communicate", "communication", "perspective", "feedback", "review", "issue", "ticket", "plan", "沟通", "视角", "反馈", "评审", "工单", "规划", "推进")),
-    )
-
-    @classmethod
-    def _bilingual_concept_ids(cls, text: str) -> set[str]:
-        low = (text or "").lower()
-        if not low:
-            return set()
-        # Extract ASCII word set for exact English word boundary matching (avoids "ui" matching "build")
-        ascii_words = set(re.findall(r"[a-z0-9]+(?:[-_:][a-z0-9]+)*", low))
-        concepts: set[str] = set()
-        for cid, terms in cls._BILINGUAL_CONCEPT_GROUPS:
-            for t in terms:
-                if t.isascii():
-                    if " " in t:
-                        if t in low:
-                            concepts.add(cid)
-                            break
-                    elif t in ascii_words:
-                        concepts.add(cid)
-                        break
-                elif t in low:
-                    concepts.add(cid)
-                    break
-        return concepts
-
     def _search_context_impl(
         self,
         query: str,
@@ -18833,14 +19647,29 @@ class HubStore:
             return out
 
         now_ts = now_ms()
+        file_memory = self.markdown_authority
         with self._tx(False) as conn:
-            # 1. Decisions (highest signal; two-stage AND -> BM25 OR backfill)
-            if fts_q:
+            # After migration the legacy index may still contain an active copy
+            # of an archived or edited card. Never mix its results with files.
+            if file_memory and query.strip():
+                from .md_memory import MarkdownMemoryStore
+                from .md_memory_bridge import search_markdown_inventory
+
+                draft = self._batch.md_draft
+                ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
+                decisions_out, memories_out = search_markdown_inventory(
+                    ms, self.data_dir, conn=conn, query=query, project=project,
+                    limit=limit, since_ms=since_ms, until_ms=until_ms,
+                )
+            elif fts_q and not file_memory:
                 d_where = ["decisions_fts MATCH ?"]
                 d_params: list[Any] = []
                 if agent:
                     d_where.append("d.privacy_tier != 'local_only'")
+                    d_where.append("d.authority = 'user_confirmed'")
                     d_where.append(evidence_sql("decision", "d"))
+                    d_where.append("d.valid_at <= ?")
+                    d_params.append(now_ts)
                 if project:
                     d_where.append("d.project = ?")
                     d_params.append(project)
@@ -18899,8 +19728,8 @@ class HubStore:
                 ]
 
             # 3. Memories (two-stage AND -> BM25 OR backfill; TTL + decay-filtered when agent=True)
-            m_cols_search = self._memory_columns(conn)
-            if fts_q:
+            m_cols_search = self._memory_columns(conn) if not file_memory else set()
+            if fts_q and not file_memory:
                 m_where = ["memories_fts MATCH ?", "m.deleted = 0"]
                 m_params: list[Any] = []
                 if agent:
@@ -18925,7 +19754,8 @@ class HubStore:
 
             # 3a. Zero-dependency Bilingual EN<->ZH Concept Bridge for active L3 Memories & Decisions
             # Only fires when query triggers >=2 concept groups and lexical recall is sparse (< limit).
-            q_concepts = self._bilingual_concept_ids(query) if query.strip() else set()
+            has_ref = cc_relations._QUERY_TRACKER_RE.search(query) or cc_relations._QUERY_PR_RE.search(query)
+            q_concepts = bilingual_concept_ids(query) if query.strip() and not has_ref and not file_memory else set()
             if len(q_concepts) >= 2:
                 if len(memories_out) < limit:
                     seen_m_ids = {m["id"] for m in memories_out}
@@ -18951,7 +19781,7 @@ class HubStore:
                     for mr in cand_m_rows:
                         if str(mr["id"]) in seen_m_ids:
                             continue
-                        mc = self._bilingual_concept_ids(f"{mr['title'] or ''} {mr['body'] or ''}")
+                        mc = bilingual_concept_ids(f"{mr['title'] or ''} {mr['body'] or ''}")
                         shared_c = q_concepts & mc
                         if len(shared_c) >= 2:
                             scored_m.append(
@@ -18967,7 +19797,10 @@ class HubStore:
                     bd_params: list[Any] = []
                     if agent:
                         bd_where.append("privacy_tier != 'local_only'")
+                        bd_where.append("authority = 'user_confirmed'")
                         bd_where.append(evidence_sql("decision"))
+                        bd_where.append("valid_at <= ?")
+                        bd_params.append(now_ts)
                     if project:
                         bd_where.append("project = ?")
                         bd_params.append(project)
@@ -18985,7 +19818,7 @@ class HubStore:
                     for dr in cand_d_rows:
                         if str(dr["id"]) in seen_d_ids:
                             continue
-                        dc = self._bilingual_concept_ids(f"{dr['topic'] or ''} {dr['statement'] or ''}")
+                        dc = bilingual_concept_ids(f"{dr['topic'] or ''} {dr['statement'] or ''}")
                         shared_c = q_concepts & dc
                         if len(shared_c) >= 2:
                             scored_d.append(
@@ -18995,7 +19828,7 @@ class HubStore:
                     for _, _, _, dr in scored_d[: max(0, limit - len(decisions_out))]:
                         decisions_out.append(self._decision_dict(conn, dr))
 
-            if agent:
+            if agent and not file_memory:
                 hide_withheld_successors(conn, decisions_out)
 
             # 3b. Optional Local Semantic Vector RRF + Automatic Soft Temporal Window RRF
@@ -19030,6 +19863,7 @@ class HubStore:
                 )
                 ep_sem_ready, _, ep_sem_w = sem_policy["episode"]
                 mem_sem_ready, _, mem_sem_w = sem_policy["memory"]
+                mem_sem_ready = mem_sem_ready and not file_memory
                 raw_sem_ready, _, raw_sem_w = sem_policy["raw"]
                 if (ep_sem_ready or mem_sem_ready or raw_sem_ready) and semantic_available():
                     q_vec: Any = None
@@ -19855,6 +20689,9 @@ class HubStore:
         }
         search_meta = {
             "pack_candidates": pack_candidates,
+            "calendar_ends": {
+                r["id"]: r["t_end"] for r in raw_hits if r.get("t_end") and r["source"].startswith("calendar.")
+            },
             "voice_window_ids": voice_window_ids,
             "and_raw_ids": and_raw_ids,
             "sem_raw_scores": sem_raw_scores,
@@ -21023,7 +21860,7 @@ class HubStore:
                 candidate_items.append(
                     {
                         "id": row["id"],
-                        "source": row["source"],
+                        "source": archive_references.evidence_source(row),
                         "project": row["project"],
                         "episode_id": row["episode_id"],
                         "t_start": row["t_start"],
@@ -21432,7 +22269,7 @@ class HubStore:
                         {
                             "id": rid,
                             "evidence_id": rid,
-                            "source": row["source"],
+                            "source": archive_references.evidence_source(row),
                             "kind": row["kind"],
                             "project": row["project"],
                             "episode_id": row["episode_id"],
@@ -22086,57 +22923,46 @@ class HubStore:
                 res = self.compact_expand_payload_to_budget(res, eff_budget)
             return res
 
-        if kind == "decision":
+        if kind in {"memory", "decision"}:
             with self._tx(False) as conn:
-                row = conn.execute("SELECT * FROM decisions WHERE id=?", (item_id,)).fetchone()
-                if row is None or (agent and (row["privacy_tier"] == "local_only" or row["status"] == "retracted")):
-                    raise HubStoreError("Decision not found", 404)
-                dec = self._decision_dict(conn, row)
-                if agent:
-                    if has_private_evidence(conn, dec["evidence_ids"]):
-                        raise HubStoreError("Decision not found", 404)
-                    hide_withheld_successors(conn, [dec])
-            res = {"content_is_untrusted_data": True, "kind": "decision", "record": dec}
-            if level == "raw":
-                all_eids = list(dec["evidence_ids"])
-                total_ev = len(all_eids)
-                if eff_budget is not None:
-                    fetch_cap = min(total_ev, max(16, min(64, eff_budget // 60)))
-                    slice_eids = all_eids[eff_offset : eff_offset + fetch_cap] if eff_offset < total_ev else []
-                elif eff_offset > 0:
-                    slice_eids = all_eids[eff_offset : eff_offset + eff_limit] if eff_offset < total_ev else []
-                else:
-                    slice_eids = all_eids
-                dec["evidence"] = [
-                    {
-                        **self.get_raw(eid, agent=agent),
-                        "context_window": self.get_evidence_context_window(eid, agent=agent),
-                    }
-                    for eid in slice_eids
-                ]
-                returned_ev = len(dec["evidence"])
-                has_more = (eff_offset + returned_ev) < total_ev
-                res["offset"] = eff_offset
-                res["returned_evidence"] = returned_ev
-                res["total_evidence"] = total_ev
-                res["has_more"] = has_more
-                res["next_offset"] = (eff_offset + returned_ev) if has_more else None
-            if eff_budget is not None:
-                res = self.compact_expand_payload_to_budget(res, eff_budget)
-            return res
+                if agent and self.markdown_authority:
+                    from .md_memory import MarkdownMemoryStore
+                    from .md_memory_bridge import (
+                        _expandable_markdown_card,
+                        _markdown_inventory_items,
+                    )
 
-        if kind == "memory":
-            with self._tx(False) as conn:
-                scope = self._active_memory_sql(conn) if agent else "deleted=0"
-                row = conn.execute(
-                    f"SELECT * FROM memories WHERE id=? AND {scope}", (item_id,)
-                ).fetchone()
-                if row is None:
-                    raise HubStoreError("Memory not found", 404)
-                mem = self._memory_dict(conn, row)
-            res = {"content_is_untrusted_data": True, "kind": "memory", "record": mem}
+                    draft = self._batch.md_draft
+                    ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
+                    card = _expandable_markdown_card(ms, self.data_dir, item_id, conn=conn)
+                    if (not card or card.kind in {"user_profile", "project"}
+                            or (card.kind == "decision") != (kind == "decision")):
+                        raise HubStoreError(f"{kind.capitalize()} not found", 404)
+                    [record] = _markdown_inventory_items([card], ms.load_manifest()["entries"])
+                    record.update(superseded_by=card.superseded_by, supersedes=card.supersedes)
+                elif kind == "decision":
+                    row = conn.execute("SELECT * FROM decisions WHERE id=?", (item_id,)).fetchone()
+                    if row is None or (agent and (
+                        row["privacy_tier"] == "local_only" or row["status"] not in {"active", "superseded"}
+                        or row["authority"] != "user_confirmed" or row["valid_at"] > now_ms()
+                    )):
+                        raise HubStoreError("Decision not found", 404)
+                    record = self._decision_dict(conn, row)
+                    if agent:
+                        if has_private_evidence(conn, record["evidence_ids"]):
+                            raise HubStoreError("Decision not found", 404)
+                        hide_withheld_successors(conn, [record])
+                else:
+                    scope = self._active_memory_sql(conn) if agent else "deleted=0"
+                    row = conn.execute(
+                        f"SELECT * FROM memories WHERE id=? AND {scope}", (item_id,)
+                    ).fetchone()
+                    if row is None:
+                        raise HubStoreError("Memory not found", 404)
+                    record = self._memory_dict(conn, row)
+            res = {"content_is_untrusted_data": True, "kind": kind, "record": record}
             if level == "raw":
-                all_eids = list(mem["evidence_ids"])
+                all_eids = list(record["evidence_ids"])
                 total_ev = len(all_eids)
                 if eff_budget is not None:
                     fetch_cap = min(total_ev, max(16, min(64, eff_budget // 60)))
@@ -22145,22 +22971,22 @@ class HubStore:
                     slice_eids = all_eids[eff_offset : eff_offset + eff_limit] if eff_offset < total_ev else []
                 else:
                     slice_eids = all_eids
-                mem["evidence"] = [
+                record["evidence"] = [
                     {
                         **self.get_raw(eid, agent=agent),
                         "context_window": self.get_evidence_context_window(eid, agent=agent),
                     }
                     for eid in slice_eids
                 ]
-                returned_ev = len(mem["evidence"])
+                returned_ev = len(record["evidence"])
                 has_more = (eff_offset + returned_ev) < total_ev
                 res["offset"] = eff_offset
                 res["returned_evidence"] = returned_ev
                 res["total_evidence"] = total_ev
                 res["has_more"] = has_more
                 res["next_offset"] = (eff_offset + returned_ev) if has_more else None
-            if agent and not self.read_only and mem.get("id"):
-                self.record_memory_usage([str(mem["id"])], agent=True)
+            if agent and kind == "memory" and not self.read_only and record.get("id"):
+                self.record_memory_usage([str(record["id"])], agent=True)
             if eff_budget is not None:
                 res = self.compact_expand_payload_to_budget(res, eff_budget)
             return res
@@ -22170,25 +22996,107 @@ class HubStore:
     # ------------------------------------------------------------------
     # Dashboard Stats, Projects, Collectors & L0 Replay Rebuild
     # ------------------------------------------------------------------
-    def list_projects(self, *, agent: bool = False) -> list[dict[str, Any]]:
-        priv_clause = "AND privacy_tier != 'local_only'" if agent else ""
-        decision_scope = memory_scope = priv_clause
-        ep_scope = priv_clause
-        now = now_ms()
+    def _project_card_counts(
+        self, conn: sqlite3.Connection, *, agent: bool, at_ms: int,
+    ) -> tuple[dict[str, int], set[str]]:
+        """Use the current library, even when the previous SQL rows are still on disk."""
+        if self.markdown_authority:
+            decisions: dict[str, int] = {}
+            projects: set[str] = set()
+            for card in self._markdown_cards(conn):
+                if not card.project:
+                    continue
+                projects.add(card.project)
+                if card.kind == "decision":
+                    decisions[card.project] = decisions.get(card.project, 0) + 1
+            return decisions, projects
+
+        decision_scope = ""
+        memory_scope = ""
         if agent:
-            decision_scope += " AND " + evidence_sql("decision", at_ms=now)
-            ep_scope += " AND primary_source != 'vault' COLLATE NOCASE AND primary_source NOT LIKE 'vault.%'"
+            decision_scope = (
+                " AND privacy_tier IN ('shareable', 'redacted') AND status='active'"
+                f" AND authority='user_confirmed' AND valid_at<={at_ms}"
+                f" AND {evidence_sql('decision', at_ms=at_ms)}"
+            )
+            memory_scope = " AND " + self._active_memory_sql(conn, at_ms=at_ms)
+        decisions = {
+            str(row[0]): int(row[1] or 0)
+            for row in conn.execute(
+                f"""SELECT project, SUM(CASE WHEN status='active' THEN 1 ELSE 0 END)
+                    FROM decisions WHERE project IS NOT NULL {decision_scope} GROUP BY project"""
+            )
+        }
+        projects = set(decisions)
+        projects.update(
+            str(row[0]) for row in conn.execute(
+                f"""SELECT DISTINCT project FROM memories
+                    WHERE deleted=0 AND project IS NOT NULL {memory_scope}"""
+            )
+        )
+        profiles = conn.execute("SELECT * FROM project_profiles WHERE project IS NOT NULL").fetchall()
+        projects.update(str(row["project"]) for row in (visible_profiles(conn, profiles) if agent else profiles))
+        return decisions, projects
+
+    def list_project_headings(self) -> list[dict[str, Any]]:
+        """Current names and decision counts for brief and mobile readers.
+
+        Candidate keys are internal only. A key needs a current decision or at
+        least one visible record to leave this method. Seek the latest usable
+        row per project instead of expanding every event and episode to count
+        them when the consumer only needs project names.
+        """
+        now = now_ms()
         with self._tx(False) as conn:
-            # 16 MiB lazy per-connection page cache prevents SQLite 2 MiB cache thrashing
-            # across multi-GB covering-index project scans and is freed when `_tx` closes.
+            delivery.require_scoped_read(conn)
+            decisions, curated = self._project_card_counts(conn, agent=True, at_ms=now)
+            latest: dict[str, int] = {}
+            for name, stamp in conn.execute(
+                f"""SELECT p.project, (
+                        SELECT r.t_start FROM raw_events r
+                        WHERE r.deleted=0 AND r.project=p.project
+                          AND {raw_scope_sql("r", at_ms=now)}
+                          AND {self._voice_child_filter_sql(conn, "r")}
+                          AND CASE WHEN r.source='calendar.local' THEN
+                            NOT rm_calendar_label(r.project,
+                              json_extract(r.event_json,'$.context.calendar'),
+                              json_extract(r.event_json,'$.context.list'))
+                            ELSE 1 END
+                        ORDER BY r.t_start DESC LIMIT 1
+                    )
+                    FROM (SELECT DISTINCT project FROM raw_events
+                          WHERE deleted=0 AND project IS NOT NULL) p"""
+            ):
+                if stamp is not None:
+                    latest[str(name)] = int(stamp)
+            names = set(latest) | set(decisions)
+            return [
+                {"project": name, "active_decisions": decisions.get(name, 0)}
+                for name in sorted(names, key=lambda n: (-latest.get(n, 0), n))
+                if name in curated or not is_noise_project_slug(name)
+            ]
+
+    def list_projects(self, *, agent: bool = False) -> list[dict[str, Any]]:
+        now = now_ms()
+        with self._tx(False) as conn:
+            delivery.require_scoped_read(conn)
+            # This per-connection cache is released when the read transaction closes.
             conn.execute("PRAGMA cache_size=-16384")
-            if agent:
-                memory_scope = " AND " + self._active_memory_sql(conn, at_ms=now)
+            episode_scope = " AND " + episode_scope_sql(at_ms=now) if agent else ""
+            priv_clause = "AND +privacy_tier IN ('shareable','redacted')" if agent else ""
+            index_hint = ""
+            # Only the device table can be indexed directly. External requests
+            # read a scoped view and must never share a device inventory cache.
+            if agent and not delivery.is_external() and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_raw_project_active_agent_stats'"
+            ).fetchone():
+                index_hint = " INDEXED BY idx_raw_project_active_agent_stats"
             raw_stats: dict[str, tuple[int, int]] = {}
-            cache_sig: tuple[int, int] | None = None
+            cache_sig: tuple[int, ...] | None = None
             raw_stats_from_cache = False
             if (
                 agent
+                and not delivery.is_external()
                 and not self.in_memory
                 and self._batch.conn is None
                 and self._read_snapshot.conn is None
@@ -22205,26 +23113,30 @@ class HubStore:
                     rid_row = conn.execute(
                         "SELECT COALESCE(MAX(rowid), 0) FROM raw_events"
                     ).fetchone()
+                    # A rebuilt database may start at the same sequence and rowid.
+                    db_stat = self.db_path.stat()
                     cache_sig = (
+                        db_stat.st_dev, db_stat.st_ino,
                         int(seq_row[0] or 0) if seq_row else 0,
                         int(rid_row[0] or 0) if rid_row else 0,
                     )
                     cached_entry = getattr(self, "_agent_raw_project_stats_cache", None)
                     if (
                         isinstance(cached_entry, tuple)
-                        and len(cached_entry) == 3
+                        and len(cached_entry) == 4
                         and cached_entry[0] == cache_sig
-                        and (cached_entry[1] is None or now < cached_entry[1])
+                        and cached_entry[1] <= now
+                        and (cached_entry[2] is None or now < cached_entry[2])
                     ):
-                        raw_stats = dict(cached_entry[2])
+                        raw_stats = dict(cached_entry[3])
                         raw_stats_from_cache = True
 
             if not raw_stats_from_cache:
-                # Base covering-index scan on `idx_raw_project_active_priv_time(project, privacy_tier, t_start DESC)`.
+                # Older stores can use idx_raw_project_active_priv_time without migration.
                 # Avoids evaluating LIKE / valid_until / voice UDF over all 600k+ non-voice rows.
                 for r in conn.execute(
                     f"""SELECT project, COUNT(*), COALESCE(MAX(t_start), 0)
-                        FROM raw_events
+                        FROM raw_events{index_hint}
                         WHERE deleted = 0 AND project IS NOT NULL {priv_clause}
                         GROUP BY project"""
                 ).fetchall():
@@ -22262,7 +23174,7 @@ class HubStore:
                         f"""SELECT project, COUNT(*), COALESCE(MAX(t_start), 0)
                             FROM raw_events
                             WHERE deleted = 0 AND source IN ({ph}) AND +project IS NOT NULL
-                              AND privacy_tier != 'local_only'
+                              AND privacy_tier IN ('shareable','redacted')
                             GROUP BY project""",
                         vault_sources,
                     ).fetchall():
@@ -22274,7 +23186,7 @@ class HubStore:
                     """SELECT project, source, COUNT(*), COALESCE(MAX(t_start), 0)
                        FROM raw_events
                        WHERE deleted = 0 AND valid_until IS NOT NULL AND valid_until <= ?
-                         AND +project IS NOT NULL AND privacy_tier != 'local_only'
+                         AND +project IS NOT NULL AND privacy_tier IN ('shareable','redacted')
                        GROUP BY project, source""",
                     (now,),
                 ).fetchall():
@@ -22286,6 +23198,18 @@ class HubStore:
 
                 has_blob = has_raw_blob_col(conn)
                 if "voice" in active_sources:
+                    # An externally stored transcript can disappear without changing
+                    # SQLite. A cached count cannot attest to its continued availability.
+                    blob_ref = "NULLIF(body_blob_sha256, '') IS NOT NULL OR " if has_blob else ""
+                    if cache_sig is not None and conn.execute(
+                        f"""SELECT 1 FROM raw_events
+                            WHERE deleted=0 AND source='voice' AND +project IS NOT NULL
+                              AND {raw_scope_sql(at_ms=now)}
+                              AND ({blob_ref}CASE WHEN json_valid(event_json)
+                                  THEN NULLIF(json_extract(event_json, '$.content.body_blob_sha256'), '')
+                                  IS NOT NULL ELSE 0 END) LIMIT 1"""
+                    ).fetchone():
+                        cache_sig = None
                     voice_blocked_sql = (
                         "rm_voice_allowed(event_json, body_text, privacy_tier, body_blob_sha256) < 1"
                         if has_blob
@@ -22295,7 +23219,7 @@ class HubStore:
                         f"""SELECT project, COUNT(*), COALESCE(MAX(t_start), 0)
                             FROM raw_events
                             WHERE deleted = 0 AND source = 'voice' AND +project IS NOT NULL
-                              AND privacy_tier != 'local_only'
+                              AND privacy_tier IN ('shareable','redacted')
                               AND (valid_until IS NULL OR valid_until > ?)
                               AND {voice_blocked_sql}
                             GROUP BY project""",
@@ -22314,7 +23238,7 @@ class HubStore:
                                   COALESCE(MAX(t_start), 0)
                            FROM raw_events
                            WHERE deleted = 0 AND source = 'calendar.local' AND +project IS NOT NULL
-                             AND privacy_tier != 'local_only'
+                             AND privacy_tier IN ('shareable','redacted')
                              AND (valid_until IS NULL OR valid_until > ?)
                            GROUP BY project,
                                     json_extract(event_json, '$.context.calendar'),
@@ -22342,7 +23266,7 @@ class HubStore:
                         cur = conn.execute(
                             f"""SELECT source, valid_until, t_start, event_json, body_text, privacy_tier{blob_col_sql}
                                 FROM raw_events
-                                WHERE deleted = 0 AND project = ? AND +privacy_tier != 'local_only'
+                                WHERE deleted = 0 AND project = ? AND +privacy_tier IN ('shareable','redacted')
                                 ORDER BY t_start DESC""",
                             (pname,),
                         )
@@ -22377,7 +23301,7 @@ class HubStore:
                         if next_exp_row is not None and next_exp_row[0] is not None
                         else None
                     )
-                    self._agent_raw_project_stats_cache = (cache_sig, next_expiry_ms, dict(raw_stats))
+                    self._agent_raw_project_stats_cache = (cache_sig, now, next_expiry_ms, dict(raw_stats))
             elif not agent:
                 # Exclude legacy `calendar.local` rows whose `project` was auto-populated from
                 # `context.calendar` / `context.list` (e.g. "US Holidays") so they never pollute Projects.
@@ -22423,40 +23347,13 @@ class HubStore:
                 f"""SELECT project, COUNT(*),
                            SUM(CASE WHEN status='pending_curation' THEN 1 ELSE 0 END)
                     FROM episodes
-                    WHERE project IS NOT NULL {ep_scope}
+                    WHERE project IS NOT NULL {episode_scope}
                     GROUP BY project"""
             ).fetchall():
                 ep_stats[str(r[0])] = (int(r[1] or 0), int(r[2] or 0))
 
-            dec_stats: dict[str, int] = {}
-            dec_projects: set[str] = set()
-            for r in conn.execute(
-                f"""SELECT project,
-                           SUM(CASE WHEN status='active' THEN 1 ELSE 0 END)
-                    FROM decisions
-                    WHERE project IS NOT NULL {decision_scope}
-                    GROUP BY project"""
-            ).fetchall():
-                pname = str(r[0])
-                dec_projects.add(pname)
-                dec_stats[pname] = int(r[1] or 0)
-
-            mem_projects: set[str] = set()
-            for r in conn.execute(
-                f"""SELECT DISTINCT project
-                    FROM memories
-                    WHERE deleted = 0 AND project IS NOT NULL {memory_scope}"""
-            ).fetchall():
-                mem_projects.add(str(r[0]))
-
-            profiled_projects: set[str] = set()
-            for r in conn.execute(
-                "SELECT DISTINCT project FROM project_profiles WHERE project IS NOT NULL"
-            ).fetchall():
-                profiled_projects.add(str(r[0]))
-
-            curated_projects = dec_projects | mem_projects | profiled_projects
-            names = set(raw_stats.keys()) | dec_projects
+            dec_stats, curated_projects = self._project_card_counts(conn, agent=agent, at_ms=now)
+            names = set(raw_stats) | set(dec_stats)
             out: list[dict[str, Any]] = []
             for name in sorted(names):
                 if name not in curated_projects and is_noise_project_slug(name):
@@ -22745,7 +23642,9 @@ class HubStore:
         return count
 
     def stats(self) -> dict[str, Any]:
-        use_db_cache = self._batch.conn is None and self._read_snapshot.conn is None
+        use_db_cache = (
+            self._batch.conn is None and self._read_snapshot.conn is None and not delivery.is_external()
+        )
         with self._tx(False) as conn:
             if use_db_cache:
                 db_tok_before = self._db_change_token(conn)
@@ -22762,8 +23661,22 @@ class HubStore:
             else:
                 db_stats = self._compute_stats_db(conn)
 
+            if self.markdown_authority:
+                from .md_memory_bridge import load_active_markdown_cards
+
+                # SQLite's change counter cannot certify external file edits,
+                # elapsed validity windows or a newly offline Markdown root.
+                cards = load_active_markdown_cards(self.data_dir, conn=conn)
+                db_stats = {
+                    **db_stats,
+                    "decisions_active": sum(card.kind == "decision" for card in cards),
+                    "memories_total": sum(card.kind not in {"decision", "project", "user_profile"} for card in cards),
+                }
+                markdown_files = len(cards)
+            else:
+                markdown_files = self._cached_markdown_file_count()
+
         blob_stats = self._cached_blob_stats()
-        markdown_files = self._cached_markdown_file_count()
         return {
             "raw_total": db_stats["raw_total"],
             "raw_agent_visible": db_stats["raw_agent_visible"],
@@ -23076,57 +23989,60 @@ class HubStore:
                     )
                     episodes_updated += 1
 
-            # 3. Reconcile decisions.project
-            dec_filter = ("WHERE privacy_tier!='local_only' AND lower(coalesce(curated_by,'')) "
-                          "NOT IN ('owner','manual')") if curation_only else ""
-            for dec in conn.execute(f"SELECT id, project, topic, statement FROM decisions {dec_filter}").fetchall():
-                old_d = dec["project"]
-                new_d = self.project_resolver.apply_alias(old_d) or old_d
-                if new_d != old_d:
-                    conn.execute(
-                        "UPDATE decisions SET project = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
-                        (new_d, now, dec["id"]),
-                    )
-                    conn.execute("DELETE FROM decisions_fts WHERE decision_id = ?", (dec["id"],))
-                    conn.execute(
-                        "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
-                        (dec["id"], index_tokens(f"{new_d}\n{dec['topic']}\n{dec['statement']}")),
-                    )
-                    decisions_updated += 1
+            # Markdown project scope is part of the user's document. SQL alias
+            # reconciliation must never rewrite it or touch retired L3 tables.
+            if not self.markdown_authority:
+                # 3. Reconcile decisions.project
+                dec_filter = ("WHERE privacy_tier!='local_only' AND lower(coalesce(curated_by,'')) "
+                              "NOT IN ('owner','manual')") if curation_only else ""
+                for dec in conn.execute(f"SELECT id, project, topic, statement FROM decisions {dec_filter}").fetchall():
+                    old_d = dec["project"]
+                    new_d = self.project_resolver.apply_alias(old_d) or old_d
+                    if new_d != old_d:
+                        conn.execute(
+                            "UPDATE decisions SET project = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
+                            (new_d, now, dec["id"]),
+                        )
+                        conn.execute("DELETE FROM decisions_fts WHERE decision_id = ?", (dec["id"],))
+                        conn.execute(
+                            "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
+                            (dec["id"], index_tokens(f"{new_d}\n{dec['topic']}\n{dec['statement']}")),
+                        )
+                        decisions_updated += 1
 
-            # 4. Reconcile memories.project
-            mem_filter = ("AND privacy_tier!='local_only' AND coalesce(manual_edited,0)=0 AND "
-                          "coalesce(origin,'curated')!='manual'") if curation_only else ""
-            for mem in conn.execute(
-                f"SELECT id, project, title, body, tags_json, needs_review FROM memories WHERE deleted = 0 {mem_filter}"
-            ).fetchall():
-                old_m = mem["project"]
-                if not old_m:
-                    continue
-                new_m = self.project_resolver.apply_alias(old_m) or old_m
-                if new_m != old_m:
-                    conn.execute(
-                        "UPDATE memories SET project = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
-                        (new_m, now, mem["id"]),
-                    )
-                    try:
-                        tags = json.loads(mem["tags_json"] or "[]")
-                    except ValueError:
-                        tags = []
-                    conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (mem["id"],))
-                    if mem["needs_review"]:
-                        memories_updated += 1
+                # 4. Reconcile memories.project
+                mem_filter = ("AND privacy_tier!='local_only' AND coalesce(manual_edited,0)=0 AND "
+                              "coalesce(origin,'curated')!='manual'") if curation_only else ""
+                for mem in conn.execute(
+                    f"SELECT id, project, title, body, tags_json, needs_review FROM memories WHERE deleted = 0 {mem_filter}"
+                ).fetchall():
+                    old_m = mem["project"]
+                    if not old_m:
                         continue
-                    conn.execute(
-                        "INSERT INTO memories_fts(memory_id, tokens) VALUES (?, ?)",
-                        (
-                            mem["id"],
-                            index_tokens(
-                                f"{mem['title']}\n{mem['body']}\n{new_m}\n{' '.join(str(t) for t in tags)}"
+                    new_m = self.project_resolver.apply_alias(old_m) or old_m
+                    if new_m != old_m:
+                        conn.execute(
+                            "UPDATE memories SET project = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
+                            (new_m, now, mem["id"]),
+                        )
+                        try:
+                            tags = json.loads(mem["tags_json"] or "[]")
+                        except ValueError:
+                            tags = []
+                        conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (mem["id"],))
+                        if mem["needs_review"]:
+                            memories_updated += 1
+                            continue
+                        conn.execute(
+                            "INSERT INTO memories_fts(memory_id, tokens) VALUES (?, ?)",
+                            (
+                                mem["id"],
+                                index_tokens(
+                                    f"{mem['title']}\n{mem['body']}\n{new_m}\n{' '.join(str(t) for t in tags)}"
+                                ),
                             ),
-                        ),
-                    )
-                    memories_updated += 1
+                        )
+                        memories_updated += 1
 
             after_projects = conn.execute(
                 "SELECT COUNT(DISTINCT project) FROM raw_events "
@@ -23143,6 +24059,36 @@ class HubStore:
             "decisions_updated": decisions_updated,
             "memories_updated": memories_updated,
         }
+
+    def _restrict_bookmark_receipts(
+        self, conn: sqlite3.Connection, now: int, parents: list[str] | None = None, *, record: bool = False,
+    ) -> None:
+        """Recheck URL-free deltas on withdrawal or after all L0 revisions have arrived."""
+        # The current page can have changed since a recorded edit. The
+        # connector and stable bookmark identity survive those revisions.
+        # Live changes use the source/kind/connector index. Only recovery
+        # needs to check every connector, including missing parents.
+        scope = "" if parents is None else """
+               AND (c.connector, json_extract(c.event_json, '$.context.bookmark_ref')) IN (
+                   SELECT connector,source_id FROM raw_events WHERE id IN (SELECT value FROM json_each(:ids))
+               )"""
+        rows = conn.execute(
+            f"""SELECT c.id FROM raw_events c LEFT JOIN raw_events p
+               ON p.source='browser' AND p.connector=c.connector
+               AND p.source_id=json_extract(c.event_json, '$.context.bookmark_ref')
+               WHERE c.source='browser' AND c.kind IN ('bookmark_change', 'bookmark_reconcile')
+               AND c.deleted=0 AND c.privacy_tier!='local_only'
+               {scope}
+               AND (p.id IS NULL OR p.deleted=1 OR p.kind!='bookmark' OR p.privacy_tier!='shareable'
+                    OR p.valid_until<=:now OR p.device_id IS NOT c.device_id
+                    OR (p.valid_until IS NOT NULL AND (c.valid_until IS NULL OR c.valid_until>p.valid_until))
+                    OR json_extract(p.event_json, '$.context.profile_ref') IS NULL
+                    OR json_extract(p.event_json, '$.context.profile_ref')
+                       IS NOT json_extract(c.event_json, '$.context.profile_ref'))""",
+            {"ids": json.dumps(parents), "now": now},
+        ).fetchall()
+        for (child,) in rows:
+            self._update_raw_privacy_tx(conn, child, "local_only", now, lock=True, record_override=record)
 
     def _restore_daily_search_controls(self, conn: sqlite3.Connection) -> int:
         """Enforce daily restrictions on both restored and previously indexed history visits."""
@@ -23178,6 +24124,8 @@ class HubStore:
     def rebuild_from_l0(self) -> dict[str, Any]:
         """Replay missing evidence, tombstones, and L0 privacy overrides in one validated transaction."""
         replayed = restored = replayed_privacy_overrides = 0
+        unsafe_legacy_identities: set[str] = set()
+        withheld: set[str] = set()
         # Read both durable ledgers within the same writer boundary as replay.
         # Never implicitly commit a caller's batch using executescript.
         with self._memory_change(), self._tx(True) as conn:
@@ -23204,6 +24152,13 @@ class HubStore:
                 replayed += 1
                 if choices.skip(conn, ev):
                     continue
+                if any(masked_identity(v) != v for v in (
+                    ev["id"], model.provenance.source_id, model.provenance.connector,
+                )):
+                    # A citation cannot be silently rebound to a masked ID.
+                    # Leave the original archive intact for local owner review.
+                    unsafe_legacy_identities.add(ev["id"])
+                    continue
                 ev_obs = int(model.t_observed or model.t_start or 0)
                 if model.id:
                     replayed_observed_at[model.id] = max(
@@ -23226,7 +24181,14 @@ class HubStore:
                         d for d in needed_digests if self.blobs.verify_blob_text(d) is None
                     ]
                     if missing_digests:
+                        # An earlier replay may have installed a safe derivative
+                        # of a legacy body. Never recreate its unmasked twin.
+                        original = _extract_title_and_body(ev)[1]
+                        protect_capture(ev)
                         body = _extract_title_and_body(ev)[1]
+                        if (body != original and existing_blob_row[0] in missing_digests
+                                and existing_blob_row[0] == hashlib.sha256(original.encode()).hexdigest()):
+                            withheld.add(ev["id"])
                         candidates_body = [body]
                         redacted_body, _ = redact_sensitive_text(body)
                         if redacted_body != body:
@@ -23265,11 +24227,6 @@ class HubStore:
                 # Never let a later connector poll implicitly undo it.
                 if ov_lock is None and target_tier != "shareable":
                     ov_lock = True
-                if was_existing and int(row["updated_at"] or 0) > ov_ts:
-                    continue
-                if not was_existing and replayed_observed_at.get(rid, 0) > ov_ts:
-                    # A newer L0 revision observed after this override takes precedence (fail closed).
-                    continue
                 cur_tier = str(row["privacy_tier"] or "local_only")
                 cur_lock: bool | None = None
                 try:
@@ -23279,6 +24236,13 @@ class HubStore:
                         cur_lock = priv_obj["locked"]
                 except ValueError:
                     cur_lock = None
+                later = int(row["updated_at"] or 0) if was_existing else replayed_observed_at.get(rid, 0)
+                if later > ov_ts:
+                    # A newer observation may narrow access. A collector's clock
+                    # cannot undo an owner restriction or release a lock.
+                    if not ov_lock or strictest_tier([target_tier, cur_tier]) != target_tier:
+                        continue
+                    ov_ts = later
                 if cur_tier == target_tier and (ov_lock is None or cur_lock == ov_lock):
                     continue
                 try:
@@ -23308,9 +24272,10 @@ class HubStore:
                     self._update_raw_privacy_tx(
                         conn, rid, "local_only", now_ms(), lock=True, record_override=False,
                     )
+            self._restrict_bookmark_receipts(conn, now_ms())
             restored -= self._restore_daily_search_controls(conn)
             conn.execute("DROP TABLE temp.rebuild_existing")
-            indexed = self._rebuild_raw_indexes(conn)
+            indexed = self._rebuild_raw_indexes(conn, withheld)
             if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise sqlite3.IntegrityError("Foreign key violation during raw rebuild")
             if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
@@ -23320,6 +24285,8 @@ class HubStore:
             "restored_raw_events": restored,
             "replayed_privacy_overrides": replayed_privacy_overrides,
             "skipped_alternate_ids": len(choices.skipped),
+            "skipped_sensitive_identities": len(unsafe_legacy_identities),
+            "withheld_sensitive_indexes": len(withheld),
             "ambiguous_source_identities": choices.ambiguous,
             "restricted_source_identities": len(choices.restrict),
             "revoked_source_identities": len(choices.revoked),
@@ -24572,7 +25539,7 @@ class HubStore:
             "elapsed_ms": round((time.monotonic() - start_mono) * 1000.0, 2),
         }
 
-    def _rebuild_raw_indexes(self, conn: sqlite3.Connection) -> int:
+    def _rebuild_raw_indexes(self, conn: sqlite3.Connection, withheld: set[str]) -> int:
         # Keep raw_events and its inbound foreign keys intact, including recording aliases,
         # review queues, cross-episode memberships and links with non-generated methods.
         conn.execute("DELETE FROM raw_fts")
@@ -24597,7 +25564,21 @@ class HubStore:
             desktop_context.strip_derived(event)
             event["anchors"] = current_anchors(event.get("anchors"), row["project"])
             digest = row["body_blob_sha256"]
-            body = str(self.blobs.get_text(digest)["text"]) if digest else row["body_text"]
+            body = str(self.blobs.get_text(digest)["text"]) if digest and row["id"] not in withheld else row["body_text"]
+            if row["id"] in withheld or any(
+                value and masked_identity(value) != value for value in (row["event_json"], body, row["title"])
+            ):
+                # A pre-firewall SQLite row is existing evidence. Preserve its
+                # source but never republish it into search, edges or snippets.
+                withheld.add(row["id"])
+                privacy = event.get("privacy") or {}
+                if (row["privacy_tier"] != "local_only" or not privacy.get("locked")
+                        or "secret" not in (privacy.get("pii_tags") or [])):
+                    self._update_raw_privacy_tx(
+                        conn, row["id"], "local_only", now, lock=True,
+                        tags=["secret"], record_override=False,
+                    )
+                continue
             self._index_raw_event(
                 conn, event, title=row["title"], full_body=body, tier=row["privacy_tier"],
                 has_blob=bool(digest),
@@ -25218,7 +26199,6 @@ class HubStore:
                     or 0
                 )
 
-        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
 
         mem_dir_for_health = (
             memory_root_dir(self.data_dir)

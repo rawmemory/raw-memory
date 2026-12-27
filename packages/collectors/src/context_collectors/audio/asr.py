@@ -10,6 +10,7 @@ Design goals:
 
 from __future__ import annotations
 
+import errno
 import gc
 import hashlib
 import ipaddress
@@ -211,6 +212,10 @@ class ASRResult:
         if self.audio_seconds <= 0:
             return 0.0
         return round((self.elapsed_ms / 1000.0) / self.audio_seconds, 4)
+
+
+class ASRDependencyError(RuntimeError):
+    """The model or decoder is unavailable before any audio is processed."""
 
 
 class AudioTranscriber(Protocol):
@@ -424,6 +429,7 @@ def decode_audio_to_pcm16k(
             est_wav_bytes = min(max_decoded_wav_bytes, est_wav_bytes)
         if free_bytes < min_free_disk_bytes or (free_bytes - est_wav_bytes) < min_free_disk_bytes:
             raise OSError(
+                errno.ENOSPC,
                 f"Insufficient free disk space for audio decode "
                 f"(free={free_bytes} bytes, estimated_wav={est_wav_bytes} bytes, "
                 f"required_headroom={min_free_disk_bytes} bytes)"
@@ -469,7 +475,7 @@ def decode_audio_to_pcm16k(
                 cmd.extend(["-fs", str(max_decoded_wav_bytes + 4096)])
             cmd.append(str(wav_path))
         else:
-            raise RuntimeError("Neither macOS `afconvert` nor `ffmpeg` is available to decode audio.")
+            raise ASRDependencyError("Neither macOS `afconvert` nor `ffmpeg` is available to decode audio.")
 
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if proc.returncode != 0:
@@ -689,7 +695,15 @@ class SenseVoiceASR:
 
     def transcribe_file(self, audio_path: Path) -> ASRResult:
         t0 = time.perf_counter()
-        self._ensure_loaded()
+        try:
+            self._ensure_loaded()
+        except Exception as exc:
+            # No input file has been opened. Even a partial native library load
+            # is a dependency failure, not evidence of damaged audio.
+            self.unload_models()
+            if isinstance(exc, (FileNotFoundError, PermissionError, ImportError, MemoryError)):
+                raise
+            raise ASRDependencyError("Local ASR model initialization failed") from exc
         try:
             samples, sr = decode_audio_to_pcm16k(audio_path)
             audio_seconds = len(samples) / float(sr) if sr > 0 else 0.0

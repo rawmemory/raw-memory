@@ -12,7 +12,7 @@
 
 <p align="center">
   <strong>你的完整上下文，都在聊天框之外。</strong><br />
-  把 Watch 录音、Mac 剪贴板、网页精读、窗口焦点、社区插件与 11 端 AI 对话留在本地 SQLite 与 Markdown 中，让每个 Agent 都能记住。
+  在 Mac 上采集录音、剪贴板、网页、窗口焦点和 AI 对话。你可以查原文、改 Markdown 记忆，也能让自己连接的助手接着用。
 </p>
 
 <p align="center">
@@ -31,18 +31,21 @@
 
 ---
 
-用 Obsidian 或文本编辑器修改一篇笔记，换个 AI 助手也能直接召回新内容，无需导入导出。按[互操作验证指南](docs/INTEROPERABILITY.md)试一次，还可以用 SHA-256 核对召回前后的文件内容。
+用 Obsidian 或文本编辑器改一篇笔记，换到另一个已连接的 AI 助手就能查到新内容，无需重新导入。按[互操作验证指南](docs/INTEROPERABILITY.md)试一次，还可以用 SHA-256 核对召回前后的文件内容。
 
-1. **在本机存储和检索。** 原始事件日志、SQLite 索引与整理后的记忆、Markdown 知识库和独立的加密私密库默认保存在本机。存储与检索无需厂商云服务。
+1. **在本机存储和检索。** 原始记录和 SQLite 检索索引保存在本机。切换到 Markdown 后，整理出的记忆和决策只以文件为准。旧库在迁移前沿用原格式。个人资料和凭据另存于加密私密库。存储与检索无需厂商云服务。
 2. **追溯记忆来源。** 记忆与决策通过 `evidence_ids` 关联原始证据，可以查看对话上下文和决策变更记录。
-3. **跨助手复用上下文。** [AI 对话历史](channels/ai-chat/README.md)支持 9 个本地增量来源和 4 类导出文件。网页归档默认仅本机可见。通过 [CLI 或 MCP 获取简报](docs/context-brief.md)，查看可见日程、阻塞和已确认决定。
+3. **选择来源和助手。** 开启需要的来源，在工作台「接入 Agent」中手动连接本机助手。无需先生成记忆卡，助手就能检索符合条件的原始记录，包括你[导入的 AI 对话](channels/ai-chat/README.md)。通过 [CLI 或 MCP 获取带出处的简报](docs/context-brief.md)，查看近期日程、阻塞和已确认决定。
 4. **分级授权。** 加密私密库用 AES-256-GCM 逐条加密。助手可直接读取 T1 字段，读取 T2 字段需经审批。T3 凭据可用于绑定域名的盲填等操作，助手看不到凭据明文。
+5. **按需开启连接器。** 主程序随附 13 个可选连接器，覆盖文件、日历、邮件和项目管理等来源。选好来源和采集范围再开启。[社区插件](docs/PLUGIN_SDK.md)在独立进程中运行。微信连接器独立提供，默认关闭，主安装包和安装脚本均不捆绑。你也可以直接[手动导入有权使用的对话](channels/chat/README.md)。
+
+你可以暂停采集，也可以排除网站或会话。排除只影响后续采集，已保存的内容可另行撤回。升级后，历史受限记录继续受保护。安装或开启采集不会自动连接助手，也不会把历史记录上传到云端。
 
 ### 哪些内容可能离开设备
 
 - **助手推理。** 你接入的助手会收到请求召回的上下文。即使 CLI 或 MCP 服务运行在本机，使用云端模型的助手也可能把片段发给模型提供商。
-- **记忆整理。** AutoDream 可通过你配置的执行器把摘要交给云端轻量模型。定时整理默认开启，`auto` 模式可自动选用已有的云端模型 CLI。可按[安装指南](docs/AGENT_INSTALL.md)核对执行器或改为手动整理。
-- **远程访问。** [Remote MCP](packages/hub/src/context_hub/remote_mcp.py) 需主动开启。云端隐私隔离机制（Hard Cloud Privacy Wall）会拦截 `local_only` 记录和加密私密库中的密钥等敏感内容。获授 `knowledge:read` 权限的客户端可查询 Markdown 笔记摘要。文件夹同步由你选择的存储服务决定。
+- **记忆整理。** 请在「今天」检查 AutoDream 定时任务。新装 Mac 独立版需手动开启，其他安装方式可能已设为每天运行。`auto` 模式仅使用你手动接入的助手或配置在本机回环地址的模型服务。已连接的助手可能使用云端模型。直接调用远程模型需要单独选择，整理时会排除仅供本机助手使用的记录。可按[安装指南](docs/AGENT_INSTALL.md)切换为手动整理。
+- **远程访问。** [Remote MCP](packages/hub/src/context_hub/remote_mcp.py) 需要单独授权。远程客户端无法读取限定设备的记录、历史受限内容或加密私密库中的密钥。获授 `knowledge:read` 权限的客户端可查询 Markdown 笔记摘要。文件夹同步由你选择的存储服务决定。
 
 ### 历史端到端答题准确率
 
@@ -73,24 +76,29 @@
 
 ## 快速安装
 
-### 方式 1 · 复制一段话给你的 AI Agent 自动安装并初始化（推荐）
+### 直接安装 Mac 版
 
-把下面这段话粘贴给 **Claude Code、Cursor、Codex、Antigravity 或 Windsurf**，让助手安装 Raw Memory 并按当前客户端的默认方式接入。
+如果你的 Mac 使用 Apple 芯片并运行 macOS 14 或更新系统，可在[下载页](https://rawmemory.app/zh/beta)选择已开放下载的独立版。将 **Raw Memory Standalone.app** 拖入「应用程序」，弹出磁盘映像，再启动应用。它已带有引擎。先试用样例，再按需开启数据源、手动连接助手。
+
+升级或换机前，请先退出旧应用、停止写入同一个库的引擎与定时任务，再备份整个资料库。请将 Markdown 文件、隐藏清单 `memory/.raw-memory-manifest.json` 和原始记录一起保存在同一份备份里。只复制 `.md` 仍能阅读文字，但助手需要核对引用才能使用有依据的卡片。恢复时请用完整备份，避免用旧清单覆盖新库。
+
+若以前同时使用过 Markdown 和旧版时间线，可在「记忆全景 → 记忆目录」选择「核对旧版手记」。有些原文可能是你曾经主动移除的内容，只有逐条确认保存才会生成 Markdown 卡片。
+
+### 命令行方式 1 · 复制一段话给你的 AI Agent 协助安装
+
+把下面这段话粘贴给 **Claude Code、Cursor、Codex、Antigravity 或 Windsurf**，让助手核对安装，再由你选择是否接入。
 
 ```text
-请帮我下载、安装并初始化 Raw Memory，按 https://rawmemory.app/agent-install.md 或 https://github.com/rawmemory/raw-memory 仓库中的 docs/AGENT_INSTALL.md 操作。检查本地引擎，完成首次同步，按默认配置接入当前助手，并告诉我实际验证了哪种模式。先说明哪些模型会收到上下文，再引导我生成首批记忆、配置后续维护方式，并告诉我如何打开本地工作台。
+请按 https://rawmemory.app/agent-install.md 或 https://github.com/rawmemory/raw-memory 的 docs/AGENT_INSTALL.md 核对安装脚本。优先复用已有的 Raw Memory，缺失时再安装。先用隔离样本验证召回和原文，告诉我验证结果，并指出在哪里手动连接当前助手。导入私人记录前，请与我确认来源和日期范围。生成首批记忆或开启定时整理前，说明哪些内容会发给哪个模型，等我选择。告诉我如何打开本地工作台。
 ```
 
 > 审查完整的非破坏性执行步骤：**[`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)** · **[`rawmemory.app/agent-install.md`](https://rawmemory.app/agent-install.md)**
 
-### 方式 2 · 终端一行命令安装（macOS 14+ Apple Silicon）
+### 命令行方式 2 · 在终端安装并核对校验值（macOS 14+）
 
-```bash
-curl -fsSL https://rawmemory.app/install | bash
-```
+按[安装指南的第一步](docs/AGENT_INSTALL.md)检查现有环境。首次安装会先核对脚本的 SHA-256，再安装独立的 Python 3.12 运行目录和浏览器扩展。Apple 芯片 Mac 还会把菜单栏应用放入 `~/Applications`。这个流程会跳过剪贴板伴侣、录音 Skill 和后台任务注册。
 
-- 安装器将独立的 Python 3.12 运行时放在 `~/.local/share/context-hub-v2/runtime`，同时安装 `Raw Memory.app`、`Read for Agent` 浏览器扩展和脱敏诊断工具 `rawmemory-diagnostics`，也可能注册夜间 AutoDream 任务。
-- 完整 6 步核心试用清单、手动下载包与反馈入口见 **[`rawmemory.app/beta`](https://rawmemory.app/beta)**。
+已安装命令行工具时，可用 `raw-memory upgrade --check` 查询版本。使用独立 Mac 应用时，请在[下载页](https://rawmemory.app/zh/beta)查看对应的签名版本。
 
 ---
 
@@ -100,18 +108,18 @@ curl -fsSL https://rawmemory.app/install | bash
 
 ```text
 X for Agent 基础采集矩阵 + 开放社区连接器总线
-  ├─ AI 会话（9 个增量来源，4 类文件导入）    ├─ Record for Agent (iOS/Watch + 本地 SenseVoice Skill)
+  ├─ AI 会话（10 个增量来源，4 类文件导入）   ├─ Record for Agent (iOS/Watch + 本地 SenseVoice Skill)
   ├─ Clip for Agent (macOS 剪贴板, PNG 无损)  ├─ Read for Agent (Chrome/Arc/Safari + MV3 Defuddle + Blind Fill)
-  ├─ Focus for Agent (0ms macOS 焦点停留)     ├─ Vault for Agent (AES-256-GCM T1/T2/T3 + Touch ID 审批)
+  ├─ Focus for Agent (macOS 活跃窗口)        ├─ Vault for Agent (AES-256-GCM T1/T2/T3 + Touch ID 审批)
   └─ Community Connectors (.rmplugin 独立插件进程 → 开放总线 POST /api/v2/events/batch)
                        │
                        ▼
 Raw Memory 引擎: L0 raw/ (不可变原档) + L0.5 blobs/
-              ──► hub.sqlite3（L1 FTS5 与可选向量索引、整理后的记忆及证据关系）
-              ──► Project Profiles (项目静态档案 & Live Status Pointers)
-              ──► L2 Episodes + Wiki v6 + Feed Diffs + markdown/ (≤200 行 MEMORY.md / projects / daily)
-              ──► L3 Bi-Temporal Decisions & Personal Memories (支持 supersede / retract / ±1 问答证据窗)
-              ──► L4 7-Tool Compact MCP (`raw-memory mcp --profile compact`) + Debug Workbench (:8765)
+              ──► hub.sqlite3（全文检索、可选向量索引、会话与证据关系）
+              ──► memory/（可以直接编辑的 Markdown 记忆、项目档案与决策）
+              ──► memory/MEMORY.md（当前记忆卡片索引，最多 200 行）
+              ──► 核对原文、撤回记录和决策更新
+              ──► 工作台（:8765）、命令行与手动连接的本机 Agent（MCP 或 Skill）
 ```
 
 ---
@@ -125,7 +133,7 @@ Raw Memory 引擎: L0 raw/ (不可变原档) + L0.5 blobs/
 | 📊 评测与调试 | **`Raw Memory Eval`** | [`packages/eval/`](packages/eval/) · `raw-memory-eval` | ✅ 运行中 | 本地调试工作台（`:8765`）、接入 Agent Studio、Feed Diffs、LoCoMo / LongMemEval / RFC-0003 反身性基准 |
 | 🔐 私密库 | **`Vault for Agent`** | [`packages/vault/`](packages/vault/README.md) · `raw-vault` | ✅ 已落地 | 逐条 AES-256-GCM 加密孤岛、T1/T2/T3 分级 Broker、Touch ID 审批、域名绑定 Blind Fill 与脱敏盲执行 |
 | 🌐 浏览器 | **`Read for Agent`** | [`extensions/browser/`](extensions/browser/README.md) + `browser.py` | ✅ 已落地 | WAL 无锁浏览历史 + MV3 v0.5.0 Defuddle 正文提纯、3 层有效停留、隐私防火墙与 Vault Blind Fill |
-| 🤖 AI 会话 & 焦点 | `ai_chat` & `Focus` | [来源清单](channels/ai-chat/README.md) · [采集器](packages/collectors/src/context_collectors/) | ✅ 已落地 | 9 个本地 AI 会话增量采集来源（No-Echo），另支持 4 类归档文件导入，以及窗口焦点、剪贴板和音频采集 |
+| 🤖 AI 会话 & 焦点 | `ai_chat` & `Focus` | [来源清单](channels/ai-chat/README.md) · [采集器](packages/collectors/src/context_collectors/) | ✅ 已落地 | 10 个本地 AI 会话增量采集来源（No-Echo），另支持 4 类归档文件导入，以及窗口焦点、剪贴板和音频采集 |
 | 🔌 社区连接器 | **`Connector Plugins`** | [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md) | ✅ 已落地 | 类似 Magpie 的开放 `.rmplugin` 协议、Zip-Slip 校验、社区 `registry.json` 目录订阅与脚手架工具链 |
 | 🎙️ 语音配套 | **[`Record for Agent`](https://apps.apple.com/us/app/record-for-agent/id6831018336)** | iOS/watchOS + [`record-for-agent-skill`](https://github.com/rawmemory/record-for-agent-skill) | ✅ 已上线 (`v1.1.3`) | Watch/iPhone 免费录音（原生 iCloud Drive 直存 + 手表后台 AAC）+ 开源零 API SenseVoice-Small / 3D-Speaker 离线声纹分轨 Skill |
 
@@ -150,7 +158,7 @@ LongMemEval-S 的检索延迟取决于引擎配置。以下两项均不含模型
 
 ## 接入 AI 助手
 
-在本地工作台打开「接入 Agent」。`main` 上的 [11 个接入预设](docs/AGENT_INSTALL.md)中，9 个默认使用 CLI Skill，2 个默认使用 Lite MCP。支持自动写入 MCP 配置的有 9 个，DeepSeek Harness 和 WorkBuddy 需要手动配置 MCP。
+在本地工作台打开「接入 Agent」，选中一个客户端，核对配置后点连接。新开一个对话，验证能否召回。`main` 上的 [11 个接入预设](docs/AGENT_INSTALL.md)中，9 个默认使用 CLI Skill，2 个默认使用 Lite MCP。支持自动写入 MCP 配置的有 9 个，DeepSeek Harness 和 WorkBuddy 需要手动配置 MCP。
 
 ## 源码开发快速开始
 

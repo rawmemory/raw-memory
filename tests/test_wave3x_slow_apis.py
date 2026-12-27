@@ -16,6 +16,7 @@ Covers:
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -190,15 +191,16 @@ def test_p0_chat_feed_lookup_uses_pk_and_partial_feed_index_and_avoids_write_loc
         assert r_404.status_code == 404
         assert tx_calls == [False], f"404 delete should only read-lookup, got tx_calls={tx_calls}"
 
-        # Privacy toggle updates all chunks cleanly
+        # Stale clients cannot mutate an entire feed through the retired route.
+        before = client.get("/api/channels/chat/feeds").json()["articles"]
+        tx_calls.clear()
         r_priv = client.post(
             "/api/channels/chat/feed/privacy",
             json={"target_id": art_id, "surface": "articles", "tier": "local_only"},
         )
-        assert r_priv.status_code == 200
-        assert r_priv.json()["updated"] == 2
-        feeds_after_priv = client.get("/api/channels/chat/feeds").json()
-        assert feeds_after_priv["articles"][0]["privacy_tier"] == "local_only"
+        assert r_priv.status_code == 410
+        assert True not in tx_calls
+        assert client.get("/api/channels/chat/feeds").json()["articles"] == before
 
         # Delete stitched article resolves in RO tx first, then deletes matched PKs in write tx
         tx_calls.clear()
@@ -444,6 +446,38 @@ def test_p1_timeline_memory_episode_seek_md_cache_and_ep_sql_parity(
         assert r3.json()["summary"]["memories_active"] == 2
         assert r3.json()["summary"]["kind_counts"]["preference"] == 1
     store.close()
+
+
+def test_timeline_refreshes_preserved_mtime_and_scheduled_cards(tmp_path, monkeypatch):
+    monkeypatch.setenv("RAW_MEMORY_DISABLE_WARMUP", "1")
+    root = tmp_path / "timeline"
+    store = HubStore(root, initialize_memory=True)
+    store.close()
+    ms = MarkdownMemoryStore(memory_root_dir(root))
+    original = ms.upsert_card(kind="fact", title="Draft", body="OLD EDITION")
+    start = now_ms() + 60_000
+    ms.upsert_card(kind="fact", title="Scheduled", body="LATER EDITION", valid_at_ms=start)
+    monkeypatch.setattr("context_hub.md_memory.now_ms", lambda: start - 1)
+    app = create_workbench_app(root, enable_plugin_scheduler=False)
+    with TestClient(app) as client:
+        def timeline():
+            response = client.get("/api/timeline/memory", params={"range": "all", "kind": "all"})
+            assert response.status_code == 200
+            return response.json()
+
+        cold = timeline()
+        assert cold["summary"]["memories_active"] == 1
+        assert "OLD EDITION" in str(cold) and "LATER EDITION" not in str(cold)
+        monkeypatch.setattr("context_hub.md_memory.now_ms", lambda: start)
+        assert timeline()["summary"]["memories_active"] == 2
+
+        path = ms.root / original.rel_path
+        st = path.stat()
+        path.write_bytes(path.read_bytes().replace(b"OLD EDITION", b"NEW EDITION"))
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        refreshed = timeline()
+        assert "NEW EDITION" in str(refreshed) and "OLD EDITION" not in str(refreshed)
+        assert "LATER EDITION" in str(refreshed)
 
 
 # ---------------------------------------------------------------------------

@@ -10,9 +10,8 @@ import re
 import secrets
 import sqlite3
 import stat
-import threading
-from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
@@ -25,9 +24,17 @@ from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+from . import __version__
 from .agent_pause import paused, paused_result
 from .atomic_io import atomic_write_text, read_json_dict_safe
-from .browser_ingest import EXTENSION_ORIGINS, prepare_events
+from .browser_ingest import (
+    EXTENSION_ORIGINS,
+    REVERSIBLE_KINDS,
+    RecentBrowserUndo,
+    legacy_undo_origin,
+    prepare_events,
+    undo_binding,
+)
 from .context_http import check_query
 from .context_stream import RawContext, Scope
 from .curation_rules import (
@@ -56,7 +63,7 @@ from .models import (
     RawEventIn,
     now_ms,
 )
-from .privacy import redact_agent_payload, sanitize_browser_source_id
+from .privacy import redact_agent_payload
 from .store import HubStore, HubStoreError
 
 logger = logging.getLogger(__name__)
@@ -345,7 +352,7 @@ def seed_demo_data(store: HubStore) -> dict[str, Any]:
             project="context-os",
             content={
                 "title": "散步灵感 · 整理算力架构讨论",
-                "text": "我们不要在 Hub 里内置付费 API Key 跑摘要，改成 Agent-as-Curator，直接让用户已有的 Antigravity、Codex 或 WorkBuddy 来拉队列按规则整理。",
+                "text": "我们之前定的是让 Hub 调用本地 Ollama 或外部 API 跑摘要。现在不要在 Hub 里内置付费 API Key 跑摘要，改成 Agent-as-Curator，直接让用户已有的 Antigravity、Codex 或 WorkBuddy 来拉队列按规则整理。",
                 "lang": "zh",
             },
             provenance={
@@ -455,12 +462,12 @@ def seed_demo_data(store: HubStore) -> dict[str, Any]:
                         "project": "context-os",
                         "topic": "记忆整理算力策略",
                         "statement": "旧方案：在 Hub 服务端内置本地 Ollama 或外部 LLM API Key 自动跑摘要。",
-                        "authority": "assistant_suggested",
+                        "authority": "user_confirmed",
                         "valid_at": base - 3_600_000,
                         "evidence_ids": ["ev_demo_voice_01"],
                     }
                 ],
-                notes="Initial baseline before user confirmation",
+                notes="Prior decision, replaced by the later instruction",
             ),
             allow_local_only=True,
         )
@@ -510,11 +517,11 @@ def create_app(
     *,
     allow_loopback_owner: bool = True,
 ) -> FastAPI:
-    store = HubStore(data_dir)
+    store = HubStore(data_dir, initialize_memory=True)
     owner_token = _load_or_create_token(data_dir, "owner")
     agent_token = _load_or_create_token(data_dir, "agent")
 
-    app = FastAPI(title="Context Hub v2", version="0.2.0")
+    app = FastAPI(title="Context Hub v2", version=__version__)
     app.state.store = store
     app.state.owner_token = owner_token
     app.state.agent_token = agent_token
@@ -530,7 +537,9 @@ def create_app(
         ],
         allow_origin_regex=r"^(chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$",
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "Accept", "X-RawMemory-Extension-Token"],
+        allow_headers=[
+            "Authorization", "Content-Type", "Accept", "X-RawMemory-Extension-Token", "X-RawMemory-Revoke-Token",
+        ],
     )
     app.add_middleware(LocalhostSecurityMiddleware)
 
@@ -572,101 +581,8 @@ def create_app(
         )
         return JSONResponse(status_code=500, content={"detail": "database_error"})
 
-    # Bounded, TTL-expiring per-origin ownership ledger for unpaired `--store` browser
-    # extensions (mirroring Workbench Wave 3U-6). Grants strictly self-revoke capability
-    # for `browser/browser-mv3` events newly created by that exact extension Origin via
-    # `POST /api/v2/events` or `POST /api/v2/events/batch` within the 15-minute Undo window.
-    _ext_self_revoke_ttl_ms = 900_000
-    _ext_self_revoke_max_origins = 16
-    _ext_self_revoke_max_per_origin = 512
-    ext_recent_ingests_lock = threading.Lock()
-    ext_recent_ingests: OrderedDict[str, OrderedDict[str, int]] = OrderedDict()
+    recent_browser = RecentBrowserUndo(lambda: now_ms())
     ext_pairing_path = Path(data_dir).expanduser() / "vault" / "extension_pairing.json"
-
-    def _prune_recent_ext_ingests_locked(now_val: int) -> None:
-        cutoff = now_val - _ext_self_revoke_ttl_ms
-        empty_origins: list[str] = []
-        for orig_key, bucket in ext_recent_ingests.items():
-            while bucket:
-                oldest_sid, oldest_ts = next(iter(bucket.items()))
-                if oldest_ts >= cutoff:
-                    break
-                bucket.pop(oldest_sid, None)
-            if not bucket:
-                empty_origins.append(orig_key)
-        for orig_key in empty_origins:
-            ext_recent_ingests.pop(orig_key, None)
-
-    def _record_recent_ext_browser_ingest(
-        origin_hdr: str,
-        created_sids: list[str],
-        updated_sids: list[str],
-    ) -> None:
-        clean_origin = (origin_hdr or "").strip()
-        if not clean_origin or not _EXTENSION_ORIGIN_RE.fullmatch(clean_origin):
-            return
-        if not created_sids and not updated_sids:
-            return
-        orig_key = clean_origin.lower()
-        now_val = now_ms()
-        with ext_recent_ingests_lock:
-            _prune_recent_ext_ingests_locked(now_val)
-            for sid in created_sids:
-                csid = sanitize_browser_source_id(str(sid or "")).strip()
-                if not csid:
-                    continue
-                bucket = ext_recent_ingests.get(orig_key)
-                if bucket is None:
-                    while len(ext_recent_ingests) >= _ext_self_revoke_max_origins:
-                        ext_recent_ingests.popitem(last=False)
-                    bucket = OrderedDict()
-                    ext_recent_ingests[orig_key] = bucket
-                bucket[csid] = now_val
-                bucket.move_to_end(csid)
-                while len(bucket) > _ext_self_revoke_max_per_origin:
-                    bucket.popitem(last=False)
-                ext_recent_ingests.move_to_end(orig_key)
-            # Updates refresh TTL ONLY for the origin that already created the source_id
-            # (never transfer or hijack ownership of pre-existing or another origin's events).
-            bucket = ext_recent_ingests.get(orig_key)
-            if bucket is not None:
-                for sid in updated_sids:
-                    csid = sanitize_browser_source_id(str(sid or "")).strip()
-                    if csid and csid in bucket:
-                        bucket[csid] = now_val
-                        bucket.move_to_end(csid)
-                        ext_recent_ingests.move_to_end(orig_key)
-
-    def _can_self_revoke_browser_event(origin_hdr: str, source_id: str) -> bool:
-        clean_origin = (origin_hdr or "").strip()
-        if not clean_origin or not _EXTENSION_ORIGIN_RE.fullmatch(clean_origin):
-            return False
-        csid = sanitize_browser_source_id(str(source_id or "")).strip()
-        if not csid:
-            return False
-        now_val = now_ms()
-        with ext_recent_ingests_lock:
-            _prune_recent_ext_ingests_locked(now_val)
-            bucket = ext_recent_ingests.get(clean_origin.lower())
-            if not bucket:
-                return False
-            ts = bucket.get(csid)
-            return ts is not None and (now_val - ts) <= _ext_self_revoke_ttl_ms
-
-    def _consume_recent_ext_browser_ingest(origin_hdr: str, source_id: str) -> None:
-        clean_origin = (origin_hdr or "").strip()
-        if not clean_origin:
-            return
-        csid = sanitize_browser_source_id(str(source_id or "")).strip()
-        if not csid:
-            return
-        orig_key = clean_origin.lower()
-        with ext_recent_ingests_lock:
-            bucket = ext_recent_ingests.get(orig_key)
-            if bucket is not None:
-                bucket.pop(csid, None)
-                if not bucket:
-                    ext_recent_ingests.pop(orig_key, None)
 
     def _load_extension_pairing() -> dict[str, Any]:
         if ext_pairing_path.is_symlink():
@@ -781,7 +697,7 @@ def create_app(
     # ---------------- Health & Stats ----------------
     @app.get("/api/v2/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "version": "0.2.0", "data_dir": str(data_dir)}
+        return {"status": "ok", "version": __version__, "data_dir": str(data_dir), "device_bound_supported": True}
 
     @app.get("/api/v2/context/health")
     def context_health(role: str = Depends(resolve_role)) -> dict[str, Any]:
@@ -900,17 +816,13 @@ def create_app(
     ) -> dict[str, Any]:
         origin_hdr = request.headers.get("origin", "")
         validated = prepare_events([event], store, origin_hdr)
-        res = store.ingest_event(validated[0])
-        if (
-            role == "extension"
-            and validated[0].source == "browser"
-            and validated[0].provenance.connector == "browser-mv3"
-        ):
-            st_key = str(res.get("status") or "")
-            if st_key == "created":
-                _record_recent_ext_browser_ingest(origin_hdr, [validated[0].provenance.source_id], [])
-            elif st_key == "updated":
-                _record_recent_ext_browser_ingest(origin_hdr, [], [validated[0].provenance.source_id])
+        binding = undo_binding(origin_hdr, request.headers.get("x-rawmemory-revoke-token"))
+        legacy_origin = legacy_undo_origin(request.headers, _load_extension_pairing) if role == "extension" else ""
+        item = validated[0]
+        res = store.ingest_event(item, _browser_undo=binding)
+        if (legacy_origin and res["status"] == "created" and item.source == "browser"
+                and item.provenance.connector == "browser-mv3" and item.kind in REVERSIBLE_KINDS):
+            recent_browser.record(legacy_origin, [(item.provenance.source_id, res["event"]["id"])])
         return res
 
     @app.post("/api/v2/events/batch", status_code=201)
@@ -919,39 +831,17 @@ def create_app(
         request: Request,
         role: str = Depends(require_owner_or_extension),
     ) -> dict[str, Any]:
-        origin_hdr = request.headers.get("origin", "")
-        validated = prepare_events(body.events, store, origin_hdr)
-        if role != "extension":
-            return store.ingest_batch(validated)
-        counts = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
-        touched_episodes: set[str] = set()
-        created_browser_sids: list[str] = []
-        updated_browser_sids: list[str] = []
-        for item in validated:
-            try:
-                res = store.ingest_event(item, write_l0=True, sync_md=False)
-            except HubStoreError as exc:
-                if exc.status == 410:
-                    counts["deleted_skipped"] += 1
-                    continue
-                raise
-            st_key = str(res.get("status") or "existing")
-            counts[st_key] = counts.get(st_key, 0) + 1
-            counts["links_created"] += res.get("links_created", 0)
-            if res.get("episode_id"):
-                touched_episodes.add(res["episode_id"])
-            if (
-                st_key in ("created", "updated")
-                and item.source == "browser"
-                and item.provenance.connector == "browser-mv3"
-            ):
-                if st_key == "created":
-                    created_browser_sids.append(item.provenance.source_id)
-                else:
-                    updated_browser_sids.append(item.provenance.source_id)
-        if created_browser_sids or updated_browser_sids:
-            _record_recent_ext_browser_ingest(origin_hdr, created_browser_sids, updated_browser_sids)
-        return {**counts, "episodes_touched": len(touched_episodes)}
+        origin = request.headers.get("origin", "")
+        validated = prepare_events(body.events, store, origin)
+        binding = undo_binding(origin, request.headers.get("x-rawmemory-revoke-token"))
+        legacy_origin = legacy_undo_origin(request.headers, _load_extension_pairing) if role == "extension" else ""
+        if not legacy_origin:
+            return store.ingest_batch(validated, _browser_undo=binding)
+        created: list[tuple[str, str]] = []
+        try:
+            return store.ingest_batch(validated, _legacy_created=created)
+        finally:
+            recent_browser.record(legacy_origin, created)
 
     @app.get("/api/v2/events/{raw_id}")
     def get_event(raw_id: str, role: str = Depends(resolve_role)) -> dict[str, Any]:
@@ -978,33 +868,23 @@ def create_app(
         request: Request,
         role: str = Depends(require_owner_or_extension),
     ) -> dict[str, Any]:
-        origin_hdr = (request.headers.get("origin") or "").strip()
-        origin_low = origin_hdr.lower()
-        used_self_revoke = False
-        if role == "extension" or origin_low.startswith(EXTENSION_ORIGINS):
+        origin = request.headers.get("origin", "").strip().lower()
+        if role == "extension" or origin.startswith(EXTENSION_ORIGINS):
             if body.source != "browser" or body.connector != "browser-mv3":
-                raise HTTPException(
-                    status_code=403,
-                    detail="Extension origins can only revoke browser captures",
-                )
-            has_ext_token_hdr = "x-rawmemory-extension-token" in request.headers
-            pairing = _load_extension_pairing()
-            is_paired_origin = bool(
-                pairing.get("paired")
-                and origin_low == str(pairing.get("extension_origin") or "").strip().lower()
-            )
-            if (
-                not has_ext_token_hdr
-                and not is_paired_origin
-                and _can_self_revoke_browser_event(origin_hdr, body.source_id)
-            ):
-                used_self_revoke = True
-            else:
+                raise HTTPException(status_code=403, detail="Extension origins can only revoke browser captures")
+            if "x-rawmemory-extension-token" in request.headers:
                 _verify_paired_extension(request)
-        res = store.delete_raw_by_source(body.source, body.connector, body.source_id)
-        if used_self_revoke and res.get("deleted"):
-            _consume_recent_ext_browser_ingest(origin_hdr, body.source_id)
-        return res
+            else:
+                binding = undo_binding(origin, request.headers.get("x-rawmemory-revoke-token"))
+                if binding and (result := store.undo_browser_capture(body.source_id, binding)):
+                    return result
+                legacy_origin = legacy_undo_origin(request.headers, _load_extension_pairing)
+                if result := recent_browser.undo(store, legacy_origin, body.source_id):
+                    return result
+                raise HTTPException(status_code=403, detail="Use the original capture receipt or Workbench to delete.")
+        elif "x-rawmemory-revoke-token" in request.headers or "x-rawmemory-extension-token" in request.headers:
+            raise HTTPException(status_code=403, detail="Extension origin required")
+        return store.delete_raw_by_source(body.source, body.connector, body.source_id)
 
     @app.patch("/api/v2/events/{raw_id}/privacy")
     def patch_event_privacy(
@@ -1200,6 +1080,14 @@ def create_app(
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         guard_agent_write(role)
+        try:
+            return _write_memory(body, role)
+        except (HubStoreError, sqlite3.OperationalError):
+            # A newly paused agent must not receive details from a failed write.
+            guard_agent_write(role)
+            raise
+
+    def _write_memory(body: MemoryCurationIn, role: str) -> dict[str, Any]:
         from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
 
         if is_markdown_memory_active(data_dir):
@@ -1212,9 +1100,15 @@ def create_app(
                 tags=body.tags,
                 evidence_ids=body.evidence_ids,
                 author=role,
+                check_agent_pause=(role == "agent"),
             )
+            if role == "agent" and saved.get("paused"):
+                raise HTTPException(status_code=423, detail="Agent access is paused")
             return paused_result() if role == "agent" and paused(data_dir) else view(saved, role)
-        saved_sql = store.save_manual_memory(body, author=role, allow_local_only=(role == "owner"))
+        # The legacy API writes an existing citation directly, without remember_from_agent.
+        with store.batch_write() if role == "agent" else nullcontext():
+            guard_agent_write(role)
+            saved_sql = store.save_manual_memory(body, author=role, allow_local_only=(role == "owner"))
         return paused_result() if role == "agent" and paused(data_dir) else view(saved_sql, role)
 
     # ---------------- Unified Hybrid Search & Related ----------------

@@ -134,6 +134,10 @@
       "required": ["tier"],
       "properties": {
         "tier": {"enum": ["local_only", "redacted", "shareable"]},
+        "device_bound": {
+          "type": "boolean",
+          "description": "When true, exclude this record from remote delivery even if its tier permits connected agents on this device. Absence or false does not grant access."
+        },
         "locked": {"type": "boolean"},
         "pii_tags": {"type": "array", "items": {"type": "string"}}
       }

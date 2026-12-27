@@ -160,11 +160,18 @@ const dom = new JSDOM(payload.html, {
   const w = dom.window;
   await new Promise((r) => setTimeout(r, 120));
   await w.loadOnboardingState(true);
+  await w.openOnboardingOverlay(4);
+  const state=w.eval('ONBOARDING_STATE');
+  state.summary={total_events:1};
+  await w._obRunFirstExtraction();
+  const unavailable=state.extractStatusText;
+  const noPending=!state.extractRunning && state.extractPollTimer === null;
+  w.closeOnboardingOverlay(false);
   await w.loadSkillsLibrary(true);
   await w.loadKnowledgeStatusBadge();
   await w.loadVaultPageFull('wiki/a.md');
   await new Promise((r) => setTimeout(r, 40));
-  console.log(JSON.stringify({ errs: w.__errs }));
+  console.log(JSON.stringify({ errs: w.__errs, unavailable, noPending }));
   dom.window.close();
 })().catch((e) => {
   console.error(e);
@@ -173,6 +180,8 @@ const dom = new JSDOM(payload.html, {
 """
     res = _run_jsdom(tmp_path, "boot_no_fetch", script)
     assert res["errs"] == []
+    assert "未开始提取" in res["unavailable"]
+    assert res["noPending"] is True
 
 
 def test_wave3w_p0_1_svg_escaping_and_png_onerror_blob_revoke_jsdom(tmp_path: Path) -> None:
@@ -608,6 +617,38 @@ const dom = new JSDOM(payload.html, {
   const badgeEl = w.document.querySelector('[data-kn-overflow-badge="1"]');
   const badgeText = badgeEl ? badgeEl.textContent.trim() : '';
 
+  // Rendering a second time with the same off-screen selection must not
+  // regenerate the 160-node layout. Use real physics across multiple frames.
+  const atlas = w.eval('_KN_ATLAS');
+  const firstNodes = atlas.nodes;
+  w.renderKnowledge();
+  const reusedLayout = firstNodes === atlas.nodes;
+  const canvas = w.document.getElementById('knAtlasCanvas');
+  const ctx = new Proxy({measureText: (t) => ({width: String(t).length * 7})},
+    {get: (obj, key) => obj[key] ?? (() => {})});
+  canvas.getContext = () => ctx;
+  canvas.getBoundingClientRect = () => ({x:0, y:0, width:500, height:600, left:0, top:0});
+  const focus = atlas.pages.findIndex((p) => p.rel_path === KN_STATE.vaultSelectedPath);
+  w._knAtlasFlyTo(focus);
+  const draw = w._knAtlasDrawFrame;
+  let frames = 0;
+  while (frames < 240 && draw()) frames++;
+  const target = atlas.nodes[focus];
+  const distance = Math.hypot(target.x * atlas.scale + atlas.panX, target.y * atlas.scale + atlas.panY);
+  const focusedAfterSettle = distance < 1 && frames > 0 && frames < 240;
+
+  // A change outside the first few notes, even with identical counts, is real.
+  pages[239].title = 'Renamed at the end';
+  edges[0] = [0, 239];
+  const invalidated = w._knAtlasSyncData(ov) && atlas.allPages[239].title === pages[239].title
+    && atlas.allPages[239]._deg === 1;
+  w._knAtlasFlyTo(atlas.pages.findIndex((p) => p.rel_path === KN_STATE.vaultSelectedPath));
+  canvas.dispatchEvent(new w.WheelEvent('wheel', {deltaY: 9, cancelable:true}));
+  const afterWheel = [atlas.targetScale, atlas.targetPanX, atlas.targetPanY];
+  for (let i = 0; i < 180 && draw(); i++) { /* finish settling */ }
+  const manualPreserved = afterWheel[0] === atlas.targetScale &&
+    afterWheel[1] === atlas.targetPanX && afterWheel[2] === atlas.targetPanY;
+
   // Switch to list mode and verify all 240 pages remain accessible
   KN_STATE.vaultViewMode = 'list';
   w.renderKnowledge();
@@ -616,6 +657,7 @@ const dom = new JSDOM(payload.html, {
   console.log(JSON.stringify({
     errs: w.__errs,
     atlasStats,
+    reusedLayout, focusedAfterSettle, distance, invalidated, manualPreserved,
     badgeText,
     listRowCount,
   }));
@@ -636,184 +678,237 @@ const dom = new JSDOM(payload.html, {
     assert st["hasMap0"] is True
     assert "160" in res["badgeText"] and "240" in res["badgeText"]
     assert res["listRowCount"] == 240
+    assert res["reusedLayout"], res
+    assert res["focusedAfterSettle"], res["distance"]
+    assert res["invalidated"]
+    assert res["manualPreserved"]
 
 
 def test_wave3w_p1_5_onboarding_poll_leak_hidden_pause_and_tab_trap_jsdom(tmp_path: Path) -> None:
     script = r"""
 const fs = require('fs');
+const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 const payload = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
 
-let runNowCalls = 0;
-let runNowDefer = null;
-let runNowMode = 'defer';
-let dreamConfigCalls = 0;
-let dreamConfigDefer = null;
-
+const reply = (body, status = 200) => ({
+  ok: status === 200, status, json: async () => body,
+  headers: {get: k => k.toLowerCase() === 'retry-after' ? '0' : ''},
+});
+let starts = 0, progress = 0, scans = 0, writes = 0;
+let run, readProgress, progressSignal;
+let retryState = false, stateRetries = 0;
+const docState = {completed:false, dismissed:false, should_auto_show:false, current_step:4, summary:{total_events:12}};
+const accepted = () => reply({accepted:true, manual_request_id:'demo-current'});
 const dom = new JSDOM(payload.html, {
-  url: 'http://127.0.0.1:8765/#today',
-  runScripts: 'dangerously',
-  pretendToBeVisual: true,
+  url: 'http://127.0.0.1:8765/#today', runScripts: 'dangerously', pretendToBeVisual: true,
   beforeParse(w) {
     w.__errs = [];
-    w.addEventListener('error', (e) => w.__errs.push(String(e.message || e.error || 'err')));
-    w.addEventListener('unhandledrejection', (e) => w.__errs.push(String(e.reason || 'rej')));
-    w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-    w.fetch = async (url, opts) => {
-      const u = String(url);
+    w.addEventListener('error', e => w.__errs.push(String(e.message || e.error || 'err')));
+    w.addEventListener('unhandledrejection', e => w.__errs.push(String(e.reason || 'rej')));
+    w.matchMedia = () => ({ matches:false, addEventListener(){}, removeEventListener(){} });
+    w.fetch = async (url, opts = {}) => {
+      const u=String(url);
       if (u === '/api/v1/dream/run-now') {
-        runNowCalls += 1;
-        if (runNowMode === 'defer') {
-          return new Promise((resolve) => {
-            runNowDefer = () => resolve({
-              ok: true,
-              status: 200,
-              headers: { get: () => '' },
-              json: async () => ({ ok: true }),
-            });
-          });
-        }
-        if (runNowMode === 'retry503') {
-          runNowMode = 'ok';
-          return {
-            ok: false,
-            status: 503,
-            headers: { get: (k) => (String(k).toLowerCase() === 'retry-after' ? '0' : '') },
-            json: async () => ({ detail: 'database_busy' }),
-          };
-        }
-        return { ok: true, status: 200, headers: { get: () => '' }, json: async () => ({ ok: true }) };
+        ++starts;
+        assert.equal(opts.method,'POST');
+        assert.deepEqual(JSON.parse(opts.body),{force:true,dry_run:false,goal:null});
+        return run();
       }
-      if (u === '/api/v1/dream/config') {
-        dreamConfigCalls += 1;
-        if (dreamConfigDefer === 'DEFER') {
-          return new Promise((resolve) => {
-            dreamConfigDefer = () => resolve({
-              ok: true,
-              status: 200,
-              headers: { get: () => '' },
-              json: async () => ({ running_now: true }),
-            });
-          });
-        }
-        return { ok: true, status: 200, headers: { get: () => '' }, json: async () => ({ running_now: true }) };
+      if (u === '/api/v1/dream/manual-progress') {
+        ++progress;
+        progressSignal = opts.signal;
+        return readProgress();
       }
-      if (u.startsWith('/api/v1/onboarding/state')) {
-        return {
-          ok: true,
-          status: 200,
-          headers: { get: () => '' },
-          json: async () => ({ completed: false, dismissed: false, should_auto_show: false, current_step: 4, summary: { total_events: 12 } }),
-        };
+      if (u === '/api/v1/onboarding/state') {
+        if (retryState && stateRetries++ === 0) return reply({},503);
+        return reply(docState);
       }
-      return { ok: true, status: 200, headers: { get: () => '' }, json: async () => ({}) };
+      if (u.endsWith('/agent-memories/discover')) {
+        ++scans;
+        return reply({ok:true,sources:[{source_key:'demo',new_entry_count:1}]});
+      }
+      if (u.endsWith('/agent-memories/import') || u.endsWith('/telemetry/config')) ++writes;
+      if (u.startsWith('/api/channels/status')) return reply({channels:[]});
+      return reply({});
     };
   },
 });
 
 (async () => {
-  const w = dom.window;
-  await new Promise((r) => setTimeout(r, 80));
-
-  const intervals = [];
-  const origSI = w.setInterval;
-  const origCI = w.clearInterval;
-  const liveTimers = new Set();
-  let tid = 2000;
-  w.setInterval = (fn, ms) => {
-    const id = ++tid;
-    liveTimers.add(id);
-    intervals.push({ id, fn, ms });
+  const w=dom.window;
+  const doc=w.document;
+  const state=w.eval('ONBOARDING_STATE');
+  const host=doc.getElementById('onboardingOverlay');
+  const launch=doc.createElement('button');
+  doc.body.appendChild(launch);
+  const tick=()=>new Promise(resolve=>setTimeout(resolve,0));
+  await new Promise(resolve=>setTimeout(resolve,80));
+  const live=new Map();
+  const intervals=new Set();
+  const startInterval=w.setInterval.bind(w), stopInterval=w.clearInterval.bind(w);
+  w.setInterval=(...args)=>{
+    const id=startInterval(...args);
+    intervals.add(id);
     return id;
   };
-  w.clearInterval = (id) => { liveTimers.delete(id); };
-
-  const ONBOARDING_STATE = w.eval('ONBOARDING_STATE');
-
-  // Scenario A: close overlay while /api/v1/dream/run-now is in flight -> NEVER start poll timer
+  w.clearInterval=id=>{intervals.delete(id);stopInterval(id)};
+  const set=w.setTimeout.bind(w), clear=w.clearTimeout.bind(w);
+  // Advance only the pending progress timer. An in-flight read cannot schedule its successor early.
+  w.setTimeout=(fn,ms,...args)=>{
+    const id=set(()=>{live.delete(id);fn(...args)},ms);
+    live.set(id,fn);
+    return id;
+  };
+  w.clearTimeout=id=>{live.delete(id);clear(id)};
+  const advance=()=>{
+    const id=state.extractPollTimer;
+    const fn=live.get(id);
+    assert.equal(typeof fn,'function');
+    w.clearTimeout(id);
+    return fn();
+  };
+  const stopped=()=>{
+    assert.equal(intervals.size,0);
+    assert.equal(live.size,0);
+    assert.equal(state.extractPollTimer,null);
+    assert.equal(state.extractRunning,false);
+  };
+  launch.focus();
   await w.openOnboardingOverlay(4);
-  ONBOARDING_STATE.summary = { total_events: 12 };
-  runNowMode = 'defer';
-  const extPromise = w._obRunFirstExtraction();
+  assert.equal(starts,0);
+  assert.equal(scans,0);
+  assert.equal(writes,0);
+  assert.equal(host.contains(doc.activeElement),true);
+  const click=()=>{
+    const button=host.querySelector('[data-ob-action="run-first-extract"]');
+    assert.ok(button && !button.disabled);
+    button.click();
+  };
+
+  // Closing while a write is outstanding must not start a timer or update a reopened guide.
+  let resolveRun;
+  run=()=>new Promise(resolve=>{resolveRun=resolve});
+  click();
+  assert.equal(starts,1);
   w.closeOnboardingOverlay(false);
-  if (runNowDefer) runNowDefer();
-  await extPromise;
-  const timerAfterCloseMidFlight = ONBOARDING_STATE.extractPollTimer;
-  const liveTimersAfterClose = liveTimers.size;
-
-  // Scenario B: reopen, 503 retry succeeds, poll pauses when document.hidden & prevents overlap
-  let hiddenFlag = true;
-  Object.defineProperty(w.document, 'hidden', { configurable: true, get: () => hiddenFlag });
+  assert.equal(doc.activeElement,launch);
   await w.openOnboardingOverlay(4);
-  ONBOARDING_STATE.summary = { total_events: 12 };
-  runNowMode = 'retry503';
+  resolveRun(accepted());
+  await tick();
+  stopped();
+  assert.match(state.extractStatusText,/核对上次/);
+  assert.equal(progress,0);
+
+  // Retrying a read is safe. A 503 or ambiguous acceptance of a write must never replay the request.
+  retryState=true;
+  await w.loadOnboardingState(true);
+  assert.equal(stateRetries,2);
+  retryState=false;
+  run=()=>reply({},503);
+  click();
+  await tick();
+  assert.equal(starts,2);
+  stopped();
+  assert.match(state.extractStatusText,/无法确认/);
+  run=()=>reply({accepted:true});
+  click();
+  await tick();
+  stopped();
+  assert.match(state.extractStatusText,/回执/);
+  assert.equal(starts,3);
+  assert.equal(progress,0);
+
+  // One agreed receipt, even with repeated activation. A hidden page must not fetch.
+  run=accepted;
+  click();
   await w._obRunFirstExtraction();
-  const pollActive = ONBOARDING_STATE.extractPollTimer !== null;
-  const pollCb = intervals[intervals.length - 1].fn;
+  await tick();
+  assert.equal(starts,4);
+  let hidden=true;
+  Object.defineProperty(doc,'hidden',{configurable:true,get:()=>hidden});
+  await advance();
+  assert.equal(progress,0);
+  hidden=false;
+  let resolveRead;
+  readProgress=()=>new Promise(resolve=>{resolveRead=resolve});
+  const inFlight=advance();
+  await tick();
+  assert.equal(progress,1);
+  assert.equal(live.has(state.extractPollTimer),false);
+  resolveRead(reply({manual_request_id:'demo-current',running_now:true}));
+  await inFlight;
+  readProgress=()=>reply({manual_request_id:'demo-other',running_now:false,status:'succeeded',memories_added:99});
+  await advance();
+  stopped();
+  assert.match(state.extractStatusText,/任务已变化/);
+  assert.doesNotMatch(state.extractStatusText,/99/);
 
-  dreamConfigCalls = 0;
-  await pollCb();
-  const pollsWhenHidden = dreamConfigCalls;
+  // Only the selected run can report completion. An unavailable assistant has its own outcome.
+  for (const [status,expected] of [['succeeded',/新增 2 条记忆、1 条决定/],['skipped_unconnected',/尚未连接整理助手/]]) {
+    click();await tick();
+    readProgress=()=>reply({manual_request_id:'demo-current',running_now:false,status,memories_added:2,decisions_added:1});
+    await advance();
+    stopped();
+    assert.match(state.extractStatusText,expected);
+  }
+  assert.equal(starts,6);
+  assert.equal(progress,4);
+  assert.equal(writes,0);
+  assert.equal(scans,0);
 
-  hiddenFlag = false;
-  dreamConfigDefer = 'DEFER';
-  const p1 = pollCb();
-  const p2 = pollCb();
-  const pollsDuringOverlap = dreamConfigCalls;
-  if (typeof dreamConfigDefer === 'function') dreamConfigDefer();
-  await Promise.all([p1, p2]);
+  // Tab and Shift+Tab must skip hidden controls and wrap within the active dialog.
+  const buttons=Array.from(host.querySelectorAll('button:enabled, [href], input:enabled, select:enabled, textarea:enabled, [tabindex="0"]'))
+    .filter(el=>el.tabIndex>=0 && !el.closest('[hidden],.hidden,[inert],[aria-hidden="true"]'));
+  assert.ok(buttons.length>=2);
+  const first=buttons[0], last=buttons[buttons.length-1];
+  host.insertAdjacentHTML('beforeend','<div hidden><button>Hidden</button></div>');
+  function wrap(from,to,shiftKey) {
+    from.focus();
+    const key=new w.KeyboardEvent('keydown',{key:'Tab',shiftKey,bubbles:true,cancelable:true});
+    doc.dispatchEvent(key);
+    assert.ok(key.defaultPrevented);
+    assert.equal(doc.activeElement,to);
+  }
+  wrap(last,first,false);
+  wrap(first,last,true);
+  wrap(host.querySelector('.ob-h1'),last,true);
 
-  // Scenario C: Tab / Shift+Tab focus trap cycling inside #onboardingOverlay
-  const host = w.document.getElementById('onboardingOverlay');
-  const focusables = Array.from(host.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled])'));
-  const firstBtn = focusables[0];
-  const lastBtn = focusables[focusables.length - 1];
-
-  lastBtn.focus();
-  const tabFwd = new w.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
-  w.document.dispatchEvent(tabFwd);
-  const wrappedToFirst = w.document.activeElement === firstBtn && tabFwd.defaultPrevented;
-
-  firstBtn.focus();
-  const tabBack = new w.KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
-  w.document.dispatchEvent(tabBack);
-  const wrappedToLast = w.document.activeElement === lastBtn && tabBack.defaultPrevented;
-
+  // Explicit discovery does not select a source or start import. Close cancels pending reads.
+  await w._obDiscoverAgentMemories(true);
+  assert.equal(scans,1);
+  assert.equal(Object.keys(state.agentImport.selected).length,0);
+  assert.equal(writes,0);
+  click();await tick();
+  readProgress=()=>new Promise(resolve=>{resolveRead=resolve});
+  const outstanding=advance();
+  await tick();
   w.closeOnboardingOverlay(false);
-  const timersAfterFinalClose = liveTimers.size;
-  w.setInterval = origSI;
-  w.clearInterval = origCI;
-
-  console.log(JSON.stringify({
-    errs: w.__errs,
-    runNowCalls,
-    timerAfterCloseMidFlight,
-    liveTimersAfterClose,
-    pollActive,
-    pollsWhenHidden,
-    pollsDuringOverlap,
-    focusableCount: focusables.length,
-    wrappedToFirst,
-    wrappedToLast,
-    timersAfterFinalClose,
-  }));
-  dom.window.close();
-})().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+  assert.equal(progressSignal.aborted,true);
+  resolveRead(reply({manual_request_id:'demo-current',running_now:true}));
+  await outstanding;
+  stopped();
+  assert.equal(doc.activeElement,launch);
+  await w.openOnboardingOverlay(4);
+  click();await tick();
+  const pending=state.extractPollTimer;
+  assert.ok(live.has(pending));
+  w.closeOnboardingOverlay(false);
+  assert.ok(!live.has(pending));
+  stopped();
+  assert.equal(starts,8);
+  assert.equal(progress,5);
+  assert.equal(writes,0);
+  w.setInterval=startInterval;
+  w.clearInterval=stopInterval;
+  w.setTimeout=set;
+  w.clearTimeout=clear;
+  console.log(JSON.stringify({errs:w.__errs,starts,progress,scans,writes}));
+  w.close();
+})().catch(e=>{console.error(e);process.exit(1)});
 """
     res = _run_jsdom(tmp_path, "p1_5_onboarding", script)
-    assert res["errs"] == []
-    assert res["timerAfterCloseMidFlight"] is None
-    assert res["liveTimersAfterClose"] == 0
-    assert res["pollActive"] is True
-    assert res["pollsWhenHidden"] == 0
-    assert res["pollsDuringOverlap"] == 1
-    assert res["focusableCount"] >= 2
-    assert res["wrappedToFirst"] is True
-    assert res["wrappedToLast"] is True
-    assert res["timersAfterFinalClose"] == 0
+    assert res == {"errs": [], "starts": 8, "progress": 5, "scans": 1, "writes": 0}
 
 
 def test_wave3w_p1_6_skills_forced_reload_stale_race_jsdom(tmp_path: Path) -> None:
@@ -1224,3 +1319,71 @@ const dom = new JSDOM(payload.html, {
     assert res["legacySettingsOpened"] is True
     assert res["legacySettingsClosed"] is True
     assert res["legacySettingsFocusRestored"] is True
+
+
+def test_onboarding_import_close_reopen_needs_rescan_without_replaying_write(tmp_path: Path) -> None:
+    script = r"""
+const fs = require('fs');
+const assert = require('node:assert/strict');
+const {JSDOM} = require('jsdom');
+const payload = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+const reply = (body) => ({ok:true,status:200,json:async()=>body,headers:{get:()=>''}});
+let scans=0, imports=0, finish;
+const dom = new JSDOM(payload.html, {
+  url:'http://127.0.0.1:8765/#today', runScripts:'dangerously', pretendToBeVisual:true,
+  beforeParse(w) {
+    w.matchMedia = () => ({matches:false, addEventListener(){},removeEventListener(){}});
+    w.fetch = async (url) => {
+      const u=String(url);
+      if (u.startsWith('/api/channels/status')) return reply({channels:[]});
+      if (u.endsWith('/onboarding/state')) return reply({should_auto_show:false,current_step:4,summary:{}});
+      if (u.endsWith('/agent-memories/discover')) {
+        scans++;
+        return reply({sources:[{title:'Demo',source_key:'demo',new_entry_count:1}]});
+      }
+      if (u.endsWith('/agent-memories/import')) {
+        imports++;
+        return new Promise(resolve=>{finish=resolve;});
+      }
+      return reply({});
+    };
+  },
+});
+(async()=>{
+  const w = dom.window;
+  await new Promise(r=>setTimeout(r,80));
+  const state=w.eval('ONBOARDING_STATE');
+  const host=w.document.getElementById('onboardingOverlay');
+  const button=()=>host.querySelector('[data-ob-action="import-agent-memories"]');
+  const scan=()=>host.querySelector('[data-ob-action="rescan-agent-memories"]');
+  await w.openOnboardingOverlay(4);
+  for (const success of [true, false]) {
+    await w._obDiscoverAgentMemories(true);
+    assert.equal(button().disabled,true);
+    host.querySelector('[data-ob-imp-source="demo"]').click();
+    const pending=w._obImportSelectedAgentMemories();
+    assert.ok(finish);
+    w.closeOnboardingOverlay(false);
+    await w.openOnboardingOverlay(4);
+    assert.equal(button().disabled,true);
+    assert.equal(scan().disabled,true);
+    const before=scans;
+    finish(reply(success ? {ok:true,summary:{added:1}} : {ok:false,error:'old-detail'}));
+    await pending;
+    assert.equal(scans,before);
+    assert.equal(scan().disabled,false);
+    assert.equal(button().disabled,true);
+    assert.equal(host.textContent.includes('old-detail'),false);
+    assert.match(host.textContent,success ? /上次导入完成/ : /未能确认上次导入结果/);
+    assert.match(host.textContent,/请重新扫描/);
+    assert.equal(host.querySelector('[data-ob-imp-source="demo"]').disabled,true);
+    assert.equal(Object.keys(state.agentImport.selected).length,0);
+    await w._obImportSelectedAgentMemories();
+    finish=null;
+  }
+  w.closeOnboardingOverlay(false);
+  w.close();
+  console.log(JSON.stringify({scans,imports}));
+})().catch(e=>{console.error(e);process.exit(1)});
+"""
+    assert _run_jsdom(tmp_path, "import_reopen", script) == {"scans": 2, "imports": 2}

@@ -20,7 +20,6 @@ import signal
 import socket
 import sqlite3
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -36,6 +35,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from context_hub.atomic_io import atomic_write_text, exclusive_file_lock
+from context_hub.intake_boundary import masked_identity, protect_capture
 from context_hub.models import CollectorStatusIn, RawEventIn, now_ms
 from context_hub.store import HubStore
 
@@ -402,6 +402,28 @@ def _stats_from_full_checkpoints(full: dict[str, dict[str, Any]]) -> dict[str, d
     return out
 
 
+def _delete_stale_checkpoints(
+    conn: sqlite3.Connection, collector: str, candidates: dict[str, int],
+) -> int:
+    """A fresh acknowledgement or a pending/private cursor must survive a stale probe."""
+    cursor = conn.executemany(
+        """DELETE FROM collector_checkpoints
+             WHERE collector=? AND source_key=? AND updated_at=?
+               AND byte_offset=file_size
+               AND CASE WHEN json_valid(cursor_json) THEN
+                    json_type(cursor_json)='object'
+                    AND COALESCE(json_extract(cursor_json,'$.malformed'),0)=0
+                    AND COALESCE(json_extract(cursor_json,'$.budget_paused'),0)=0
+                    AND COALESCE(json_extract(cursor_json,'$.visibility_through_line'),0)=0
+                    AND COALESCE(json_extract(cursor_json,'$.state.private_session'),0)=0
+                    AND COALESCE(json_extract(cursor_json,'$.state.handoff_turn'),0)=0
+                    AND COALESCE(json_array_length(cursor_json,'$.state.handoff_sessions'),0)=0
+                   ELSE 0 END""",
+        ((collector, key, updated) for key, updated in candidates.items()),
+    )
+    return max(0, cursor.rowcount)
+
+
 class HubCheckpointStore:
     """Stores collector checkpoints directly inside `HubStore`'s WAL SQLite DB."""
 
@@ -447,25 +469,11 @@ class HubCheckpointStore:
             cursor=cursor,
         )
 
-    def delete_many(self, collector: str, source_keys: list[str]) -> int:
-        """Delete a bounded batch of checkpoints for `collector` without modifying `HubStore` schema."""
-        if getattr(self.store, "read_only", False):
+    def delete_many(self, collector: str, candidates: dict[str, int]) -> int:
+        if not candidates or getattr(self.store, "read_only", False):
             return 0
-        keys = [k for k in dict.fromkeys(source_keys) if isinstance(k, str) and k]
-        if not keys:
-            return 0
-        deleted = 0
         with self.store._tx(True) as conn:
-            for idx in range(0, len(keys), 200):
-                chunk = keys[idx : idx + 200]
-                placeholders = ",".join("?" for _ in chunk)
-                cur = conn.execute(
-                    f"DELETE FROM collector_checkpoints WHERE collector=? AND source_key IN ({placeholders})",
-                    [collector, *chunk],
-                )
-                if cur.rowcount and cur.rowcount > 0:
-                    deleted += int(cur.rowcount)
-        return deleted
+            return _delete_stale_checkpoints(conn, collector, candidates)
 
 
 class StandaloneCheckpointStore:
@@ -595,25 +603,13 @@ class StandaloneCheckpointStore:
         finally:
             conn.close()
 
-    def delete_many(self, collector: str, source_keys: list[str]) -> int:
-        """Delete a bounded batch of checkpoints for `collector` from the standalone SQLite store."""
-        keys = [k for k in dict.fromkeys(source_keys) if isinstance(k, str) and k]
-        if not keys:
+    def delete_many(self, collector: str, candidates: dict[str, int]) -> int:
+        if not candidates or self.db_path.is_symlink() or not self.db_path.is_file():
             return 0
-        deleted = 0
-        conn = sqlite3.connect(str(self.db_path), timeout=15)
+        conn = sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=rw", uri=True, timeout=0.1)
         try:
-            for idx in range(0, len(keys), 200):
-                chunk = keys[idx : idx + 200]
-                placeholders = ",".join("?" for _ in chunk)
-                cur = conn.execute(
-                    f"DELETE FROM collector_checkpoints WHERE collector=? AND source_key IN ({placeholders})",
-                    [collector, *chunk],
-                )
-                if cur.rowcount and cur.rowcount > 0:
-                    deleted += int(cur.rowcount)
-            conn.commit()
-            return deleted
+            with conn:
+                return _delete_stale_checkpoints(conn, collector, candidates)
         finally:
             conn.close()
 
@@ -702,7 +698,7 @@ class HttpHubSink:
         )
 
     def _request_json(self, method: str, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = None if method == "GET" else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self.owner_token:
             headers["Authorization"] = f"Bearer {self.owner_token}"
@@ -838,10 +834,13 @@ class HttpHubSink:
         if separator:
             self._validate_trailing_record(path)
 
-        serialized = "".join(
-            json.dumps(ev.model_dump(exclude_none=True), ensure_ascii=False) + "\n"
-            for ev in events
-        )
+        def protected_line(ev: RawEventIn) -> str:
+            # Redact before calculating the size and writing the retry spool.
+            payload = ev.model_dump(mode="json", exclude_none=True)
+            protect_capture(payload)
+            return json.dumps(payload, ensure_ascii=False) + "\n"
+
+        serialized = "".join(protected_line(ev) for ev in events)
         if separator:
             serialized = "\n" + serialized
         payload_bytes = serialized.encode("utf-8")
@@ -1036,6 +1035,12 @@ class HttpHubSink:
         cls._rewrite_queue_inplace(path, encoded)
 
     def _post_events(self, events: list[dict[str, Any]]) -> dict[str, int]:
+        if any((ev.get("privacy") or {}).get("device_bound") for ev in events):
+            if not is_loopback_url(self.hub_url):
+                raise OSError("Device-bound captures require the Hub on this Mac")
+            health = self._request_json("GET", "/api/v2/health", {})
+            if not isinstance(health, dict) or health.get("device_bound_supported") is not True:
+                raise OSError("Update Raw Memory before transferring these captures")
         res = self._request_json("POST", "/api/v2/events/batch", {"events": events})
         if not isinstance(res, dict) or res.get("ok") is False:
             raise OSError("Invalid Hub receipt")
@@ -1192,7 +1197,7 @@ class HttpHubSink:
     def revoke_many(self, source: str, connector: str, source_ids: list[str]) -> int:
         # Remove all local copies before the first network attempt. A failed
         # withdrawal leaves the source checkpoint in place for retry.
-        ids = set(source_ids)
+        ids = set(source_ids) | {masked_identity(key) for key in source_ids}
         with self._queue(connector) as path:
             if self._has_queue_bytes(path):
                 assert path is not None
@@ -1252,10 +1257,6 @@ def open_readonly_sqlite(path: Path, *, retries: int = 3) -> Iterator[sqlite3.Co
         return
 
 
-_ZSTD_WAIT_TIMEOUT_SECONDS = 10.0
-_ZSTD_KILL_WAIT_TIMEOUT_SECONDS = 2.0
-
-
 @contextmanager
 def _open_regular_readonly(path: Path) -> Iterator[tuple[Any, os.stat_result]]:
     """Open a local regular file read-only without following symlinks or blocking on FIFOs."""
@@ -1275,49 +1276,26 @@ def _open_regular_readonly(path: Path) -> Iterator[tuple[Any, os.stat_result]]:
 
 
 @contextmanager
-def open_maybe_zstd(
-    path: Path,
-    *,
-    wait_timeout: float = _ZSTD_WAIT_TIMEOUT_SECONDS,
-    kill_timeout: float = _ZSTD_KILL_WAIT_TIMEOUT_SECONDS,
-    allow_early_close: bool = False,
-) -> Iterator[Any]:
+def open_maybe_zstd(path: Path) -> Iterator[Any]:
     if path.suffix not in {".zst", ".zstd"}:
         with _open_regular_readonly(path) as (fh, _st):
             yield fh
         return
-    with _open_regular_readonly(path) as (src, _st):
-        proc = subprocess.Popen(
-            ["zstd", "-dc"], stdin=src, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-        )
-        assert proc.stdout is not None
-        try:
-            yield proc.stdout
-            if allow_early_close and proc.stdout.closed:
-                return
-            try:
-                rc = proc.wait(timeout=wait_timeout)
-            except subprocess.TimeoutExpired:
-                with suppress(OSError):
-                    proc.kill()
-                with suppress(subprocess.TimeoutExpired, OSError):
-                    proc.wait(timeout=kill_timeout)
-                raise
-            if rc != 0:
-                raise ValueError(f"Incomplete or invalid zstd stream: {path}")
-        finally:
-            with suppress(OSError):
-                proc.stdout.close()
-            if proc.poll() is None:
-                with suppress(OSError):
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=kill_timeout)
-                except subprocess.TimeoutExpired:
-                    with suppress(OSError):
-                        proc.kill()
-                    with suppress(subprocess.TimeoutExpired, OSError):
-                        proc.wait(timeout=kill_timeout)
+    # Finder and standalone installs do not inherit a shell toolchain. Decode
+    # complete frames in-process, with a bounded 128 MiB decompression window.
+    if sys.version_info >= (3, 14):
+        from compression import zstd
+    else:
+        from backports import zstd
+
+    try:
+        options = {zstd.DecompressionParameter.window_log_max: 27}
+        with _open_regular_readonly(path) as (source, _st), zstd.ZstdFile(
+            source, "rb", options=options
+        ) as stream:
+            yield stream
+    except (zstd.ZstdError, EOFError) as exc:
+        raise ValueError("Incomplete or invalid zstd stream") from exc
 
 
 @dataclass
@@ -1422,7 +1400,7 @@ def read_incremental_jsonl(
         line_no = 0
         bytes_read = 0
         batch_limit_reached = False
-        with open_maybe_zstd(path, allow_early_close=True) as stream:
+        with open_maybe_zstd(path) as stream:
             while True:
                 if len(records) >= eff_max_lines or bytes_read >= eff_max_batch_bytes:
                     batch_limit_reached = True
@@ -1619,8 +1597,9 @@ def run_collector(
             status="error",
             spool_drained=drained,
             duration_ms=round((time.perf_counter() - started) * 1000),
-            message=f"{type(exc).__name__}: {exc}",
-            errors=[f"{type(exc).__name__}: {exc}"],
+            # Exception strings can contain an entire source row, path or token.
+            message=f"collector_sync_failed ({type(exc).__name__})",
+            errors=[type(exc).__name__],
             error_frames=compact_traceback_frames(exc, max_frames=16, scrub=True),
         )
 
@@ -1640,7 +1619,7 @@ def run_collector(
         last_logged = _REPORT_STATUS_ERROR_LAST_LOG.get(collector.name)
         if last_logged is None or (now_mono - last_logged) >= _REPORT_STATUS_ERROR_COOLDOWN_SECONDS:
             _REPORT_STATUS_ERROR_LAST_LOG[collector.name] = now_mono
-            with suppress(OSError):
+            with suppress(OSError, ValueError):
                 print(
                     f"[collector:{collector.name}] report_status skipped ({type(exc).__name__})",
                     file=sys.stderr,

@@ -347,7 +347,7 @@ const dom = new JSDOM(data.html, {
           ok: true, status: 200, json: async () => ({
             recent_feed: [{
               id: 'mem_1', target_type: 'memory', kind: 'preference', title: '偏好 A',
-              body: '最新正文 B', revision: 4, privacy: 'shareable', verified: true,
+              body: '最新正文 B', revision: 4, sha256: 'b'.repeat(64), privacy: 'shareable', verified: true,
               created_at: Date.now(), updated_at: Date.now(), evidence_count: 1,
             }],
             recent_memories: [], recent_recalls: [],
@@ -386,7 +386,7 @@ async function run() {
     TODAY_PULSE_STATE.data = {
       recent_feed: [{
         id: 'mem_1', target_type: 'memory', kind: 'preference', title: '偏好 A',
-        body: '旧正文 A', revision: 3, privacy: 'shareable', verified: true,
+        body: '旧正文 A', revision: 3, sha256: 'a'.repeat(64), privacy: 'shareable', verified: true,
         created_at: Date.now(), updated_at: Date.now(), evidence_count: 1,
       }],
       recent_memories: [], recent_recalls: [],
@@ -397,6 +397,7 @@ async function run() {
     await tick(40);
     const bug01 = {
       post: window.__annotatePosts[0] || null,
+      refreshedSha: TODAY_PULSE_STATE.editingSha256,
       draftKept: TODAY_PULSE_STATE.editDraft === '新批注 C',
       stillEditing: TODAY_PULSE_STATE.editingRowKey === 'mem:mem_1',
       refreshedRev: (TODAY_PULSE_STATE.data && TODAY_PULSE_STATE.data.recent_feed && TODAY_PULSE_STATE.data.recent_feed[0] && TODAY_PULSE_STATE.data.recent_feed[0].revision) || null,
@@ -470,6 +471,8 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert post is not None
     assert post["append_note"] is True
     assert post["expected_revision"] == 3
+    assert post["expected_sha256"] == "a" * 64
+    assert out["bug01"]["refreshedSha"] == "b" * 64
     assert "body" not in post, "Today annotate must not send stale full body overwrite"
     assert out["bug01"]["draftKept"] is True
     assert out["bug01"]["stillEditing"] is True

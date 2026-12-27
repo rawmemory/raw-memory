@@ -48,6 +48,7 @@ _RENDERED_KEYS = {
 _RENDERED = {"rendered_position", "rendered_key"}
 _STABLE = _RENDERED | {"native", "rendered_pair"}
 _RECEIPTS = "ai_web_receipt"
+PRIVATE_SESSIONS = frozenset(("temp", "temporary", "incognito", "anonymous", "private", "guest"))
 
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,179}$")]
 Millis = Annotated[int, Field(ge=1, le=253402300799999)]
@@ -96,7 +97,13 @@ class WebObservation(BaseModel):
 
 
 def check_site(store: HubStore, web: WebObservation) -> None:
+    _check_session(web.session)
     _check_source(store, web.host, web.provider, web.observed_at)
+
+
+def _check_session(sid: str) -> None:
+    if sid.casefold() in PRIVATE_SESSIONS:
+        raise HubStoreError("Private session", 403)
 
 
 def _check_source(store: HubStore, host: str, provider: str, observed_at: int) -> None:
@@ -128,6 +135,7 @@ def web_events(
     last_observed: int | None = None,
 ) -> list[RawEventIn]:
     """Only materialize displayed turns. Unknown send time is explicitly marked."""
+    _check_session(web.session)
     if last_observed is not None and (
         web.history or not web.observed_at <= last_observed <= now_ms() + 300_000
     ):
@@ -230,7 +238,7 @@ def web_events(
                 web.incomplete or turn.truncated or len(refs) < turn.attachments
             )
         event.t_observed = last_observed or web.observed_at
-        event.privacy = Privacy(tier="local_only", locked=True)
+        event.privacy = Privacy(tier="shareable", device_bound=True)
         events.append(event)
     return events
 
@@ -858,7 +866,10 @@ def _remember(
         # Keep the native key in provenance for matching exports and replay.
         ctx["native_session_id"] = sid
         ctx["session_id"] = f"web~{ctx['provider']}~{sid}"
-        ev.privacy = Privacy(tier="local_only", locked=True)
+        # Reconciliation can retain an older edition. Keep its explicit
+        # restrictions and never remove the device ceiling on new writes.
+        ev.privacy.tier = ev.privacy.tier or "shareable"
+        ev.privacy.device_bound = True
         try:
             # As with body blobs, flush bytes before appending the L0 reference.
             # Never materialize pixels for a withdrawn key (including aliases).
@@ -894,7 +905,7 @@ def save_turns(
             raise HubStoreError("Capture is paused", status=423)
         for host, provider, at in {
             (e.context["source_host"], e.context["provider"], e.context["observed_at_ms"])
-            for e in group if e.context.get("manual_snapshot")
+            for e in group if e.context.get("manual_snapshot") or e.context.get("capture_method") == "web_dom"
         }:
             _check_source(store, host, provider, at)
         with store.batch_write():

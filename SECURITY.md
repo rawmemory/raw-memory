@@ -1,15 +1,15 @@
 # Security Policy
 
-Raw Memory is engineered around a strict **local-first, zero-cloud-upload, fail-closed** security model. Your personal digital footprint and Vault secrets are treated as high-sensitivity local assets.
+Raw Memory stores and searches records on your computer. You choose what to collect and manually connect local assistants. Connected assistants may send retrieved excerpts to their model providers. Remote access requires a separate authorization.
 
 ## Security Architecture & Trust Boundaries
 
 1. **Zero Built-in Cloud LLM Keys & Localhost-Only API**:
    - The local Workbench and Hub server bind strictly to `127.0.0.1` (`LocalhostSecurityMiddleware`), rejecting DNS rebinding `Host` headers, `Origin: null`, and cross-origin requests.
    - Browser extension origins (`chrome-extension://`) are strictly allowlisted to minimal ingestion/context endpoints and blocked from reading history, Vault, or plugin controls.
-2. **Fail-Closed Privacy Tiers & Atomic I/O**:
+2. **Capture controls and atomic storage**
    - Malformed allowlist, browser firewall, or plugin state JSON files fail closed and preserve `.corrupt-*` backups automatically.
-   - Promoting `local_only` events into curated memories inherits `local_only` strictly and never leaks to AI Agents.
+   - Users can pause capture, exclude sites or conversations, and withdraw stored records. A connected local assistant can retrieve new records on request. Upgrading keeps existing restrictions in place. Remote clients cannot access device-bound records or Vault secrets.
 3. **Tiered Local Vault (`Vault for Agent`)**:
    - Encrypted at rest with per-record **AES-256-GCM** inside an isolated local database (`vault.sqlite3`).
    - **T1 (`agent_readable`)**: Non-sensitive profile metadata readable directly.

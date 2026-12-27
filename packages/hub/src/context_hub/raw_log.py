@@ -295,6 +295,8 @@ class RawLog:
                     raise ValueError(
                         f"Non-regular privacy overrides lock is forbidden: {self.privacy_overrides_lock_path}"
                     )
+                if fst.st_nlink != 1:
+                    raise ValueError("Unsafe privacy overrides lock")
                 with contextlib.suppress(OSError):
                     os.fchmod(fd, 0o600)
                 if os.name == "posix":
@@ -331,7 +333,7 @@ class RawLog:
             if path.is_symlink():
                 raise ValueError(f"Symlinked {label} log is forbidden: {path}")
             flags = (
-                os.O_WRONLY
+                os.O_RDWR
                 | os.O_CREAT
                 | os.O_APPEND
                 | getattr(os, "O_NOFOLLOW", 0)
@@ -349,8 +351,8 @@ class RawLog:
                 fst = os.fstat(fd)
                 if not stat.S_ISREG(fst.st_mode):
                     raise ValueError(f"Non-regular {label} log is forbidden: {path}")
-                if os.name == "posix" and stat.S_IMODE(fst.st_mode) != 0o600:
-                    os.fchmod(fd, 0o600)
+                if fst.st_nlink != 1:
+                    raise ValueError(f"Unsafe {label} archive file")
                 if os.name == "posix":
                     import fcntl
 
@@ -361,6 +363,17 @@ class RawLog:
                     os.lseek(fd, 0, os.SEEK_SET)
                     msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
                 try:
+                    # Check the actual descriptor after taking the cross-process
+                    # lock. A concurrent writer may have appended or crashed.
+                    info = os.fstat(fd)
+                    if info.st_nlink != 1:
+                        raise ValueError(f"Unsafe {label} archive file")
+                    if info.st_size:
+                        os.lseek(fd, -1, os.SEEK_END)
+                        if os.read(fd, 1) != b"\n":
+                            raise ValueError("Incomplete archive tail")
+                    if os.name == "posix" and stat.S_IMODE(info.st_mode) != 0o600:
+                        os.fchmod(fd, 0o600)
                     view = memoryview(encoded)
                     written = 0
                     total = len(encoded)

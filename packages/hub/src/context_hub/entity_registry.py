@@ -243,14 +243,16 @@ def _dedupe_strs(values: list[str] | tuple[str, ...] | None) -> list[str]:
     return out
 
 
-def _safe_read_json_no_symlink(path: Path | None) -> tuple[dict[str, Any] | None, bool]:
-    """Fail-closed JSON object reader that refuses symlinks and backs up corrupt files."""
+def _safe_read_json_no_symlink(
+    path: Path | None, *, read_only: bool = False,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Reject symlinks and avoid backup writes when reading a snapshot."""
     if path is None:
         return None, False
     target = Path(path).expanduser()
     if target.is_symlink():
         return None, True
-    return read_json_dict_safe(target)
+    return read_json_dict_safe(target, backup_invalid=not read_only)
 
 
 @dataclass
@@ -351,7 +353,9 @@ class EntityRegistry:
         *,
         registry_file: Path | None = None,
         legacy_alias_file: Path | None = None,
+        read_only: bool = False,
     ) -> None:
+        self._read_only = read_only
         base = Path(data_dir).expanduser() if data_dir is not None else None
         if registry_file is not None:
             self.registry_path: Path | None = Path(registry_file).expanduser()
@@ -405,13 +409,17 @@ class EntityRegistry:
         self._legacy_patterns = []
         self._legacy_hierarchy = {}
 
-        legacy_data, legacy_corrupt = _safe_read_json_no_symlink(self.legacy_alias_path)
+        legacy_data, legacy_corrupt = _safe_read_json_no_symlink(
+            self.legacy_alias_path, read_only=self._read_only
+        )
         if legacy_corrupt and self.legacy_alias_path is not None:
             self.corrupt_files.append(str(self.legacy_alias_path))
         if isinstance(legacy_data, dict):
             self._load_legacy_project_aliases(legacy_data)
 
-        reg_data, reg_corrupt = _safe_read_json_no_symlink(self.registry_path)
+        reg_data, reg_corrupt = _safe_read_json_no_symlink(
+            self.registry_path, read_only=self._read_only
+        )
         if reg_corrupt and self.registry_path is not None:
             self.corrupt_files.append(str(self.registry_path))
         if isinstance(reg_data, dict):

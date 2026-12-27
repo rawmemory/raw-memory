@@ -91,7 +91,7 @@ def test_web_and_archive_keep_independent_id_and_time_evidence(tmp_path, archive
     assert archive_coverage(store, result)["messages"]["matched_undated"] == 0
     rows = store.list_raw(agent=False)
     assert len(rows) == 2 and all(r["context"]["capture_method"] == "archive" for r in rows)
-    assert not store.list_raw(agent=True)
+    assert len(store.list_raw(agent=True)) == 2 and all(r["privacy"]["device_bound"] for r in rows)
     proof = next(r for r in rows if r["context"].get("web_observed"))
     assert proof["context"]["web_message_id"] == "prompt"
     assert proof["context"]["web_timestamp_status"] == "recorded"

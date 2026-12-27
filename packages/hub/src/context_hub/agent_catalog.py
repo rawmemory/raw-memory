@@ -16,6 +16,17 @@ _CREDENTIAL = re.compile(
     r"身份证|证件|执照|手机号|银行卡|个人信息|密码|凭证|凭据|密钥|口令|填表|盲用|安全目录|粘贴",
     re.I,
 )
+# Match explicit local catalog wording without treating an ordinary notes
+# catalog as credentials. Existing credential and remote guards still apply.
+_SAFE_CATALOG = re.compile(
+    r"本地保险[库箱](?:的)?目录|"
+    r"\blocal\s+vault(?:\s+t[123](?:/t[123])*)?\s+safe\s+catalog(?:ue)?\b",
+    re.I,
+)
+_NOTES_VAULT = re.compile(
+    r"\b(?:knowledge|obsidian|wiki|notes?)[\s_-]+vault|(?:知识|笔记)(?:库|\s*vault)",
+    re.I,
+)
 _RECORD_ID = re.compile(r"(?:vrec_[a-zA-Z0-9_-]{1,96}|vault_[0-7][0-9A-HJKMNP-TV-Z]{25})")
 # VaultStore accepts explicit record IDs. Only canonical document type
 # aliases for the self subject may form readable, non-opaque paths.
@@ -46,6 +57,7 @@ def is_vault_lookup(query: str | None) -> bool:
         _RECORD_ID.search(text) or _SELF_REFERENCE.search(text)
         or re.search(r"vault_(?:read|request)|raw-vault\b", text, re.I)
         or (_VAULT.search(text) and _CREDENTIAL.search(text))
+        or (_SAFE_CATALOG.search(text) and not _NOTES_VAULT.search(text))
     )
 
 

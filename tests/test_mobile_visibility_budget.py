@@ -28,7 +28,9 @@ def _events(db, now, records):
         ) VALUES (?,'voice','fixture',?,'transcript_segment',?,?,?,'local',?,
             'Title','Citrus recording for the trip.',?,?,1,1)""",
         (
-            (key, key, now + i, now + i, now + i, tier, json.dumps({"context": ctx}), deleted)
+            # Pre-device-flag Hub records already persisted their resolved tier.
+            (key, key, now + i, now + i, now + i, tier,
+             json.dumps({"context": ctx, "privacy": {"tier": tier}}), deleted)
             for i, (key, tier, deleted, ctx) in enumerate(records)
         ),
     )
@@ -110,6 +112,8 @@ def test_mobile_unreviewed_audio_does_not_fill_timeline_quota(tmp_path, store):
     ]
     with store._tx(True) as db:
         _events(db, now_ms() - 120000, events)
+        _events(db, now_ms() - 90000, [("ev_damaged", "shareable", 0, {})])
+        db.execute("""UPDATE raw_events SET event_json='{"context":{}}' WHERE id='ev_damaged'""")
     mirror = tmp_path / "mirror"
     _documents(store, mirror)
     moments = [

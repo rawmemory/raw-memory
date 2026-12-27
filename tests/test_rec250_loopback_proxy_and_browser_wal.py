@@ -64,7 +64,7 @@ class _LoopbackServer:
                     self.end_headers()
                     return
                 if self.path == "/api/v2/health":
-                    body = {"status": "ok", "version": "test"}
+                    body = {"status": "ok", "version": "test", "device_bound_supported": True}
                 elif self.path == "/api/0/info":
                     body = {"hostname": "localhost"}
                 elif self.path == "/api/0/buckets/":
@@ -222,8 +222,8 @@ def test_loopback_http_calls_bypass_broken_env_proxies(
         with pytest.raises(urllib.error.HTTPError, match="Refusing cross-origin Authorization redirect"):
             open_loopback_aware(auth_req, timeout=3.0)
 
-        # 6. Scaffolded plugin keeps system proxy for non-loopback endpoints:
-        # pointing HTTP_PROXY at srv.base_url must route the external request through the proxy.
+        # A newly scaffolded device connector must not forward a batch to an
+        # external origin, even via a working local proxy.
         proxy_env = {
             **os.environ,
             "HTTP_PROXY": srv.base_url,
@@ -243,8 +243,8 @@ def test_loopback_http_calls_bypass_broken_env_proxies(
             timeout=10,
             check=False,
         )
-        assert proc_ext.returncode == 0, (proc_ext.stdout, proc_ext.stderr)
-        assert "http://example.invalid/api/v2/events/batch" in srv.received_paths
+        assert proc_ext.returncode != 0 and "on this Mac" in proc_ext.stderr
+        assert "http://example.invalid/api/v2/events/batch" not in srv.received_paths
 
     # Non-loopback URLs still delegate to standard urllib.request.urlopen (preserving system proxy support).
     seen_non_loopback: list[str] = []

@@ -95,15 +95,15 @@ def test_history_and_live_overlap_survives_replay_and_withdrawal(tmp_path, provi
     assert [t["id"] for t in seen] == (ids[:2] if scheme == "content_occurrence" else ids[2:])
     store = HubStore(tmp_path)
     try:
-        assert not store.list_raw(agent=True)
-        assert all(store.get_raw(key)["privacy"]["locked"] for key in ids)
+        assert {r["id"] for r in store.list_raw(agent=True)} == set(ids)
+        assert all(store.get_raw(key)["privacy"]["device_bound"] for key in ids)
         store.delete_raw(seen[0]["id"])
         store.rebuild_from_l0()
         assert send(history) == {"accepted": 4, "filtered": 1}
         assert send(window) == {"accepted": 2, "filtered": 0}
         remaining = owner.get(route).json()["turns"]
         assert [t["id"] for t in remaining] == [key for key in ids if key != seen[0]["id"]]
-        assert all(t["history"] and t["privacy_tier"] == "local_only" for t in remaining)
-        assert not store.list_raw(agent=True)
+        assert all(t["history"] and t["privacy_tier"] == "shareable" for t in remaining)
+        assert {r["id"] for r in store.list_raw(agent=True)} == set(ids) - {seen[0]["id"]}
     finally:
         store.close()

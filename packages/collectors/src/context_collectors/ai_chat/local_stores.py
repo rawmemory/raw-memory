@@ -21,6 +21,7 @@ from context_hub.privacy import redact_sensitive_text
 
 from ..runtime import open_readonly_sqlite
 from .parsers import make_chat_event, sanitize_turn_text
+from .visibility import hidden_message, visible_sql
 
 _IDENTIFIER = re.compile(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,179}")
 _REPLICA = re.compile(
@@ -137,7 +138,7 @@ class TranscriptSnapshot:
             ev.context.update(prompt_missing=True, origin="unlinked")
         if title:
             ev.context["session_title"] = redact_sensitive_text(title[:300])[0]
-        ev.privacy = Privacy(tier="local_only", locked=True)
+        ev.privacy = Privacy(tier="shareable", device_bound=True)
         self.events.append(ev)
 
 
@@ -166,6 +167,17 @@ def read_replica(path: Path, snapshot: TranscriptSnapshot) -> None:
         raise ValueError("invalid replica")
     # A short tail also cannot establish full coverage.
     snapshot.gaps["local_cache_only"] += 1
+    if hidden_message(data) or hidden_message(value):
+        return
+    # An assistant row can arrive before its prompt. Skip the whole private
+    # request, including outputs that would otherwise look like an orphan.
+    restricted = {
+        e["requestId"]
+        for e in entries
+        if isinstance(e, dict)
+        and _identifier(e.get("requestId"))
+        and (hidden_message(e) or hidden_message(e.get("message")))
+    }
     requests = {
         e["requestId"]
         for e in entries
@@ -189,6 +201,12 @@ def read_replica(path: Path, snapshot: TranscriptSnapshot) -> None:
     for pos, item in enumerate(entries):
         if not isinstance(item, dict):
             snapshot.gaps["malformed_records"] += 1
+            continue
+        if (
+            _identifier(item.get("requestId")) in restricted
+            or hidden_message(item)
+            or hidden_message(item.get("message"))
+        ):
             continue
         kind = item.get("kind")
         if kind == "user-attachment":
@@ -298,6 +316,9 @@ def _db_rows(db: sqlite3.Connection) -> sqlite3.Cursor:
     revert = "s.revert" if "revert" in sc else "NULL"
     ms = "m.sequence IS NULL, m.sequence," if "sequence" in mc else ""
     ps = "p.sequence IS NULL, p.sequence," if "sequence" in pc else ""
+    for key in ("private", "is_private", "isPrivate", "is_temporary", "hidden", "is_hidden"):
+        if key in sc:
+            live += f" AND NOT COALESCE(s.{key}, 0)"
     return db.execute(
         f"""SELECT s.id AS sid, s.title, {parent} AS parent, {revert} AS revert,
                    m.id AS mid, m.time_created,
@@ -306,13 +327,19 @@ def _db_rows(db: sqlite3.Connection) -> sqlite3.Cursor:
                                     '$.semantics', '$.anchor.origin', '$.time.created', '$.parentID')
                    END AS message,
                    p.id AS pid,
-                   CASE WHEN json_valid(p.data) THEN
+                   CASE WHEN NOT json_valid(p.data) THEN NULL
+                        WHEN NOT ({visible_sql('p.data')}) THEN json_array('filtered',0,1,NULL)
+                        ELSE
                        json_extract(p.data, '$.type', '$.synthetic', '$.ignored',
-                           CASE WHEN json_extract(p.data,'$.type')='text' THEN '$.text' ELSE '$.type' END)
+                           CASE WHEN json_extract(p.data,'$.type')='text'
+                                AND NOT COALESCE(json_extract(p.data,'$.synthetic'),0)
+                                AND NOT COALESCE(json_extract(p.data,'$.ignored'),0)
+                                THEN '$.text' ELSE '$.type' END)
                    END AS part
               FROM session s JOIN message m ON m.session_id=s.id
               LEFT JOIN part p ON p.session_id=s.id AND p.message_id=m.id
              WHERE {live}
+                   AND CASE WHEN json_valid(m.data) THEN {visible_sql('m.data')} ELSE 1 END
              ORDER BY s.id, {ms} m.time_created, m.rowid, {ps} p.time_created, p.id"""
     )
 

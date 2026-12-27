@@ -1310,7 +1310,7 @@ def main(argv: list[str] | None = None) -> int:
 
     im_p = sub.add_parser(
         "import-im",
-        help="Import local chat export archives (JSON/JSONL/CSV/TXT/HTML/ZIP; defaults to local_only)",
+        help="Import chat archives for manually connected device agents (JSON/JSONL/CSV/TXT/HTML/ZIP)",
     )
     im_p.add_argument("--platform", default="auto", help="Optional platform namespace hint (default: auto)")
     im_p.add_argument("--allowlist", type=Path, default=None, help="Optional chat_allowlist.json path")
@@ -1319,7 +1319,7 @@ def main(argv: list[str] | None = None) -> int:
 
     paste_p = sub.add_parser(
         "paste-chat",
-        help="Import a copied chat thread from --text, --file, or stdin (defaults to local_only)",
+        help="Import a copied chat thread for connected device agents from --text, --file, or stdin",
     )
     paste_p.add_argument("--session-name", default=None, help="Optional chat/group title override")
     paste_p.add_argument("--project", default=None, help="Optional project slug")
@@ -1613,6 +1613,7 @@ def main(argv: list[str] | None = None) -> int:
                 events = parse_chat_export_file(
                     path,
                     platform_hint=args.platform,
+                    manual_import=True,
                     allowlist=allowlist,
                     project=args.project,
                 )
@@ -1631,6 +1632,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "paste-chat":
         al_path = args.allowlist or (default_chat_inbox_dir(resolved_data_dir) / "chat_allowlist.json")
         allowlist = load_chat_allowlist(al_path)
+        if allowlist.get("config_error"):
+            print(json.dumps({"status": "settings_unavailable", "created": 0}))
+            return 1
         if args.text is not None:
             raw_text = args.text
         elif args.file is not None:
@@ -1640,6 +1644,7 @@ def main(argv: list[str] | None = None) -> int:
         events = parse_pasted_chat_text(
             raw_text,
             session_name=args.session_name,
+            manual_import=True,
             allowlist=allowlist,
             project=args.project,
         )
@@ -1651,7 +1656,8 @@ def main(argv: list[str] | None = None) -> int:
                     "created": res.get("created", 0),
                     "existing": res.get("existing", 0),
                     "spooled": res.get("spooled", 0),
-                    "privacy_default": "local_only",
+                    "privacy_default": "shareable",
+                    "device_bound": True,
                 },
                 ensure_ascii=False,
                 indent=2,

@@ -316,6 +316,112 @@ def test_icloud_and_library_corrupt_audio_backoff_terminal_skip_and_recovery(
         assert len(asr.calls) == 8
 
 
+@pytest.mark.parametrize("cause", ["disk", "model", "decoder", "initialization", "library", "invalid_config"])
+def test_audio_environment_retries_survive_restart_without_file_edits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cause: str,
+) -> None:
+    inbox = tmp_path / "inbox"
+    _, audio = _write_segment_pair(inbox, "recover")
+    key = "asr-retry:inbox:recover.json"
+    paths = AudioPaths(inbox_dir=inbox, models_dir=tmp_path / "missing-models")
+    now = [1000.0]
+    original = audio.stat()
+
+    if cause == "model":
+        fault = FileNotFoundError("Synthetic missing model")
+    elif cause in {"initialization", "library", "invalid_config"}:
+        engine = SenseVoiceASR(tmp_path / "missing-models")
+
+        def _fail() -> None:
+            engine._recognizer = object()
+            if cause == "library":
+                raise OSError(5, "Synthetic model read failure")
+            if cause == "invalid_config":
+                raise KeyError("Synthetic model setting")
+            raise RuntimeError("Synthetic model initialization error")
+
+        monkeypatch.setattr(engine, "_ensure_loaded", _fail)
+        with pytest.raises(asr_mod.ASRDependencyError) as failed:
+            engine.transcribe_file(audio)
+        assert not engine.is_loaded
+        fault = failed.value
+    else:
+        pytest.importorskip("numpy")
+        with monkeypatch.context() as m:
+            m.setattr(asr_mod, "ensure_valid_tempdir", lambda: str(tmp_path))
+            m.setattr(asr_mod.shutil, "which", lambda _name: None)
+            m.setattr(
+                asr_mod.shutil, "disk_usage", lambda _path: shutil._ntuple_diskusage(200, 190, 10)
+            )
+            with pytest.raises((OSError, RuntimeError)) as failed:
+                asr_mod.decode_audio_to_pcm16k(
+                    audio, min_free_disk_bytes=100 if cause == "disk" else 0
+                )
+            fault = failed.value
+
+    stub = _SwitchableTranscriber({audio.name: fault})
+
+    def sync():
+        # New collector, store and SQLite connection on every pass.
+        with closing(HubStore(tmp_path / "hub")) as store:
+            cps = HubCheckpointStore(store)
+            col = AudioCollector(
+                paths,
+                transcriber=stub,
+                time_fn=lambda: now[0],
+                asr_retry_backoff_seconds=(0.0,),
+            )
+            report = run_collector(col, DirectHubSink(store), cps)
+            return report, cps.get("audio", key)["cursor"]
+
+    for count in (1, 2, 3):
+        report, state = sync()
+        assert report.skipped_errors == 1 and report.created == 0
+        assert state["asr_fail_count"] == count and state["asr_terminal_skip"] is False
+        assert "Synthetic" not in json.dumps(state)
+        assert state["asr_next_retry_at"] >= now[0] + 300.0
+        now[0] = state["asr_next_retry_at"] - 1.0
+        assert "asr_backoff_skipped=1" in sync()[0].message
+        assert len(stub.calls) == count
+        now[0] += 1.0
+
+    stub.responses[audio.name] = ASRResult(
+        text="Synthetic recovered transcript", engine=stub.engine_name
+    )
+    report, state = sync()
+    assert report.created == 1 and state["asr_fail_count"] == 0
+    assert sync()[0].created == 0 and len(stub.calls) == 4
+    assert audio.stat().st_mtime_ns == original.st_mtime_ns
+
+
+def test_audio_legacy_environment_failure_and_mixed_media_budget(tmp_path: Path) -> None:
+    col = AudioCollector(AudioPaths(inbox_dir=tmp_path), asr_retry_backoff_seconds=(0.0,))
+    sig = [100, 200, 300]
+    old = {
+        "audio_sig": sig,
+        "asr_last_error": "OSError",
+        "asr_fail_count": 5,
+        "asr_terminal_skip": True,
+        "asr_next_retry_at": None,
+    }
+    retry = col._normalize_retry_entry(old, sig)
+    assert col._is_asr_retry_blocked(retry, 1.0) == (False, False)
+    for error in ("RuntimeError", "TimeoutExpired"):
+        blocked = col._normalize_retry_entry({**old, "asr_last_error": error}, sig)
+        assert col._is_asr_retry_blocked(blocked, 1.0) == (True, True)
+
+    # A resource outage cannot spend or restore an invalid file's retry budget.
+    retry = col._compute_next_asr_failure_state(retry, "sample", sig, RuntimeError(), 1.0)
+    assert retry["asr_terminal_skip"] is False
+    retry = col._compute_next_asr_failure_state(retry, "sample", sig, MemoryError(), 2.0)
+    assert retry["asr_terminal_skip"] is False
+    retry = col._compute_next_asr_failure_state(retry, "sample", sig, OSError("bad data"), 500.0)
+    assert retry["asr_terminal_skip"] is True
+    assert col._is_asr_retry_blocked(col._normalize_retry_entry(retry, sig), 1000.0) == (True, True)
+
+
 def test_corrupt_file_burst_bounded_by_max_transcribe_per_sync(tmp_path: Path) -> None:
     with closing(HubStore(tmp_path / "hub")) as store:
         sink, cps = DirectHubSink(store), HubCheckpointStore(store)

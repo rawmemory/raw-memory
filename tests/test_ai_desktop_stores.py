@@ -147,14 +147,14 @@ def test_three_sources_through_owner_workbench_and_replay(tmp_path):
     assert report.created == 6
     assert report.provider_counts == {"grok-bot": 2, "qwen-work": 2, "zcode": 2}
     assert report.gaps == {"grok-bot": {"local_cache_only": 1}}
-    assert not store.list_raw(agent=True)
+    assert len(store.list_raw(agent=True)) == 6
     assert "fixture" not in json.dumps(store.list_collector_checkpoints("ai_chat"))
     assert "Sample" not in json.dumps(store.list_collector_checkpoints("ai_chat"))
     unchanged = _run(collector, store)
     assert unchanged.sources_unchanged == 3 and unchanged.events_emitted == 0
     assert unchanged.gaps == report.gaps
     rows = store.list_raw(agent=False)
-    assert all(r["privacy"]["locked"] for r in rows)
+    assert all(r["privacy"]["device_bound"] and r["privacy"]["tier"] == "shareable" for r in rows)
     assert sorted(r["t_start"] for r in rows) == [_TS] * 3 + [_TS + 1] * 3
     assert "unwanted" not in json.dumps(rows)
     assert "fixture" not in json.dumps(rows)
@@ -164,14 +164,15 @@ def test_three_sources_through_owner_workbench_and_replay(tmp_path):
         (root / f"hub.sqlite3{suffix}").unlink(missing_ok=True)
     replayed = HubStore(root)
     assert replayed.rebuild_from_l0()["restored_raw_events"] == 6
-    assert not replayed.list_raw(agent=True)
+    assert len(replayed.list_raw(agent=True)) == 6
+    assert all(r["privacy"]["device_bound"] for r in replayed.list_raw())
     assert _run(collector, replayed).existing == 6
     replayed.close()
     owner = TestClient(create_workbench_app(root, enable_plugin_scheduler=False))
     listing = owner.get("/api/channels/ai_chat/sessions").json()
     assert listing["by_provider"] == {"grok-bot": 1, "qwen-work": 1, "zcode": 1}
     for session in listing["sessions"]:
-        assert session["local_only_count"] == 2
+        assert session["local_only_count"] == 0
         sid = session["session_id"]
         turns = owner.get(f"/api/channels/ai_chat/session/{sid}/turns").json()["turns"]
         assert [t["role"] for t in turns] == ["user", "assistant"]
@@ -211,7 +212,7 @@ def test_late_parts_edits_and_malformed_siblings_do_not_lose_turns(tmp_path, pro
         db.commit()
         replay = _run(collector, store)
         assert replay.events_emitted == replay.updated == 1 and replay.created == 0
-    assert len(store.list_raw(agent=False)) == 2 and not store.list_raw(agent=True)
+    assert len(store.list_raw(agent=False)) == len(store.list_raw(agent=True)) == 2
     db.close()
 
 
@@ -435,7 +436,7 @@ def test_recover_standalone_output_without_inventing_a_user(tmp_path):
     assert answer["context"]["role"] == "assistant"
     assert answer["context"]["origin"] == "unlinked" and answer["context"]["prompt_missing"]
     assert answer["context"]["incomplete"]
-    assert not store.list_raw(agent=True)
+    assert len(store.list_raw(agent=True)) == 1 and answer["privacy"]["device_bound"]
     _write_blob(tmp_path, [question, {"kind": "event", "requestId": request}, bot_output])
     assert _run(collector, store).created == 1
 

@@ -4,8 +4,8 @@ Captures focused application & window dwell blocks with strict privacy filtering
   1. ActivityWatch local REST bridge (`http://127.0.0.1:5600`) when installed & running.
   2. Native zero-dependency macOS frontmost-window sampler (`osascript` + `ioreg` HIDIdleTime)
      with session coalescing so rapid Alt-Tab switches never spam Raw Memory.
-  3. Built-in privacy blocklist: drops password managers, lock screens, and Incognito/Private
-     windows completely; marks mail/messaging/banking apps as `local_only`.
+  3. Filter credential, financial and private windows before storing anything.
+     New focus records are for manually connected agents on this device.
 """
 
 from __future__ import annotations
@@ -21,12 +21,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from context_hub.models import RawEventIn, now_ms
-from context_hub.privacy import sanitize_origin_path_url
+from context_hub.privacy import detect_secrets, sanitize_origin_path_url
 
 from .runtime import (
     CheckpointBackend,
@@ -41,11 +41,17 @@ from .runtime import (
 MAX_ACTIVITYWATCH_RESPONSE_BYTES: int = 16 * 1024 * 1024  # 16 MiB
 _ACTIVITYWATCH_ALLOWED_HOSTS_ENV = "CONTEXT_ACTIVITYWATCH_ALLOWED_HOSTS"
 
+_MAX_GAP_MS = 45_000
 _BLOCKED_APP_TOKENS = (
     "1password",
     "bitwarden",
     "keychain",
     "keepass",
+    "lastpass",
+    "dashlane",
+    "keepersecurity",
+    "enpass",
+    "protonpass",
     "passwords",
     "loginwindow",
     "screensaver",
@@ -80,15 +86,27 @@ _BLOCKED_TITLE_TOKENS = (
     "隐私浏览",
     "password",
     "密码",
+    "passkey",
+    "私钥",
+    "助记词",
+    "seed phrase",
+    "验证码",
+    "verification code",
+    "sign-in code",
+    "one-time code",
+    "passcode",
 )
-_LOCAL_ONLY_APPS = (
+_CREDENTIAL_TITLE = re.compile(
+    r"\b(?:(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|authorization)\s*[:=]"
+    r"|bearer\s+[a-z0-9._-]{12,}|otp\b.{0,16}\d{4,8}\b)"
+)
+_FINANCIAL_APPS = ("bank", "wallet", "银行", "钱包", "ledger live", "trezor", "metamask")
+_LEGACY_RESTRICTED_APPS = (
     "mail",
     "outlook",
     "messages",
     "messenger",
     "chat",
-    "bank",
-    "wallet",
 )
 _IDE_APPS = frozenset(
     {
@@ -461,6 +479,19 @@ class WindowSample:
     from_window_title: str = ""
     from_document: str = ""
     accessibility_trusted: bool | None = None
+    # Open sessions and pre-upgrade sample spools must keep their original scope.
+    legacy_capture: bool = False
+    # A one-way bucket key for the local bridge cursor only. Never emitted in an event.
+    aw_bucket: str = ""
+
+    def without_denied_labels(self) -> WindowSample:
+        """Never checkpoint or emit stale AX labels after an explicit denial."""
+        if self.accessibility_trusted is not False:
+            return self
+        return replace(
+            self, window_title="", document_path="", document_name="", document_ext="",
+            document_project="", from_app="", from_window_title="", from_document="",
+        )
 
     @property
     def wall_dwell_ms(self) -> int:
@@ -481,17 +512,25 @@ def is_blocked_window(app_name: str, app_bundle: str, title: str) -> bool:
     if app_name.strip().casefold() in _BLOCKED_EXACT_APP_NAMES:
         return True
     app_low = f"{app_name} {app_bundle}".casefold()
-    if any(tok in app_low for tok in _BLOCKED_APP_TOKENS):
+    if any(tok in app_low for tok in _BLOCKED_APP_TOKENS + _FINANCIAL_APPS):
         return True
     title_low = title.casefold()
-    return any(tok in title_low for tok in _BLOCKED_TITLE_TOKENS)
+    return (
+        any(tok in title_low for tok in _BLOCKED_TITLE_TOKENS)
+        or bool(_CREDENTIAL_TITLE.search(title_low))
+        or bool(detect_secrets(title))
+    )
 
 
-def privacy_for_window(app_name: str, app_bundle: str) -> dict[str, Any]:
+def privacy_for_window(app_name: str, app_bundle: str, *, legacy: bool = False) -> dict[str, Any]:
     app_low = f"{app_name} {app_bundle}".casefold()
-    if any(tok in app_low for tok in _LOCAL_ONLY_APPS):
-        return {"tier": "local_only", "pii_tags": ["sensitive_app"]}
-    return {"tier": "shareable", "pii_tags": []}
+    if is_blocked_window(app_name, app_bundle, "") or (
+        legacy and any(tok in app_low for tok in _LEGACY_RESTRICTED_APPS)
+    ):
+        return {"tier": "local_only", "locked": True, "pii_tags": ["sensitive_app"]}
+    if legacy:
+        return {"tier": "shareable", "pii_tags": []}
+    return {"tier": "shareable", "locked": True, "device_bound": True, "pii_tags": []}
 
 
 def infer_project_from_window(
@@ -566,17 +605,29 @@ def sample_macos_active_window() -> WindowSample | None:
         "  end try\n"
         '  set winTitle to ""\n'
         '  set axDoc to ""\n'
+        '  set axStatus to "unknown"\n'
+        "  try\n"
+        '    set focusedControl to value of attribute "AXFocusedUIElement" of frontApp\n'
+        '    set controlRole to value of attribute "AXSubrole" of focusedControl\n'
+        '    if controlRole is "AXSecureTextField" then return ""\n'
+        "  end try\n"
         "  try\n"
         "    set fw to front window of frontApp\n"
-        "    try\n"
-        "      set winTitle to name of fw\n"
-        "    end try\n"
-        "    try\n"
-        '      set docVal to value of attribute "AXDocument" of fw\n'
-        "      if docVal is not missing value then set axDoc to docVal as text\n"
-        "    end try\n"
+        "    set candidateTitle to name of fw\n"
+        "    if candidateTitle is not missing value then\n"
+        "      set winTitle to candidateTitle as text\n"
+        '      set axStatus to "read"\n'
+        "      try\n"
+        '        set docVal to value of attribute "AXDocument" of fw\n'
+        "        if docVal is not missing value then set axDoc to docVal as text\n"
+        "      on error number docError\n"
+        '        if docError is -25211 then set axStatus to "denied"\n'
+        "      end try\n"
+        "    end if\n"
+        "  on error number windowError\n"
+        '    if windowError is -25211 then set axStatus to "denied"\n'
         "  end try\n"
-        '  return appName & "\t" & bundleId & "\t" & winTitle & "\t" & axDoc\n'
+        '  return axStatus & "\t" & appName & "\t" & bundleId & "\t" & winTitle & "\t" & axDoc\n'
         "end tell"
     )
     try:
@@ -591,19 +642,20 @@ def sample_macos_active_window() -> WindowSample | None:
         return None
     if proc.returncode != 0:
         return None
-    line = proc.stdout.strip()
-    if not line:
+    parts = proc.stdout.rstrip("\r\n").split("\t")
+    if len(parts) != 5:
         return None
-    parts = line.split("\t")
-    app_name = parts[0].strip() if len(parts) > 0 else ""
-    app_bundle = parts[1].strip() if len(parts) > 1 else ""
-    win_title = parts[2].strip() if len(parts) > 2 else ""
-    raw_doc = parts[3].strip() if len(parts) > 3 else ""
-    if not app_name:
+    ax_status, app_name, app_bundle, win_title, raw_doc = (value.strip() for value in parts)
+    if not app_name or ax_status not in {"read", "denied", "unknown"}:
         return None
     # Fail closed on blocked windows BEFORE exposing any title or AXDocument metadata
     if is_blocked_window(app_name, app_bundle, win_title):
         return None
+    # Only an explicit kAXErrorAPIDisabled (-25211) identifies denial. Missing
+    # windows and generic Automation errors are not evidence that AX is disabled.
+    trusted = {"read": True, "denied": False, "unknown": None}[ax_status]
+    if trusted is not True:
+        win_title = raw_doc = ""
     doc_meta = sanitize_ax_document(raw_doc) if raw_doc else None
     ts = now_ms()
     return WindowSample(
@@ -614,6 +666,7 @@ def sample_macos_active_window() -> WindowSample | None:
         t_end=ts,
         idle_seconds=idle,
         source_kind="macos_native",
+        accessibility_trusted=trusted,
         document_path=(doc_meta or {}).get("document_path", ""),
         document_name=(doc_meta or {}).get("document_name", ""),
         document_ext=(doc_meta or {}).get("document_ext", ""),
@@ -772,6 +825,7 @@ def fetch_activitywatch_window_samples(
     *,
     base_url: str = "http://127.0.0.1:5600",
     since_ms: int = 0,
+    resume_from_ms: dict[str, int] | None = None,
     limit: int = 500,
     timeout: float = 2.0,
     allowed_hosts: Iterable[str] | None = None,
@@ -802,11 +856,16 @@ def fetch_activitywatch_window_samples(
     ]
     samples: list[WindowSample] = []
     for bid in win_buckets:
+        key = hashlib.sha256(bid.encode()).hexdigest()[:24]
+        # A server may implement the start bound exclusively. Overlap a millisecond,
+        # then discard any earlier (potentially clipped) record in the response.
+        resume = (resume_from_ms or {}).get(key)
+        start_ms = since_ms if resume is None else max(0, resume - 1)
         encoded_bid = urllib.parse.quote(bid, safe="")
         url = f"{base}/api/0/buckets/{encoded_bid}/events?limit={eff_limit}"
-        if since_ms > 0:
+        if start_ms > 0:
             iso = datetime.datetime.fromtimestamp(
-                since_ms / 1000.0, tz=datetime.UTC
+                start_ms / 1000.0, tz=datetime.UTC
             ).isoformat()
             url += f"&start={urllib.parse.quote(iso, safe='')}"
         with _open_activitywatch_url(
@@ -827,6 +886,8 @@ def fetch_activitywatch_window_samples(
                 t_start = _parse_iso_ms(ts_str)
             except ValueError:
                 continue
+            if resume is not None and t_start < resume:
+                continue
             dur_ms = int(float(ev.get("duration") or 0.0) * 1000)
             data = ev.get("data") or {}
             app_name = str(data.get("app") or "").strip()
@@ -841,14 +902,15 @@ def fetch_activitywatch_window_samples(
                     t_start=t_start,
                     t_end=t_start + max(0, dur_ms),
                     source_kind="activitywatch",
+                    aw_bucket=key,
                 )
             )
     samples.sort(key=lambda s: s.t_start)
     return samples
 
 
-def _sample_identity(sample: WindowSample) -> tuple[str, str, str]:
-    return (sample.app_name, sample.window_title, sample.document_path)
+def _sample_identity(sample: WindowSample) -> tuple[str, str, str, bool, bool | None]:
+    return (sample.app_name, sample.window_title, sample.document_path, sample.legacy_capture, sample.accessibility_trusted)
 
 
 def _clone_sample(s: WindowSample) -> WindowSample:
@@ -870,17 +932,19 @@ def _clone_sample(s: WindowSample) -> WindowSample:
         from_window_title=s.from_window_title,
         from_document=s.from_document,
         accessibility_trusted=s.accessibility_trusted,
+        legacy_capture=s.legacy_capture,
     )
 
 
-def _is_shareable_window(sample: WindowSample) -> bool:
-    return privacy_for_window(sample.app_name, sample.app_bundle).get("tier") == "shareable"
+def _can_link_window(app_name: str, app_bundle: str) -> bool:
+    # A new capture grant does not grant cross-window disclosure of mail or chat titles.
+    return privacy_for_window(app_name, app_bundle, legacy=True)["tier"] == "shareable"
 
 
 def coalesce_window_samples(
     samples: list[WindowSample],
     *,
-    max_gap_ms: int = 45_000,
+    max_gap_ms: int = _MAX_GAP_MS,
     min_dwell_ms: int = 10_000,
     flicker_max_ms: int = 2_000,
 ) -> list[WindowSample]:
@@ -896,6 +960,9 @@ def coalesce_window_samples(
         if is_blocked_window(s.app_name, s.app_bundle, s.window_title):
             interrupted = True
             continue
+        # Check exclusions against the original title first. Do not use stale
+        # metadata as a grouping key or a transition label after a denial.
+        s = s.without_denied_labels()
         if s.wall_dwell_ms > 0 and s.active_dwell_ms == 0:
             interrupted = True
             continue
@@ -928,7 +995,7 @@ def coalesce_window_samples(
     pending_flickers: list[WindowSample] = []
     pending_interrupted = False
     for seg, had_interrupt in merged:
-        if had_interrupt:
+        if had_interrupt or (collapsed and collapsed[-1].accessibility_trusted is not seg.accessibility_trusted):
             pending_interrupted = True
         if seg.active_dwell_ms < min_dwell_ms:
             pending_flickers.append(seg)
@@ -970,8 +1037,9 @@ def coalesce_window_samples(
             prev_stable = collapsed[-1]
             # Fail-closed privacy: never leak a blocked or local_only window into a shareable window event
             if (
-                not is_blocked_window(prev_stable.app_name, prev_stable.app_bundle, prev_stable.window_title)
-                and (_is_shareable_window(prev_stable) or not _is_shareable_window(seg))
+                prev_stable.accessibility_trusted is seg.accessibility_trusted
+                and not is_blocked_window(prev_stable.app_name, prev_stable.app_bundle, prev_stable.window_title)
+                and _can_link_window(prev_stable.app_name, prev_stable.app_bundle)
             ):
                 seg.from_app = prev_stable.app_name
                 seg.from_window_title = prev_stable.window_title[:240]
@@ -985,6 +1053,9 @@ def coalesce_window_samples(
 
 def sample_to_raw_event(sample: WindowSample, *, device_id: str | None = None) -> RawEventIn:
     """Convert a coalesced `WindowSample` into a `RawEventIn` (`source='window'`)."""
+    if is_blocked_window(sample.app_name, sample.app_bundle, sample.window_title):
+        raise ValueError("Window excluded from capture")
+    sample = sample.without_denied_labels()
     dev = device_id or default_device_id()
     doc_label = sample.document_name.strip()
     if sample.window_title:
@@ -1031,6 +1102,9 @@ def sample_to_raw_event(sample: WindowSample, *, device_id: str | None = None) -
     # window's labels on this event, even when both are currently public.
     if sample.accessibility_trusted is not None:
         context["accessibility_trusted"] = bool(sample.accessibility_trusted)
+        context["window_title_status"] = (
+            "permission_denied" if not sample.accessibility_trusted else "present" if sample.window_title else "empty"
+        )
 
     summary_target = f"{sample.app_name} ({doc_label})" if doc_label else sample.app_name
     return RawEventIn(
@@ -1053,7 +1127,7 @@ def sample_to_raw_event(sample: WindowSample, *, device_id: str | None = None) -
             "source_id": source_id,
             "locator": f"window://{sample.app_bundle or sample.app_name}#{sample.t_start}",
         },
-        privacy=privacy_for_window(sample.app_name, sample.app_bundle),
+        privacy=privacy_for_window(sample.app_name, sample.app_bundle, legacy=sample.legacy_capture),
     )
 
 
@@ -1119,6 +1193,7 @@ class WindowFocusCollector:
             "activitywatch_reachable": aw_ok,
             "activitywatch_url": self.activitywatch_url,
             "native_macos_available": native_sample is not None,
+            "accessibility_trusted": native_sample.accessibility_trusted if native_sample else None,
             "native_sample_app": native_sample.app_name if native_sample else None,
             "native_sample_document": native_sample.document_name if (native_sample and native_sample.document_name) else None,
             "screen_locked": screen_locked,
@@ -1146,6 +1221,10 @@ class WindowFocusCollector:
             from_window_title=str(prev.get("from_window_title") or ""),
             from_document=str(prev.get("from_document") or ""),
             source_kind="macos_native",
+            legacy_capture=prev.get("device_bound") is not True,
+            accessibility_trusted=(
+                prev["accessibility_trusted"] if isinstance(prev.get("accessibility_trusted"), bool) else None
+            ),
         )
 
     @staticmethod
@@ -1169,20 +1248,20 @@ class WindowFocusCollector:
                 and prev_title == cur.window_title
                 and prev_doc == cur.document_name
             )
-            prev_priv = privacy_for_window(prev_app, prev_bundle)
-            cur_priv = privacy_for_window(cur.app_name, cur.app_bundle)
             if (
                 not same_as_prev
                 and not is_blocked_window(prev_app, prev_bundle, prev_title)
-                and (prev_priv.get("tier") == "shareable" or cur_priv.get("tier") != "shareable")
+                and _can_link_window(prev_app, prev_bundle)
             ):
                 from_app = prev_app[:120]
                 from_title = prev_title[:240]
                 from_doc = prev_doc[:160]
         return {
             "app_name": cur.app_name,
+            "device_bound": True,
             "app_bundle": cur.app_bundle,
             "window_title": cur.window_title,
+            "accessibility_trusted": cur.accessibility_trusted,
             "document_path": cur.document_path,
             "document_name": cur.document_name,
             "document_ext": cur.document_ext,
@@ -1197,6 +1276,58 @@ class WindowFocusCollector:
             "from_document": from_doc,
         }
 
+    def _activitywatch_tail(self, cursor: dict[str, Any]) -> tuple[list[WindowSample], dict[str, Any]]:
+        """Re-read the mutable tail of each watcher. Commit its cursor only after delivery."""
+        buckets = dict(cursor.get("buckets") or {})
+        high_water = int(cursor.get("last_ts_ms") or 0)
+        # Legacy cursors held only an end time. Revisit the server's latest page once
+        # to recover an overlapping long-running event, without importing older history.
+        legacy_end = high_water if not buckets else 0
+        starts = {k: v["resume_ms"] for k, v in buckets.items()}
+        samples = fetch_activitywatch_window_samples(
+            base_url=self.activitywatch_url,
+            since_ms=max(0, min(starts.values(), default=0) - 1),
+            resume_from_ms=starts,
+            allowed_hosts=self._allowed_activitywatch_hosts,
+        )
+        by_bucket: dict[str, list[WindowSample]] = {}
+        for s in samples:
+            if s.t_end >= legacy_end:
+                by_bucket.setdefault(s.aw_bucket, []).append(s)
+        if not by_bucket:
+            return [], {}
+
+        changed: list[WindowSample] = []
+        for key, rows in by_bucket.items():
+            rows.sort(key=lambda s: (s.t_start, s.t_end))
+            high_water = max(high_water, max(s.t_end for s in rows))
+            merged = coalesce_window_samples(
+                rows, min_dwell_ms=self.min_dwell_ms, flicker_max_ms=self.flicker_max_ms,
+            )
+            # Preserve the start of the last stable block for A → flicker → A.
+            # When nothing yet meets the threshold, adjoining short fragments of
+            # the current focus may still qualify together on the next poll.
+            resume = rows[-1].t_start
+            if merged and resume - merged[-1].t_end <= _MAX_GAP_MS:
+                resume = merged[-1].t_start
+            else:
+                for prev in reversed(rows[:-1]):
+                    if _sample_identity(prev) != _sample_identity(rows[-1]) or resume - prev.t_end > _MAX_GAP_MS:
+                        break
+                    resume = prev.t_start
+            sent = buckets.get(key, {}).get("sent", [])
+            tail = []
+            for s in merged:
+                signature = hashlib.sha256(
+                    repr((_sample_identity(s), s.t_start, s.t_end, s.active_dwell_ms)).encode()
+                ).hexdigest()[:24]
+                if signature not in sent:
+                    changed.append(s)
+                if s.t_start >= resume:
+                    tail.append(signature)
+            buckets[key] = {"resume_ms": resume, "sent": tail}
+        return changed, {"last_ts_ms": high_water, "buckets": buckets}
+
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport:
         report = SyncReport(collector=self.name, source=self.source)
         samples: list[WindowSample] = []
@@ -1208,24 +1339,24 @@ class WindowFocusCollector:
             pending[key] = cursor
 
         # 1. ActivityWatch bridge if running locally
+        aw_changes: list[WindowSample] = []
+        aw_has_samples = False
         if self._activitywatch_available():
             report.sources_scanned += 1
             cp = checkpoints.get(self.name, f"aw:{self.activitywatch_url}")
-            since_ms = int(((cp or {}).get("cursor") or {}).get("last_ts_ms") or 0)
+            previous = (cp or {}).get("cursor") or {}
             try:
-                aw_samples = fetch_activitywatch_window_samples(
-                    base_url=self.activitywatch_url,
-                    since_ms=since_ms,
-                    allowed_hosts=self._allowed_activitywatch_hosts,
-                )
-                samples.extend(aw_samples)
-                if aw_samples:
-                    max_ts = max(s.t_end for s in aw_samples)
-                    stage(
-                        f"aw:{self.activitywatch_url}",
-                        cursor={"last_ts_ms": max_ts},
+                aw_changes, updated = self._activitywatch_tail(previous)
+                if updated:
+                    # A stopped watcher can keep serving stale history. Let native
+                    # sampling resume once that tail is unchanged and no longer live.
+                    aw_has_samples = bool(
+                        aw_changes or updated != previous
+                        or updated["last_ts_ms"] >= now_ms() - self.max_open_session_ms
                     )
-                    report.watermark = str(max_ts)
+                    if updated != previous:
+                        stage(f"aw:{self.activitywatch_url}", cursor=updated)
+                    report.watermark = str(updated["last_ts_ms"])
             except (OSError, urllib.error.URLError, ValueError) as exc:
                 report.skipped_errors += 1
                 report.errors.append(f"activitywatch: {exc}")
@@ -1239,6 +1370,13 @@ class WindowFocusCollector:
                     continue
                 try:
                     obj = json.loads(line)
+                    if not isinstance(obj, dict):
+                        raise ValueError("Invalid window sample")
+                    trusted = obj.get("accessibility_trusted")
+                    if obj.get("window_title_status") in ("permission_denied", "access_revoked"):
+                        trusted = False
+                    elif trusted is not None and not isinstance(trusted, bool):
+                        raise ValueError("Invalid window permission")
                     raw_doc = obj.get("document_url") or obj.get("ax_document") or obj.get("document_path")
                     raw_doc_str = str(raw_doc).strip() if raw_doc is not None else ""
                     doc_meta = sanitize_ax_document(raw_doc_str) if raw_doc_str else None
@@ -1270,11 +1408,13 @@ class WindowFocusCollector:
                             document_ext=doc_ext,
                             document_project=doc_proj,
                             source_kind=str(obj.get("source_kind") or "macos_native"),
+                            legacy_capture=obj.get("device_bound") is not True,
+                            accessibility_trusted=trusted,
                         )
                     )
                 except (ValueError, KeyError):
                     report.skipped_errors += 1
-        elif not samples and platform.system() == "Darwin":
+        elif not aw_has_samples and platform.system() == "Darwin":
             report.sources_scanned += 1
             cp = checkpoints.get(self.name, "macos_native:active")
             cursor = dict((cp or {}).get("cursor") or {})
@@ -1284,7 +1424,16 @@ class WindowFocusCollector:
 
             locked = bool(self._screen_lock_checker())
             cur = None if locked else self._native_sampler()
+            if cur is not None and cur.accessibility_trusted is False:
+                report.status = "degraded"
+                report.message = "macOS Accessibility denied. Only app-level focus is available."
+                cur = (
+                    None if is_blocked_window(cur.app_name, cur.app_bundle, cur.window_title)
+                    else cur.without_denied_labels()
+                )
 
+            if cur and is_blocked_window(cur.app_name, cur.app_bundle, cur.window_title):
+                cur = None
             if locked or cur is None or cur.idle_seconds > self.max_idle_seconds:
                 # Screen lock or AFK threshold reached: flush any open session truncated at last real input
                 # and clear prev_stable so multi-hour sleep/lock breaks do not leak stale trails.
@@ -1315,8 +1464,10 @@ class WindowFocusCollector:
             else:
                 same_window = (
                     isinstance(prev, dict)
+                    and prev.get("device_bound") is True
                     and prev.get("app_name") == cur.app_name
                     and prev.get("window_title") == cur.window_title
+                    and prev.get("accessibility_trusted") is cur.accessibility_trusted
                     and str(prev.get("document_path") or "") == cur.document_path
                     and cur.t_start - int(prev.get("t_end") or 0) <= 90_000
                 )
@@ -1382,6 +1533,9 @@ class WindowFocusCollector:
                         else:
                             # Sub-threshold switch (e.g. brief Cmd+Tab pass-through); preserve chain count
                             pending_flickers += 1 + flushed.flickers_skipped
+                    if isinstance(prev, dict) and prev.get("accessibility_trusted") is not cur.accessibility_trusted:
+                        prev_stable = None
+                        pending_flickers = 0
                     new_open = self._new_open_session(
                         cur,
                         prev_stable=prev_stable,
@@ -1401,11 +1555,12 @@ class WindowFocusCollector:
             min_dwell_ms=self.min_dwell_ms,
             flicker_max_ms=self.flicker_max_ms,
         )
+        coalesced.extend(aw_changes)
         if coalesced:
             events = [sample_to_raw_event(s) for s in coalesced]
             res = sink.emit_batch(self.name, events)
             report.record_batch(res, len(events))
-            report.watermark = str(max(s.t_end for s in coalesced))
+            report.watermark = str(max(int(report.watermark or 0), max(s.t_end for s in coalesced)))
         elif report.sources_scanned == 0:
             report.status = "unconfigured"
             report.message = "Neither ActivityWatch nor native macOS window sampler is available"

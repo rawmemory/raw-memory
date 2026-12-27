@@ -269,7 +269,7 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       assert.ok(get('[data-ch-action=open-config]'));
       const noteRow=get('.feed-row[data-event-id=ev_7]');
       assert.match(noteRow.textContent,/Note · 对我有用/);
-      assert.match(noteRow.textContent,/仅本机/);
+      assert.match(noteRow.textContent,/旧版受限记录/);
       assert.equal(noteRow.querySelector('[data-ch-action=promote-raw], [data-ch-action=toggle-raw-privacy]'),null);
       w.reloadAll(true);
       status().respond(channels);
@@ -308,7 +308,8 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       const debug = w.document.querySelector('#tab-debug-raw-stage');
       rawJobs().at(-1).respond({items:[rawItem],by_kind:kinds,by_sub:{First:1,Second:2},total:1});
       await turn();
-      for (const [id, key, value] of [['Kind','kind','page_visit'],['Privacy','privacy','local_only'],
+      assert.equal(debug.querySelector('#browserRawPrivacy'),null);
+      for (const [id, key, value] of [['Kind','kind','page_visit'],
            ['Days','days','30'],['Sub','sub','Second']]) {
         const input = debug.querySelector('#browserRaw'+id);
         input.value=value;

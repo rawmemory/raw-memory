@@ -48,6 +48,7 @@ from .audio_highlights import marked_turns, matches_reviewed_turn
 from .audio_narrative import build_fallback_timeline_days, validate_and_filter_timeline_day
 from .cloud_files import is_placeholder, local_file_stat, safe_directory
 from .conversation_signals import agent_episode_title
+from .delivery import external_delivery
 from .evidence_visibility import (
     evidence_sql,
     has_raw_blob_col,
@@ -177,18 +178,11 @@ def _shareable_candidate_projects(
     clean = {c for c in candidates if c and c not in {"unassigned", "vault"}}
     if not clean:
         return set()
-    dec_matched = {
-        str(r[0])
-        for r in conn.execute(
-            f"""SELECT DISTINCT project FROM decisions
-                WHERE project IN (SELECT value FROM json_each(?))
-                  AND privacy_tier != 'local_only'
-                  AND {evidence_sql("decision", at_ms=at_ms)}""",
-            (json.dumps(sorted(clean)),),
-        ).fetchall()
-    }
-    matched = set(dec_matched)
-    remaining = sorted(clean - dec_matched)
+    # Reuse the current authority and evidence gates. A legacy SQL decision
+    # can neither bypass its validity window nor revive a retired project.
+    decisions, curated = store._project_card_counts(conn, agent=True, at_ms=at_ms)
+    matched = clean.intersection(decisions)
+    remaining = sorted(clean - matched)
     if not remaining:
         return matched
     has_blob = has_raw_blob_col(conn)
@@ -197,7 +191,6 @@ def _shareable_candidate_projects(
         if has_blob
         else "rm_voice_allowed(event_json, body_text, privacy_tier) >= 1"
     )
-    mem_sql: str | None = None
     for proj in remaining:
         found = (
             conn.execute(
@@ -240,22 +233,8 @@ def _shareable_candidate_projects(
                     break
         if not found:
             continue
-        if is_noise_project_slug(proj):
-            if mem_sql is None:
-                mem_sql = store._active_memory_sql(conn, at_ms=at_ms)
-            in_curated = (
-                conn.execute(
-                    "SELECT 1 FROM project_profiles WHERE project=? LIMIT 1", (proj,)
-                ).fetchone()
-                is not None
-                or conn.execute(
-                    f"SELECT 1 FROM memories WHERE deleted=0 AND project=? AND {mem_sql} LIMIT 1",
-                    (proj,),
-                ).fetchone()
-                is not None
-            )
-            if not in_curated:
-                continue
+        if is_noise_project_slug(proj) and proj not in curated:
+            continue
         matched.add(proj)
     return matched
 
@@ -1070,6 +1049,7 @@ def _verify_snapshot_ro(
     return verified_version
 
 
+@external_delivery()
 def export_mobile_snapshot(
     store: HubStore,
     output_dir: Path | str,

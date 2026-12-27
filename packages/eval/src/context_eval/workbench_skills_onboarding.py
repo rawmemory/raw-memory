@@ -21,6 +21,7 @@ import re
 import sqlite3
 import threading
 import time
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from context_hub import aggregate_changes
 from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.curation_rules import (
     delete_custom_skill,
@@ -520,7 +522,7 @@ def build_skills_and_onboarding_router(
                 st = db_path.stat()
             except OSError:
                 _close_onboarding_ro_locked()
-                return 0, 0, 0, 0, 0
+                raise HTTPException(503, "onboarding_data_unavailable") from None
 
             inode = (int(st.st_dev), int(st.st_ino))
             for attempt in range(2):
@@ -574,14 +576,17 @@ def build_skills_and_onboarding_router(
 
                         max_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
                         cur_max_rowid = int(max_row[0] or 0) if max_row is not None else 0
+                        raw_revision = aggregate_changes.revision(conn, "raw_events")
                         prev_by_src = onboarding_ro["by_source"]
                         prev_max_rowid = int(onboarding_ro["max_rowid"] or 0)
                         prev_full_at = float(onboarding_ro["full_reconciled_at"] or 0.0)
                         can_incremental = (
                             not force_refresh
+                            and raw_revision is not None
+                            and raw_revision == onboarding_ro.get("raw_revision")
                             and isinstance(prev_by_src, dict)
                             and prev_max_rowid > 0
-                            and cur_max_rowid > prev_max_rowid
+                            and cur_max_rowid >= prev_max_rowid
                             and (cur_max_rowid - prev_max_rowid) <= _ONBOARDING_MAX_DELTA_ROWS
                             and (now_mono - prev_full_at) < _ONBOARDING_FULL_RECONCILE_TTL_SEC
                         )
@@ -611,6 +616,7 @@ def build_skills_and_onboarding_router(
 
                     onboarding_ro["cache_key"] = (inode, snap_dv, need_sql_memories)
                     onboarding_ro["by_source"] = by_src
+                    onboarding_ro["raw_revision"] = raw_revision
                     onboarding_ro["max_rowid"] = cur_max_rowid
                     onboarding_ro["full_reconciled_at"] = full_reconciled_at
                     onboarding_ro["mem_counts"] = (am, ad)
@@ -621,24 +627,25 @@ def build_skills_and_onboarding_router(
                 except sqlite3.Error:
                     _close_onboarding_ro_locked()
                     if attempt == 1:
-                        return 0, 0, 0, 0, 0
-        return 0, 0, 0, 0, 0
+                        raise HTTPException(503, "onboarding_data_unavailable") from None
+        raise HTTPException(503, "onboarding_data_unavailable")
 
     def _read_md_counts_cached(*, force_refresh: bool = False) -> tuple[int, int]:
-        sig = md_memory_dir_signature(root)
+        # Card expiration follows the local calendar even without a file edit.
+        sig = (date.today(), md_memory_dir_signature(root))
         with md_counts_cache["lock"]:
             if not force_refresh and md_counts_cache["sig"] == sig:
                 return md_counts_cache["counts"]
-        try:
-            md_cards = MarkdownMemoryStore(memory_root_dir(root)).list_cards(
-                include_archived=False, include_expired=False
-            )
+            try:
+                md_cards = MarkdownMemoryStore(memory_root_dir(root)).list_cards(
+                    include_archived=False, include_expired=False
+                )
+            except (ValueError, OSError):
+                # A failed read cannot establish first-run eligibility.
+                md_counts_cache["sig"] = None
+                raise HTTPException(503, "onboarding_data_unavailable") from None
             dec_cnt = sum(1 for c in md_cards if c.kind == "decision")
-            mem_cnt = sum(1 for c in md_cards if c.kind != "decision")
-        except (ValueError, OSError):
-            mem_cnt = 0
-            dec_cnt = 0
-        with md_counts_cache["lock"]:
+            mem_cnt = len(md_cards) - dec_cnt
             md_counts_cache["sig"] = sig
             md_counts_cache["counts"] = (mem_cnt, dec_cnt)
         return mem_cnt, dec_cnt
@@ -719,6 +726,7 @@ def build_skills_and_onboarding_router(
             "current_step": int(persisted["current_step"]),
             "should_auto_show": should_auto_show,
             "summary": {
+                "markdown_active": md_active,
                 "active_memories": active_memories,
                 "active_decisions": active_decisions,
                 "total_events": total_events,

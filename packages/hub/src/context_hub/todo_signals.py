@@ -334,16 +334,21 @@ def _classify(item: dict[str, Any], text: str, clue: str) -> tuple[Kind, Event, 
     return None
 
 
+def _excluded_speaker(item: dict[str, Any]) -> bool:
+    """A readable transcript may contain an unattributed prompt or a tool envelope."""
+    if (item["role"] in {"automation", "observation"} or item.get("tool_activity")
+            or item["wire_role"] in ("tool", "system", "developer")):
+        return True
+    return item["source"] == "ai_chat" and (item["role"], item["wire_role"]) not in (
+        ("self", "user"), ("agent", "assistant"),
+    )
+
+
 def extract(item: dict[str, Any]) -> tuple[list[Signal], str]:
     """Return signals or an explicit triage reason. Never silently truncate long requests."""
     if item.get("gap"):
         return [], "unavailable_blob"
-    if (
-        item["role"] in {"automation", "observation"}
-        or item.get("tool_activity")
-        or item["kind"] in _RULE_SKIP
-        or item["wire_role"] in ("tool", "system", "developer")
-    ):
+    if _excluded_speaker(item) or item["kind"] in _RULE_SKIP:
         return [], "observation_or_automation"
     body = content(item)
     if not body or is_pseudo_self_turn(body)[0]:
@@ -490,8 +495,7 @@ def propose(item: dict[str, Any], suggestion: Suggestion) -> Signal:
         not 3 <= len(quote) <= 1200
         or text.count(quote) != 1
         or item["ref"] != suggestion.evidence.ref
-        or item.get("tool_activity")
-        or item["role"] in {"automation", "observation"}
+        or _excluded_speaker(item)
         or is_pseudo_self_turn(text)[0]
     ):
         raise HubStoreError("An unambiguous authored quote is required", 409)

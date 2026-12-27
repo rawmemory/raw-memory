@@ -31,6 +31,7 @@ import sqlite3
 import ssl
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -38,12 +39,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from packaging.version import InvalidVersion, Version
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from context_collectors.registry import (
     BUILTIN_MODULES_CONFIG_FILENAME as BUILTIN_MODULES_CONFIG_FILENAME,
@@ -169,12 +171,23 @@ NON_OK_ACTION_STATUSES = frozenset(
         "failed",
         "auth_required",
         "cli_missing",
+        "not_configured",
+        "permission_required",
+        "needs_permission",
         "permission_denied",
         "timeout",
         "degraded",
         "exec_error",
     }
 )
+
+
+def capture_counters(raw: Any) -> dict[str, int]:
+    """Copy only optional counts and observation times, never plugin text or identifiers."""
+    if not isinstance(raw, dict):
+        return {}
+    fields = ("eligible", "fetched", "limited", "last_complete_ms", "first_incomplete_ms")
+    return {k: raw[k] for k in fields if type(raw.get(k)) is int and 0 <= raw[k] < 2**53}
 
 
 def _coerce_ts_ms(value: Any) -> int:
@@ -873,9 +886,94 @@ def _classify_registry_upstream_error(exc: Exception) -> tuple[RegistryUpstreamE
     )
 
 
+def _public_run_summary(run: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not run:
+        return None
+    counters = {
+        "at_ms", "ok", "created", "updated", "existing", "returncode", "duration_ms",
+        "last_success_at_ms", "consecutive_failures", "consecutive_degraded",
+        "last_interrupted_at_ms", "last_interrupted_returncode", "interrupted",
+    }
+    safe = {key: value for key, value in run.items() if key in counters and isinstance(value, (bool, int))}
+    status = str(run.get("status") or "")
+    if status in NON_OK_ACTION_STATUSES or status in {"ok", "interrupted", "success"}:
+        safe["status"] = status
+    return safe
+
+
+def _sensitive_setting(field: dict[str, Any]) -> bool:
+    """Existing manifests may predate the explicit write-only field marker."""
+    if field.get("secret") or field.get("type") == "password":
+        return True
+    label = str(field.get("label") or "")
+    key = re.sub(r"[^A-Za-z0-9]", "", str(field.get("key") or "")).upper()
+    return any(part in key for part in (
+        "PASSWORD", "PASSWD", "PASSPHRASE", "SECRET", "APIKEY", "ACCESSKEY", "PRIVATEKEY",
+        "TOKEN", "CREDENTIAL", "COOKIE", "AUTHORIZATION", "AUTHHEADER", "BEARER", "SESSIONKEY",
+    )) or bool(re.search(r"密码|口令|密钥|私钥|凭据|令牌|password|passphrase|secret|api[ _-]?key|access[ _-]?token", label, re.I))
+
+
+def _sensitive_keys(manifest: dict[str, Any]) -> set[str]:
+    schema = manifest.get("settings_schema")
+    if not isinstance(schema, list):
+        return set()
+    return {
+        f["key"] for f in schema
+        if isinstance(f, dict) and isinstance(f.get("key"), str) and _sensitive_setting(f)
+    }
+
+
+def _sensitive_config(config: dict[str, Any] | None) -> bool:
+    return any(_sensitive_setting({"key": key}) for key in (config or {}))
+
+
+def public_plugin_manifest(manifest: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Only the presence of a stored credential may reach the browser, never its current/default value."""
+    private = _sensitive_keys(manifest)
+    if not private and not _sensitive_config(config):
+        return manifest
+    schema = []
+    for field in manifest.get("settings_schema") or []:
+        if not isinstance(field, dict):
+            continue
+        key = field.get("key")
+        if isinstance(key, str) and key in private:
+            field = {
+                "key": key, "type": "password", "secret": True, "label": field.get("label") or key,
+                "default": None, "options": [], "configured": bool((config or {}).get(key)),
+            }
+        schema.append(field)
+    result = {**manifest, "settings_schema": schema}
+    # A third-party launcher may include credentials in command arguments.
+    for key in ("daemon", "actions"):
+        records = result.get(key)
+        if isinstance(records, dict):
+            result[key] = {k: v for k, v in records.items() if k not in ("command", "args")}
+        elif isinstance(records, list):
+            result[key] = [{k: v for k, v in a.items() if k not in ("command", "args")}
+                           for a in records if isinstance(a, dict)]
+    return result
+
+
+def _public_config(manifest: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    # Runtime configurations may also contain credentials no longer present in the manifest.
+    # Only declared simple control values participate in the public settings form.
+    private = _sensitive_keys(manifest)
+    keys = {field["key"] for field in manifest["settings_schema"]} - private
+    return {
+        key: value for key, value in config.items() if key in keys and (
+            value is None or isinstance(value, (str, bool, int, float))
+            or (isinstance(value, list) and all(isinstance(item, str) for item in value))
+        )
+    }
+
+
 class PluginSettingField(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     key: str = Field(..., min_length=1, max_length=80)
-    type: Literal["boolean", "string", "text", "string_list", "select"] = "boolean"
+    type: Literal["boolean", "string", "text", "string_list", "select", "password"] = "boolean"
+    secret: bool = False
     label: str = Field(..., min_length=1, max_length=160)
     description: str = Field(default="", max_length=400)
     default: Any = None
@@ -953,7 +1051,19 @@ def _is_legacy_safe_config_file(
     return False
 
 
+def _separate_extension(item: dict[str, Any]) -> bool:
+    """Keep live chat/desktop feed bridges independent, including legacy catalogs."""
+    views = item.get("ui_views") or []
+    capabilities = item.get("capabilities") or []
+    return bool(
+        item.get("separate_extension") is True
+        or ("im_threads" in views and ("social_feed" in views or "live_daemon" in capabilities))
+    )
+
+
 class ConnectorManifest(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     schema_version: Literal[1, 2] = 1
     id: str = Field(..., min_length=2, max_length=64)
     name: str = Field(..., min_length=1, max_length=120)
@@ -966,7 +1076,11 @@ class ConnectorManifest(BaseModel):
     disclaimer: str = Field(default="", max_length=800)
     source_namespace: str = Field(..., min_length=2, max_length=100)
     icon: Literal["chat", "rss", "globe", "mail", "calendar", "doc", "tasks", "code", "plug"] = "plug"
+    # The fallback only applies to an unversioned third-party manifest that
+    # declared no audience. New scaffolds explicitly require device support.
     default_privacy: Literal["local_only", "redacted", "shareable"] = "local_only"
+    default_device_bound: bool = Field(default=False, strict=True)
+    separate_extension: bool = Field(default=False, strict=True)
     consumption_mode: Literal["narrative", "live_state", "hybrid"] = "narrative"
     default_ttl_hours: int | None = Field(default=None, ge=1, le=2160)
     max_body_chars: int = Field(default=32768, ge=512, le=262144)
@@ -1087,6 +1201,7 @@ def build_sanitized_plugin_env(
     config_path: Path,
     state_dir: Path | None = None,
     plugin_privacy: str | None = None,
+    plugin_device_bound: bool = False,
     passthrough_keys: list[str] | None = None,
     extra: dict[str, str] | None = None,
     source_env: dict[str, str] | None = None,
@@ -1120,12 +1235,17 @@ def build_sanitized_plugin_env(
     )
     if state_dir is not None:
         env["RAW_MEMORY_PLUGIN_STATE_DIR"] = str(state_dir)
-    if plugin_privacy in {"local_only", "redacted", "shareable"}:
-        env["RAW_MEMORY_PLUGIN_PRIVACY"] = plugin_privacy
     if extra:
         for k, v in extra.items():
             if not is_blocked_plugin_env_key(k):
                 env[str(k)] = str(v)
+    # Host-owned settings cannot be shadowed by a passthrough or fixture.
+    env.pop("RAW_MEMORY_PLUGIN_PRIVACY", None)
+    env.pop("RAW_MEMORY_PLUGIN_DEVICE_BOUND", None)
+    if plugin_privacy in {"local_only", "redacted", "shareable"}:
+        env["RAW_MEMORY_PLUGIN_PRIVACY"] = plugin_privacy
+    if plugin_device_bound:
+        env["RAW_MEMORY_PLUGIN_DEVICE_BOUND"] = "1"
     return env
 
 
@@ -1422,7 +1542,7 @@ class PluginManager:
                 self._log_locks[plugin_id] = lock
             return lock
 
-    def _load_state(self) -> dict[str, Any]:
+    def _load_state(self, *, read_only: bool = False) -> dict[str, Any]:
         default: dict[str, Any] = {
             "enabled": {},
             "meta": {},
@@ -1436,11 +1556,22 @@ class PluginManager:
         with self._state_lock:
             if not self.state_path.is_file():
                 return default
-            obj, is_corrupt = read_json_dict_safe(self.state_path)
+            obj, is_corrupt = read_json_dict_safe(self.state_path, backup_invalid=not read_only)
             if is_corrupt or not isinstance(obj, dict):
                 return {**default, "_corrupt": True}
             runs = dict(obj.get("last_runs") or {})
             syncs = dict(obj.get("last_syncs") or {})
+            # Older hosts treated a clean process exit with no configured
+            # source as a successful delivery. Correct the view on read.
+            for history in (runs, syncs):
+                for record in history.values():
+                    if (isinstance(record, dict) and record.get("status") == "not_configured"
+                            and record.get("ok") is True):
+                        record["ok"] = False
+                        if record.get("action") in DELIVERY_ACTION_IDS:
+                            record["consecutive_failures"] = max(1, self._nonneg_int(record.get("consecutive_failures")))
+                            if record.get("last_success_at_ms") == record.get("at_ms"):
+                                record.pop("last_success_at_ms", None)
             # Retain the most recent real sync from pre-v2. A settings check
             # must not move the delivery clock or clear a failure.
             for plugin_id, record in runs.items():
@@ -1508,9 +1639,18 @@ class PluginManager:
             return override
         return manifest.default_privacy
 
-    def _is_enabled(self, plugin_id: str, state: dict[str, Any] | None = None) -> bool:
+    @staticmethod
+    def _capture_paused(manifest: ConnectorManifest, state: dict[str, Any]) -> bool:
+        previous = (state.get("privacy_overrides") or {}).get(manifest.id)
+        return manifest.default_device_bound and previous not in (None, "shareable")
+
+    def _is_enabled(
+        self, plugin_id: str, state: dict[str, Any] | None = None, *, manifest: ConnectorManifest | None = None
+    ) -> bool:
         st = state if state is not None else self._load_state()
         if st.get("_corrupt"):
+            return False
+        if manifest is not None and self._capture_paused(manifest, st):
             return False
         return bool(st["enabled"].get(plugin_id, False))
 
@@ -1638,8 +1778,16 @@ class PluginManager:
                 last_success = (
                     previous.get("at_ms") if previous.get("ok") else previous.get("last_success_at_ms")
                 )
+                # A recovery clears the run. Do not guess earlier failures from a counter
+                # when upgrading a state file that had no first-failure timestamp.
+                first_failure = None
+                if not rec_ok:
+                    if prev_failures:
+                        first_failure = _coerce_ts_ms(previous.get("first_failure_at_ms"))
+                    first_failure = first_failure or clean_record.get("at_ms")
                 enriched = {
                     **clean_record,
+                    "first_failure_at_ms": first_failure,
                     "last_success_at_ms": clean_record.get("at_ms") if rec_ok else last_success,
                     "consecutive_failures": consecutive_failures,
                     "consecutive_degraded": consecutive_degraded,
@@ -1963,7 +2111,9 @@ class PluginManager:
         legacy_dir = pdir if pdir is not None else self._plugin_dir(manifest.id)
         legacy_path = legacy_dir / "config.json"
         if legacy_path.is_file():
-            raw, is_corrupt = read_json_dict_safe(legacy_path)
+            raw, is_corrupt = read_json_dict_safe(legacy_path, backup_invalid=False)
+            if is_corrupt:
+                raise ValueError("Cannot migrate an unreadable connector configuration")
             if not is_corrupt and isinstance(raw, dict):
                 cfg_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 atomic_write_json(cfg_path, raw, mode=0o600)
@@ -1976,23 +2126,58 @@ class PluginManager:
         defaults = {f.key: f.default for f in manifest.settings_schema if f.default is not None}
         if not cfg_path.is_file():
             return defaults
-        raw, _ = read_json_dict_safe(cfg_path)
+        raw, _ = read_json_dict_safe(cfg_path, backup_invalid=False)
         if isinstance(raw, dict):
             return {**defaults, **raw}
         return defaults
 
-    def save_config(self, plugin_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+    def public_config(self, plugin_id: str) -> dict[str, Any]:
+        manifest = self._load_manifest(self._plugin_dir(plugin_id)).model_dump()
+        return _public_config(manifest, self.get_config(plugin_id))
+
+    def save_config(
+        self, plugin_id: str, updates: dict[str, Any], *, clear_secrets: list[str] | None = None
+    ) -> dict[str, Any]:
+        # Read/merge/write under the same per-plugin lock as activation and replacement.
+        with self._daemon_lock(plugin_id):
+            return self._save_config_locked(plugin_id, updates, clear_secrets or [])
+
+    def _save_config_locked(
+        self, plugin_id: str, updates: dict[str, Any], clear_secrets: list[str]
+    ) -> dict[str, Any]:
         pdir = self._plugin_dir(plugin_id)
         manifest = self._load_manifest(pdir)
+        private = _sensitive_keys(manifest.model_dump())
+        clear = set(clear_secrets)
+        if clear - private:
+            raise ValueError("Only credential settings can be cleared")
+        changes = {}
+        for key, value in updates.items():
+            if key in private or _sensitive_setting({"key": key}):
+                if value is None or (isinstance(value, str) and not value.strip()):
+                    continue
+                if not isinstance(value, str) or key in clear:
+                    raise ValueError("Invalid credential change")
+            changes[key] = value
         cfg_path = self._migrate_legacy_config_if_needed(manifest, pdir)
         cfg_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        existing: dict[str, Any] = {}
-        loaded, _ = read_json_dict_safe(cfg_path)
-        if isinstance(loaded, dict):
-            existing = loaded
-        merged = {**existing, **updates}
+        existing, corrupt = read_json_dict_safe(cfg_path, backup_invalid=False)
+        if corrupt:
+            raise ValueError("Cannot replace an unreadable connector configuration")
+        merged = {**(existing or {}), **changes}
+        for key in clear:
+            # An explicit empty override prevents a credential default from reappearing.
+            merged[key] = ""
+        if any(
+            action.command == ["python3", "{plugin_dir}/scripts/bundled_sync.py"]
+            for action in manifest.actions
+        ):
+            # Generic settings edits must obey the same scope as first-time setup.
+            from .bundled_scope import PREFIX, normalize_scope
+
+            merged = normalize_scope(manifest.id.removeprefix(PREFIX), merged, self.root)
         atomic_write_json(cfg_path, merged, mode=0o600)
-        return merged
+        return _public_config(manifest.model_dump(), merged)
 
     def _pid_file(self, plugin_id: str) -> Path:
         return self._plugin_dir(plugin_id) / ".daemon.pid"
@@ -2114,6 +2299,12 @@ class PluginManager:
             for k, v in subs.items():
                 val = val.replace(k, v)
             if idx == 0:
+                # Bundled scripts are stdlib-only and must also run without
+                # system Python or the Xcode command line tools on a new Mac.
+                if val == "python3" and tokens[1:2] in (
+                    ["{plugin_dir}/scripts/bundled_sync.py"], ["scripts/bundled_sync.py"],
+                ):
+                    val = sys.executable
                 rel_cand = plugin_dir / val
                 if not Path(val).is_absolute() and rel_cand.exists():
                     val = str(rel_cand)
@@ -2131,7 +2322,7 @@ class PluginManager:
             self._ensure_dirs()
             pdir = self._plugin_dir(plugin_id)
             manifest = self._load_manifest(pdir)
-            if not self._is_enabled(plugin_id):
+            if not self._is_enabled(plugin_id, manifest=manifest):
                 raise PermissionError(f"Plugin '{plugin_id}' is disabled; enable it before starting its daemon")
             if manifest.daemon is None:
                 raise ValueError(f"Plugin '{plugin_id}' does not declare a background daemon")
@@ -2179,6 +2370,7 @@ class PluginManager:
                 config_path=cfg_path,
                 state_dir=state_dir,
                 plugin_privacy=self.get_effective_privacy(manifest),
+                plugin_device_bound=manifest.default_device_bound,
                 passthrough_keys=manifest.env_passthrough,
             )
             with self._log_lock(plugin_id), self._open_plugin_log_append_locked(
@@ -2291,7 +2483,7 @@ class PluginManager:
     ) -> dict[str, Any]:
         pdir = self._plugin_dir(plugin_id)
         manifest = self._load_manifest(pdir)
-        if not self._is_enabled(plugin_id):
+        if not self._is_enabled(plugin_id, manifest=manifest):
             raise PermissionError(f"Plugin '{plugin_id}' is disabled; enable it before running actions")
         if (
             manifest.source_namespace in BUILTIN_OFFICIAL_NAMESPACES
@@ -2320,6 +2512,8 @@ class PluginManager:
 
         try:
             cfg_path = self._migrate_legacy_config_if_needed(manifest, pdir)
+            runtime_config, corrupt = read_json_dict_safe(cfg_path, backup_invalid=False)
+            private_output = corrupt or bool(_sensitive_keys(manifest.model_dump())) or _sensitive_config(runtime_config)
             state_dir = self.resolve_state_dir(manifest.id, create=True)
             cmd = self._resolve_command_tokens(
                 pdir,
@@ -2335,6 +2529,7 @@ class PluginManager:
                 config_path=cfg_path,
                 state_dir=state_dir,
                 plugin_privacy=self.get_effective_privacy(manifest),
+                plugin_device_bound=manifest.default_device_bound,
                 passthrough_keys=manifest.env_passthrough,
             )
 
@@ -2353,6 +2548,8 @@ class PluginManager:
                 dur_ms = int((time.monotonic() - t0) * 1000)
                 raw_out = exc.stdout if isinstance(exc.stdout, str) else ((exc.stdout or b"").decode("utf-8", errors="replace"))
                 raw_err = exc.stderr if isinstance(exc.stderr, str) else ((exc.stderr or b"").decode("utf-8", errors="replace"))
+                if private_output:
+                    raw_out = raw_err = ""
                 notes = [f"Action '{action_id}' timed out after {timeout_s:.0f}s"]
                 last_run = {
                     "at_ms": now_ms(),
@@ -2382,13 +2579,13 @@ class PluginManager:
                     "created": 0,
                     "updated": 0,
                     "existing": 0,
-                    "last_run": last_run,
+                    "last_run": _public_run_summary(last_run) if private_output else last_run,
                     "stdout": raw_out[-4000:],
                     "stderr": raw_err[-2000:],
                 }
             except OSError as exc:
                 dur_ms = int((time.monotonic() - t0) * 1000)
-                notes = [f"Failed to execute action '{action_id}': {exc}"]
+                notes = ["启动失败。请检查连接器配置。"] if private_output else [f"Failed to execute action '{action_id}': {exc}"]
                 last_run = {
                     "at_ms": now_ms(),
                     "action": action_id,
@@ -2405,7 +2602,7 @@ class PluginManager:
                 last_run = self._record_last_run(plugin_id, last_run)
                 self._append_plugin_log(
                     plugin_id,
-                    f"action={action_id} trigger={trigger} status=exec_error rc=127 dur={dur_ms}ms err={exc}",
+                    f"action={action_id} trigger={trigger} status=exec_error rc=127 dur={dur_ms}ms err={notes[0]}",
                 )
                 return {
                     "ok": False,
@@ -2417,9 +2614,9 @@ class PluginManager:
                     "created": 0,
                     "updated": 0,
                     "existing": 0,
-                    "last_run": last_run,
+                    "last_run": _public_run_summary(last_run) if private_output else last_run,
                     "stdout": "",
-                    "stderr": str(exc)[:2000],
+                    "stderr": "" if private_output else str(exc)[:2000],
                 }
 
             dur_ms = int((time.monotonic() - t0) * 1000)
@@ -2460,6 +2657,16 @@ class PluginManager:
                 notes.append(stderr_full.strip().splitlines()[-1][:300])
             if is_sigterm_interrupted and not notes:
                 notes.append("Interrupted by graceful shutdown (SIGTERM)")
+            if private_output:
+                # Generic plugins can accidentally print their config in errors, notes and subprocess output.
+                notes = []
+                stderr_full = stdout_full = ""
+                if status not in NON_OK_ACTION_STATUSES and status not in {"ok", "success", "interrupted"}:
+                    status = "ok" if ok else "error"
+                ingest = {k: v for k, v in ingest.items()
+                          if k in {"created", "existing", "updated", "deleted_skipped"} and isinstance(v, int)}
+                parsed = {k: v for k, v in (parsed or {}).items()
+                          if k in {"created", "existing", "updated"} and isinstance(v, int)}
 
             created = int(ingest.get("created") or (parsed or {}).get("created") or 0)
             updated = int(ingest.get("updated") or (parsed or {}).get("updated") or 0)
@@ -2478,6 +2685,9 @@ class PluginManager:
                 "duration_ms": dur_ms,
                 "trigger": trigger,
             }
+            metrics = capture_counters((parsed or {}).get("capture_health"))
+            if metrics and action_id in DELIVERY_ACTION_IDS:
+                last_run["capture_health"] = metrics
             last_run = self._record_last_run(plugin_id, last_run)
 
             log_parts = [
@@ -2508,7 +2718,7 @@ class PluginManager:
                 "created": created,
                 "updated": updated,
                 "existing": existing,
-                "last_run": last_run,
+                "last_run": _public_run_summary(last_run) if private_output else last_run,
                 "stdout": stdout_full[-4000:],
                 "stderr": stderr_full[-2000:],
             }
@@ -2575,7 +2785,7 @@ class PluginManager:
                 fresh_state = self._load_state()
                 if fresh_state.get("_corrupt"):
                     break
-                if not self._is_enabled(manifest.id, fresh_state):
+                if not self._is_enabled(manifest.id, fresh_state, manifest=manifest):
                     continue
                 if (
                     manifest.source_namespace in BUILTIN_OFFICIAL_NAMESPACES
@@ -2665,8 +2875,9 @@ class PluginManager:
                     recent.append(now_m)
                     sup["restart_times"] = recent
                     sup["backoff_logged_at"] = None
-                errors.append({"plugin_id": manifest.id, "error": str(exc)})
-                self._append_plugin_log(manifest.id, f"auto_start_failed err={exc}")
+                message = "连接器未能启动，请检查安装和配置。" if _sensitive_keys(manifest.model_dump()) else str(exc)
+                errors.append({"plugin_id": manifest.id, "error": message})
+                self._append_plugin_log(manifest.id, f"auto_start_failed err={message}")
             finally:
                 dlock.release()
         return {
@@ -2737,7 +2948,7 @@ class PluginManager:
                 manifest = self._load_manifest(entry)
             except Exception:
                 continue
-            if not self._is_enabled(manifest.id, state):
+            if not self._is_enabled(manifest.id, state, manifest=manifest):
                 continue
             if (
                 manifest.source_namespace in BUILTIN_OFFICIAL_NAMESPACES
@@ -2951,7 +3162,7 @@ class PluginManager:
         state: dict[str, Any],
         counts_map: dict[str, dict[str, int]],
     ) -> dict[str, Any]:
-        enabled = self._is_enabled(manifest.id, state)
+        enabled = self._is_enabled(manifest.id, state, manifest=manifest)
         meta = state["meta"].get(manifest.id) or {}
         installed_at_ms = _coerce_ts_ms(meta.get("installed_at_ms"))
         raw_last_run = (state.get("last_runs") or {}).get(manifest.id)
@@ -2964,13 +3175,18 @@ class PluginManager:
             has_sync_action=has_sync_action,
             daemon_status=dstat,
         )
+        raw = manifest.model_dump()
+        config = self.get_config(manifest.id)
+        sensitive = bool(_sensitive_keys(raw)) or _sensitive_config(config)
         lpath = self._log_file(manifest.id)
-        log_tail = self._read_log_tail(lpath, max_lines=25) if lpath.is_file() else ""
+        log_tail = self._read_log_tail(lpath, max_lines=25) if not sensitive and lpath.is_file() else ""
         privacy_override = self.get_plugin_privacy_override(manifest.id, state=state)
         effective_privacy = privacy_override or manifest.default_privacy
         builtin_promoted = manifest.source_namespace in BUILTIN_OFFICIAL_NAMESPACES
         return {
-            **manifest.model_dump(),
+            **public_plugin_manifest(raw, config),
+            "separate_extension": _separate_extension(raw),
+            "capture_paused": self._capture_paused(manifest, state),
             "enabled": enabled,
             "tier": "builtin_legacy_plugin" if builtin_promoted else "community",
             "builtin_promoted": builtin_promoted,
@@ -2979,9 +3195,9 @@ class PluginManager:
             "install_dir": str(pdir),
             "config_path": str(self.resolve_config_path(manifest)),
             "state_dir": str(self.resolve_state_dir(manifest.id, create=False)),
-            "config": self.get_config(manifest.id),
+            "config": _public_config(raw, config),
             "daemon_status": dstat,
-            "last_run": last_run,
+            "last_run": _public_run_summary(last_run) if sensitive else last_run,
             "log_tail": log_tail,
             "counts": counts_map.get(manifest.source_namespace, {"total": 0, "shareable": 0, "local_only": 0}),
             "platform_supported": _platform_key() in manifest.platforms,
@@ -3030,14 +3246,29 @@ class PluginManager:
     ) -> list[dict[str, Any]]:
         return list(self.list_plugins_detailed(counts_map=counts_map)["plugins"])
 
-    def list_plugins_health_summary(self) -> list[dict[str, Any]]:
+    def list_capture_sources(self, *, read_only: bool = False) -> list[dict[str, Any]]:
+        """Private input to the owner snapshot. Do not return raw heartbeats via an API."""
+        sources = (
+            self.list_plugins_health_summary(read_only=True)
+            if read_only else self.list_plugins_health_summary()
+        )
+        for plugin in sources:
+            if (plugin.get("daemon_status") or {}).get("configured"):
+                plugin["sensor_status"] = self._read_daemon_health_doc(plugin["id"])
+        return sources
+
+    def list_plugins_health_summary(self, *, read_only: bool = False) -> list[dict[str, Any]]:
         """Lightweight plugin metadata for Context Health (zero SQLite scans, subprocess forks, or log reads)."""
         if not self.plugins_dir.is_dir():
             return []
-        state = self._load_state()
+        state = self._load_state(read_only=True) if read_only else self._load_state()
+        if read_only and state.get("_corrupt"):
+            raise ValueError("Unreadable plugin state")
         last_runs = state.get("last_syncs") or {}
         meta_map = state.get("meta") or {}
-        privacy_paused = is_plugin_privacy_paused(self.root)
+        # The owner monitor checks the shared pause itself. Avoid writing a
+        # backup when polling and skip the unrelated stopped-daemon diagnosis.
+        privacy_paused = read_only or is_plugin_privacy_paused(self.root)
         degraded_dh_statuses = {"degraded", "error", "failed", "permission_required", "unhealthy"}
         ok_dh_statuses = {"ok", "healthy", "running"}
         plugins: list[dict[str, Any]] = []
@@ -3051,7 +3282,9 @@ class PluginManager:
                 manifest = self._load_manifest(entry)
             except Exception:
                 continue
-            enabled = self._is_enabled(manifest.id, state)
+            if read_only and type(state["enabled"].get(manifest.id, False)) is not bool:
+                raise ValueError("Invalid plugin setting")
+            enabled = self._is_enabled(manifest.id, state, manifest=manifest)
             privacy_override = self.get_plugin_privacy_override(manifest.id, state=state)
             meta = meta_map.get(manifest.id) or {}
             installed_at_ms = _coerce_ts_ms(meta.get("installed_at_ms"))
@@ -3092,12 +3325,15 @@ class PluginManager:
                 "schema_version": manifest.schema_version,
                 "consumption_mode": manifest.consumption_mode,
                 "default_privacy": manifest.default_privacy,
+                "default_device_bound": manifest.default_device_bound,
+                "separate_extension": _separate_extension(manifest.model_dump()),
+                "capture_paused": self._capture_paused(manifest, state),
                 "effective_privacy": privacy_override or manifest.default_privacy,
                 "enabled": enabled,
                 "installed_at_ms": installed_at_ms,
                 "sync_interval_seconds": manifest.sync_interval_seconds,
                 "daemon_status": dstat_fast,
-                "last_run": last_run,
+                "last_run": _public_run_summary(last_run) if _sensitive_keys(manifest.model_dump()) else last_run,
             }
             if enabled and is_daemon_only and not daemon_running and not privacy_paused:
                 existing_dh = self._read_daemon_health_doc(manifest.id)
@@ -3162,10 +3398,12 @@ class PluginManager:
                     out[ns] = name
         return out
 
-    def set_enabled(self, plugin_id: str, enabled: bool) -> dict[str, Any]:
+    def set_enabled(
+        self, plugin_id: str, enabled: bool, *, resume_capture: bool = False
+    ) -> dict[str, Any]:
         with self._daemon_lock(plugin_id):
             pdir = self._plugin_dir(plugin_id)
-            self._load_manifest(pdir)
+            manifest = self._load_manifest(pdir)
             if not enabled:
                 stop_res = self.stop_daemon(plugin_id, clear_desired=False)
                 if not stop_res.get("ok"):
@@ -3174,6 +3412,10 @@ class PluginManager:
                     )
             with self._state_lock:
                 state = self._load_state()
+                if enabled and self._capture_paused(manifest, state):
+                    if resume_capture is not True:
+                        raise ValueError("Capture is paused. Confirm resuming capture on this Mac.")
+                    state["privacy_overrides"].pop(plugin_id, None)
                 state["enabled"][plugin_id] = bool(enabled)
                 if not enabled:
                     # Revert to manifest default upon future re-enable (auto_start=True resumes, auto_start=False stays off).
@@ -3271,6 +3513,42 @@ class PluginManager:
                         f"source_namespace '{manifest.source_namespace}' is already claimed by installed plugin '{other.id}'"
                     )
         return superseded
+
+    @contextlib.contextmanager
+    def _installation_locks(
+        self, manifest: ConnectorManifest, origin: str, digest: str = ""
+    ) -> Iterator[list[tuple[Path, ConnectorManifest]]]:
+        from .bundled_connectors import BUNDLED_SOURCES, is_reviewed_bundle
+
+        # Lock the canonical owner even for an alias that claims its source.
+        # A bundled activation may finish between preflight and lock acquisition.
+        owners = {
+            pid for pid, source in BUNDLED_SOURCES.items()
+            if pid == manifest.id or source == manifest.source_namespace
+        }
+        reviewed = origin.startswith("bundled:")
+        if reviewed and (origin != f"bundled:{manifest.version}" or not is_reviewed_bundle(manifest, digest)):
+            raise ValueError("随应用提供的连接器未通过校验。")
+
+        def preflight() -> list[tuple[Path, ConnectorManifest]]:
+            if owners and not reviewed:
+                state = self._load_state()
+                for pid in owners:
+                    meta = state["meta"].get(pid, {})
+                    if state["_corrupt"] or not isinstance(meta, dict):
+                        raise ValueError("随应用提供的连接器状态不可用，请先检查配置。")
+                    if str(meta.get("origin", "")).startswith("bundled:"):
+                        raise ValueError("该来源由随应用提供的连接器管理，请在连接器目录中设置。")
+            return self._check_namespace_allowed(manifest)
+
+        lock_ids = owners | {manifest.id} | {m.id for _, m in preflight()}
+        with contextlib.ExitStack() as locks:
+            for pid in sorted(lock_ids):
+                locks.enter_context(self._daemon_lock(pid))
+            superseded = preflight()
+            for pid in sorted({m.id for _, m in superseded} - lock_ids):
+                locks.enter_context(self._daemon_lock(pid))
+            yield superseded
 
     @staticmethod
     def _preserve_upgrade_artifacts(backup_dir: Path | None, target_dir: Path) -> None:
@@ -3467,7 +3745,13 @@ class PluginManager:
                 overrides.pop(legacy.id, None)
                 state.setdefault("daemon_desired", {}).pop(legacy.id, None)
             state["privacy_overrides"] = overrides
-            state["enabled"][manifest.id] = True
+            # An update cannot undo a pause. Desktop feed bridges also need a
+            # separate activation after installation, regardless of transport.
+            was_enabled = state["enabled"].get(manifest.id)
+            state["enabled"][manifest.id] = (
+                bool(was_enabled) if was_enabled is not None
+                else not _separate_extension(manifest.model_dump())
+            )
             # Clear stale pre-install / pre-upgrade run & sync telemetry (including streak counters)
             # so failures from a prior version or install never haunt a freshly installed plugin.
             state.setdefault("last_runs", {}).pop(manifest.id, None)
@@ -3802,18 +4086,10 @@ class PluginManager:
 
             manifest = ConnectorManifest.model_validate(json.loads(manifest_raw.decode("utf-8")))
             self._ensure_dirs()
-            superseded_initial = self._check_namespace_allowed(manifest, check_installed_conflicts=True)
             target_dir = self._plugin_dir(manifest.id)
             if target_dir.is_symlink():
                 raise ValueError(f"Refusing symlink plugin install directory: {manifest.id}")
-            lock_ids = sorted({manifest.id, *(m.id for _, m in superseded_initial)})
-            with contextlib.ExitStack() as lock_stack:
-                for lid in lock_ids:
-                    lock_stack.enter_context(self._daemon_lock(lid))
-                superseded = self._check_namespace_allowed(manifest, check_installed_conflicts=True)
-                for extra_lid in sorted({m.id for _, m in superseded} - set(lock_ids)):
-                    lock_stack.enter_context(self._daemon_lock(extra_lid))
-
+            with self._installation_locks(manifest, origin, sha256) as superseded:
                 if target_dir.is_dir():
                     stop_res = self.stop_daemon(manifest.id, clear_desired=False)
                     if not stop_res.get("ok"):
@@ -3944,18 +4220,10 @@ class PluginManager:
             raise FileNotFoundError(f"Plugin directory not found: {src}")
         manifest = self._load_manifest(src)
         self._ensure_dirs()
-        superseded_initial = self._check_namespace_allowed(manifest, check_installed_conflicts=True)
         target_dir = self._plugin_dir(manifest.id)
         if target_dir.is_symlink():
             raise ValueError(f"Refusing symlink plugin install directory: {manifest.id}")
-        lock_ids = sorted({manifest.id, *(m.id for _, m in superseded_initial)})
-        with contextlib.ExitStack() as lock_stack:
-            for lid in lock_ids:
-                lock_stack.enter_context(self._daemon_lock(lid))
-            superseded = self._check_namespace_allowed(manifest, check_installed_conflicts=True)
-            for extra_lid in sorted({m.id for _, m in superseded} - set(lock_ids)):
-                lock_stack.enter_context(self._daemon_lock(extra_lid))
-
+        with self._installation_locks(manifest, origin or "") as superseded:
             if target_dir.resolve() == src:
                 self._validate_plugin_tree_safe(src)
                 for _, legacy_manifest in superseded:
@@ -4378,6 +4646,21 @@ class PluginManager:
                 self._save_state(state)
 
     def fetch_registry_catalog(self, url: str, *, force_refresh: bool = False) -> dict[str, Any]:
+        catalog = self._registry_snapshot(url, force_refresh=force_refresh)
+        for item in catalog.get("plugins") or []:
+            if not isinstance(item, dict):
+                continue
+            for key in ("config", "log_tail", "last_run"):
+                item.pop(key, None)
+            if _separate_extension(item):
+                item["separate_extension"] = True
+            if not isinstance(item.get("settings_schema"), list):
+                item.pop("settings_schema", None)
+            elif item.get("settings_schema"):
+                item.update(public_plugin_manifest(item))
+        return catalog
+
+    def _registry_snapshot(self, url: str, *, force_refresh: bool = False) -> dict[str, Any]:
         u = (url or "").strip()
         if not u:
             raise ValueError("Registry must be an https:// URL or local .json file path")
@@ -4689,7 +4972,9 @@ class PluginManager:
             "source_namespace": manifest.source_namespace,
             "icon": manifest.icon,
             "default_privacy": manifest.default_privacy,
+            "default_device_bound": manifest.default_device_bound,
             "consumption_mode": manifest.consumption_mode,
+            "separate_extension": _separate_extension(manifest.model_dump()),
             "ui_views": manifest.ui_views,
             "platforms": manifest.platforms,
             "repository": repo,
@@ -4729,16 +5014,18 @@ class PluginManager:
             disclaimer="本插件为社区独立维护的非官方连接器，与原平台无任何官方关联。",
             source_namespace=source_namespace,
             icon="plug",
-            default_privacy="local_only",
+            default_privacy="shareable",
+            default_device_bound=True,
             ui_views=["im_threads"],
             capabilities=["paste_import", "archive_import"],
             settings_schema=[
+                PluginSettingField(key="custom_tag", type="string", label="自定义标签", default=""),
                 PluginSettingField(
                     key="enabled_auto_sync",
                     type="boolean",
                     label="启用自动同步",
-                    description="按需启用本地增量同步（默认仅本机私密 local_only）",
-                    default=True,
+                    description="启用后，手动连接的本机 Agent 可使用新采集的记录",
+                    default=False,
                 )
             ],
             actions=[
@@ -4829,7 +5116,7 @@ def _load_sample_items() -> list[dict]:
             "source_id": "demo-sample-1",
             "t_start": 1700000000000,
             "actor": "demo",
-            "title": "{manifest.name} 示例",
+            "title": {json.dumps(manifest.name + " 示例", ensure_ascii=False)},
             "text": "这是一条通过标准 Connector 协议推送的幂等示例事件。",
             "session_id": "demo_session_1",
             "session_name": "示例会话",
@@ -4850,7 +5137,7 @@ def main() -> None:
             "t_start": int(item.get("t_start") or 1700000000000),
             "actor": str(item.get("actor") or "demo"),
             "content": {{
-                "title": str(item.get("title") or "{manifest.name} 示例"),
+                "title": str(item.get("title") or {json.dumps(manifest.name + " 示例", ensure_ascii=False)}),
                 "text": str(item.get("text") or ""),
             }},
             "context": {{
@@ -4861,7 +5148,7 @@ def main() -> None:
                 "connector": "{manifest.id}",
                 "source_id": str(item.get("source_id") or "demo-sample-1"),
             }},
-            "privacy": {{"tier": "{manifest.default_privacy}"}},
+            "privacy": {{"tier": "{manifest.default_privacy}", "device_bound": True}},
         }}
         for item in items
     ]
@@ -4875,9 +5162,13 @@ def main() -> None:
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({{}}), _LoopbackOnlyRedirect()
         )
+        health_url = urllib.parse.urljoin(args.endpoint, "/api/v2/health")
+        with opener.open(health_url, timeout=10) as health:
+            if json.load(health).get("device_bound_supported") is not True:
+                raise SystemExit("Update Raw Memory before running this connector")
         resp_cm = opener.open(req, timeout=10)
     else:
-        resp_cm = urllib.request.urlopen(req, timeout=10)
+        raise SystemExit("Use a Raw Memory endpoint on this Mac")
     with resp_cm as resp:
         raw_resp = resp.read({_SCAFFOLD_HTTP_MAX_RESPONSE_BYTES + 1})
         if len(raw_resp) > {_SCAFFOLD_HTTP_MAX_RESPONSE_BYTES}:

@@ -149,7 +149,7 @@ describe('observed actions', () => {
     const event = action(5, kind);
     const url = PAGE.split('?')[0];
     expect(event).toMatchObject({
-      kind: 'page_activity', t_start: 10005, t_end: 10005, privacy: { tier: 'local_only' },
+      kind: 'page_activity', t_start: 10005, t_end: 10005, privacy: { tier: 'shareable', device_bound: true, locked: true },
       context: {
         parent_source_id: 'mv3:' + VISIT, action: kind, action_source: source, content_source: 'none',
         capture_seq: 5, page_ref: pageRef(PAGE), dwell_ms: 1551, scroll_depth: 0.25, scrollable: true,
@@ -227,22 +227,27 @@ describe('Hub delivery confirmation', () => {
 
   it('distinguishes deleted skips from success and transient errors, including a mixed batch', async () => {
     for (const events of [[action(1)], [action(1), action(2)]]) {
-      const send = vi.fn(async () => new Response(JSON.stringify({ existing: events.length - 1, deleted_skipped: 1 })));
+      const send = vi.fn(async () => new Response(JSON.stringify({ existing: events.length - 1, deleted_skipped: 1 })))
+        .mockResolvedValueOnce(Response.json({ device_bound_supported: true }));
       const result = await postBatchToHub(DEFAULT_SETTINGS, events, send);
       expect(result).toMatchObject({ ok: false, status: 'deleted_skipped', rejected: true });
-      expect(send).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenNthCalledWith(1, DEFAULT_SETTINGS.hubUrl + '/api/v2/health', expect.objectContaining({ method: 'GET' }));
     }
   });
 
   it('only retries unreachable default endpoints and never sends events to non-loopback URLs', async () => {
     const send = vi.fn(async () => new Response('{"updated":1,"existing":1}'))
-      .mockRejectedValueOnce(new TypeError('offline'));
+      .mockRejectedValueOnce(new TypeError('offline'))
+      .mockResolvedValueOnce(Response.json({ device_bound_supported: true }));
     const result = await postBatchToHub(DEFAULT_SETTINGS, [action(1), action(2)], send);
     expect(result).toMatchObject({ ok: true, status: 'updated', activeHubUrl: 'http://127.0.0.1:8741' });
-    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send).toHaveBeenNthCalledWith(2, 'http://127.0.0.1:8741/api/v2/health', expect.objectContaining({ method: 'GET' }));
+    expect(send).toHaveBeenNthCalledWith(3, 'http://127.0.0.1:8741/api/v2/events/batch', expect.objectContaining({ method: 'POST' }));
     const rejected = await postBatchToHub({ ...DEFAULT_SETTINGS, hubUrl: PAGE }, [action(1)], send);
     expect(rejected).toMatchObject({ ok: false, rejected: true, status: 'invalid_endpoint' });
-    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(3);
   });
 });
 

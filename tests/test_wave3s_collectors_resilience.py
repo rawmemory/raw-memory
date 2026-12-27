@@ -12,10 +12,9 @@ Covers:
    - `cli.py:watch` `_on_tick` isolates `relations_backfill.maybe_step()` and
      `curation_dispatcher.maybe_dispatch()` independently with throttled sanitized logging.
 2. P1-5:
-   - `open_maybe_zstd()` enforces bounded `proc.wait(timeout=...)` with `SIGKILL` escalation on
-     `subprocess.TimeoutExpired` (both on normal exit and exception cleanup), isolating hung `.zst`
-     files in `AIChatCollector` without wedging the watch loop, plus an AST guard ensuring zero
-     untimed `.wait()` calls remain in `packages/collectors/src/context_collectors/`.
+   - Compressed rollouts use the packaged in-process decoder without shell tools.
+     Broken frames must not stall sibling sessions or advance their own checkpoint.
+     The AST guard still forbids unbounded subprocess waits throughout collectors.
 3. P1-2:
    - Bounded size rotation (`4 MiB + .1`) for `dream.out.log` and `dream.err.log` via
      `rotate_dream_logs()`, respecting active `dream.lock`, refusing symlinks, and wired through
@@ -233,6 +232,16 @@ def test_run_collector_does_not_swallow_keyboard_interrupt() -> None:
         run_collector(interrupted, _DummySink(), _DummyCheckpoints())
 
 
+def test_collector_errors_never_forward_source_bodies_to_diagnostics() -> None:
+    secret = "SYNTHETIC_PRIVATE_SESSION_CONTENT"
+    sink = _DummySink()
+    collector = _StubCollector("alpha", "ai_chat", exc=RuntimeError(secret))
+    report = run_collector(collector, sink, _DummyCheckpoints())
+    assert report.status == "error" and report.error_frames
+    assert "RuntimeError" in report.message
+    assert secret not in str(report.to_dict()) and secret not in str(sink.reported)
+
+
 def test_run_collector_guards_report_status_sqlite_lock_with_throttled_sanitized_log(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -333,95 +342,51 @@ def test_cli_watch_on_tick_isolates_backfill_and_curation_hooks_with_throttled_s
 
 
 # ===========================================================================
-# 2. P1-5: Bounded `zstd` Subprocess Wait & Kill Escalation + AST Guard
+# 2. P1-5. In-process decoding and the subprocess guard
 # ===========================================================================
 
 
-def test_open_maybe_zstd_enforces_timeout_kills_hung_process_and_cleans_up_on_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("suffix", [".zst", ".zstd"])
+def test_open_maybe_zstd_uses_packaged_decoder_and_closes_after_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
 ) -> None:
-    """Hung `zstd` is killed after timeout (both normal exit and caller exception paths)."""
-    zst_path = tmp_path / "rollout.jsonl.zst"
-    zst_path.write_bytes(b"fake-zstd-payload")
+    if sys.version_info >= (3, 14):
+        from compression import zstd
+    else:
+        from backports import zstd
 
-    # 1. Normal exit timeout -> calls proc.wait(timeout=...), then proc.kill() + proc.wait(timeout=...)
-    events: list[tuple[str, Any]] = []
+    path = tmp_path / ("synthetic-rollout.jsonl" + suffix)
+    content = b'{"ok":true}\n'
+    frame = zstd.compress(content)
+    path.write_bytes(frame + frame)
 
-    class _HungZstdProc:
-        def __init__(self) -> None:
-            self.stdout = io.BytesIO(b'{"ok":true}\n')
-            self.killed = False
-            self.terminated = False
-            self._rc: int | None = None
+    def no_subprocess(*_a: Any, **_kw: Any) -> None:
+        pytest.fail("Packaged history must not invoke a shell tool")
 
-        def poll(self) -> int | None:
-            return self._rc
-
-        def wait(self, timeout: float | None = None) -> int:
-            events.append(("wait", timeout))
-            if not self.killed:
-                raise subprocess.TimeoutExpired(cmd=["zstd", "-dc"], timeout=timeout or 0)
-            self._rc = -9
-            return -9
-
-        def terminate(self) -> None:
-            self.terminated = True
-            events.append(("terminate", None))
-
-        def kill(self) -> None:
-            self.killed = True
-            events.append(("kill", None))
-
-    hung_proc = _HungZstdProc()
-    real_popen = subprocess.Popen
-    monkeypatch.setattr(runtime_mod.subprocess, "Popen", lambda *a, **kw: hung_proc)
-
-    with pytest.raises(subprocess.TimeoutExpired), open_maybe_zstd(
-        zst_path, wait_timeout=0.25, kill_timeout=0.1
-    ) as stream:
-        assert stream.read() == b'{"ok":true}\n'
-
-    assert hung_proc.killed is True
-    assert ("wait", 0.25) in events
-    assert ("kill", None) in events
-    assert ("wait", 0.1) in events
-    assert hung_proc.stdout.closed
-
-    # 2. Real OS subprocess ignoring SIGTERM while caller raises -> escalates to SIGKILL promptly!
-    def _spawn_sigterm_ignoring_child(*_a: Any, **_kw: Any) -> subprocess.Popen[bytes]:
-        return real_popen(
-            [
-                sys.executable,
-                "-c",
-                "import signal, sys, time; "
-                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                "sys.stdout.buffer.write(b'partial\\n'); sys.stdout.buffer.flush(); "
-                "time.sleep(30)",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-
-    monkeypatch.setattr(runtime_mod.subprocess, "Popen", _spawn_sigterm_ignoring_child)
-    started = time.monotonic()
-    with pytest.raises(RuntimeError, match="caller_abort"), open_maybe_zstd(
-        zst_path, wait_timeout=0.2, kill_timeout=0.2
-    ) as stream:
-        assert stream.readline() == b"partial\n"
+    monkeypatch.setattr(subprocess, "Popen", no_subprocess)
+    monkeypatch.setenv("PATH", "")
+    with open_maybe_zstd(path) as stream:
+        assert stream.read() == content * 2
+    assert stream.closed
+    with pytest.raises(RuntimeError, match="caller_abort"), open_maybe_zstd(path) as stream:
+        assert stream.readline() == content
         raise RuntimeError("caller_abort")
-    elapsed = time.monotonic() - started
-    # Must escalate SIGTERM -> SIGKILL cleanly in < 3s (never waiting 30s!)
-    assert elapsed < 3.0
+    assert stream.closed
+
+    path.write_bytes(frame[:-1])
+    with pytest.raises(ValueError, match="^Incomplete or invalid zstd stream$"), open_maybe_zstd(path) as stream:
+        stream.read()
+    assert stream.closed
 
 
-def test_aichat_isolates_hung_zstd_archive_while_syncing_sibling_sessions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_aichat_isolates_corrupt_zstd_archive_while_syncing_sibling_sessions(
+    tmp_path: Path,
 ) -> None:
-    """A hung `.zst` archive raises `TimeoutExpired`, isolated to 1 file while siblings ingest."""
+    """Reject a damaged frame without advancing it or depriving siblings of a receipt."""
     codex_dir = tmp_path / "codex_sessions"
     codex_dir.mkdir()
     good_uid = "22222222-2222-4222-8222-000000000001"
-    hung_uid = "22222222-2222-4222-8222-000000000002"
+    bad_uid = "22222222-2222-4222-8222-000000000002"
     good_file = codex_dir / f"rollout-2026-12-26-{good_uid}.jsonl"
     good_file.write_text(
         json.dumps(
@@ -439,20 +404,15 @@ def test_aichat_isolates_hung_zstd_archive_while_syncing_sibling_sessions(
                 "payload": {
                     "type": "message",
                     "role": "user",
-                    "content": [{"type": "input_text", "text": "Sibling codex session survives zstd hang"}],
+                    "content": [{"type": "input_text", "text": "Sibling codex session survives corrupt zstd"}],
                 },
             }
         )
         + "\n",
         encoding="utf-8",
     )
-    hung_zst = codex_dir / f"rollout-2026-12-26-{hung_uid}.jsonl.zst"
-    hung_zst.write_bytes(b"corrupt-or-hung")
-
-    def _raise_timeout(*_a: Any, **_kw: Any) -> Any:
-        raise subprocess.TimeoutExpired(cmd=["zstd", "-dc"], timeout=10.0)
-
-    monkeypatch.setattr(runtime_mod.subprocess, "Popen", _raise_timeout)
+    corrupt_zst = codex_dir / f"rollout-2026-12-26-{bad_uid}.jsonl.zst"
+    corrupt_zst.write_bytes(b"corrupt-or-hung")
 
     with closing(HubStore(tmp_path / "hub")) as store:
         col = AIChatCollector(
@@ -463,10 +423,14 @@ def test_aichat_isolates_hung_zstd_archive_while_syncing_sibling_sessions(
         assert rep.status == "degraded"
         assert rep.created == 1
         assert rep.skipped_errors == 1
-        assert any("TimeoutExpired" in e for e in rep.errors)
+        assert any("ValueError" in e for e in rep.errors)
+        cps = HubCheckpointStore(store)
+        assert cps.get("ai_chat", f"codex:{corrupt_zst}") is None
+        assert cps.get("ai_chat", f"codex:{good_file}")["byte_offset"] == good_file.stat().st_size
+        assert str(corrupt_zst) not in str(rep.errors)
         raw_rows = store.list_raw(sources=["ai_chat"], limit=10, agent=True)
         assert len(raw_rows) == 1
-        assert "Sibling codex session survives zstd hang" in raw_rows[0]["body_text"]
+        assert "Sibling codex session survives corrupt zstd" in raw_rows[0]["body_text"]
 
 
 def test_collectors_ast_has_zero_untimed_subprocess_wait_calls() -> None:
@@ -647,46 +611,46 @@ def test_aichat_orphan_checkpoint_gc_prunes_only_old_missing_files_with_24h_thro
         # Seed 8 old (>30d) missing path-backed checkpoints (should be pruned in batches of 5)
         orphan_keys: list[str] = []
         for idx in range(8):
-            missing_path = tmp_path / "deleted_dir" / f"rollout-orphan-{idx:02d}.jsonl"
+            missing_path = codex_dir / "deleted_dir" / f"rollout-orphan-{idx:02d}.jsonl"
             key = f"codex:{missing_path}"
             orphan_keys.append(key)
-            cps.put("ai_chat", key, file_size=1024, cursor={"boundary": "b", "state": {"x": idx}})
+            cps.put("ai_chat", key, file_size=1024, byte_offset=1024, cursor={"boundary": "b", "state": {"x": idx}})
             # Older indices have strictly older `updated_at` so ordering is deterministic.
             _set_checkpoint_updated_at(db_target, "ai_chat", key, old_45d + idx * 1000)
 
         # Seed rows that MUST NEVER be deleted:
         # 1. Existing file > 30d old (even when excluded by since_days=7)
         key_existing_old = f"codex:{existing_old_file}"
-        cps.put("ai_chat", key_existing_old, file_size=0, cursor={"boundary": "b"})
+        cps.put("ai_chat", key_existing_old, file_size=0, byte_offset=0, cursor={"boundary": "b"})
         _set_checkpoint_updated_at(db_target, "ai_chat", key_existing_old, old_45d)
 
         # 2. Recently deleted file (5d old) and exact-boundary 30d file
-        key_recent_missing = f"claude:{tmp_path / 'deleted_dir' / 'recent.jsonl'}"
-        cps.put("ai_chat", key_recent_missing, file_size=512, cursor={"boundary": "b"})
+        key_recent_missing = f"codex:{codex_dir / 'deleted_dir' / 'recent.jsonl'}"
+        cps.put("ai_chat", key_recent_missing, file_size=512, byte_offset=512, cursor={"boundary": "b"})
         _set_checkpoint_updated_at(db_target, "ai_chat", key_recent_missing, recent_5d)
 
-        key_boundary_30d = f"claude:{tmp_path / 'deleted_dir' / 'boundary30d.jsonl'}"
-        cps.put("ai_chat", key_boundary_30d, file_size=512, cursor={"boundary": "b"})
+        key_boundary_30d = f"codex:{codex_dir / 'deleted_dir' / 'boundary30d.jsonl'}"
+        cps.put("ai_chat", key_boundary_30d, file_size=512, byte_offset=512, cursor={"boundary": "b"})
         _set_checkpoint_updated_at(db_target, "ai_chat", key_boundary_30d, just_under_30d)
 
         # 3. Hashed desktop store key (`grok-bot:<sha256>`) > 30d old
         key_hashed = "grok-bot:" + ("a" * 64)
-        cps.put("ai_chat", key_hashed, file_size=100, cursor={"reader_version": 2})
+        cps.put("ai_chat", key_hashed, file_size=100, byte_offset=100, cursor={"reader_version": 2})
         _set_checkpoint_updated_at(db_target, "ai_chat", key_hashed, old_45d)
 
         # 4. Path where `os.lstat` raises PermissionError (TCC denied) > 30d old
-        tcc_path = tmp_path / "tcc_protected" / "transcript.jsonl"
-        key_tcc = f"antigravity:{tcc_path}"
-        cps.put("ai_chat", key_tcc, file_size=256, cursor={"boundary": "b"})
+        tcc_path = codex_dir / "transcript.jsonl"
+        key_tcc = f"codex:{tcc_path}"
+        cps.put("ai_chat", key_tcc, file_size=256, byte_offset=256, cursor={"boundary": "b"})
         _set_checkpoint_updated_at(db_target, "ai_chat", key_tcc, old_35d)
 
         # 5. Unmounted external volume path `/Volumes/NotMountedTestVol/...` > 30d old
         key_unmounted = "codex:/Volumes/NotMountedTestVolWave3S/session.jsonl"
-        cps.put("ai_chat", key_unmounted, file_size=256, cursor={"boundary": "b"})
+        cps.put("ai_chat", key_unmounted, file_size=256, byte_offset=256, cursor={"boundary": "b"})
         _set_checkpoint_updated_at(db_target, "ai_chat", key_unmounted, old_35d)
 
         # 6. Other collector (`audio`) checkpoint > 30d old with missing path
-        key_other_col = f"inbox:{tmp_path / 'deleted_dir' / 'audio.json'}"
+        key_other_col = f"inbox:{codex_dir / 'deleted_dir' / 'audio.json'}"
         cps.put("audio", key_other_col, file_size=128, cursor={"asr_done": True})
         _set_checkpoint_updated_at(db_target, "audio", key_other_col, old_45d)
 
@@ -773,21 +737,27 @@ def test_aichat_orphan_gc_survives_sqlite_lock_without_advancing_marker_and_resp
     """Locked DB defers GC cleanly without advancing marker; read-only store performs zero writes."""
     hub_dir = tmp_path / "hub_gc_lock"
     old_ts = int(time.time() * 1000) - 45 * 86_400 * 1000
-    orphan_key = f"codex:{tmp_path / 'gone' / 'locked.jsonl'}"
+    codex_dir = tmp_path / "codex_sessions"
+    codex_dir.mkdir()
+    orphan_key = f"codex:{codex_dir / 'gone' / 'locked.jsonl'}"
 
     with closing(HubStore(hub_dir)) as store:
         cps = HubCheckpointStore(store)
-        cps.put("ai_chat", orphan_key, file_size=100, cursor={"boundary": "b"})
+        cps.put("ai_chat", orphan_key, file_size=100, byte_offset=100, cursor={"boundary": "b"})
         _set_checkpoint_updated_at(store, "ai_chat", orphan_key, old_ts)
 
+        attempts = []
+
         def _locked_delete(*_a: Any, **_kw: Any) -> int:
+            attempts.append(1)
             raise sqlite3.OperationalError("database is locked")
 
         monkeypatch.setattr(cps, "delete_many", _locked_delete)
-        col = AIChatCollector(AIChatPaths(enabled_providers=set()))
+        col = AIChatCollector(AIChatPaths(codex_sessions=codex_dir, enabled_providers={"codex"}))
         rep = col.sync(DirectHubSink(store), cps)
         assert rep.status == "ok"
         assert rep.orphaned_checkpoints_pruned == 0
+        assert attempts == [1]
         # Marker must NOT have been written when delete failed so next pass retries.
         assert not (hub_dir / "ai_chat_checkpoint_gc.json").exists()
         assert cps.get("ai_chat", orphan_key) is not None
@@ -795,11 +765,76 @@ def test_aichat_orphan_gc_survives_sqlite_lock_without_advancing_marker_and_resp
     # Read-only store must never delete or write marker
     with closing(HubStore(hub_dir, read_only=True)) as ro_store:
         ro_cps = HubCheckpointStore(ro_store)
-        col_ro = AIChatCollector(AIChatPaths(enabled_providers=set()))
+        col_ro = AIChatCollector(AIChatPaths(codex_sessions=codex_dir, enabled_providers={"codex"}))
         rep_ro = col_ro.sync(_DummySink(), ro_cps)
         assert rep_ro.orphaned_checkpoints_pruned == 0
         assert not (hub_dir / "ai_chat_checkpoint_gc.json").exists()
         assert ro_cps.get("ai_chat", orphan_key) is not None
+
+
+@pytest.mark.parametrize("backend", ["hub", "standalone"])
+def test_gc_skips_new_acknowledgements_partial_private_and_unapproved_sources(
+    tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "sessions"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    (root / ".cloud.jsonl.icloud").write_bytes(b"")
+    old = int(time.time() * 1000) - 45 * 86_400_000
+    hub = HubStore(tmp_path / "gc") if backend == "hub" else None
+    db: HubStore | Path = hub if hub else tmp_path / "standalone" / "db.sqlite"
+    cps = HubCheckpointStore(hub) if hub else StandaloneCheckpointStore(Path(db))
+    reader = AIChatCollector(AIChatPaths(codex_sessions=root, enabled_providers={"codex"}))
+    try:
+        keys: dict[str, str] = {}
+        for label, cursor in (
+            ("private", {"state": {"private_session": True}}),
+            ("reply", {"state": {"handoff_turn": True}}),
+            ("migration", {"visibility_through_line": 10}),
+            ("budget", {"budget_paused": True}),
+            ("malformed", {"malformed": 1}),
+            ("partial", {}),
+            ("cloud", {}),
+            ("link/missing", {}),
+            ("race", {}),
+            ("orphan", {}),
+        ):
+            key = f"codex:{root / (label + '.jsonl')}"
+            keys[label] = key
+            cps.put("ai_chat", key, file_size=42, byte_offset=30 if label == "partial" else 42,
+                    cursor={"boundary": "b", **cursor})
+            _set_checkpoint_updated_at(db, "ai_chat", key, old)
+        for label, key in (
+            ("outside", f"codex:{outside / 'unapproved.jsonl'}"),
+            ("disabled", f"claude:{root / 'disabled.jsonl'}"),
+            ("traversal", f"codex:{root / '..' / 'unapproved.jsonl'}"),
+        ):
+            keys[label] = key
+            cps.put("ai_chat", key, file_size=42, byte_offset=42, cursor={"boundary": "b"})
+            _set_checkpoint_updated_at(db, "ai_chat", key, old)
+
+        probed = []
+        check_missing = reader._is_path_definitively_missing
+
+        def probe(start: Path, path: Path) -> bool:
+            probed.append(path)
+            return check_missing(start, path)
+
+        monkeypatch.setattr(reader, "_is_path_definitively_missing", probe)
+        # A concurrent scan can refresh the same key after the file probe.
+        snapshot = cps.get_all_stats("ai_chat")
+        cps.put("ai_chat", keys["race"], file_size=99, byte_offset=99, cursor={"boundary": "fresh"})
+        removed = reader._maybe_gc_orphaned_checkpoints(cps, snapshot, active_source_keys=set())
+        assert removed == 1
+        remaining = cps.get_all("ai_chat")
+        assert set(remaining) == set(keys.values()) - {keys["orphan"]}
+        assert remaining[keys["race"]]["cursor"]["boundary"] == "fresh"
+        assert all(Path(keys[k].partition(":")[2]) not in probed for k in ("outside", "disabled", "traversal"))
+    finally:
+        if hub is not None:
+            hub.close()
 
 
 # ===========================================================================

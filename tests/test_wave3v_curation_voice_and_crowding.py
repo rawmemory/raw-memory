@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from context_hub.dream_runner import (
     prepare_daily_dream_brief,
 )
 from context_hub.entity_registry import EntityRegistry
+from context_hub.md_memory import MarkdownMemoryStore
 from context_hub.models import (
     CurationBatchIn,
     EpisodeCurationIn,
@@ -614,15 +616,18 @@ def test_w3v_daily_dream_preserves_db_parent_project_when_llm_omits_it(tmp_path:
         assert updated["parent_project"] == "parent-platform"
 
 
+@pytest.mark.parametrize("markdown_first", [True, False])
 @pytest.mark.parametrize("taint_mode", ["limited", "notes", "held"])
 def test_w3v_daily_dream_blocks_profile_overwrites_during_tainted_runs(
-    tmp_path: Path, taint_mode: str
+    tmp_path: Path, taint_mode: str, markdown_first: bool
 ) -> None:
     """When a daily run is tainted (`limited`, `notes`, or `held` non-empty), full-replacement
     overwrites of existing `project_profiles` and `user_profile` MUST be blocked even if the
     LLM cites an unrelated clean shareable event."""
     base = now_ms() - 45 * 60_000
-    with closing(HubStore(tmp_path / f"hub_p1_4_taint_{taint_mode}")) as store:
+    with closing(
+        HubStore(tmp_path / f"hub_p1_4_taint_{taint_mode}", initialize_memory=markdown_first)
+    ) as store:
         clean_ev = store.ingest_event(
             _make_ev(
                 "ev_clean_1",
@@ -1225,3 +1230,189 @@ def test_w3v_mech_tool_separate_episode_cap_preserves_human_slots_and_caps_tools
         tool_head = ids[2:6]
         assert sum(1 for rid in tool_head if rid.startswith("ev_tool_a_")) == 2, ids
         assert {"ev_tool_b_0", "ev_tool_b_1"}.issubset(set(tool_head)), ids
+
+
+# Markdown profiles use the same evidence rules without reading legacy profile tables.
+_LEGACY_PROFILE_TABLES = {
+    "memories",
+    "decisions",
+    "memory_evidence",
+    "decision_evidence",
+    "user_profiles",
+    "project_profiles",
+}
+
+
+def _add_profile_source(store: HubStore, project: str, key: str, tier: str = "shareable") -> None:
+    store.ingest_event(
+        _make_ev(
+            key,
+            project=project,
+            title="Studio",
+            privacy=tier,
+            text="The studio has finished the current milestone with all normal checks.",
+            t_start=now_ms() - 2_400_000,
+            context={"role": "user", "session_id": key},
+        ),
+        sync_md=False,
+    )
+
+
+def _apply_file_profile_updates(store: HubStore, updates: dict[str, Any]) -> None:
+    denied = []
+
+    def guard(action, name, col, db, trigger):
+        if name in _LEGACY_PROFILE_TABLES:
+            denied.append((name, col))
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    brief = prepare_daily_dream_brief(store, allow_local_only=False, expand_on_empty=False)
+    assert "ev_ok" in brief["valid_evidence_ids"]
+    assert "ev_private" not in brief["valid_evidence_ids"]
+    with store.batch_write():
+        with store._tx(False) as conn:
+            conn.set_authorizer(guard)
+        _apply_structured_dream_payload(
+            store,
+            brief=brief,
+            parsed={"summary": "synthesis", **updates},
+            curator_agent="autodream:fixture",
+            allow_local_only=False,
+        )
+    assert not denied
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "retained",
+        "static",
+        "proposed_alias",
+        "markdown_only",
+        "retain_visible",
+        "static_safe_fallback",
+    ],
+)
+def test_markdown_hierarchy_and_focus(tmp_path: Path, mode: str) -> None:
+    reg = EntityRegistry(tmp_path)
+    reg.upsert_project("vault-group", aliases=["umbrella-alias"])
+    reg.upsert_project(
+        "stage",
+        aliases=["stage-alias"],
+        parent_project={
+            "static": "vault-group",
+            "static_safe_fallback": "safe-parent",
+            "retain_visible": "vault-group",
+        }.get(mode),
+    )
+    with closing(HubStore(tmp_path, initialize_memory=True)) as store:
+        assert store.markdown_authority
+        ms = MarkdownMemoryStore(tmp_path / "memory")
+        _add_profile_source(store, "stage", "ev_ok")
+        _add_profile_source(
+            store,
+            "different-place" if mode == "markdown_only" else "vault-group",
+            "ev_private",
+            "local_only",
+        )
+        if mode == "markdown_only":
+            ms.upsert_project_readme(
+                project="vault-group",
+                display_name="private",
+                evidence_ids=["ev_private"],
+                summary="unavailable",
+                author="autodream:seed",
+            )
+        if mode in ("retained", "retain_visible"):
+            store.upsert_project_profile(
+                dict(
+                    project="stage",
+                    parent_project="safe-parent" if mode == "retain_visible" else "vault-group",
+                    summary="original",
+                    evidence_ids=["ev_ok"],
+                    updated_by="autodream:test",
+                )
+            )
+        update = dict(project="stage-alias", summary="published", evidence_ids=["ev_ok"])
+        if mode in ("proposed_alias", "markdown_only", "static_safe_fallback"):
+            update["parent_project"] = "umbrella-alias"
+        focus = [{"text": f"hidden {n}", "project": "umbrella-alias"} for n in range(12)]
+        focus.extend({"text": f"visible {n}", "project": "stage"} for n in range(11))
+        _apply_file_profile_updates(
+            store,
+            {
+                "project_profiles": [update],
+                "user_profile": {"dynamic_focus": focus, "evidence_ids": ["ev_ok"]},
+            },
+        )
+        profile = store.get_project_profile("stage", agent=True)
+        assert profile["summary"] == "published"
+        assert profile["parent_project"] == (
+            "safe-parent" if mode in ("static_safe_fallback", "retain_visible") else None
+        )
+        user = store.get_user_profile(agent=True)
+        assert [row["text"] for row in user["dynamic_focus"]] == [f"visible {i}" for i in range(10)]
+        full = ms.get_card("proj_stage").body + ms.get_card("user_profile").body
+        assert not any(s in full for s in ("hidden ", "vault-group", "umbrella-alias"))
+        with store._tx(False) as conn:
+            assert all(
+                conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0] == 0
+                for name in _LEGACY_PROFILE_TABLES
+            )
+
+
+@pytest.mark.parametrize("defense", ["owner", "review_bound", "external"])
+def test_protected_profile_writes(tmp_path: Path, defense: str) -> None:
+    with closing(HubStore(tmp_path, initialize_memory=True)) as store:
+        ms = MarkdownMemoryStore(tmp_path / "memory")
+        _add_profile_source(store, "stage", "ev_ok")
+        author = "owner" if defense == "owner" else "autodream:seed"
+        store.upsert_project_profile(
+            dict(project="stage", summary="original", updated_by=author, evidence_ids=["ev_ok"])
+        )
+        store.upsert_user_profile(
+            dict(static_traits=["original"], updated_by=author, evidence_ids=["ev_ok"])
+        )
+        paths = [
+            tmp_path / "memory" / rel for rel in ("user/profile.md", "projects/stage/README.md")
+        ]
+        if defense == "review_bound":
+            ms.upsert_card(
+                kind="fact",
+                title="Unverified",
+                body="Needs confirmation.",
+                tags=["tentative"],
+                evidence_ids=["ev_ok"],
+                author="autodream:seed",
+            )
+        if defense == "external":
+            for path in paths:
+                path.write_text(path.read_text() + "\nOwner note.\n")
+        before = [p.read_bytes() for p in paths]
+        _apply_file_profile_updates(
+            store,
+            {
+                "project_profiles": [
+                    dict(project="stage", summary="overwritten", evidence_ids=["ev_ok"])
+                ],
+                "user_profile": dict(static_traits=["overwritten"], evidence_ids=["ev_ok"]),
+            },
+        )
+        assert [p.read_bytes() for p in paths] == before
+
+
+def test_all_focus_hidden_preserves_existing_profile(tmp_path: Path) -> None:
+    with closing(HubStore(tmp_path, initialize_memory=True)) as store:
+        _add_profile_source(store, "stage", "ev_ok")
+        _add_profile_source(store, "restricted", "ev_private", "local_only")
+        store.upsert_user_profile(
+            dict(static_traits=["original"], updated_by="autodream:seed", evidence_ids=["ev_ok"])
+        )
+        path = tmp_path / "memory" / "user" / "profile.md"
+        before = path.read_bytes()
+        focus = [{"project": "restricted", "text": "Unavailable task"}]
+        _apply_file_profile_updates(
+            store, {"user_profile": dict(dynamic_focus=focus, evidence_ids=["ev_ok"])}
+        )
+        assert path.read_bytes() == before

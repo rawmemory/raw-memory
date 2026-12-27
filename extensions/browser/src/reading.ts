@@ -1,3 +1,4 @@
+import { observationPrivacy } from './observation_privacy';
 import type { EffectiveDwellTracker } from './dwell';
 import { captureContext, scrollProgress } from './page_evidence';
 import { canonicalizeUrl } from './sanitizer';
@@ -84,7 +85,7 @@ export class ReadingProgress {
       },
       // One mutable projection, with each observation retained in the append-only log.
       provenance: { connector: 'browser-mv3', locator: norm, source_id: parent + '#reading' },
-      privacy: { tier: 'local_only' },
+      privacy: observationPrivacy(),
     };
   }
 }

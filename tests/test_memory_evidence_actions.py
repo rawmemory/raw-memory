@@ -471,6 +471,7 @@ const dom = new JSDOM(data.html, {
           doctors: {},
         });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         return ok({
           user_profile: { static_traits: [], dynamic_focus: [] },
@@ -729,8 +730,7 @@ def test_memory_header_action_bar_and_overflow_menu_static_css_guards() -> None:
         ".ma-more-pop .pop-item {",
         ".ma-more-pop .ma-pop-danger-item {",
         ".ma-more-pop .ma-pop-restore-item {",
-        ".mv2-priv-toggle .md-switch {",
-        ".mv2-priv-toggle .md-switch.is-on,",
+        ".mv2-redact-toggle {",
     ):
         assert selector in css, f"Missing CSS rule: {selector}"
 
@@ -740,10 +740,12 @@ def test_memory_header_action_bar_and_overflow_menu_static_css_guards() -> None:
         "Hardcoded hex color in .ma-more-btn / .ma-more-pop CSS"
     )
 
+    assert ".mv2-priv-toggle" not in css
+    assert "toggle-privacy" not in atlas_js
     priv_start = css.index(".mv2-util-btn {")
     priv_end = css.index(".mv2-redact-toggle {")
     assert not re.search(r"#[0-9a-fA-F]{3,8}\b", css[priv_start:priv_end]), (
-        "Hardcoded hex color in .mv2-util-btn / .mv2-priv-toggle CSS"
+        "Hardcoded hex color in .mv2-util-btn CSS"
     )
 
 
@@ -805,6 +807,7 @@ const dom = new JSDOM(data.html, {
       if (u === '/api/timeline/memory/feedback') {
         return ok({ ok: true });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         return ok({
           user_profile: { static_traits: [], dynamic_focus: [] },
@@ -905,18 +908,9 @@ const dom = new JSDOM(data.html, {
     throw new Error('Expected #ma_fb_note to open and receive focus');
   }
 
-  // 4. Toggle privacy switch -> switches to local_only and back to shareable cleanly
-  memTab.querySelector('[data-ma-action="toggle-privacy"]').click();
-  await tick(100);
-  const swAfterOff = memTab.querySelector('[data-ma-action="toggle-privacy"]');
-  if (!swAfterOff || swAfterOff.getAttribute('aria-checked') !== 'false') {
-    throw new Error('Expected privacy switch aria-checked="false" after toggling off');
-  }
-  swAfterOff.click();
-  await tick(100);
-  const swAfterOn = memTab.querySelector('[data-ma-action="toggle-privacy"]');
-  if (!swAfterOn || swAfterOn.getAttribute('aria-checked') !== 'true') {
-    throw new Error('Expected privacy switch aria-checked="true" after toggling back on');
+  // The history filter is read-only. No record should expose a second sharing grant.
+  if (memTab.querySelector('[data-ma-action="toggle-privacy"], .mv2-priv-toggle')) {
+    throw new Error('Unexpected per-item sharing toggle');
   }
 
   // 5. Click 归档 -> closes menu immediately and posts feedback verdict=noise
@@ -931,7 +925,7 @@ const dom = new JSDOM(data.html, {
   const sawAnnotateOff = postCalls.some((c) => c.url === '/api/timeline/memory/annotate' && c.body?.privacy_tier === 'local_only');
   const sawAnnotateOn = postCalls.some((c) => c.url === '/api/timeline/memory/annotate' && c.body?.privacy_tier === 'shareable');
   const sawArchive = postCalls.some((c) => c.url === '/api/timeline/memory/feedback' && c.body?.verdict === 'noise');
-  if (!sawAnnotateOff || !sawAnnotateOn || !sawArchive) {
+  if (sawAnnotateOff || sawAnnotateOn || !sawArchive) {
     throw new Error('Missing expected POST calls: ' + JSON.stringify(postCalls));
   }
   if (w.__errs.length) {
@@ -1010,6 +1004,7 @@ const dom = new JSDOM(data.html, {
       if (u === '/api/timeline/memory/feedback') {
         return ok({ ok: true });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         const sp = new win.URLSearchParams(u.split('?')[1] || '');
         const q = (sp.get('q') || '').trim();
@@ -1375,6 +1370,7 @@ const dom = new JSDOM(data.html, {
     win.fetch = async (url) => {
       const u = String(url);
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         // Simulate asynchronous network latency on cold start
         await new Promise((r) => setTimeout(r, 40));

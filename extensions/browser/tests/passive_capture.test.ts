@@ -87,7 +87,10 @@ it('upgrades a single default foreground visit from preview to article without u
     expect(observations.at(-1)?.context).toMatchObject({ dwell_ms: 480_000, boundary: 'pagehide', focus_count: 3 });
     expect(observations).toHaveLength(10);
     expect(new Set(observations.map(e => e.provenance.source_id)).size).toBe(1);
-    expect(observations.every(e => e.content.text === '' && e.privacy?.tier === 'local_only')).toBe(true);
+    for (const e of observations) {
+      expect(e.content.text).toBe('');
+      expect(e.privacy).toEqual({ tier: 'shareable', device_bound: true, locked: true });
+    }
     expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(0);
     expect(events).toHaveLength(2);

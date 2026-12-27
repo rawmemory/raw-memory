@@ -61,6 +61,7 @@ async function setupBackgroundEnv(initialSettings: Record<string, unknown> = {})
     },
     storage: {
       local: {
+        setAccessLevel: vi.fn(async () => {}),
         get: async (k: string) => ({ [k]: structuredClone(localStore[k]) }),
         set: async (obj: Record<string, unknown>) => {
           for (const [k, v] of Object.entries(obj)) localStore[k] = structuredClone(v);
@@ -136,6 +137,7 @@ async function setupBackgroundEnv(initialSettings: Record<string, unknown> = {})
     bg,
     env: {
       localStore,
+      sessionStore,
       onRemovedListeners,
       tabsGet,
       tabsSendMessage,
@@ -219,6 +221,7 @@ describe('P1-1: Extension Auth Contract (X-RawMemory-Extension-Token on REVOKE_E
       'Content-Type': 'application/json',
       Authorization: 'Bearer owner_tok_1',
       'X-RawMemory-Extension-Token': 'vext_pair_token_abc',
+      'X-RawMemory-Revoke-Token': expect.stringMatching(/^[0-9a-f]{64}$/),
     });
 
     const unpairedRes = await bg.revokeEventFromHub({
@@ -233,7 +236,8 @@ describe('P1-1: Extension Auth Contract (X-RawMemory-Extension-Token on REVOKE_E
       fetchFn,
     });
     expect(unpairedRes).toMatchObject({ ok: true, deleted: true, revokedOnHub: true });
-    expect(seenHeaders[1]).toEqual({ 'Content-Type': 'application/json' });
+    expect(seenHeaders[1]).toEqual({ 'Content-Type': 'application/json',
+      'X-RawMemory-Revoke-Token': seenHeaders[0]['X-RawMemory-Revoke-Token'] });
     expect('X-RawMemory-Extension-Token' in seenHeaders[1]).toBe(false);
   });
 
@@ -241,6 +245,7 @@ describe('P1-1: Extension Auth Contract (X-RawMemory-Extension-Token on REVOKE_E
     const { env } = await setupBackgroundEnv({
       enabled: true,
       ownerToken: 'owner_tok_2',
+      sidebarEnabled: true,
       vaultExtensionToken: 'vext_related_token_xyz',
     });
 
@@ -351,14 +356,141 @@ describe('P1-2: selectorMap Control-Type Guard in blind_fill.ts', () => {
   });
 });
 
+describe('installation-bound undo', () => {
+  const url = 'https://docs.example.org/spec';
+  const sender = {
+    id: 'test-ext-id', frameId: 0, documentId: 'document-a', url,
+    tab: { id: 7, windowId: 1, active: true, incognito: false, url } as chrome.tabs.Tab,
+  };
+  const header = 'X-RawMemory-Revoke-Token';
+  const key = 'raw_memory_mv3_revoke_token_v1';
+
+  it('serializes first use, never sends the key to a page, popup, probe or non-reversible write', async () => {
+    const { bg, env } = await setupBackgroundEnv();
+    const generated = vi.spyOn(crypto, 'getRandomValues');
+    const writes: RequestInit[] = [];
+    const send = vi.fn(async (_target: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'GET') return Response.json({ device_bound_supported: true });
+      writes.push(init!);
+      return Response.json({ created: 1 });
+    });
+    vi.stubGlobal('fetch', send);
+    const actions = ['excerpt', 'page_pin', 'content_note'] as const;
+    const clip = makeClipEvent(url, 'mv3:fixture#clip-1');
+    await Promise.all(actions.map(kind => bg.postBatchToHub(DEFAULT_SETTINGS, [{ ...clip, kind }], send, 'retry')));
+    const token = String(env.localStore[key]);
+    expect(token).toMatch(/^[a-f0-9]{64}$/);
+    expect(generated.mock.calls.filter(([bytes]) => bytes?.byteLength === 32)).toHaveLength(1);
+    expect(chrome.storage.local.setAccessLevel).toHaveBeenCalledWith({ accessLevel: 'TRUSTED_CONTEXTS' });
+    expect(writes.map(init => (init.headers as Record<string, string>)[header])).toEqual(actions.map(() => token));
+    await bg.postBatchToHub(DEFAULT_SETTINGS, [{ ...clip, kind: 'page_read' }], send);
+    expect(JSON.stringify(writes.at(-1))).not.toContain(token);
+    for (const [target, init] of send.mock.calls) {
+      expect(String(target)).not.toContain(token);
+      expect(String(init?.body)).not.toContain(token);
+      if (init?.method === 'GET') expect(JSON.stringify(init)).not.toContain(token);
+    }
+    for (const response of [await env.dispatchMessage({type: 'GET_STATUS'}),
+      await env.dispatchMessage({type: 'GET_CONFIG'}, sender), env.sessionStore]) {
+      expect(JSON.stringify(response)).not.toContain(token);
+    }
+    send.mockClear();
+    expect((await bg.postBatchToHub({ ...DEFAULT_SETTINGS, hubUrl: 'https://remote.example' }, [clip], send)).ok).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('retains ownership over worker sleep without giving a replacement document access', async () => {
+    const { env } = await setupBackgroundEnv();
+    const { pageRef } = await import('../src/page_evidence');
+    const sourceId = 'mv3:fixture#clip-1';
+    const clip = makeClipEvent(url, sourceId);
+    clip.context.page_ref = pageRef(url);
+    const offline = vi.fn(async () => { throw new TypeError('offline'); });
+    vi.stubGlobal('fetch', offline);
+    const result = await env.dispatchMessage({ type: 'INGEST_EVENT', event: clip }, sender);
+    expect(result).toMatchObject({ spooled: true });
+    expect(JSON.stringify(env.sessionStore)).not.toContain('/spec');
+    const next = await setupBackgroundEnv();
+    Object.assign(next.env.sessionStore, env.sessionStore);
+    Object.assign(next.env.localStore, env.localStore);
+    const writes: string[] = [];
+    vi.stubGlobal('fetch', async (_target: string, init: RequestInit) => {
+      if (init.method === 'GET') return Response.json({ device_bound_supported: true });
+      writes.push((init.headers as Record<string, string>)[header]);
+      return Response.json({ ok: true, created: 1, deleted: true });
+    });
+    const undo = { type: 'REVOKE_EVENT', sourceId };
+    const { recordTabSourceId } = await import('../src/revocation');
+    await recordTabSourceId(clip, { ...sender, documentId: 'document-b' }, new URL(url).origin);
+    for (const documentId of [undefined, 'document-b']) {
+      expect(await next.env.dispatchMessage(undo, { ...sender, documentId })).toMatchObject({ error: 'forbidden' });
+    }
+    expect(writes).toEqual([]);
+    expect(await next.env.dispatchMessage({ type: 'FLUSH_SPOOL' })).toEqual({ sent: 1, remaining: 0 });
+    const last = await setupBackgroundEnv();
+    Object.assign(last.env.sessionStore, next.env.sessionStore);
+    Object.assign(last.env.localStore, next.env.localStore);
+    expect(await last.env.dispatchMessage(undo, sender)).toMatchObject({ deleted: true });
+    expect(writes).toEqual([next.env.localStore[key], next.env.localStore[key]]);
+    expect(await last.env.dispatchMessage(undo, sender)).toMatchObject({ error: 'forbidden' });
+  });
+
+  it('holds reversible writes when identity cannot be persisted, without rotating a damaged key', async () => {
+    const { bg, env } = await setupBackgroundEnv();
+    env.localStore[key] = 'incomplete';
+    const send = vi.fn(async () => Response.json({ created: 1 }));
+    const clip = makeClipEvent(url, 'mv3:fixture#clip-2');
+    const result = await bg.postBatchToHub(DEFAULT_SETTINGS, [clip], send);
+    expect(result).toMatchObject({ ok: false, status: 'not_sent' });
+    expect(env.localStore[key]).toBe('incomplete');
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([401,403])('reports permission failure after HTTP %i without trying another endpoint', async status => {
+    const { env } = await setupBackgroundEnv();
+    const send = vi.fn(async () => new Response(null, { status }));
+    vi.stubGlobal('fetch', send);
+    const result = await env.dispatchMessage({ type: 'REVOKE_EVENT', sourceId: 'mv3:fixture#clip-1' });
+    expect(result).toMatchObject({ ok: false, error: 'permission_denied', deleted: false });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { sidebarEnabled: false, vaultExtensionToken: 'paired' },
+    { sidebarEnabled: true, vaultExtensionToken: '' },
+    { sidebarEnabled: true, vaultExtensionToken: 'paired', enabled: false },
+    { sidebarEnabled: true, vaultExtensionToken: 'paired', blockedDomains: ['docs.example.org'] },
+  ])('skips related queries without every permission %o', async settings => {
+    const { env } = await setupBackgroundEnv(settings);
+    const send = vi.fn();
+    vi.stubGlobal('fetch', send);
+    expect(await env.dispatchMessage({ type: 'GET_RELATED', url }, sender)).toMatchObject({ items: [] });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('never falls back to a GET including the URL if a paired POST is denied', async () => {
+    const { env } = await setupBackgroundEnv({ sidebarEnabled: true, vaultExtensionToken: 'paired' });
+    const send = vi.fn(async (_target: string, init: RequestInit) =>
+      init.method === 'GET' ? Response.json({ok: true}) : new Response(null, {status: 403}));
+    vi.stubGlobal('fetch', send);
+    expect(await env.dispatchMessage({type:'GET_RELATED', url}, sender)).toMatchObject({ items: [] });
+    expect(send.mock.calls.map(([target, init]) => [target, init.method])).toEqual([
+      [DEFAULT_SETTINGS.hubUrl + '/api/v2/health', 'GET'],
+      [DEFAULT_SETTINGS.hubUrl + '/api/v2/related', 'POST'],
+    ]);
+  });
+});
+
 describe('P1-3: Content-Script Message Boundary (GET_RELATED, REVOKE_EVENT, isPrivilegedDesktopSender)', () => {
   it('binds GET_RELATED to frameId===0 and Chrome-owned sender.tab.url, rejecting subframes and cross-origin probing', async () => {
-    const { env } = await setupBackgroundEnv({ enabled: true, vaultExtensionToken: 'vext_1' });
+    const { env } = await setupBackgroundEnv({ enabled: true, sidebarEnabled: true, vaultExtensionToken: 'vext_1' });
     const fetchedUrls: string[] = [];
+    const requests: RequestInit[] = [];
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (url: string) => {
+      vi.fn(async (url: string, init?: RequestInit) => {
         fetchedUrls.push(url);
+        requests.push(init!);
         if (url.endsWith('/api/v2/health')) {
           return new Response(JSON.stringify({ ok: true }), { status: 200 });
         }
@@ -429,8 +561,10 @@ describe('P1-3: Content-Script Message Boundary (GET_RELATED, REVOKE_EVENT, isPr
     );
     expect(okRes).toMatchObject({ hubOnline: true, items: [{ id: 'r1', title: 'Match', source: 'notes' }] });
     const relatedReq = fetchedUrls.find((u) => u.includes('/api/v2/related'));
-    expect(relatedReq).toContain(encodeURIComponent('https://docs.example.org/public-page'));
-    expect(relatedReq).not.toContain('secret-admin-probe');
+    expect(relatedReq).toBe(DEFAULT_SETTINGS.hubUrl + '/api/v2/related');
+    expect(requests[1].method).toBe('POST');
+    expect(JSON.parse(String(requests[1].body))).toEqual({ url: 'https://docs.example.org/public-page', limit: 10 });
+    expect(JSON.stringify(requests)).not.toContain('secret-admin-probe');
   });
 
   it('scopes content-script REVOKE_EVENT to frameId===0, browser/browser-mv3, per-tab origin ownership & bounded cap while preserving popup revokes', async () => {

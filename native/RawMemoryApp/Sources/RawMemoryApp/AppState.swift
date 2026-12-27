@@ -4,6 +4,30 @@ import Foundation
 import ServiceManagement
 import SwiftUI
 
+/// An expired or cleared pause stays on disk. Collectors compare the file's
+/// generation so a pause followed by a resume between polls is observable.
+enum CapturePauseFile {
+    static func activeUntil(at url: URL, now: Date = Date()) -> Date? {
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ms = obj["paused_until_ms"] as? Int64 else { return nil }
+        let until = Date(timeIntervalSince1970: Double(ms) / 1000)
+        return until > now ? until : nil
+    }
+
+    static func save(until: Date?, at url: URL, now: Date = Date()) throws {
+        let payload: [String: Int64] = [
+            "paused_until_ms": until.map { Int64($0.timeIntervalSince1970 * 1000) } ?? 0,
+            "updated_at_ms": Int64(now.timeIntervalSince1970 * 1000),
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        try data.write(to: url, options: .atomic)
+    }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published private(set) var showWelcome = EngineManager.isStandalone
@@ -14,6 +38,40 @@ final class AppState: ObservableObject {
     @Published var permissions: PermissionStatus = PermissionStatus()
     @Published var counts: ChannelCountsSummary = ChannelCountsSummary()
     @Published var pulse: MenuBarPulse = MenuBarPulse()
+    @Published private var lastCaptureCheck: CaptureAlertSummary?
+    private var captureCheckedAt: Date?
+    private var captureGeneration = 0
+
+    var captureCheck: CaptureAlertSummary? {
+        guard engineOnline, collectionEnabled, !isPrivacyPaused, !isStandaloneEngineBlocked,
+              !isAnySleepActive, !isShuttingDown,
+              let result = lastCaptureCheck, result.isFresh(at: Date())
+        else { return nil }
+        return result
+    }
+
+    private func resetCaptureCheck() {
+        captureGeneration &+= 1
+        lastCaptureCheck = nil
+        captureCheckedAt = nil
+    }
+
+    // Piggyback on the serialized refresh cycle. Never wake a sleeping Mac or
+    // turn a missing check on an older local engine into an engine restart.
+    private func refreshCaptureCheck() async {
+        guard engineOnline, collectionEnabled, !isPrivacyPaused, !isStandaloneEngineBlocked,
+              !isAnySleepActive, !isShuttingDown, !Task.isCancelled else { return }
+        let interval: TimeInterval = isPopoverVisible ? 30 : 55
+        if let previous = captureCheckedAt, (0..<interval).contains(Date().timeIntervalSince(previous)) {
+            return
+        }
+        let generation = captureGeneration
+        captureCheckedAt = Date()
+        let summary = await engine.fetchCaptureAlerts()
+        guard generation == captureGeneration, !Task.isCancelled, !isShuttingDown,
+              !isPrivacyPaused, !isAnySleepActive, !isStandaloneEngineBlocked else { return }
+        lastCaptureCheck = summary
+    }
     @Published var collectorProcessRunning: Bool = false
     @Published var launchAtLogin: Bool = false
     @Published var pausedUntil: Date? = nil
@@ -36,7 +94,10 @@ final class AppState: ObservableObject {
 
     let engine: EngineManager
     let vaultApprovals: VaultApprovalCoordinator
-    private(set) var calendarSensor: NativeCalendarSensor!
+    private(set) lazy var calendarSensor: NativeCalendarSensor! = NativeCalendarSensor(
+        engine: engine,
+        isPaused: { [weak self] in self?.isPrivacyPaused ?? false }
+    )
     private var focusSensor: NativeFocusSensor?
     private var refreshTimer: Timer?
     private var powerModeObserver: NSObjectProtocol?
@@ -61,20 +122,21 @@ final class AppState: ObservableObject {
     private var restartEngineTask: Task<Void, Never>? = nil
     private var didBootstrap: Bool = false
     private var isShuttingDown: Bool = false
+    private var permissionRelaunch: Process?
     private var consecutiveHealthFailures: Int = 0
 
     private var pauseFileURL: URL {
         engine.dataDir.appendingPathComponent("privacy_pause.json")
     }
 
-    init() {
-        let eng = EngineManager()
+    init(engine eng: EngineManager = EngineManager()) {
         self.engine = eng
         self.vaultApprovals = VaultApprovalCoordinator(engine: eng)
-        self.calendarSensor = NativeCalendarSensor(
-            engine: eng,
-            isPaused: { [weak self] in self?.isPrivacyPaused ?? false }
-        )
+        if EngineManager.isStandalone {
+            eng.onStandaloneWorkbenchExit = { [weak self] in
+                self?.disconnectStandaloneWorkbench()
+            }
+        }
         if !showWelcome { loadPersistedPrivacyPause() }
     }
 
@@ -102,6 +164,7 @@ final class AppState: ObservableObject {
     }
 
     private func startVaultApprovalsIfAllowed() {
+        guard !StandaloneInstallationCheck.requested else { return }
         guard !isShuttingDown, !isAnySleepActive, !isStandaloneEngineBlocked else { return }
         vaultApprovals.start()
     }
@@ -114,20 +177,42 @@ final class AppState: ObservableObject {
             isPaused: { [weak self] in self?.isPrivacyPaused ?? false },
             onEventsIngested: { [weak self] created in
                 self?.sessionCapturedCount += created
+            },
+            onSpoolStatus: { [weak self] status in
+                let warning = "窗口采集已暂停，记录暂时无法保存。请检查磁盘空间和目录权限，保持应用打开以便自动重试。"
+                guard let self else { return }
+                switch status {
+                case .blocked:
+                    self.statusNote = warning
+                case .restored:
+                    if self.statusNote == warning {
+                        self.statusNote = self.isPrivacyPaused ? "窗口记录已保存，采集仍处于隐私暂停状态" : "窗口记录已恢复保存"
+                    }
+                case .damagedLegacy:
+                    self.statusNote = "旧版窗口记录无法导入，原文件已保留。请从备份恢复后重新打开应用。新记录可继续保存。"
+                case .invalidPayload:
+                    self.statusNote = "一条窗口记录格式无效，未保存。其他记录不受影响。"
+                }
             }
         )
         self.focusSensor = focus
         focus.start()
     }
 
-    private func enterStandaloneConflictState() {
-        standalonePortBusy = true
+    private func disconnectStandaloneWorkbench() {
+        resetCaptureCheck()
         engineOnline = false
-        engineHostMode = "conflict"
+        engineHostMode = "offline"
         collectorProcessRunning = engine.isCollectorsRunning
         vaultApprovals.stop()
         focusSensor?.stop()
         focusSensor = nil
+    }
+
+    private func enterStandaloneConflictState() {
+        disconnectStandaloneWorkbench()
+        standalonePortBusy = true
+        engineHostMode = "conflict"
         statusNote = "本机 \(engine.port) 端口已被其他服务占用，独立版不会接管已有服务，请关闭占用端口的服务后重试"
     }
 
@@ -191,9 +276,14 @@ final class AppState: ObservableObject {
         return "已入库 \(counts.total.formatted()) 条 · \(modeTag)"
     }
 
-    func startStandaloneWorkbench(allowCollection: Bool) {
-        guard showWelcome, !StandaloneSetup.mustMove else { return }
+    func refreshStandalonePort() {
+        guard showWelcome, !isShuttingDown, !StandaloneSetup.mustMove else { return }
         standalonePortBusy = !StandaloneSetup.canStartWorkbench(port: engine.port)
+    }
+
+    func startStandaloneWorkbench(allowCollection: Bool) {
+        guard showWelcome, !isShuttingDown, !StandaloneSetup.mustMove else { return }
+        refreshStandalonePort()
         guard !standalonePortBusy else { return }
         collectionEnabled = allowCollection
         engine.collectionEnabled = allowCollection
@@ -245,6 +335,7 @@ final class AppState: ObservableObject {
             }
         }
 
+        guard !StandaloneInstallationCheck.requested else { return }
         scheduleRefreshTimer()
         if powerModeObserver == nil {
             powerModeObserver = NotificationCenter.default.addObserver(
@@ -308,6 +399,7 @@ final class AppState: ObservableObject {
         let nowAsleep = isAnySleepActive
 
         if nowAsleep {
+            resetCaptureCheck()
             pendingWakeTask?.cancel()
             pendingWakeTask = nil
             periodicCalendarSyncTask?.cancel()
@@ -354,7 +446,7 @@ final class AppState: ObservableObject {
             pulse.recent = []
             periodicRefresh(mode: "full", checkSystemState: true)
         } else {
-            // Clear cached recent titles on close so items locked to local_only while closed can never flash on reopen.
+            // Drop cached titles on close so revoked records cannot flash on reopen.
             refreshEpoch += 1
             pulse.recent = []
         }
@@ -391,6 +483,7 @@ final class AppState: ObservableObject {
 
     func shutdown() {
         isShuttingDown = true
+        resetCaptureCheck()
         refreshTimer?.invalidate()
         refreshTimer = nil
         bootstrapTask?.cancel()
@@ -433,7 +526,6 @@ final class AppState: ObservableObject {
         }
         if let until = pausedUntil, until <= Date() {
             pausedUntil = nil
-            persistPrivacyPause(until: nil)
             focusSensor?.onPrivacyPauseChanged(paused: false)
             statusNote = "隐私暂停已结束，恢复本地采集"
         }
@@ -456,6 +548,7 @@ final class AppState: ObservableObject {
             if seq > self.appliedPermissionSeq {
                 self.appliedPermissionSeq = seq
                 self.permissions = status
+                self.focusSensor?.recheckAccessibility()
             }
             self.isPermissionCheckInFlight = false
         }
@@ -471,6 +564,7 @@ final class AppState: ObservableObject {
         if seq > self.appliedPermissionSeq {
             self.appliedPermissionSeq = seq
             self.permissions = status
+            self.focusSensor?.recheckAccessibility()
         }
         return self.permissions
     }
@@ -493,7 +587,7 @@ final class AppState: ObservableObject {
     }
 
     private func applyPulsePayload(_ p: MenuBarPulse, mode: String, epoch: Int) {
-        // Drop responses initiated before a privacy mutation or popover close/reopen boundary.
+        // Drop responses initiated before the popover closed.
         guard epoch == refreshEpoch else { return }
         var next = p
         if mode == "lite" || !isPopoverVisible {
@@ -563,6 +657,7 @@ final class AppState: ObservableObject {
             if !self.engineOnline {
                 self.engineOnline = true
                 self.standalonePortBusy = false
+                self.ensureFocusSensorStartedIfAllowed()
                 self.statusNote = self.isAppOwnedEngine
                     ? "Raw Memory 应用托管引擎在线 · 127.0.0.1:\(engine.port)"
                     : "本地引擎在线 · 127.0.0.1:\(engine.port)"
@@ -576,7 +671,9 @@ final class AppState: ObservableObject {
             self.startVaultApprovalsIfAllowed()
             self.applyPulsePayload(p, mode: mode, epoch: epoch)
             self.maybeRunPeriodicCalendarSync()
+            await self.refreshCaptureCheck()
         } else {
+            self.resetCaptureCheck()
             let health = await engine.fetchHealth()
             guard !Task.isCancelled, !self.isShuttingDown else { return }
             if EngineManager.isStandalone && health.hostMode == "conflict" {
@@ -619,21 +716,6 @@ final class AppState: ObservableObject {
                 self.engineOnline = false
                 self.engineHostMode = "offline"
                 self.statusNote = "本地引擎暂时不可达，正在持续自动重试…"
-            }
-        }
-    }
-
-    func toggleRecentEventPrivacy(_ item: PulseRecentItem) {
-        let nextTier = item.isLocalOnly ? "shareable" : "local_only"
-        // Advance epoch immediately so any pre-mutation in-flight response cannot restore old plaintext.
-        refreshEpoch += 1
-        if nextTier == "local_only" {
-            pulse.recent.removeAll { $0.id == item.id }
-        }
-        Task {
-            let ok = await engine.setEventPrivacy(eventId: item.id, tier: nextTier)
-            if ok {
-                await self.applyPulseRefresh(mode: "full")
             }
         }
     }
@@ -695,6 +777,7 @@ final class AppState: ObservableObject {
 
     func restartEngineNow() {
         guard !isRestartingEngine, !isShuttingDown else { return }
+        if EngineManager.isStandalone { disconnectStandaloneWorkbench() }
         isRestartingEngine = true
         statusNote = "正在重启本地引擎与采集器…"
         restartEngineTask = Task { @MainActor [weak self] in
@@ -738,7 +821,7 @@ final class AppState: ObservableObject {
     func checkForUpdatesNow() {
         guard !showWelcome else { return }
         if EngineManager.isStandalone {
-            showTransientUpdateNotice("独立版请从原下载渠道检查更新")
+            openUpdateGuide()
             return
         }
         guard !isCheckingUpdate else { return }
@@ -787,187 +870,24 @@ final class AppState: ObservableObject {
         }
     }
 
-    nonisolated static let defaultInstallURL = "https://rawmemory.app/install"
-    nonisolated static let defaultInstallCommand = "curl -fsSL https://rawmemory.app/install | bash"
-    nonisolated static let canonicalInstallCommandPattern =
-        #"^curl -fsSL (https://rawmemory\.app/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*(?:\.sh)?) \| bash\z"#
-
-    private nonisolated static let canonicalInstallCommandRegex: NSRegularExpression? =
-        try? NSRegularExpression(pattern: canonicalInstallCommandPattern)
-
-    /// Validate an update `installCommand` strictly against the canonical Wave 3V allowlist
-    /// (`^curl -fsSL https://rawmemory\.app/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*(?:\.sh)? \| bash\z`),
-    /// returning the validated HTTPS URL or falling back to `defaultInstallURL`.
-    nonisolated static func validatedInstallScriptURL(from rawCommand: String) -> String {
-        if rawCommand.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
-            return defaultInstallURL
-        }
-        let trimmed = rawCommand.trimmingCharacters(in: CharacterSet(charactersIn: " "))
-        guard let regex = canonicalInstallCommandRegex else {
-            return defaultInstallURL
-        }
-        let fullRange = NSRange(trimmed.startIndex..., in: trimmed)
-        guard let match = regex.firstMatch(in: trimmed, range: fullRange),
-              match.numberOfRanges >= 2,
-              let urlRange = Range(match.range(at: 1), in: trimmed)
-        else {
-            return defaultInstallURL
-        }
-        let url = String(trimmed[urlRange])
-        guard url.hasPrefix("https://rawmemory.app/"),
-              !url.contains(".."),
-              !url.contains("@"),
-              !url.contains("\\")
-        else {
-            return defaultInstallURL
-        }
-        return url
-    }
-
-    /// Build the TLS-hardened installer command (`--proto '=https' --proto-redir '=https' --tlsv1.2`)
-    /// from a validated canonical `curl -fsSL https://rawmemory.app/... | bash` command.
-    nonisolated static func hardenedInstallCommand(from rawCommand: String) -> String {
-        let safeURL = validatedInstallScriptURL(from: rawCommand)
-        return "curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \(safeURL) | bash"
-    }
-
-    nonisolated static func sanitizedUpdateVersionLabel(_ rawVer: String) -> String {
-        let sanitized = String(
-            rawVer.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_") }
-        )
-        return sanitized.isEmpty ? "最新版本" : sanitized
-    }
-
-    nonisolated static func renderInstallerUpdateScript(
-        installCommand: String,
-        latestVersion: String
-    ) -> String {
-        let safeCmd = hardenedInstallCommand(from: installCommand)
-        let targetVer = sanitizedUpdateVersionLabel(latestVersion)
-        return """
-        #!/bin/bash
-        set -euo pipefail
-        clear
-        echo "============================================"
-        echo "  Raw Memory · 自动更新至 \(targetVer)"
-        echo "  本地记忆库与加密资料库将完整保留"
-        echo "============================================"
-        echo ""
-        \(safeCmd)
-        echo ""
-        echo "更新流程已结束，按任意键关闭终端窗口…"
-        read -n 1 -s || true
-        rm -f "$0"
-        rmdir "$(dirname "$0")" 2>/dev/null || true
-        """
-    }
-
-    /// Atomically create a `0o700` private temporary directory and open a `UUID().command` file
-    /// inside it via `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` with mode `0o700`.
-    nonisolated static func writeInstallerUpdateScript(
-        installCommand: String,
-        latestVersion: String,
-        baseDirectory: URL = FileManager.default.temporaryDirectory
-    ) throws -> URL {
-        let script = renderInstallerUpdateScript(
-            installCommand: installCommand,
-            latestVersion: latestVersion
-        )
-        guard let payload = script.data(using: .utf8) else {
-            throw POSIXError(.EINVAL)
-        }
-
-        let privateDir = baseDirectory.appendingPathComponent(
-            "rawmemory-update-\(UUID().uuidString)",
-            isDirectory: true
-        )
-        guard Darwin.mkdir(privateDir.path, mode_t(0o700)) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        var dirStat = stat()
-        guard Darwin.lstat(privateDir.path, &dirStat) == 0,
-              (dirStat.st_mode & S_IFMT) == S_IFDIR,
-              dirStat.st_uid == Darwin.getuid()
-        else {
-            _ = Darwin.rmdir(privateDir.path)
-            throw POSIXError(.EACCES)
-        }
-        _ = Darwin.chmod(privateDir.path, mode_t(0o700))
-
-        let scriptURL = privateDir.appendingPathComponent(
-            "rawmemory-update-\(UUID().uuidString).command"
-        )
-        let fd = Darwin.open(
-            scriptURL.path,
-            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
-            mode_t(0o700)
-        )
-        guard fd >= 0 else {
-            let err = errno
-            _ = Darwin.rmdir(privateDir.path)
-            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
-        }
-
-        var fileStat = stat()
-        guard Darwin.fstat(fd, &fileStat) == 0,
-              (fileStat.st_mode & S_IFMT) == S_IFREG,
-              fileStat.st_uid == Darwin.getuid()
-        else {
-            Darwin.close(fd)
-            _ = Darwin.unlink(scriptURL.path)
-            _ = Darwin.rmdir(privateDir.path)
-            throw POSIXError(.EACCES)
-        }
-        _ = Darwin.fchmod(fd, mode_t(0o700))
-
-        let writeOK: Bool = payload.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return payload.isEmpty }
-            var offset = 0
-            let total = rawBuf.count
-            while offset < total {
-                let n = Darwin.write(fd, base.advanced(by: offset), total - offset)
-                if n > 0 {
-                    offset += n
-                } else if n < 0 && errno == EINTR {
-                    continue
-                } else {
-                    return false
-                }
-            }
-            return true
-        }
-        let closeOK = Darwin.close(fd) == 0
-        guard writeOK && closeOK else {
-            _ = Darwin.unlink(scriptURL.path)
-            _ = Darwin.rmdir(privateDir.path)
-            throw POSIXError(.EIO)
-        }
-        return scriptURL
-    }
-
-    /// Launch a detached `.command` script in macOS Terminal so the installer can safely
-    /// quit, replace, and relaunch `/Applications/Raw Memory.app` without killing itself mid-run.
+    /// Always show a review page. No update command or executable comes from release metadata.
     @discardableResult
-    func launchInstallerUpdateInTerminal() -> Bool {
-        // The legacy installer replaces a different app and registers background services.
-        guard !EngineManager.isStandalone else { return false }
-        do {
-            let scriptURL = try Self.writeInstallerUpdateScript(
-                installCommand: pulse.update.installCommand,
-                latestVersion: pulse.update.latestVersion
-            )
-            let opened = NSWorkspace.shared.open(scriptURL)
-            if opened {
-                showTransientUpdateNotice("已在终端启动更新程序…")
-            } else {
-                _ = Darwin.unlink(scriptURL.path)
-                _ = Darwin.rmdir(scriptURL.deletingLastPathComponent().path)
-            }
-            return opened
-        } catch {
-            showTransientUpdateNotice("无法拉起终端，请前往发布页更新")
+    func openUpdateGuide() -> Bool {
+        guard let url = Self.updateGuideURL(standalone: EngineManager.isStandalone),
+              NSWorkspace.shared.open(url) else {
+            showTransientUpdateNotice("无法打开更新说明，请稍后重试")
             return false
         }
+        showTransientUpdateNotice(
+            EngineManager.isStandalone ? "请只选择已签名的独立版应用" : "已打开更新说明，尚未安装更新"
+        )
+        return true
+    }
+
+    nonisolated static func updateGuideURL(standalone: Bool) -> URL? {
+        URL(string: standalone
+            ? "https://rawmemory.app/zh/beta#standalone"
+            : "https://rawmemory.app/agent-install.md")
     }
 
     private func maybeRunPeriodicCalendarSync() {
@@ -1000,8 +920,7 @@ final class AppState: ObservableObject {
                 daysBack: 30,
                 daysAhead: 14,
                 includeReminders: includeReminders,
-                promptIfNeeded: false,
-                defaultPrivacyTier: "local_only"
+                promptIfNeeded: false
             )
         }
     }
@@ -1011,7 +930,6 @@ final class AppState: ObservableObject {
         daysAhead: Int = 14,
         includeReminders: Bool = true,
         promptIfNeeded: Bool = true,
-        defaultPrivacyTier: String = "local_only",
         includeSubscriptions: Bool = false
     ) async -> CalendarSyncResult {
         // Serialize EventKit access so overlapping periodic/manual syncs never race on EKEventStore.reset().
@@ -1034,7 +952,6 @@ final class AppState: ObservableObject {
                 existing: 0,
                 calendarAuthorized: permissions.calendar,
                 remindersAuthorized: permissions.reminders,
-                privacyTier: defaultPrivacyTier,
                 note: "系统日历同步组件尚未初始化",
                 calendarsScanned: [],
                 reminderListsScanned: [],
@@ -1056,7 +973,6 @@ final class AppState: ObservableObject {
                 daysAhead: daysAhead,
                 includeReminders: includeReminders,
                 promptIfNeeded: promptIfNeeded,
-                defaultPrivacyTier: defaultPrivacyTier,
                 includeSubscriptions: includeSubscriptions
             )
         }
@@ -1101,7 +1017,7 @@ final class AppState: ObservableObject {
                 _ = await calendarSensor.requestCalendarAccess(promptIfNeeded: true)
                 let after = await refreshPermissionsAsync()
                 self.statusNote = after.calendar
-                    ? "已开启日历只读权限"
+                    ? "已授予日历访问权限，Raw Memory 只读取日程"
                     : "尚未开启日历权限，可在系统设置中随时开启"
                 return after
             } else {
@@ -1113,7 +1029,7 @@ final class AppState: ObservableObject {
                 _ = await calendarSensor.requestRemindersAccess(promptIfNeeded: true)
                 let after = await refreshPermissionsAsync()
                 self.statusNote = after.reminders
-                    ? "已开启提醒事项只读权限"
+                    ? "已授予提醒事项访问权限，Raw Memory 只读取未完成的提醒"
                     : "尚未开启提醒事项权限，可在系统设置中随时开启"
                 return after
             } else {
@@ -1144,65 +1060,58 @@ final class AppState: ObservableObject {
 
     @discardableResult
     func relaunchSelfForPermissions() -> Bool {
+        if permissionRelaunch?.isRunning == true { return true }
         guard !isShuttingDown, PermissionsManager.canScheduleBundleRelaunch() else {
             statusNote = "请手动退出并重新打开 Raw Memory 使权限生效"
             return false
         }
-        statusNote = "正在重启 Raw Memory 以使新权限生效…"
-        shutdown()
-        guard PermissionsManager.scheduleBundleRelaunch() else {
-            statusNote = "未能自动重启，请手动重新打开 Raw Memory"
+        guard let helper = PermissionsManager.scheduleBundleRelaunch() else {
+            statusNote = "未能自动重启，请手动退出并重新打开 Raw Memory"
             return false
         }
-        NSApp.terminate(nil)
+        permissionRelaunch = helper
+        statusNote = "正在重启 Raw Memory 以使新权限生效…"
+        // Let the web view acknowledge a real helper launch first. Cleanup is
+        // already handled once in applicationWillTerminate if termination proceeds.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, !self.isShuttingDown else { return }
+            guard self.permissionRelaunch?.isRunning == true else {
+                self.statusNote = "未能自动重启，请手动退出并重新打开 Raw Memory"
+                return
+            }
+            NSApp.terminate(nil)
+        }
         return true
     }
 
     func setPrivacyPause(minutes: Int?) {
+        resetCaptureCheck()
         if let m = minutes, m > 0 {
             let until = Date().addingTimeInterval(TimeInterval(m * 60))
             pausedUntil = until
-            persistPrivacyPause(until: until)
             focusSensor?.onPrivacyPauseChanged(paused: true)
+            do {
+                try CapturePauseFile.save(until: until, at: pauseFileURL)
+            } catch {
+                statusNote = "原生传感器已暂停。未能保存暂停设置，请检查文件权限，后台采集可能仍在运行。"
+                return
+            }
             statusNote = "已全局暂停采集 \(m) 分钟（含后台 watcher 与原生传感器）"
         } else {
+            do {
+                try CapturePauseFile.save(until: nil, at: pauseFileURL)
+            } catch {
+                statusNote = "未能保存恢复设置。请检查文件权限后重试。"
+                return
+            }
             pausedUntil = nil
-            persistPrivacyPause(until: nil)
             focusSensor?.onPrivacyPauseChanged(paused: false)
             statusNote = "已恢复本地采集"
         }
     }
 
     private func loadPersistedPrivacyPause() {
-        guard FileManager.default.fileExists(atPath: pauseFileURL.path),
-              let data = try? Data(contentsOf: pauseFileURL),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let untilMs = obj["paused_until_ms"] as? Int64
-        else { return }
-        let dt = Date(timeIntervalSince1970: Double(untilMs) / 1000.0)
-        if dt > Date() {
-            pausedUntil = dt
-        } else {
-            try? FileManager.default.removeItem(at: pauseFileURL)
-        }
-    }
-
-    private func persistPrivacyPause(until: Date?) {
-        if let dt = until {
-            let payload: [String: Any] = [
-                "paused_until_ms": Int64(dt.timeIntervalSince1970 * 1000.0),
-                "updated_at_ms": Int64(Date().timeIntervalSince1970 * 1000.0),
-            ]
-            if let data = try? JSONSerialization.data(withJSONObject: payload) {
-                try? FileManager.default.createDirectory(
-                    at: pauseFileURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                try? data.write(to: pauseFileURL, options: .atomic)
-            }
-        } else {
-            try? FileManager.default.removeItem(at: pauseFileURL)
-        }
+        pausedUntil = CapturePauseFile.activeUntil(at: pauseFileURL)
     }
 
     func launchAtLoginStatusString() -> String {
@@ -1287,8 +1196,7 @@ final class AppState: ObservableObject {
                     daysBack: 30,
                     daysAhead: 14,
                     includeReminders: self.permissions.reminders,
-                    promptIfNeeded: false,
-                    defaultPrivacyTier: "local_only"
+                    promptIfNeeded: false
                 )
                 if !calRes.ok { failed.append("日历") }
             }
@@ -1340,7 +1248,9 @@ final class AppState: ObservableObject {
 
     func nativeStatusPayloadFresh() async -> [String: Any] {
         refreshLoginState()
-        _ = await refreshPermissionsAsync()
+        // A passive WebView getStatus on launch must not probe TCC or Safari
+        // databases when collection is off. Explicit permission actions refresh.
+        if !isStandaloneCollectionPaused { _ = await refreshPermissionsAsync() }
         return nativeStatusPayload()
     }
 }

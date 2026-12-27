@@ -129,25 +129,44 @@ export async function aiQueueStatus() {
     const items = await read();
     const {issue, lastAckAt, filtered, writeFailedAt} = await health();
     const pending = items.reduce((n, i) => n + i.batch.turns.length, 0);
+    const oldestPendingAt = items.reduce((t, i) => Math.min(t, i.batch.observed_at), Infinity);
     const rejected = items.reduce((n, i) => n + (i.rejected ? i.batch.turns.length : 0), 0);
     return {
       pending, issue: storageError ? 'storage' : (issue || (rejected ? 'invalid' : '')),
+      ...(pending ? {oldestPendingAt} : {}),
       ...(rejected ? {rejected} : {}), ...(lastAckAt ? {lastAckAt} : {}),
       ...(filtered ? {filtered} : {}), ...(writeFailedAt ? {writeFailedAt} : {}),
     };
   } catch { return {pending: 0, issue: 'storage'}; }
 }
 
-type Result = {problem: string} | {rejected: AiBatch['turns']; filtered: number};
-async function deliver(base: string, batch: AiBatch, settings: Settings, revision: number, lastSeen?:number): Promise<Result> {
-  const endpoint = base + '/api/v2/ai-chat/capture';
-  const post = (init: RequestInit) => fetch(endpoint, {
+function post(base: string, init: RequestInit) {
+  return fetch(base + '/api/v2/ai-chat/capture', {
     method: 'POST', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(10000), ...init,
   });
-  const probe = await post({headers:{'X-RM-AI':'check'}});
-  if (probe.status === 423) return {problem:'paused'};
-  if (probe.status === 403) return {problem:'approval'};
-  if (!probe.ok || (await probe.json())?.ready !== true) return {problem:'unsupported'};
+}
+
+// Use the same write-only handshake for setup and delivery. A generic Hub
+// heartbeat on another port says nothing about this extension's approval.
+export async function probeAiReceiver(base: string) {
+  if (!isLoopbackBase(base)) return 'unsupported';
+  try {
+    const probe = await post(base, {headers:{'X-RM-AI':'check'}});
+    if (probe.status === 423) return 'paused';
+    if (probe.status === 403) {
+      const reason = await probe.json().catch(() => null);
+      return reason?.detail === 'AI chat capture disabled' ? 'disabled' : 'approval';
+    }
+    if (probe.status === 503) return 'unavailable';
+    if (!probe.ok || (await probe.json().catch(() => null))?.ready !== true) return 'unsupported';
+    return 'ready';
+  } catch { return 'offline'; }
+}
+
+type Result = {problem: string} | {rejected: AiBatch['turns']; filtered: number};
+async function deliver(base: string, batch: AiBatch, settings: Settings, revision: number, lastSeen?:number): Promise<Result> {
+  const state = await probeAiReceiver(base);
+  if (state !== 'ready') return {problem:state};
   // Re-check even when a preview was removed and then enabled again during the probe.
   const cfg = await settings();
   if (revision !== policyRevision || !cfg.enabled || !keep(batch, cfg) || base !== target(cfg)) {
@@ -156,7 +175,7 @@ async function deliver(base: string, batch: AiBatch, settings: Settings, revisio
   // Keep the original JSON compatible with receivers that only retain the first observation.
   const headers:Record<string,string>={'Content-Type':'application/json'};
   if (lastSeen !== undefined) headers['X-RM-AI-Last-Observed']=String(lastSeen);
-  const response = await post({headers,body:JSON.stringify(batch)});
+  const response = await post(base, {headers,body:JSON.stringify(batch)});
   if (response.status === 423) return {problem:'paused'};
   if (response.status === 403) return {problem:'blocked'};
   if ([400,409,413,422].includes(response.status)) {

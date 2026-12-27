@@ -335,7 +335,7 @@ def test_sessions_known_survives_non_im_plugin_updates_and_core_deletes(
         assert {s["session_id"] for s in r3.json()["sessions"]} == {"wx_room_1", "wx_room_2"}
         assert get_calls["count"] == 2
 
-        # 5. Actual IM update (rename/privacy change) immediately invalidates and reflects with zero staleness
+        # A renamed IM session invalidates the cache without widening its original access.
         r_wx_upd = client.post(
             "/api/v2/events/batch",
             json={
@@ -360,7 +360,12 @@ def test_sessions_known_survives_non_im_plugin_updates_and_core_deletes(
         assert r4.status_code == 200
         by_sid = {s["session_id"]: s for s in r4.json()["sessions"]}
         assert by_sid["wx_room_2"]["session_name"] == "Design Sync v2"
-        assert by_sid["wx_room_2"]["privacy_tier"] == "shareable"
+        assert by_sid["wx_room_2"]["privacy_tier"] == "local_only"
+        restricted = next(row for row in store.list_raw(agent=False) if row["source"] == "im.chat"
+                          and row["context"]["session_id"] == "wx_room_2")
+        assert restricted["privacy"]["tier"] == "local_only"
+        assert restricted["privacy"]["locked"] is True
+        assert not any(row["id"] == restricted["id"] for row in store.list_raw(agent=True))
 
         # 6. Brand-new IM source arriving on a previously non-IM source immediately surfaces
         r_new_src = client.post(
@@ -384,6 +389,8 @@ def test_sessions_known_survives_non_im_plugin_updates_and_core_deletes(
         r5 = client.get("/api/channels/chat/sessions/known")
         assert r5.status_code == 200
         assert {s["source"] for s in r5.json()["sessions"]} == {"im.chat", "im.slack"}
+        new = next(row for row in store.list_raw(agent=True) if row["source"] == "im.slack")
+        assert new["privacy"]["tier"] == "shareable" and new["privacy"]["device_bound"] is True
 
 
 # ==============================================================================

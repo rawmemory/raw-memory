@@ -99,6 +99,7 @@ describe('article measurements', () => {
       expect(await check({ tab: { ...initial.tab, incognito: true } })).toBe(false);
       expect(await check({ tab: { ...initial.tab, id: 300 } })).toBe(false);
       expect(mayDeliver(ev, { ...DEFAULT_SETTINGS, trackReading: false })).toBe(false);
+      expect(ev.privacy).toEqual({ tier: 'shareable', device_bound: true, locked: true });
       expect(mayDeliver(ev, { ...DEFAULT_SETTINGS, blockedDomains: ['stream.example'] })).toBe(false);
       ev.context.visit_id = other;
       expect(await check({})).toBe(false);
@@ -229,7 +230,7 @@ describe('scoped feed observation', () => {
       ['海风 Post 10', 1020], ['海风 Post 11', 1200],
     ]);
     expect(JSON.stringify(data)).not.toContain('PRIVATE');
-    expect(data.every(e => e.privacy?.tier === 'local_only')).toBe(true);
+    for (const item of data) expect(item.privacy).toEqual({ tier: 'shareable', device_bound: true, locked: true });
   });
 
   it('keeps one stable exposure across a checkpoint and closes on a hidden ancestor', async () => {
@@ -265,6 +266,7 @@ describe('scoped feed observation', () => {
     card.querySelector('[data-testid]')!.setAttribute('data-testid', 'off');
     await vi.advanceTimersByTimeAsync(1200);
     expect(data.map(e => e.kind)).toEqual(['feed_view', 'feed_reaction']);
+    expect(data[1].privacy).toEqual({ tier: 'shareable', device_bound: true, locked: true });
     expect(data[1].context.reaction_evidence).toBe('unconfirmed');
     expect(data[1].context.item_url).toBe(data[0].context.item_url);
     expect(data[0].content.text).toContain('Post 7');
@@ -459,6 +461,7 @@ it('binds just one recent unambiguous gesture to its target or opener', () => {
   expect(followed?.context.navigation_source).toBe('opener_tab');
   expect(followed?.content.url).toBe('https://story.example/read');
   expect(mayDeliver(followed!, { ...DEFAULT_SETTINGS, trackLinks: false })).toBe(false);
+  expect(followed!.privacy).toEqual({ tier: 'shareable', device_bound: true, locked: true });
   expect(take(8, 2350, tab.id)).toBeUndefined();
   leads.add(lead);
   leads.add(lead);

@@ -554,52 +554,16 @@ def _card_valid_at_ms(card: Any, fallback_ms: int) -> int:
     return fallback_ms
 
 
-def _has_markdown_memory_dir(data_dir: Path | str) -> bool:
-    """Stdlib-only check matching `is_markdown_memory_active` so cold-start reads skip YAML/bridge imports."""
-    mem_dir = Path(data_dir).expanduser() / "memory"
-    if mem_dir.is_symlink() or not mem_dir.is_dir():
-        return False
-    for marker in ("MEMORY.md", ".raw-memory-manifest.json"):
-        p = mem_dir / marker
-        if p.is_file() and not p.is_symlink():
-            return True
-    for sub in ("user", "projects", "decisions"):
-        sub_dir = mem_dir / sub
-        if (
-            sub_dir.is_dir()
-            and not sub_dir.is_symlink()
-            and any(p.is_file() and not p.is_symlink() for p in sub_dir.rglob("*.md"))
-        ):
-            return True
-    return False
-
-
 def _decisions(store: HubStore, conn: sqlite3.Connection, now: int, project: str | None, cloud: bool, query: str):
     from .evidence_visibility import lookup_only_ids
 
     candidates: list[dict[str, Any]] = []
-    md_cards: list[Any] | None = None
-    if not store.in_memory and _has_markdown_memory_dir(store.data_dir):
-        from .md_memory_bridge import is_markdown_memory_active, load_active_markdown_cards
+    if store.markdown_authority:
+        from .md_memory_bridge import load_active_markdown_cards
 
-        if is_markdown_memory_active(store.data_dir):
-            md_cards = load_active_markdown_cards(
-                store.data_dir,
-                kind="decision",
-                allow_local_only=False,
-                conn=conn,
-            )
-    if md_cards is not None:
-        sql_by_id: dict[str, sqlite3.Row] = {}
-        if md_cards:
-            card_ids = [c.id for c in md_cards]
-            for r in conn.execute(
-                """SELECT id, authority, valid_at, invalid_at, superseded_by, status, privacy_tier
-                   FROM decisions
-                   WHERE id IN (SELECT value FROM json_each(?))""",
-                (compact_json(card_ids),),
-            ).fetchall():
-                sql_by_id[str(r["id"])] = r
+        md_cards = load_active_markdown_cards(
+            store.data_dir, kind="decision", allow_local_only=False, conn=conn,
+        )
         for card in md_cards:
             if cloud and str(card.privacy_tier or "").strip().lower() != "shareable":
                 continue
@@ -607,23 +571,11 @@ def _decisions(store: HubStore, conn: sqlite3.Connection, now: int, project: str
                 c_proj = store.project_resolver.resolve_scope(card.project) if card.project else None
                 if c_proj != project and card.project != project:
                     continue
-            sql_row = sql_by_id.get(card.id)
-            if sql_row is not None:
-                if (
-                    sql_row["authority"] != "user_confirmed"
-                    or sql_row["status"] != "active"
-                    or sql_row["valid_at"] > now
-                    or sql_row["superseded_by"]
-                    or (sql_row["invalid_at"] is not None and sql_row["invalid_at"] <= now)
-                    or (cloud and sql_row["privacy_tier"] != "shareable")
-                ):
-                    continue
-                valid_at_val: int | None = int(sql_row["valid_at"])
-                sort_ts = valid_at_val
-            else:
-                # Manual / Markdown-only decision cards are owner/agent-recorded; require non-future timestamp.
-                valid_at_val = None
-                sort_ts = _card_valid_at_ms(card, 0)
+            # A disabled/retired SQL mirror must never grant or revoke file access.
+            if {"observed", "assistant_suggested"}.intersection(card.tags):
+                continue
+            valid_at_val = card.valid_at_ms
+            sort_ts = valid_at_val if valid_at_val is not None else _card_valid_at_ms(card, 0)
             stmt = (card.body or card.summary or card.title or "").strip()
             candidates.append(
                 {
@@ -713,29 +665,6 @@ def _project_fts_terms(project: str) -> str:
     return " AND ".join(f'"{t}"' for t in preferred[:8])
 
 
-def _row_indexed_in_raw_fts(conn: sqlite3.Connection, raw_id: str, ticket_match: str) -> bool:
-    if not _has_table(conn, "raw_fts"):
-        return False
-    if _has_table(conn, "raw_fts_rowids"):
-        return (
-            conn.execute(
-                "SELECT 1 FROM raw_fts_rowids WHERE raw_id=? AND tbl='raw_fts' LIMIT 1",
-                (raw_id,),
-            ).fetchone()
-            is not None
-        )
-    try:
-        return (
-            conn.execute(
-                "SELECT 1 FROM raw_fts WHERE raw_fts MATCH ? AND raw_id=? LIMIT 1",
-                (ticket_match, raw_id),
-            ).fetchone()
-            is not None
-        )
-    except sqlite3.OperationalError:
-        return False
-
-
 def _superseded_ticket(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -758,7 +687,7 @@ def _superseded_ticket(
     has_blob = has_raw_blob_col(conn)
     blob_col = ", r.body_blob_sha256" if has_blob else ""
 
-    if _row_indexed_in_raw_fts(conn, str(row["id"]), ticket_match):
+    if _has_table(conn, "raw_fts") and _has_table(conn, "raw_fts_rowids"):
         try:
             fts_ids = [
                 str(r[0])
@@ -770,8 +699,6 @@ def _superseded_ticket(
         except sqlite3.OperationalError:
             fts_ids = []
         else:
-            if not fts_ids:
-                return False
             if len(fts_ids) < _SUPERCEDE_FTS_UNFILTERED_CAP:
                 candidates = conn.execute(
                     f"""SELECT r.id, r.title, r.body_text{blob_col}
@@ -795,6 +722,22 @@ def _superseded_ticket(
                           AND r.source NOT IN ('browser','window','clipboard','location','voice')""",
                     (narrow_match, project, row["id"], row["t_start"], now),
                 ).fetchall()
+            # An indexed ask does not imply coverage of its later cancellations.
+            # Inspect only gaps in this project's time range. A recycled FTS rowid
+            # must still refer to the same event before we trust a negative match.
+            candidates.extend(conn.execute(
+                f"""SELECT r.id, r.title, r.body_text{blob_col}
+                    FROM raw_events r
+                    WHERE r.project = ? AND r.id <> ? AND r.t_start BETWEEN ? AND ?
+                      AND r.actor = 'self'
+                      AND r.source NOT IN ('browser','window','clipboard','location','voice')
+                      AND NOT EXISTS (
+                          SELECT 1 FROM raw_fts_rowids m CROSS JOIN raw_fts f
+                          WHERE m.raw_id = r.id AND m.tbl = 'raw_fts'
+                            AND f.rowid = m.fts_rowid AND f.raw_id = m.raw_id
+                      )""",
+                (project, row["id"], row["t_start"], now),
+            ))
             blob_store: BlobStore | None = blobs
             blob_store_loaded = blobs is not None
             for cand in candidates:
@@ -1124,17 +1067,22 @@ def build_brief(
             break
     if paused(store.data_dir):
         return {"paused": True, "items": []}
+    # Only timed meetings have a known membership bound and one supporting
+    # record. Rebuild other citations on demand: a second decision source can
+    # expire, or a request leave the lookback, without any SQLite write.
     expiries = [now + _BRIEF_CACHE_TTL_MS]
+    timed_pins: set[tuple[str, str]] = set()
     for item in items:
         span = intervals.get(item["id"])
-        if span and span[1] > now:
+        if item.get("until") and span and span[1] > now:
             expiries.append(span[1])
+            timed_pins.add((item["id"], item["stamp"]))
     _store_brief_pins(
         _brief_cache_key(store, scope, clamped_minutes, budget, q, cloud, transport, text_pins),
         snapshot_fp,
         now,
         min(expiries),
-        _extract_brief_pins(result),
+        frozenset(timed_pins),
     )
     return result
 
@@ -1162,7 +1110,7 @@ def read_citation(
             store, scope, clamped_minutes, budget, q, cloud, transport, text_pins
         )
         pins = _lookup_brief_pins(cache_key, snapshot_fp, now)
-        if pins is None:
+        if pins is None or (raw_id, stamp) not in pins:
             current = build_brief(
                 store,
                 project=project,

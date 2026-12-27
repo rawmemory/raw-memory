@@ -11,8 +11,8 @@
 | 核对原文 | `raw-memory context expand ID --stamp STAMP` | `expand_evidence(id="ID", stamp="STAMP")` |
 | 阅读一轮问答或相邻消息 | `raw-memory context exchange ID --stamp STAMP` 或 `around` | 本机完整配置的 `raw_context`，传入 `action="exchange"` 或 `"around"`、`raw_id` 和 `stamp` |
 | 哪些答复值得先核实 | `raw-memory context reviews --project sample --limit 3` | 本机完整配置的 `raw_context(action="reviews", project="sample", limit=3)` |
-| 还没有清单，临时查看最近答复 | `raw-memory context reviews --snapshot --limit 3` | 仅本机 CLI，可与 `--project` 或 `--unclassified` 同用 |
-| 进一步核对未分类答复 | `raw-memory context reviews --project sample --unclassified` | 仅本机完整配置的 `raw_context(action="review_candidates", project="sample")` |
+| 还没有清单，临时查看最近答复 | `raw-memory context reviews --snapshot --limit 3` | 在本机 CLI 运行，可与 `--project` 或 `--unclassified` 同用 |
+| 进一步核对未分类答复 | `raw-memory context reviews --project sample --unclassified` | 在本机完整配置下使用 `raw_context(action="review_candidates", project="sample")` |
 | 最近发生了什么 | `raw-memory context snapshot --limit 10` | 本机完整配置的 `raw_context(action="snapshot", limit=10)` |
 | 按需同步 | `raw-memory context timeline --limit 20` | 本机完整配置的 `raw_context(action="timeline", limit=20)` |
 | 查看一个项目的来源汇总 | `raw-memory context coverage --days 30 --project demo --compact` | 本机完整配置的 `raw_context(action="coverage", days=30, project="demo", compact=true)` |
@@ -30,11 +30,11 @@
 4. 刷新简报时，服务器先清除上一次的引用。拼错项目参数名、传入空项目名或预算无效时，原来的长短引用都无法继续使用。遇到暂停后，恢复时请先重新获取简报。跨会话的短引用、过时内容和超出日程窗口的记录都无法展开。
 5. 工作台打开项目简报后，刷新、查看依据、重试和返回都会保留打开时的项目。需要换项目时，关闭简报再切换。
 
-通用记忆工作流可复用 `raw-memory mcp --profile compact` 的 stdio 会话。云端经过已授权的 HTTP MCP 使用 `memories:read`，简报只接受 `shareable` 的证据。保持本机工作台和数据库在本机。云端接入不需要暴露工作台端口。详见 [Agent 安装说明](AGENT_INSTALL.md)。
+在工作台「接入 Agent」中手动连接本机助手后，它可以按需查询新采集的内容。通用记忆工作流可复用 `raw-memory mcp --profile compact` 的 stdio 会话。云端经过已授权的 HTTP MCP 使用 `memories:read`，简报只接受允许远程访问的证据。保持本机工作台和数据库在本机。云端接入不需要暴露工作台端口。详见 [Agent 安装说明](AGENT_INSTALL.md)。
 
 ## 通过已授权的云端连接核对原文
 
-云端助手能把查询传给中转服务和本机桥接，回答需要的摘录也会经过中转服务送到助手。只有当用户决定让这个助手读取 `shareable` 内容时才连接。项目筛选仅限定这次查询。已有的 `memories:read` 授权不能用来隔离同一用户的项目。不要用项目名代替权限控制，不要把工作台端口开放给公网。
+云端助手能把查询传给中转服务和本机桥接，回答需要的摘录也会经过中转服务送到助手。只有当用户决定授权远程访问时才连接。限定设备的记录、历史受限内容及私密库中的凭据仍受保护。项目筛选仅限定这次查询。已有的 `memories:read` 授权不能用来隔离同一用户的项目。不要用项目名代替权限控制，不要把工作台端口开放给公网。
 
 先用 `tools/list` 确认当前版本声明了 `scope=brief` 和 `stamp`。若没有，请保留本机只读模式。不要依赖旧版服务忽略参数后的结果。两个入口的取证参数有区别。
 
@@ -126,4 +126,4 @@ raw-memory context coverage --days 30
 
 当状态是 `partial`，请检查未跟踪、来源更新、旧版进度、读取失败或截断。已删除、经过过滤、没有可比样本、标识未匹配各有不同原因。仅按时间重合不能证明采集成功。
 
-最后一条只显示 Agent 当下可见的本机库存。它不能看到 `local_only`，也不知道上游总量，故 `completeness` 保持 `unknown`。新接一个来源时，用独立参考样本检验遗漏、顺序、重复投递、修订、暂停、撤回和跨项目读取，再考虑扩大范围。
+最后一条只显示 Agent 当下可见的本机库存。它看不到受限或已撤回的记录，也不知道上游总量，故 `completeness` 保持 `unknown`。新接一个来源时，用独立参考样本检验遗漏、顺序、重复投递、修订、暂停、撤回和跨项目读取，再考虑扩大范围。

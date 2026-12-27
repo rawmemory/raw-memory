@@ -13,6 +13,7 @@ Solves all 5 integration gaps documented in `docs/research/channel-audio.md`:
 from __future__ import annotations
 
 import datetime
+import errno
 import hashlib
 import json
 import math
@@ -48,6 +49,7 @@ from ..runtime import (
 )
 from .asr import (
     DEFAULT_MODEL_IDLE_UNLOAD_SECONDS,
+    ASRDependencyError,
     ASRResult,
     AudioTranscriber,
     SenseVoiceASR,
@@ -545,7 +547,7 @@ class AudioCollector:
     DEFAULT_ICLOUD_AUTO_DOWNLOAD_DAYS = 7
     DEFAULT_MAX_ICLOUD_DOWNLOADS_PER_SYNC = 12
     DEFAULT_ICLOUD_KEEP_LOCAL_DAYS = 3
-    # 1 immediate next-tick retry for transient glitches, then 5m -> 30m -> 2h -> terminal skip.
+    # File errors get one immediate retry, then 5m -> 30m -> 2h -> terminal skip.
     DEFAULT_ASR_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (0.0, 300.0, 1800.0, 7200.0)
     DEFAULT_ASR_IDLE_UNLOAD_SECONDS: float = DEFAULT_MODEL_IDLE_UNLOAD_SECONDS
 
@@ -1134,6 +1136,13 @@ class AudioCollector:
         if entry.get("audio_sig") != audio_sig:
             # File size/mtime/inode changed: reset failure state so repaired/replaced files retry.
             return {}
+        # Older checkpoints kept only the exception class. Recheck identifiable
+        # resource failures, never ambiguous decoder errors or subprocess timeouts.
+        if "asr_media_fail_count" not in entry and entry.get("asr_last_error") in (
+            "OSError", "FileNotFoundError", "PermissionError", "BlockingIOError",
+            "ImportError", "ModuleNotFoundError", "MemoryError",
+        ):
+            return {**entry, "asr_media_fail_count": 0, "asr_terminal_skip": False}
         return entry
 
     def _get_asr_retry_state(
@@ -1173,26 +1182,37 @@ class AudioCollector:
         exc: BaseException,
         now_s: float,
     ) -> dict[str, Any]:
-        prev_count = int(prior_state.get("asr_fail_count") or 0) if prior_state else 0
+        prev_count = int(prior_state.get("asr_fail_count") or 0)
         fail_count = prev_count + 1
-        err_name = type(exc).__name__[:64]
+        media_count = int(prior_state.get("asr_media_fail_count", prev_count))
         schedule = self.asr_retry_backoff_seconds
-        if fail_count > len(schedule):
-            return {
-                "recording_id": recording_id,
-                "asr_fail_count": fail_count,
-                "asr_next_retry_at": None,
-                "asr_last_error": err_name,
-                "asr_terminal_skip": True,
-                "audio_sig": audio_sig,
-            }
-        delay_s = float(schedule[fail_count - 1])
+        unavailable = isinstance(exc, (
+            ASRDependencyError, FileNotFoundError, PermissionError, BlockingIOError,
+            ImportError, MemoryError,
+        )) or (
+            isinstance(exc, OSError) and (
+                exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.ENOMEM, errno.EMFILE, errno.ENFILE)
+                or (exc.errno is None and str(exc).startswith("Insufficient free disk space"))
+            )
+        )
+        if unavailable:
+            # A missing prerequisite must neither exhaust nor reset the media budget.
+            # Continue probing at the last delay even if the file never changes.
+            delay = schedule[min(fail_count, len(schedule)) - 1] if schedule else 0.0
+            next_retry = round(now_s + max(300.0, delay), 3)
+        else:
+            media_count += 1
+            next_retry = (
+                round(now_s + schedule[media_count - 1], 3)
+                if media_count <= len(schedule) else None
+            )
         return {
             "recording_id": recording_id,
             "asr_fail_count": fail_count,
-            "asr_next_retry_at": round(now_s + delay_s, 3),
-            "asr_last_error": err_name,
-            "asr_terminal_skip": False,
+            "asr_media_fail_count": media_count,
+            "asr_next_retry_at": next_retry,
+            "asr_last_error": type(exc).__name__[:64],
+            "asr_terminal_skip": next_retry is None,
             "audio_sig": audio_sig,
         }
 

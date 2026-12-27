@@ -9,8 +9,8 @@ APP_NAME="Raw Memory"
 EXECUTABLE_NAME="RawMemoryApp"
 BUNDLE_ID="${RAW_MEMORY_BUNDLE_ID:-app.rawmemory.desktop}"
 VERSION="${RAW_MEMORY_APP_VERSION:-0.5.0}"
-DMG_VERSION="${RAW_MEMORY_DMG_VERSION:-0.5.0-beta.9}"
-BUILD_NUM="${RAW_MEMORY_BUILD_NUM:-5009}"
+DMG_VERSION="${RAW_MEMORY_DMG_VERSION:-0.5.0-beta.10}"
+BUILD_NUM="${RAW_MEMORY_BUILD_NUM:-5010}"
 OUT_DIR="${RAW_MEMORY_APP_OUT_DIR:-${REPO_ROOT}/dist/deliverables/macos-app}"
 MAKE_DMG=0
 STANDALONE=0
@@ -31,7 +31,9 @@ for arg in "$@"; do
   case "$arg" in
     --dmg) MAKE_DMG=1 ;;
     --standalone) STANDALONE=1 ;;
+    --out-dir=) echo "A non-empty output directory is required." >&2; exit 2 ;;
     --out-dir=*) OUT_DIR="${arg#*=}" ;;
+    *) echo "Unknown build option: $arg" >&2; exit 2 ;;
   esac
 done
 
@@ -63,6 +65,28 @@ rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RES_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/${EXECUTABLE_NAME}"
 chmod 755 "${MACOS_DIR}/${EXECUTABLE_NAME}"
+
+# Sanitize only the packaged copy before signing. SwiftPM may embed an absolute
+# search path to the build Mac's mounted Xcode in addition to /usr/lib/swift.
+PACKAGED_BIN="${MACOS_DIR}/${EXECUTABLE_NAME}"
+/usr/bin/strip -S "$PACKAGED_BIN"
+RPATHS="$(/usr/bin/otool -l "$PACKAGED_BIN" | /usr/bin/awk '
+  $1 == "cmd" { rpath = ($2 == "LC_RPATH") }
+  rpath && $1 == "path" {
+    sub(/^[[:space:]]*path /, ""); sub(/ \(offset [0-9]+\)$/, "")
+    print; rpath = 0
+  }
+')"
+while IFS= read -r path; do
+  case "$path" in
+    /*/XcodeDefault.xctoolchain/usr/lib/swift*/macosx)
+      /usr/bin/install_name_tool -delete_rpath "$path" "$PACKAGED_BIN" ;;
+  esac
+done <<< "$RPATHS"
+if LC_ALL=C /usr/bin/grep -aFq -- "$REPO_ROOT/" "$PACKAGED_BIN"; then
+  echo "[RawMemoryApp] Refusing to package an executable containing the checkout path." >&2
+  exit 1
+fi
 
 # Generate macOS AppIcon.icns from official brand icon if present
 BRAND_DIR="${REPO_ROOT}/assets/brand"
@@ -128,13 +152,13 @@ cat > "${CONTENTS}/Info.plist" <<EOF
   <key>NSLocalNetworkUsageDescription</key>
   <string>Raw Memory 需要访问本机 127.0.0.1:8765 工作台与上下文引擎。</string>
   <key>NSCalendarsFullAccessUsageDescription</key>
-  <string>Raw Memory 需要只读访问您的日历日程，以便在本地建立日程上下文记忆（绝不修改日程、绝不上传云端）。</string>
+  <string>读取日程需要完全访问权限。Raw Memory 不修改日历。手动连接的本机助手可检索新日程，云模型服务商可能收到检索片段。</string>
   <key>NSCalendarsUsageDescription</key>
-  <string>Raw Memory 需要只读访问您的日历日程，以便在本地建立日程上下文记忆。</string>
+  <string>Raw Memory 只读取日程，不修改日历。手动连接的本机助手可检索新日程，云模型服务商可能收到检索片段。</string>
   <key>NSRemindersFullAccessUsageDescription</key>
-  <string>Raw Memory 需要只读访问您的提醒事项，以便在本地归档待办上下文（绝不修改提醒、绝不上传云端）。</string>
+  <string>读取未完成的提醒需要完全访问权限。Raw Memory 不修改待办。手动连接的本机助手可检索新提醒，云模型服务商可能收到检索片段。</string>
   <key>NSRemindersUsageDescription</key>
-  <string>Raw Memory 需要只读访问您的提醒事项，以便在本地归档待办上下文。</string>
+  <string>Raw Memory 只读取未完成的提醒，不修改待办。手动连接的本机助手可检索新提醒，云模型服务商可能收到检索片段。</string>
   <key>NSAppleEventsUsageDescription</key>
   <string>Raw Memory 需要通过 macOS 系统自动化接口只读同步您启用的本地应用上下文。</string>
 </dict>
@@ -143,7 +167,7 @@ EOF
 
 if [[ "$STANDALONE" -eq 1 ]]; then
   /usr/bin/plutil -insert RawMemoryEmbeddedEngine -bool YES "${CONTENTS}/Info.plist"
-  /usr/bin/strip -S "${MACOS_DIR}/${EXECUTABLE_NAME}"
+  /usr/bin/plutil -insert RawMemoryInstallationCheck -integer 1 "${CONTENTS}/Info.plist"
   (
     cd "${REPO_ROOT}"
     PYTHON="$(uv python find --no-project --system --managed-python 3.12)"

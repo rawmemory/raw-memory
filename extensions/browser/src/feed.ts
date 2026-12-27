@@ -1,3 +1,4 @@
+import { observationPrivacy } from './observation_privacy';
 import { isExcludedContentNode, isExcludedInteractionNode } from './extractor';
 import { feedControl, feedOwner, type FeedControl } from './feed_controls';
 import { matchesPath, type FeedRecipe } from './feed_recipe';
@@ -415,7 +416,7 @@ export class FeedObserver {
         item_url: item.url, dwell_ms: Math.round(dwell()), scroll_depth: 0, word_count: 0,
         curation_tier: 'raw', content_source: 'none',
       },
-      privacy: { tier: 'local_only' },
+      privacy: observationPrivacy(),
       provenance: { connector: 'browser-mv3', locator: norm, source_id: parent + suffix },
     };
   }

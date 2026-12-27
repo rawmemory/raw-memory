@@ -19,6 +19,7 @@ from context_hub.models import RawEventIn
 
 from ..runtime import open_maybe_zstd
 from .archive_turns import ArchiveError, ArchiveScope, detect_provider, iter_turns
+from .visibility import hidden_message
 
 MAX_UPLOAD_BYTES = 128 * 1024 * 1024
 REFERENCE_SCHEMA = "ai-chat-reference-v1"
@@ -162,6 +163,9 @@ def _read(
                 events=events, files=1, sessions=1, providers=[data["provider"]], warnings=warnings,
             )
         if isinstance(data, dict) and isinstance(data.get("conversations"), list):
+            if hidden_message(data):
+                result.warnings["empty_or_filtered"] += 1
+                continue
             data = data["conversations"]
         records = data if isinstance(data, list) else [data]
         for record in records:

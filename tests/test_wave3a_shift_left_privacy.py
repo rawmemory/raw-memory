@@ -451,13 +451,16 @@ def test_privacy_engine_shift_left_defaults_and_unweakened_firewalls() -> None:
     }
     assert privacy.resolve_privacy_tier(normal_window, []) == ("shareable", [])
 
-    # 2. Unknown/external sources STILL fail closed to local_only
+    # 2. Explicit chat imports use the IM channel. Unrecognized channels still fail closed.
     unknown_src = {
         "source": "im.unknown",
         "kind": "message",
         "content": {"title": "DM", "text": "hello"},
         "privacy": {},
     }
+    assert privacy.resolve_privacy_tier(unknown_src, privacy.DEFAULT_CHANNEL_POLICIES)[0] == "shareable"
+    assert "im" in privacy.DEVICE_BOUND_CHANNELS
+    unknown_src["source"] = "unknown.external"
     assert privacy.resolve_privacy_tier(unknown_src, privacy.DEFAULT_CHANNEL_POLICIES)[0] == "local_only"
 
     # 3. PRIVATE_BROWSER_KINDS stay strictly local_only even under high-priority shareable rule
@@ -556,9 +559,16 @@ def test_native_focus_sensor_shift_left_gate_and_security_guards() -> None:
     assert "localOnlyApps" not in swift
     assert '"chat", "messenger"' not in swift
 
-    # Precise sensitive window matching replaces loose substring matching
-    assert "sensitiveWindowBundleIDs" in swift
-    assert "sensitiveWindowExactNames" in swift
+    # Former exclusions apply to old queued captures, never to a fresh grant.
+    assert "legacyExcludedBundleIDs" in swift
+    assert "legacyExcludedAppNames" in swift
+    assert '"privacy": Self.capturePrivacy' in swift
+    assert '"tier": "shareable", "locked": true, "device_bound": true' in swift
+    assert "pendingQueue.prefix(200)" in swift
+    assert "pendingQueue.removeFirst" not in swift and "arr.suffix(200)" not in swift
+    assert swift.index("kAXSecureTextFieldSubrole") < swift.index("kAXTitleAttribute")
+    assert "kAXValueAttribute" not in swift
+    assert swift.count("|| meta.containsSecureInput") == 2
     assert "isSensitiveWindowApp(" in swift
     assert '"com.apple.mail"' in swift
     assert '"com.apple.mobilesms"' in swift

@@ -138,6 +138,7 @@ const dom = new JSDOM(data.html, {
     win.fetch = async (url) => {
       const u = String(url);
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         return ok({
           user_profile: { static_traits: ['偏好克制单层卡片'], dynamic_focus: [{ project: 'atlas-ui', text: '收官 Track A Phase 3' }] },
@@ -441,6 +442,7 @@ const dom = new JSDOM(data.html, {
           ],
         });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
       if (u.startsWith('/api/memory/graph')) return ok({ mode: 'ego', nodes: [], edges: [], stats: {} });
       if (u.startsWith('/api/memory/provenance/')) return ok({ target: { id: 'raw_voice_1' }, derived_memories: [] });
@@ -556,6 +558,7 @@ const dom = new JSDOM(data.html, {
           ],
         });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) {
         return ok({
           user_profile: {},
@@ -775,6 +778,8 @@ const dom = new JSDOM(data.html, {
         win.__configPosts.push(JSON.parse(String(opts.body || '{}')));
         return ok({ ok: true });
       }
+      // This fixture covers independent registry plugins on a Hub with a healthy catalog.
+      if (u === '/api/plugins/bundled') return ok({ items: [] });
       if (u.startsWith('/api/plugins/registries/catalog')) {
         if (u.includes('bad.example')) {
           return fail(502, { detail: 'Upstream registry unreachable' });
@@ -879,6 +884,16 @@ const dom = new JSDOM(data.html, {
                   ],
                 },
                 {
+                  key: 'sync_format',
+                  type: 'select',
+                  label: '同步格式',
+                  default: 'plain',
+                  options: [
+                    {value:'plain',label:'纯文本'},
+                    {value:'markdown',label:'Markdown'},
+                  ],
+                },
+                {
                   key: 'note_template',
                   type: 'text',
                   label: '正文模板',
@@ -900,6 +915,7 @@ const dom = new JSDOM(data.html, {
       }
       if (u.startsWith('/api/agents/status')) return ok({ clients: [], connected_count: 0, installed_count: 0 });
       if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
       if (u.startsWith('/api/vault/status')) return ok({ initialized: true, unlocked: false, pending_requests: [], pending_requests_count: 0 });
       if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
@@ -951,6 +967,11 @@ async function run() {
   const failedToasts = [...w.__toasts];
 
   w.__toasts = [];
+  w.__actionResp = { ok: false, status: 'not_configured', notes: ['选择要同步的文件夹'] };
+  await w.runPluginAction('verified-demo', 'sync', '立即同步');
+  const setupToasts = [...w.__toasts];
+
+  w.__toasts = [];
   w.__actionResp = { ok: true, status: 'ok', ingest: { created: 3 }, notes: [] };
   await w.runPluginAction('verified-demo', 'sync', '立即同步');
   const okToasts = [...w.__toasts];
@@ -959,17 +980,18 @@ async function run() {
   const chData = w.eval('STATE.channels.channels[0]');
   const chTab = doc.getElementById('tab-channels');
   chTab.innerHTML = w.renderPluginSettingsDrawer(chData);
-  const selEl = chTab.querySelector('select.pl-cfg-select[data-plkey="privacy_mode"][data-pltype="select"]');
+  const selEl = chTab.querySelector('select.pl-cfg-select[data-plkey="sync_format"][data-pltype="select"]');
   const selOpts = selEl ? Array.from(selEl.options).map((o) => ({ value: o.value, label: o.textContent, selected: o.selected })) : [];
   const scalarTa = chTab.querySelector('textarea[data-plkey="note_template"]');
   const arrayTa = chTab.querySelector('textarea[data-plkey="legacy_lines"]');
-  if (selEl) selEl.value = 'shareable';
+  if (selEl) selEl.value = 'markdown';
   if (scalarTa) scalarTa.value = 'alpha\nbeta';
   if (arrayTa) arrayTa.value = 'x\ny\n';
   await w.savePluginDynamicConfig('verified-demo');
 
   console.log(JSON.stringify({
     errs: w.__errs,
+    retiredFieldHidden: !chTab.querySelector('[data-plkey="privacy_mode"]'),
     hasBrokenBanner,
     hasRegistryErrBanner,
     cardHasLastRunOk,
@@ -981,6 +1003,7 @@ async function run() {
     mismatchFalselyVerified: mismatchDetailText.includes('SHA-256 已校验') || mismatchDetailText.includes('SHA-256 校验通过'),
     mismatchHasWarnStrip: Boolean(plTab.querySelector('.pl-warn-strip')),
     failedToasts,
+    setupToasts,
     okToasts,
     selOpts,
     scalarHasArrayAttr: Boolean(scalarTa && scalarTa.getAttribute('data-pl-array') === '1'),
@@ -1010,17 +1033,20 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["mismatchHasWarnStrip"] is True
     assert any("需登录授权" in t and "CLI token expired" in t for t in out["failedToasts"])
     assert not any("执行完成" in t for t in out["failedToasts"])
+    assert any("需完成连接器设置" in t and "选择要同步的文件夹" in t for t in out["setupToasts"])
+    assert not any("执行完成" in t for t in out["setupToasts"])
     assert any("新增 3 条" in t for t in out["okToasts"])
+    assert out["retiredFieldHidden"] is True
     assert out["selOpts"] == [
-        {"value": "local_only", "label": "仅本机", "selected": True},
-        {"value": "shareable", "label": "Agent 可见", "selected": False},
+        {"value": "plain", "label": "纯文本", "selected": True},
+        {"value": "markdown", "label": "Markdown", "selected": False},
     ]
     assert out["scalarHasArrayAttr"] is False
     assert out["arrayHasArrayAttr"] is True
     assert out["configPosts"] == [
         {
             "config": {
-                "privacy_mode": "shareable",
+                "sync_format": "markdown",
                 "note_template": "alpha\nbeta",
                 "legacy_lines": ["x", "y"],
             }
@@ -1236,6 +1262,7 @@ const dom = new JSDOM(data.html, {
           ],
         });
       }
+      if (u.startsWith('/api/v2/md-memory/index')) return { ok: true, status: 200, json: async () => ({ enabled: false }) };
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
       if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
       if (u.startsWith('/api/v1/feed/memory-diffs')) return ok({ batches: [] });
@@ -1311,7 +1338,10 @@ async function run() {
   let cliCopy = '';
   w.copyTextVal = value => { cliCopy = value; };
   w.copyAIChatThreadForAgent('Sample');
-  const cliUnknown = inputLabel === '命令行输入' && cliView.textContent.includes('可能来自脚本')
+  const protectedCliSkipped = !cliCopy;
+  w.eval("STATE.aiSessionTurns[0].privacy_tier = 'shareable'");
+  w.copyAIChatThreadForAgent('Sample');
+  const cliUnknown = protectedCliSkipped && inputLabel === '命令行输入' && cliView.textContent.includes('可能来自脚本')
     && cliCopy.includes('### 命令行输入') && !cliCopy.includes('### 我');
 
   // 5. Plugins market: community card has direct 设置 button, local_only cleaned, manual drawer structured
@@ -1320,7 +1350,7 @@ async function run() {
   const plTab = doc.getElementById('tab-plugins');
   const plNotesCard = plTab.querySelector('.market-card [data-pl-action="open-channel"][data-namespace="notes.sample"]')?.closest('.market-card');
   const plCardDescText = plNotesCard?.querySelector('.pl-card-desc')?.textContent || '';
-  const plDescCleaned = plCardDescText.includes('仅本机') && !plCardDescText.includes('local_only');
+  const plDescCleaned = plCardDescText.includes('同步笔记') && !/仅本机|local_only|旧版受限记录/.test(plCardDescText);
   const plCommunitySettingsBtn = Boolean(
     plTab.querySelector('.market-card [data-pl-action="open-channel"][data-namespace="notes.sample"][data-open-config="1"]')
   );
@@ -1443,6 +1473,10 @@ const dom = new JSDOM(data.html, {
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj, text: async () => JSON.stringify(obj) });
       const fail = (status, obj) => ({ ok: false, status, json: async () => obj, text: async () => JSON.stringify(obj) });
 
+      if (u === '/api/agents/uninstall' && method === 'POST') {
+        if (body.client_id !== 'ag_1') return fail(400, { detail: 'Unknown client' });
+        return ok({ ok: true, removed_layers: win.__paused ? ['paused_connection'] : ['skills'] });
+      }
       if (u.startsWith('/api/agents/status')) {
         const clients = [
           {
@@ -1623,10 +1657,23 @@ async function run() {
   await w.runAgentHandshakeTest(false);
   const hsText = agTab.textContent || '';
 
-  // Clean-room pause shows '已暂停' instead of '一键接入'
+  await w.uninstallAgentClient('ag_1', 'Demo');
+  const disconnected = w.__toasts.at(-1);
+
+  // Paused bindings may still be revoked so resume cannot silently restore them.
   w.__paused = true;
   await w.loadAgents(true);
-  const pausedCardBtnTexts = Array.from(agTab.querySelectorAll('.agent-card .ag-client-foot button:not(.ag-detail-toggle)')).map((b) => b.textContent.trim());
+  const pausedActions = Array.from(agTab.querySelectorAll('.agent-card .ag-client-foot button:not(.ag-detail-toggle)'));
+  const pausedCardBtnTexts = pausedActions.map((b) => b.textContent.trim());
+  const canRevokePaused = pausedActions.every((b) => !b.disabled
+    && b.dataset.agAction === 'uninstall-client'
+    && b.getAttribute('aria-label')?.includes(b.dataset.clientName)
+    && b.getAttribute('aria-label')?.includes('保持断开'));
+
+  await w.uninstallAgentClient('ag_1', 'Demo');
+  const revoked = w.__toasts.at(-1);
+  await w.uninstallAgentClient('unknown', 'Demo');
+  const disconnectError = w.__toasts.at(-1);
 
   // Remote tab localized audit
   agTab.querySelector('[data-chub-action="set-tab"][data-chub-tab="remote"]')?.click();
@@ -1744,9 +1791,10 @@ async function run() {
     cardHasNoVerboseDesc,
     hsHumanized: hsText.includes('默认采用本地存储引擎') && !hsText.includes('storage_engine_policy') && hsText.includes('偏好'),
     pausedCardBtnTexts,
+    canRevokePaused, disconnected, revoked, disconnectError,
     remoteAuditLocalized: remoteAuditText.includes('召回记忆') && remoteAuditText.includes('成功') && remoteAuditText.includes('权限不足'),
     failCardWarn,
-    failCardDescClean: failCardDesc.includes('仅本机') && !failCardDesc.includes('  '),
+    failCardDescClean: failCardDesc.includes('同步日程') && !/仅本机|local_only|旧版受限记录|  /.test(failCardDesc),
     failCardSubtitleHasRawNs,
     detailHasSwitch,
     cmdkBodyOccurrences,
@@ -1782,7 +1830,11 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["noHygieneClutter"] is True
     assert out["cardHasNoVerboseDesc"] is True
     assert out["hsHumanized"] is True
-    assert out["pausedCardBtnTexts"] == ["已暂停", "已暂停"]
+    assert out["pausedCardBtnTexts"] == ["断开", "断开"]
+    assert out["canRevokePaused"] is True
+    assert out["disconnected"].startswith("已断开 Demo") and "原对话" in out["disconnected"]
+    assert out["revoked"].startswith("已断开 Demo") and "不会重新连接" in out["revoked"]
+    assert out["disconnectError"] == "断开失败：Unknown client"
     assert out["remoteAuditLocalized"] is True
     assert out["failCardWarn"] is True
     assert out["failCardDescClean"] is True

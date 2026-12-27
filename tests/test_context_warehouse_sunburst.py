@@ -450,14 +450,9 @@ const dom = new JSDOM(data.html, {
     calls = out["apiCalls"]
     assert not any(c["url"].endswith("/run") for c in calls)
     assert not any("/api/channels/builtin/" in c["url"] for c in calls)
-    im_call = next(c for c in calls if c["url"] == "/api/channels/chat/allowlist")
-    assert im_call["body"] == {
-        "session_id": "sess-1",
-        "allow": False,
-        "tier": "local_only",
-        "source": "im_demo",
-        "project": "AlphaProj",
-    }
+    assert not any(c["url"].endswith(("/allowlist", "/privacy", "/batch-allow")) for c in calls)
+    im_call = next(c for c in calls if c["url"] == "/api/channels/chat/exclusion")
+    assert im_call["body"] == {"session_id": "sess-1", "excluded": True, "source": "im_demo"}
     sync_call = next(c for c in calls if c["url"] == "/api/plugins/im-demo/action/sync_now")
     assert sync_call["method"] == "POST"
     builtin_call = next(c for c in calls if c["url"] == "/api/channels/builtin-modules")
@@ -491,7 +486,7 @@ def test_rec290_warehouse_covering_indexes_swr_latency_and_warmup(tmp_path: Path
     now_ms = int(time.time() * 1000)
     day_ms = 86_400_000
 
-    # Seed one real event + 1 active L3 memory + 2 excluded memories (needs_review=1, decayed=1)
+    # One active card, a pending review and an expired card. The legacy SQL table is not authoritative.
     ev_seed = store.ingest_event(
         _make_event(
             source="ai_chat",
@@ -511,33 +506,17 @@ def test_rec290_warehouse_covering_indexes_swr_latency_and_warmup(tmp_path: Path
         author="owner",
         allow_local_only=True,
     )
-    mem_rev = store.save_manual_memory(
-        MemoryCurationIn(
-            kind="fact",
-            title="Pending review memory",
-            body="Should not inflate distilled_memories while needs_review=1.",
-            scope="global",
-            evidence_ids=[ev_seed["event"]["id"]],
-        ),
-        author="owner",
-        allow_local_only=True,
+    from context_hub.md_memory import MarkdownMemoryStore
+
+    ms = MarkdownMemoryStore(tmp_path / "memory")
+    ms.upsert_card(
+        title="Pending review memory", body="A draft should not inflate distilled_memories.",
+        evidence_ids=[ev_seed["event"]["id"]], status="needs_review", author="agent",
     )
-    mem_dec = store.save_manual_memory(
-        MemoryCurationIn(
-            kind="fact",
-            title="Decayed memory",
-            body="Should not inflate distilled_memories when decayed=1.",
-            scope="global",
-            evidence_ids=[ev_seed["event"]["id"]],
-        ),
-        author="owner",
-        allow_local_only=True,
+    ms.upsert_card(
+        title="Expired memory", body="An expired entry should not inflate distilled_memories.",
+        evidence_ids=[ev_seed["event"]["id"]], expires_at="2020-01-01",
     )
-    conn_m = sqlite3.connect(str(tmp_path / "hub.sqlite3"))
-    conn_m.execute("UPDATE memories SET needs_review = 1 WHERE id = ?", (mem_rev["id"],))
-    conn_m.execute("UPDATE memories SET decayed = 1 WHERE id = ?", (mem_dec["id"],))
-    conn_m.commit()
-    conn_m.close()
 
     # Bulk-insert 4,000 realistic rows with multi-KB body_text directly into SQLite (no ANALYZE)
     conn = sqlite3.connect(str(tmp_path / "hub.sqlite3"))
@@ -1363,7 +1342,7 @@ function hexToMaxChannelSpread(hex) {
 
     # Control hierarchy: scale toggle relocated under Sunburst legend; global bar strictly global actions
     assert out["actsScaleButtons"] == 0
-    assert out["actsButtonsText"] == ["管理插件", "全部同步"]
+    assert out["actsButtonsText"] == ["采集健康", "导入聊天记录", "连接数据源", "全部同步"]
     assert out["vizScaleButtons"] == 2
     assert out["vizMetricCells"] == 4
 
@@ -1551,8 +1530,8 @@ w.confirm = () => { prompts++; return discard; };
   assert(body.querySelector('[data-target="browser_ext"]'));
   assert.equal(body.querySelector("img"), null);
   assert.equal(el("MinDwell").value, "0");
-  assert.equal(el("Blocked").value, "a.example");
-  assert.equal(el("LocalOnly").value, "b.example");
+  assert.equal(el("Blocked").value, "a.example, b.example");
+  assert.equal(el("LocalOnly"), null);
   assert(el("SyncBm").checked && !el("SyncSearch").checked);
   const setup = el("Setup");
   setup.open = true;
@@ -1570,7 +1549,7 @@ w.confirm = () => { prompts++; return discard; };
   w._renderWarehouseConfigModal();
   assert(doc.activeElement === initialSync && initialSync.isConnected, "stable refresh replaced focused sync");
 
-  el("Blocked").value = "a.example，c.example";
+  el("Blocked").value = "a.example，b.example，c.example";
   el("SyncBm").click();
   el("SyncSearch").click();
   recent = true;
@@ -1578,7 +1557,7 @@ w.confirm = () => { prompts++; return discard; };
   w._renderWarehouseConfigModal();
   await wait();
   assert.match(el("Status").textContent, /已连入/);
-  assert.equal(el("Blocked").value, "a.example，c.example");
+  assert.equal(el("Blocked").value, "a.example，b.example，c.example");
   const sync = () => doc.querySelector('#whConfigModalBody [data-wh-cfg-action="sync-one"]');
   assert(sync().disabled);
   el("MinDwell").value = "-1";
@@ -1595,7 +1574,7 @@ w.confirm = () => { prompts++; return discard; };
   await wait();
   assert.equal(posts.length,2);
   assert.deepEqual(posts[1],{
-    revision:"v1",blocked_domains:["a.example","c.example"],local_only_domains:["b.example"],
+    revision:"v1",blocked_domains:["a.example","b.example","c.example"],local_only_domains:[],
     min_dwell_ms:100,sync_bookmarks:false,sync_search_queries:true
   });
   assert.match(el("Result").textContent,/已保存/);
@@ -1615,6 +1594,7 @@ w.confirm = () => { prompts++; return discard; };
   mode = "";
   revision = "v2";
   config.blocked_domains = ["updated.example"];
+  config.local_only_domains = [];
   release();
   await wait();
   assert.equal(doc.activeElement,close);

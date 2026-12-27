@@ -267,12 +267,50 @@ struct EngineHealth {
     let hostMode: String
     let pid: Int?
     let service: String
+    var deviceBoundSupported = false
+
+    static func reportsDeviceBoundSupport(_ capability: Any?) -> Bool {
+        guard let value = capability as? NSNumber,
+              CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        return value.boolValue
+    }
 }
 
 struct BatchIngestStats {
     let ok: Bool
     let created: Int
     let existing: Int
+
+    /// Both the standalone Hub and Workbench report these four disjoint outcomes.
+    /// A 2xx response alone is insufficient to release an offline focus batch.
+    static func confirmsWindowBatch(_ receipt: [String: Any], expected: Int) -> Bool {
+        func count(_ key: String) -> Int? {
+            guard let value = receipt[key] as? NSNumber,
+                  CFGetTypeID(value) == CFNumberGetTypeID(), !CFNumberIsFloatType(value),
+                  let n = value as? Int, n >= 0, n <= expected else { return nil }
+            return n
+        }
+        if let ok = receipt["ok"] {
+            guard let value = ok as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID(),
+                  value.boolValue else { return false }
+        }
+        if let status = receipt["status"] {
+            guard let text = status as? String, ["ok", "success"].contains(text) else { return false }
+        }
+        guard receipt["error"] == nil, receipt["errors"] == nil else { return false }
+        for key in ["accepted", "submitted"] where receipt[key] != nil && count(key) != expected {
+            return false
+        }
+        for key in ["failed", "rejected", "dropped", "spooled"] where receipt[key] != nil && count(key) != 0 {
+            return false
+        }
+        var remaining = expected
+        for key in ["created", "updated", "existing", "deleted_skipped"] {
+            guard let n = count(key), n <= remaining else { return false }
+            remaining -= n
+        }
+        return remaining == 0
+    }
 }
 
 struct PulseChannelItem: Identifiable, Sendable {
@@ -304,11 +342,8 @@ struct PulseRecentItem: Identifiable, Sendable {
     let kind: String
     let title: String
     let masked: Bool
-    let privacyTier: String
     let tStart: Int64
     let route: String
-
-    var isLocalOnly: Bool { privacyTier == "local_only" }
 }
 
 struct PulseAgentClient: Identifiable, Sendable {
@@ -388,7 +423,6 @@ struct PulseAppUpdate: Sendable {
     var dismissed: Bool = false
     var releaseNotes: String = ""
     var releaseUrl: String = "https://rawmemory.app/beta"
-    var installCommand: String = "curl -fsSL https://rawmemory.app/install | bash"
     var checked: Bool = false
     var offline: Bool = false
 }
@@ -443,6 +477,10 @@ final class EngineManager {
     let dataDir: URL
     let port: Int
     private var workbenchProcess: ManagedChildProcess?
+    // A running child alone is not proof that the loopback server belongs to it.
+    // Revoke access on every restart, including when the OS recycles a PID.
+    private weak var verifiedWorkbenchProcess: ManagedChildProcess?
+    @MainActor var onStandaloneWorkbenchExit: (() -> Void)?
     private var collectorProcess: ManagedChildProcess?
     private var collectorIntervalSec: Int = 60
     private var collectorsStartTask: Task<Void, Never>?
@@ -471,7 +509,10 @@ final class EngineManager {
     }
 
     private func setHostMode(_ mode: String) {
-        processStateLock.withLock { _hostMode = mode }
+        processStateLock.withLock {
+            _hostMode = mode
+            if mode == "conflict" { verifiedWorkbenchProcess = nil }
+        }
     }
 
     var baseURL: URL {
@@ -496,7 +537,11 @@ final class EngineManager {
     /// In standalone mode, NEVER send HTTP traffic to `127.0.0.1:<port>` unless our own spawned
     /// workbench child process is running (prevents hijacking or mutating an external core service).
     var canContactWorkbench: Bool {
-        !Self.isStandalone || ownedWorkbenchPid() != nil
+        guard Self.isStandalone else { return true }
+        return processStateLock.withLock {
+            guard let owned = workbenchProcess, owned === verifiedWorkbenchProcess else { return false }
+            return owned.isRunning && !isShuttingDown
+        }
     }
 
     var isCollectorsRunning: Bool {
@@ -505,7 +550,7 @@ final class EngineManager {
         }
     }
 
-    init(dataDir: URL? = nil, port: Int = 8765) {
+    init(dataDir: URL? = nil, port: Int = 8765, session: URLSession? = nil) {
         if let custom = dataDir {
             self.dataDir = custom
         } else if let env = ProcessInfo.processInfo.environment["CONTEXT_HUB_DATA_DIR"], !env.isEmpty {
@@ -519,7 +564,7 @@ final class EngineManager {
         cfg.connectionProxyDictionary = [:]
         cfg.timeoutIntervalForRequest = 4.0
         cfg.timeoutIntervalForResource = 10.0
-        self.session = URLSession(configuration: cfg)
+        self.session = session ?? URLSession(configuration: cfg)
         let syncCfg = URLSessionConfiguration.ephemeral
         syncCfg.connectionProxyDictionary = [:]
         syncCfg.timeoutIntervalForRequest = 30.0
@@ -569,6 +614,13 @@ final class EngineManager {
     }
 
     func fetchHealth() async -> EngineHealth {
+        let startingChild = processStateLock.withLock { workbenchProcess }
+        if Self.isStandalone && startingChild?.isRunning != true {
+            // Never ask an unrelated listener for health, even during a relaunch.
+            let mode = StandaloneSetup.canStartWorkbench(port: port) ? "offline" : "conflict"
+            if mode == "conflict" { setHostMode(mode) }
+            return EngineHealth(ok: false, hostMode: mode, pid: nil, service: "")
+        }
         let url = baseURL.appendingPathComponent("api/v2/health")
         do {
             let (data, resp) = try await session.data(from: url)
@@ -589,16 +641,33 @@ final class EngineManager {
             if Self.isStandalone {
                 // Standalone builds must ONLY treat their own spawned workbench process as healthy;
                 // never silently attach to a concurrently started external core service on the same port.
-                guard let expectedPid = ownedWorkbenchPid(),
+                guard let startingChild, startingChild.isRunning,
+                      processStateLock.withLock({ workbenchProcess === startingChild })
+                else { return EngineHealth(ok: false, hostMode: "offline", pid: nil, service: "") }
+                guard service == "raw-memory-workbench", mode == "app-owned",
+                      let root = obj["data_dir"] as? String,
+                      URL(fileURLWithPath: root).resolvingSymlinksInPath().path == dataDir.resolvingSymlinksInPath().path,
+                      let expectedPid = ownedWorkbenchPid(),
                       let reportedPid = pid,
                       reportedPid == expectedPid
                 else {
                     self.setHostMode("conflict")
                     return EngineHealth(ok: false, hostMode: "conflict", pid: pid, service: service)
                 }
+                let current = processStateLock.withLock {
+                    guard let owned = workbenchProcess, owned === startingChild,
+                          owned.isRunning, !isShuttingDown else { return false }
+                    verifiedWorkbenchProcess = owned
+                    return true
+                }
+                guard current else { return EngineHealth(ok: false, hostMode: "offline", pid: nil, service: "") }
             }
             self.setHostMode(mode)
-            return EngineHealth(ok: true, hostMode: mode, pid: pid, service: service)
+            return EngineHealth(
+                ok: true, hostMode: mode, pid: pid, service: service,
+                deviceBoundSupported: service == "raw-memory-workbench"
+                    && EngineHealth.reportsDeviceBoundSupport(obj["device_bound_supported"])
+            )
         } catch {
             return EngineHealth(ok: false, hostMode: "offline", pid: nil, service: "")
         }
@@ -720,6 +789,7 @@ final class EngineManager {
     /// Serialized single-flight so concurrent refresh/bootstrap callers can never spawn duplicates.
     func ensureCollectorsRunning() async {
         guard collectionEnabled else { return }
+        guard canContactWorkbench else { return }
         guard let task = acquireOrCreateCollectorsStartTask() else {
             return
         }
@@ -755,7 +825,8 @@ final class EngineManager {
                         try? await Task.sleep(nanoseconds: 150_000_000)
                     }
                 }
-                if !Task.isCancelled, !self.isAppShuttingDown(), !self.isCollectorsRunning {
+                if !Task.isCancelled, !self.isAppShuttingDown(), !self.isCollectorsRunning,
+                   self.canContactWorkbench {
                     _ = self.spawnOwnedCollectors(bin: bin)
                 }
             }
@@ -886,6 +957,19 @@ final class EngineManager {
     private func buildChildEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if StandaloneInstallationCheck.requested {
+            // No inherited keys, client paths, proxies or custom Hub endpoints.
+            return [
+                "HOME": home, "CFFIXED_USER_HOME": home, "TMPDIR": home,
+                "LANG": "en_US.UTF-8", "PATH": "/nonexistent",
+                "CONTEXT_HUB_DATA_DIR": dataDir.path,
+                "RAW_MEMORY_NATIVE_HOST": "1",
+                "RAW_MEMORY_DISABLE_WARMUP": "1",
+                "RAWMEMORY_UPDATE_CHECK_DISABLED": "1",
+                "RAWMEMORY_TELEMETRY_DISABLED": "1",
+                "RAW_MEMORY_WORKBENCH_URL": baseURL.absoluteString,
+            ]
+        }
         let runtimeBinDir = Self.isStandalone
             ? Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/runtime/bin").path
             : dataDir.appendingPathComponent("runtime/bin").path
@@ -1326,6 +1410,21 @@ final class EngineManager {
             return .respawn(delaySec: delaySec, attempt: attemptIdx + 1)
         }
 
+        if Self.isStandalone {
+            // Drop the mounted WebView and native sensors without waiting for
+            // the next menu pulse. A fresh child has to prove ownership again.
+            Task { @MainActor [weak self] in
+                guard let self, !self.isAppShuttingDown(), !self.canContactWorkbench else { return }
+                self.onStandaloneWorkbenchExit?()
+            }
+            let collector: ManagedChildProcess? = processStateLock.withLock {
+                guard workbenchProcess == nil, let proc = collectorProcess, proc.isRunning else { return nil }
+                intentionalStopPids.insert(proc.processIdentifier)
+                collectorProcess = nil
+                return proc
+            }
+            if let collector { terminateProcessGracefully(collector) }
+        }
         switch action {
         case .ignore:
             return
@@ -1461,7 +1560,7 @@ final class EngineManager {
                 "--data-dir", dataDir.path,
                 "--host", "127.0.0.1",
                 "--port", String(port),
-            ]
+            ] + (collectionEnabled ? ["--enable-collector-probes"] : [])
         } else {
             proc.arguments = [
                 "workbench",
@@ -1953,6 +2052,19 @@ final class EngineManager {
         }
     }
 
+    func fetchCaptureAlerts() async -> CaptureAlertSummary? {
+        guard canContactWorkbench, collectionEnabled else { return nil }
+        var request = URLRequest(url: baseURL.appendingPathComponent("api/todos/sources/alerts"))
+        request.setValue("todos", forHTTPHeaderField: "X-Raw-Memory-Workbench")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 2
+        guard let (data, response) = try? await session.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 1024,
+              let summary = try? JSONDecoder().decode(CaptureAlertSummary.self, from: data),
+              summary.isFresh(at: Date()) else { return nil }
+        return summary
+    }
+
     func fetchMenuBarPulse(recentLimit: Int = 3, mode: String = "full") async -> MenuBarPulse? {
         guard canContactWorkbench else { return nil }
         var comps = URLComponents(url: baseURL.appendingPathComponent("api/menubar/pulse"), resolvingAgainstBaseURL: false)
@@ -1967,6 +2079,10 @@ final class EngineManager {
                   let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { return nil }
 
+            if Self.isStandalone {
+                guard canContactWorkbench, let expectedPid = ownedWorkbenchPid(),
+                      (obj["pid"] as? Int) == expectedPid else { return nil }
+            }
             var out = MenuBarPulse()
             out.loaded = true
             out.engineHostMode = obj["engine_host_mode"] as? String ?? ""
@@ -2092,14 +2208,14 @@ final class EngineManager {
             if let rArr = obj["recent"] as? [[String: Any]] {
                 out.recent = rArr.compactMap { row in
                     guard let rid = row["id"] as? String else { return nil }
+                    let masked = row["masked"] as? Bool ?? true
                     return PulseRecentItem(
                         id: rid,
                         source: row["source"] as? String ?? "",
                         sourceLabel: row["source_label"] as? String ?? "",
                         kind: row["kind"] as? String ?? "",
-                        title: row["title"] as? String ?? "",
-                        masked: row["masked"] as? Bool ?? false,
-                        privacyTier: row["privacy_tier"] as? String ?? "local_only",
+                        title: masked ? "受限记录，内容已隐藏" : (row["title"] as? String ?? ""),
+                        masked: masked,
                         tStart: (row["t_start"] as? NSNumber)?.int64Value ?? 0,
                         route: row["route"] as? String ?? "today"
                     )
@@ -2119,7 +2235,6 @@ final class EngineManager {
             dismissed: obj["dismissed"] as? Bool ?? false,
             releaseNotes: obj["release_notes"] as? String ?? "",
             releaseUrl: obj["release_url"] as? String ?? "https://rawmemory.app/beta",
-            installCommand: obj["install_command"] as? String ?? "curl -fsSL https://rawmemory.app/install | bash",
             checked: obj["checked"] as? Bool ?? false,
             offline: obj["offline"] as? Bool ?? false
         )
@@ -2158,21 +2273,6 @@ final class EngineManager {
             return Self.parseAppUpdate(obj)
         } catch {
             return nil
-        }
-    }
-
-    func setEventPrivacy(eventId: String, tier: String) async -> Bool {
-        guard canContactWorkbench else { return false }
-        let url = baseURL.appendingPathComponent("api/channels/source/event/privacy")
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["event_id": eventId, "tier": tier])
-        do {
-            let (_, resp) = try await syncSession.data(for: req)
-            return (resp as? HTTPURLResponse)?.statusCode == 200
-        } catch {
-            return false
         }
     }
 
@@ -2277,6 +2377,14 @@ final class EngineManager {
             let slice = Array(events[idx..<end])
             idx = end
 
+            // Recheck after a service restart, before sending any device-bound contents.
+            if slice.contains(where: { ($0["privacy"] as? [String: Any])?["device_bound"] as? Bool == true }) {
+                let health = await fetchHealth()
+                guard health.ok, health.deviceBoundSupported, canContactWorkbench else {
+                    return BatchIngestStats(ok: false, created: totalCreated, existing: totalExisting)
+                }
+            }
+
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -2293,6 +2401,10 @@ final class EngineManager {
                 else {
                     allOK = false
                     continue
+                }
+                if slice.contains(where: { $0["source"] as? String == "window" }),
+                   !BatchIngestStats.confirmsWindowBatch(obj, expected: slice.count) {
+                    return BatchIngestStats(ok: false, created: totalCreated, existing: totalExisting)
                 }
                 totalCreated += obj["created"] as? Int ?? 0
                 totalExisting += obj["existing"] as? Int ?? 0

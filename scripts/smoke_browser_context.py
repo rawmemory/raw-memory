@@ -3,6 +3,7 @@
 Run after building extensions/browser/dist. Requires Python Playwright plus Chromium
 and the repository .venv. BROWSER_SMOKE_EXECUTABLE optionally selects a Chromium
 fork. Both the profile and the Hub live under a fresh temporary working directory.
+BROWSER_SMOKE_WORKBENCH=1 selects the desktop server with all live probes disabled.
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ from playwright.sync_api import sync_playwright
 
 
 def verify(root: Path) -> None:
+    from bench_browser_attention import isolated_engine_command
+
     web = shutil.copytree("extensions/browser/dist", root / "ext")
     addr = socket.socket()
     addr.bind(("127.0.0.1", 0))
@@ -29,14 +32,9 @@ def verify(root: Path) -> None:
     addr.close()
     for f in list(web.glob("*.js")) + [web / "manifest.json"]:
         f.write_text(f.read_text().replace(":8765", ":" + port).replace(":8741", ":" + port))
-    cmd = [
-        ".venv/bin/python",
-        "-c",
-        "import uvicorn; from pathlib import Path; from context_hub.api import create_app; "
-        f"uvicorn.run(create_app(Path({str(root / 'data')!r})), host='127.0.0.1', port={port})",
-    ]
+    cmd = isolated_engine_command(root, int(port))
     log = (root / "uv.log").open("w")
-    env = {**os.environ, "HOME": str(root)}
+    env = {**os.environ, "HOME": str(root), "CFFIXED_USER_HOME": str(root)}
     hub = None
     try:
         with sync_playwright() as p:
@@ -199,7 +197,9 @@ def verify(root: Path) -> None:
                     break
             popup = context.new_page()
             popup.goto(worker.url.replace("background.js", "popup.html"))
-            print("flush", popup.evaluate("chrome.runtime.sendMessage({type:'FLUSH_SPOOL'})"))
+            # A tab showing popup.html is not a real privileged toolbar popup.
+            denied = popup.evaluate("chrome.runtime.sendMessage({type:'FLUSH_SPOOL'})")
+            assert denied.get("ok") is False and denied.get("error") == "forbidden", denied
             popup.bring_to_front()
             page.wait_for_timeout(400)
 
@@ -246,7 +246,9 @@ def verify(root: Path) -> None:
         )
         assert queued <= {item["provenance"]["source_id"] for item in events}
         assert "PRIVATE" not in str(events)
-        assert all(p == "local_only" for j, p in rows if json.loads(j)["kind"] == "page_activity")
+        actions = [e for e in events if e["kind"] == "page_activity"]
+        assert actions and all(e["privacy"]["tier"] == "shareable" and e["privacy"]["locked"]
+                               and e["privacy"]["device_bound"] is True for e in actions)
         assert len({x["context"]["visit_id"] for x in events}) == 2
         assert len({x["context"]["page_ref"] for x in events}) == 2
         assert len({x["context"]["tab_ref"] for x in events}) == 1

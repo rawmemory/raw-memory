@@ -1,5 +1,5 @@
 import { aiSite } from './ai_routes';
-import { acceptAi, aiQueueStatus, flushAi, pruneAi } from './ai_delivery';
+import { acceptAi, aiQueueStatus, flushAi, probeAiReceiver, pruneAi } from './ai_delivery';
 import { ALL_SITES, siteHome } from './ai_backfill';
 import { HistoryWorker } from './ai_history_worker';
 
@@ -42,9 +42,31 @@ import { VaultPairingStore } from './vault_pairing';
 import { changeReader, hasReaderAccess, readerController } from './store/controller';
 import { activeReader, damaged, readerPopup, readerSettings, readerVisibility, WEB_ORIGINS } from './store/policy';
 import { feedSite } from './feed_recipe';
+import { keepPriorRestriction } from './observation_privacy';
+import {
+  ownsTabSourceId, protectStorage, recordTabSourceId, releaseTabSourceId, reversible as canUndo, undoHeaders,
+  rememberRetryDestination, retryDestination,
+} from './revocation';
 import { admissible, forgetTab, invalidateLeads, mayDeliver, noteLink, registerDocument, validateObservations } from './observations';
 
 const SETTINGS_KEY = 'context_hub_settings_v1';
+if (typeof globalThis.chrome?.storage?.local?.setAccessLevel === 'function') {
+  void protectStorage().catch(() => {});
+  // Content contexts no longer receive local storage events. Send just a
+  // refresh hint and let each script request its own redacted configuration.
+  chrome.storage.onChanged?.addListener((changes, area) => {
+    if (area !== 'local' || !(SETTINGS_KEY in changes)) return;
+    const notice = { type: 'BROWSER_SETTINGS_CHANGED' };
+    void chrome.tabs.query({}).then(tabs => {
+      for (const tab of tabs) {
+        if (!tab.incognito && tab.id !== undefined && extractHttpOrigin(tab.url)) {
+          void chrome.tabs.sendMessage(tab.id, notice, { frameId: 0 }).catch(() => {});
+        }
+      }
+    }).catch(() => {});
+    if (!__READER_STORE__) void chrome.runtime.sendMessage(notice).catch(() => {});
+  });
+}
 const histories: HistoryWorker[] = __READER_STORE__ ? [] : ALL_SITES.map(site => new HistoryWorker(loadSettings, site));
 async function historyManaged(id?: number) {
   return !__READER_STORE__ && HistoryWorker.managedBy(histories, id);
@@ -413,14 +435,19 @@ function hubAuthHeaders(settings: ExtensionSettings): Record<string, string> {
   return headers;
 }
 
-async function checkEndpointHealth(baseUrl: string, fetchFn: typeof fetch = fetch): Promise<boolean | null> {
+async function checkEndpointHealth(baseUrl: string, fetchFn: typeof fetch = fetch, checkScope = false) {
   const clean = baseUrl.trim().replace(/\/$/, '');
-  if (!isLocalHubUrl(clean)) return false;
+  if (!isLocalHubUrl(clean)) return null;
   try {
     const resp = await fetchFn(`${clean}/api/v2/health`, {
-      method: 'GET', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(2500),
+      method: 'GET', redirect: 'error', credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(2500),
     });
-    return resp.ok;
+    let deviceBound = false;
+    if (!__READER_STORE__ && checkScope && resp.ok && !resp.redirected) {
+      try { deviceBound = (await resp.json())?.device_bound_supported === true; }
+      catch { /* A legacy health response cannot authorize device-scoped delivery. */ }
+    }
+    return { ok: resp.ok, deviceBound };
   } catch {
     return null;
   }
@@ -428,7 +455,7 @@ async function checkEndpointHealth(baseUrl: string, fetchFn: typeof fetch = fetc
 
 async function resolveActiveHubUrl(settings: ExtensionSettings): Promise<string | null> {
   for (const endpoint of hubEndpoints(settings.hubUrl)) {
-    if (await checkEndpointHealth(endpoint)) return endpoint;
+    if ((await checkEndpointHealth(endpoint))?.ok) return endpoint;
   }
   return null;
 }
@@ -604,19 +631,65 @@ export async function postBatchToHub(
   events: BrowserRawEvent[],
   fetchFn: typeof fetch = fetch,
   delivery?: EventSpool | 'retry',
+  readCurrent?: () => Promise<ExtensionSettings>,
+): Promise<BatchPostResult> {
+  const actions = events.filter(canUndo);
+  if (delivery && delivery !== 'retry' && actions.length) {
+    const ids = actions.map(event => event.provenance.source_id);
+    return await delivery.sendDirect(ids, submit =>
+      sendBatch(settings, events, fetchFn, delivery, readCurrent, submit)) ??
+      { ok: false, rejected: true, status: 'withdrawn' };
+  }
+  return sendBatch(settings, events, fetchFn, delivery, readCurrent);
+}
+
+async function sendBatch(
+  settings: ExtensionSettings, events: BrowserRawEvent[], fetchFn: typeof fetch,
+  delivery?: EventSpool | 'retry', readCurrent?: () => Promise<ExtensionSettings>, submit?: () => boolean,
 ): Promise<BatchPostResult> {
   const endpoints = hubEndpoints(settings.hubUrl);
   if (!endpoints.length) return { ok: false, rejected: true, status: 'invalid_endpoint' };
   // A failed fetch cannot distinguish an offline machine from a lost
-  // acknowledgement. Probe only reversible user actions so a truly offline
-  // clip can still be undone locally, without adding requests to passive reads.
-  const reversible = delivery && events.some(event =>
-    ['excerpt', 'content_note', 'page_pin'].includes(event.kind));
+  // acknowledgement. Probe reversible actions before marking their receipt.
+  // A second endpoint may be a different version. Never reuse a scope check.
+  const needsUndo = events.some(canUndo);
+  const reversible = delivery && needsUndo;
+  const scoped = !__READER_STORE__ && events.some(event => event.privacy?.device_bound === true);
   for (const base of endpoints) {
     if (!isLocalHubUrl(base)) continue;
-    if (reversible && (await checkEndpointHealth(base, fetchFn)) === null) continue;
+    const health = reversible || scoped ? await checkEndpointHealth(base, fetchFn, scoped) : undefined;
+    if (health === null) continue;
+    let revoke: Record<string, string> = {};
+    if (needsUndo) {
+      try { revoke = await undoHeaders(); }
+      catch { return { ok: false, status: 'not_sent' }; }
+    }
+    // Capture can be paused or an origin excluded while the probe is pending.
+    // Keep retries queued and don't send credentials to a stale endpoint.
+    if (!__READER_STORE__ && readCurrent && health) {
+      const current = await readCurrent();
+      if (current.hubUrl !== settings.hubUrl || current.ownerToken !== settings.ownerToken ||
+          !events.every(event => allowed(current, event))) {
+        return { ok: false, rejected: true, status: 'disabled' };
+      }
+    }
+    let outgoing = events;
     if (delivery && delivery !== 'retry') {
-      for (const event of events) await delivery.markPending(event.provenance.source_id);
+      outgoing = [];
+      for (const event of events) {
+        const prior = await delivery.markPending(event.provenance.source_id);
+        outgoing.push(keepPriorRestriction(event, prior));
+      }
+    }
+    if (scoped && !health?.deviceBound) {
+      // Restrict only the transport copy. A later retry may reach a newer Hub.
+      outgoing = outgoing.map(event => {
+        if (event.privacy?.device_bound !== true) return event;
+        const privacy = { ...event.privacy, locked: true };
+        if (privacy.tier !== 'redacted') privacy.tier = 'local_only';
+        delete privacy.device_bound;
+        return { ...event, privacy };
+      });
     }
     if (__READER_STORE__) {
       const current = await loadSettings();
@@ -628,9 +701,10 @@ export async function postBatchToHub(
     }
     let resp: Response;
     try {
+      if (submit && !submit()) return { ok: false, rejected: true, status: 'withdrawn' };
       resp = await fetchFn(base + '/api/v2/events/batch', {
         method: 'POST', redirect: 'manual', credentials: 'omit', signal: AbortSignal.timeout(8000),
-        headers: authHeaders(settings), body: JSON.stringify({ events }),
+        headers: { ...authHeaders(settings), ...revoke }, body: JSON.stringify({ events: outgoing }),
       });
     } catch (error) {
       // An elapsed request can already have committed on the first Hub.
@@ -648,6 +722,7 @@ export async function postBatchToHub(
         || counts.reduce((a, b) => a + b, 0) !== events.length) {
       return { ok: false, status: 'unconfirmed' };
     }
+    if (delivery === 'retry' && needsUndo) await rememberRetryDestination(events, base);
     if (counts[3]) return { ok: false, status: 'deleted_skipped', rejected: true };
     const eventId = data.event_id || data.event_ids?.[0] || data.event?.id || undefined;
     const status = counts[0] ? 'created' : counts[1] ? 'updated' : 'existing';
@@ -688,7 +763,7 @@ export async function revokeEventFromHub(params: {
   const { removed: removedFromSpool, needsReceipt } = await params.spool.withdraw(sourceId);
   const fetchFn = params.fetchFn || fetch;
   const endpoints = hubEndpoints(params.settings.hubUrl);
-  const active = (params.activeHubUrl || '').trim().replace(/\/$/, '');
+  const active = await retryDestination(sourceId) || (params.activeHubUrl || '').trim().replace(/\/$/, '');
   if (endpoints.includes(active) && endpoints[0] !== active) endpoints.reverse();
   const payload = {
     source: params.source || 'browser',
@@ -696,14 +771,22 @@ export async function revokeEventFromHub(params: {
     source_id: sourceId,
   };
   let hubReachable = false;
+  let denied = false;
   for (const base of endpoints) {
     if (!isLocalHubUrl(base) || (__READER_STORE__ && !['http://127.0.0.1:8765', 'http://127.0.0.1:8741'].includes(base))) continue;
     try {
       const resp = await fetchFn(`${base}/api/v2/events/revoke`, {
         method: 'POST', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(8000),
-        headers: hubAuthHeaders(params.settings),
+        headers: { ...hubAuthHeaders(params.settings), ...(
+          payload.source === 'browser' && payload.connector === 'browser-mv3'
+            ? await undoHeaders().catch(() => ({})) : {}
+        ) },
         body: JSON.stringify(payload),
       });
+      if (resp.status === 401 || resp.status === 403) {
+        denied = true;
+        break;
+      }
       if (resp.ok) {
         hubReachable = true;
         const data = (await resp.json().catch(() => ({}))) as {
@@ -741,7 +824,7 @@ export async function revokeEventFromHub(params: {
     deleted: false,
     removedFromSpool,
     revokedOnHub: false,
-    error: hubReachable ? 'No deletion receipt' : 'Local Raw Memory hub is unreachable',
+    error: denied ? 'permission_denied' : hubReachable ? 'No deletion receipt' : 'Local Raw Memory hub is unreachable',
   };
 }
 
@@ -828,7 +911,7 @@ async function flushSpool(): Promise<{ sent: number; remaining: number }> {
     const latest = await loadSettings();
     if (__READER_STORE__ && (!settings.readerSession || latest.readerSession !== settings.readerSession)) return 'not_sent';
     if (!batch.every(ev => allowed(latest, ev))) return 'not_sent';
-    const result = await postBatchToHub(latest, batch, fetch, 'retry');
+    const result = await postBatchToHub(latest, batch, fetch, 'retry', loadSettings);
     if (result.ok) void confirmPageDeliveries(batch).catch(() => {});
     // Never report a tombstone as a confirmed snapshot.
     if (result.status === 'disabled' || result.status === 'invalid_endpoint') return 'not_sent';
@@ -962,7 +1045,7 @@ export async function handleActiveSelectionClipCommand(
   });
   if (!allowed(settings, ev)) return;
   await attributeTab(ev, tab, undefined, settings.browserLabel);
-  const postRes = await postBatchToHub(settings, [ev], fetch, spool);
+  const postRes = await postBatchToHub(settings, [ev], fetch, spool, loadSettings);
   if (postRes.rejected) return flashClipBadge(tab.id, false);
   if (!postRes.ok) {
     const receipt = await queueBatch([ev], settings, needsDeletionReceipt(postRes)).catch(() => undefined);
@@ -974,7 +1057,7 @@ export async function handleActiveSelectionClipCommand(
 
 async function fetchRelated(url: string, tabId?: number): Promise<RelatedResponse> {
   const settings = await loadSettings();
-  if (!admissible(url, settings) || feedSite(url)) {
+  if (!settings.sidebarEnabled || !settings.vaultExtensionToken?.trim() || !admissible(url, settings) || feedSite(url)) {
     return { items: [], hubOnline: true };
   }
   const activeUrl = await resolveActiveHubUrl(settings);
@@ -983,19 +1066,27 @@ async function fetchRelated(url: string, tabId?: number): Promise<RelatedRespons
   }
   try {
     const norm = canonicalizeUrl(url);
-    const endpoint = `${activeUrl}/api/v2/related?url=${encodeURIComponent(norm)}&limit=10`;
+    const stillAllowed = async () => {
+      const latest = await loadSettings();
+      return latest.sidebarEnabled && admissible(url, latest) && latest.hubUrl === settings.hubUrl &&
+        latest.vaultExtensionToken === settings.vaultExtensionToken && latest.ownerToken === settings.ownerToken;
+    };
+    if (!await stillAllowed()) return { items: [], hubOnline: true };
+    const endpoint = `${activeUrl}/api/v2/related`;
     const signal = loopbackTimeoutSignal(RELATED_FETCH_TIMEOUT_MS);
     const resp = await fetch(endpoint, {
-      method: 'GET',
+      method: 'POST',
       redirect: 'error',
       credentials: 'omit',
       headers: hubAuthHeaders(settings),
+      body: JSON.stringify({ url: norm, limit: 10 }),
       ...(signal ? { signal } : {}),
     });
     if (!resp.ok) {
       return { items: [], hubOnline: false };
     }
     const data = (await resp.json()) as { items?: RelatedResponse['items'] };
+    if (!await stillAllowed()) return { items: [], hubOnline: true };
     const items = data.items || [];
     if (tabId !== undefined) {
       void chrome.action
@@ -1200,7 +1291,7 @@ if (typeof chrome !== 'undefined' && chrome.tabs?.onActivated) {
 if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
     forgetTab(tabId);
-    tabOwnedSourceIds.delete(tabId);
+    void releaseTabSourceId(tabId);
   });
   chrome.windows.onRemoved.addListener(id => {
     activeByWindow.delete(id);
@@ -1503,42 +1594,6 @@ if (!__READER_STORE__ && typeof chrome !== 'undefined' && chrome.tabs?.onUpdated
   });
 }
 
-const MAX_TRACKED_TABS = 256;
-const MAX_TRACKED_SOURCE_IDS_PER_TAB = 64;
-const tabOwnedSourceIds = /* @__PURE__ */ new Map<number, Map<string, string>>();
-
-function recordTabSourceId(tabId: number | undefined, sourceId: string, origin: string): void {
-  if (tabId === undefined || !sourceId || !origin) return;
-  let owned = tabOwnedSourceIds.get(tabId);
-  if (!owned) {
-    if (tabOwnedSourceIds.size >= MAX_TRACKED_TABS) {
-      const oldestTab = tabOwnedSourceIds.keys().next().value;
-      if (oldestTab !== undefined) tabOwnedSourceIds.delete(oldestTab);
-    }
-    owned = new Map<string, string>();
-    tabOwnedSourceIds.set(tabId, owned);
-  }
-  owned.delete(sourceId);
-  if (owned.size >= MAX_TRACKED_SOURCE_IDS_PER_TAB) {
-    const oldestSource = owned.keys().next().value;
-    if (oldestSource !== undefined) owned.delete(oldestSource);
-  }
-  owned.set(sourceId, origin);
-}
-
-function ownsTabSourceId(tabId: number | undefined, sourceId: string, origin: string): boolean {
-  if (tabId === undefined || !sourceId || !origin) return false;
-  return tabOwnedSourceIds.get(tabId)?.get(sourceId) === origin;
-}
-
-function releaseTabSourceId(tabId: number | undefined, sourceId: string): void {
-  if (tabId === undefined || !sourceId) return;
-  const owned = tabOwnedSourceIds.get(tabId);
-  if (!owned) return;
-  owned.delete(sourceId);
-  if (owned.size === 0) tabOwnedSourceIds.delete(tabId);
-}
-
 function isPrivilegedDesktopSender(sender: chrome.runtime.MessageSender): boolean {
   if (sender.tab || sender.frameId) return false;
   if (typeof chrome === 'undefined' || !chrome.runtime?.id || typeof chrome.runtime.getURL !== 'function') {
@@ -1634,7 +1689,8 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         }
         sendResponse({
           settings: !__READER_STORE__ && !isPrivilegedDesktopSender(sender)
-            ? { ...settings, ownerToken: '', vaultExtensionToken: '' }
+            ? { ...settings, ownerToken: '', vaultExtensionToken: '',
+              sidebarEnabled: settings.sidebarEnabled && !!settings.vaultExtensionToken?.trim() }
             : settings,
           ...(!__READER_STORE__ ? { historyManaged: !!aiSite(sender.url || sender.tab?.url || '') && await historyManaged(sender.tab?.id) } : {}),
           windowFocused: sig.windowFocused,
@@ -1691,13 +1747,18 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           sendResponse({ ok: false, reason: 'url_mismatch' });
           return;
         }
+        // A document still open across an upgrade can have stale settings.
+        if (!__READER_STORE__ && settings.clipPrivacyTier === 'local_only' &&
+            (ev.kind === 'excerpt' || ev.kind === 'page_pin' ||
+              (ev.kind === 'page_read' && ev.context.curation_tier === 'auto_curated')) &&
+            ev.privacy?.tier !== 'redacted') ev.privacy = { tier: 'local_only' };
         if (!allowed(settings, ev)) {
           sendResponse({ ok: false, reason: 'blocked_domain' });
           return;
         }
         const tabOrigin = extractHttpOrigin(sender.tab?.url || sender.url);
         await attributeTab(ev, sender.tab!, sender.documentId, settings.browserLabel);
-        const postRes = await postBatchToHub(settings, [ev], fetch, spool);
+        const postRes = await postBatchToHub(settings, [ev], fetch, spool, loadSettings);
         if (postRes.rejected) {
           sendResponse({ ok: false, reason: postRes.status });
           return;
@@ -1706,7 +1767,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           const receipt = await queueBatch([ev], settings, needsDeletionReceipt(postRes));
           if (!receipt) return sendResponse({ ok: false, reason: 'disabled' });
           if (!receipt.retained) return sendResponse({ ok: false, reason: 'not_queued' });
-          recordTabSourceId(sender.tab?.id, ev.provenance.source_id, tabOrigin);
+          await recordTabSourceId(ev, sender, tabOrigin);
           sendResponse({
             ok: false,
             spooled: true,
@@ -1715,7 +1776,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           });
           return;
         }
-        recordTabSourceId(sender.tab?.id, ev.provenance.source_id, tabOrigin);
+        await recordTabSourceId(ev, sender, tabOrigin);
         void flushSpool();
         sendResponse({
           ok: true,
@@ -1743,7 +1804,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
             !tabOrigin ||
             (sender.documentLifecycle && sender.documentLifecycle !== 'active') ||
             (sender.url && extractHttpOrigin(sender.url) !== tabOrigin) ||
-            !ownsTabSourceId(sender.tab.id, sourceId, tabOrigin)
+            !await ownsTabSourceId(sender, sourceId, tabOrigin)
           ) {
             sendResponse({
               ok: false,
@@ -1766,9 +1827,9 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         });
         if (result.deleted) {
           if (!isPrivileged) {
-            releaseTabSourceId(sender.tab?.id, sourceId);
+            await releaseTabSourceId(sender.tab?.id, sourceId);
           } else if (Number.isSafeInteger(msg.clipTabId)) {
-            releaseTabSourceId(msg.clipTabId, sourceId);
+            await releaseTabSourceId(msg.clipTabId, sourceId);
           }
         }
         if (result.deleted && Number.isSafeInteger(msg.clipTabId) && isPrivileged) {
@@ -1838,6 +1899,15 @@ export async function desktopMessage(
         return;
       }
       sendResponse(await acceptAi(msg.batch as Parameters<typeof acceptAi>[0], sender, loadSettings));
+      return;
+    }
+    case 'CHECK_AI_CONNECTION': {
+      if (!isPrivilegedDesktopSender(sender)) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return;
+      }
+      const { enabled, hubUrl } = await loadSettings();
+      sendResponse({ base: hubUrl, state: enabled ? await probeAiReceiver(hubUrl) : 'off' });
       return;
     }
     case 'FLUSH_AI': {

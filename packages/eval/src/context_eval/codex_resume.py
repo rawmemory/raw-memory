@@ -18,13 +18,26 @@ from typing import Any
 
 from context_collectors.runtime import default_device_id
 from context_hub.context_changes import digest
-from context_hub.session_host import Anchor, Progress, Receipt, Target, Unavailable, marker
+from context_hub.session_host import (
+    Anchor,
+    GuardedProgress,
+    Progress,
+    Receipt,
+    Target,
+    Unavailable,
+    marker,
+)
 
 _UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 _MAX_OUTPUT = 2 * 1024 * 1024
 _MAX_LINE = 32 * 1024 * 1024
+_REVOCATION_INTERVAL = 0.5
 _DISABLED = (
     "Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed;"
+)
+_MODEL_FALLBACK = re.compile(
+    r"Model metadata for `[^`\r\n]{1,128}` not found\. "
+    r"Defaulting to fallback metadata; this can degrade performance and cause issues\."
 )
 
 # One-shot text only. Ignore user-defined actions, hosts and hooks. Use the
@@ -54,6 +67,14 @@ _TEXT_ARGS = (
     "memories",
     "--disable",
     "multi_agent",
+    "--disable",
+    "view_image",
+    "--disable",
+    "image_generation",
+    "--disable",
+    "goals",
+    "--disable",
+    "sleep_tool",
     "-c",
     "project_doc_max_bytes=0",
     "-c",
@@ -88,6 +109,10 @@ def _stamp(path: Path) -> tuple[int, int, int, int]:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
 
+class _RevokedInFlight(Exception):
+    """Some or all of the prompt has already reached stdin."""
+
+
 def _drive(
     args: list[str],
     cwd: str,
@@ -95,6 +120,7 @@ def _drive(
     prompt: str,
     timeout: float,
     consume: Callable[[dict[str, Any]], None],
+    check: Callable[[bool], None] | None = None,
 ) -> int:
     """Bound input, output and wall time. Don't put material in argv or error logs."""
     data = memoryview(prompt.encode())
@@ -102,6 +128,8 @@ def _drive(
         raise Unavailable("material_too_large")
     if os.name != "posix":
         raise Unavailable("unsupported_host")
+    if check:
+        check(False)
     try:
         child = subprocess.Popen(
             args,
@@ -122,13 +150,37 @@ def _drive(
             size = 0
             buf = bytearray()
             end = time.monotonic() + timeout
+            sent = False
+            eof = False
+            next_check = time.monotonic() + _REVOCATION_INTERVAL
             while True:
-                remaining = end - time.monotonic()
+                now = time.monotonic()
+                remaining = end - now
                 if remaining <= 0:
                     raise TimeoutError
+                if check:
+                    if now >= next_check:
+                        try:
+                            check(False)
+                        except Unavailable as exc:
+                            if sent:
+                                raise _RevokedInFlight(str(exc)) from exc
+                            raise
+                        next_check = now + _REVOCATION_INTERVAL
+                    remaining = min(remaining, next_check - now)
+                if eof:
+                    # A host can close stdout but keep computing. Keep
+                    # processing revocations until the actual process exits.
+                    try:
+                        return child.wait(timeout=remaining)
+                    except subprocess.TimeoutExpired:
+                        continue
                 for key, _ in selector.select(remaining):
                     if key.fileobj is child.stdin:
+                        if check and not sent:
+                            check(True)
                         n = os.write(child.stdin.fileno(), data[:512])
+                        sent = True
                         data = data[n:]
                         if not data:
                             selector.unregister(child.stdin)
@@ -138,7 +190,8 @@ def _drive(
                     if not chunk:
                         if buf.strip():
                             consume(json.loads(buf))
-                        return child.wait(timeout=max(0.01, end - time.monotonic()))
+                        eof = True
+                        break
                     size += len(chunk)
                     if size > _MAX_OUTPUT:
                         raise ValueError
@@ -239,13 +292,8 @@ class CodexResume:
                             or value.get("agent_path")
                             or value.get("thread_source") not in {None, "user"}
                             or value.get("source") not in ("cli", "desktop", "vscode", "exec")
-                            or (
-                                anchor.origin == "automation"
-                                and (
-                                    value.get("source") != "exec"
-                                    or value.get("thread_source") != "user"
-                                )
-                            )
+                            or (anchor.origin == "automation" and value.get("source") != "exec")
+                            or (value.get("source") == "exec" and value.get("thread_source") != "user")
                         ):
                             raise Unavailable("not_main_thread")
                         found = True
@@ -257,9 +305,19 @@ class CodexResume:
                     ):
                         raise Unavailable("wrong_workspace")
                     elif kind == "response_item" and matched and active == matched:
+                        # On resume the CLI can persist a reasoning-effort change
+                        # after the user message. This record is not a tool call.
+                        reasoning = value.get("reasoning")
+                        if (value.get("type") == "configuration_update"
+                                and set(value) == {"type", "reasoning"}
+                                and isinstance(reasoning, dict) and set(reasoning) == {"effort"}
+                                and reasoning["effort"] in ("none", "minimal", "low", "medium", "high", "xhigh")):
+                            continue
                         if value.get("type") not in {"message", "reasoning", "additional_tools"}:
                             used_tool = True
                     elif kind == "event_msg":
+                        if value.get("thread_id") not in (None, anchor.session):
+                            raise Unavailable("identity_mismatch")
                         step = value.get("type")
                         tid = value.get("turn_id")
                         if step == "task_started":
@@ -374,23 +432,29 @@ class CodexResume:
                     raise ValueError
                 accepted = True
                 if not progress("accepted", thread):
-                    raise InterruptedError
+                    raise _RevokedInFlight("dispatch_revoked")
             elif kind in {"item.started", "item.updated", "item.completed"}:
                 item = event["item"]
-                # CLI 0.177 emits this diagnostic between thread and turn.
-                # The disabled capability is intentional, never a receipt.
+                # CLI 0.177 and 0.180 can emit these startup diagnostics
+                # before the first turn. Neither acknowledges the prompt.
                 if (
                     thread
                     and not accepted
                     and kind == "item.completed"
                     and item.get("type") == "error"
-                    and str(item.get("message", "")).startswith(_DISABLED)
+                    and (
+                        str(item.get("message", "")).startswith(_DISABLED)
+                        or (
+                            item.get("severity") == "warning"
+                            and _MODEL_FALLBACK.fullmatch(str(item.get("message", "")))
+                        )
+                    )
                 ):
                     return
                 if not accepted:
                     raise ValueError
                 if not running and not progress("running", thread):
-                    raise InterruptedError
+                    raise _RevokedInFlight("dispatch_revoked")
                 running = True
                 if item.get("type") not in {"agent_message", "reasoning"}:
                     raise Unavailable("unexpected_tool")
@@ -426,8 +490,15 @@ class CodexResume:
                 if folder.resolve() != folder:
                     raise Unavailable("wrong_workspace")
             code = _drive(
-                [*args, "-"], target.anchor.workspace, self.home, prompt, self.timeout, handle
+                [*args, "-"], target.anchor.workspace, self.home, prompt, self.timeout, handle,
+                progress.check if isinstance(progress, GuardedProgress) else None,
             )
+            if accepted and isinstance(progress, GuardedProgress):
+                # The CLI may finish within a heartbeat. A newly paused
+                # host defers the native read to explicit reconciliation.
+                progress.check(False)
+        except _RevokedInFlight as exc:
+            return Receipt(dispatch, thread or expected, "unknown", accepted, str(exc))
         except Unavailable as exc:
             return Receipt(
                 dispatch,

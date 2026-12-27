@@ -16,6 +16,8 @@ from context_hub.models import now_ms
 from context_hub.privacy import detect_outbound_sensitive
 from context_hub.store import HubStore, HubStoreError
 
+from .workbench_owner_memory import legacy_write
+
 Kind = Literal["self", "project"]
 _CHANGED = "档案或原文已更新，请关闭后重新核对。"
 _BLOCKED = "所引用的原文已移除、受限或失效。档案会继续留在本机，Agent 无法读取。"
@@ -141,7 +143,7 @@ def register_profile_review(router: APIRouter, store: HubStore) -> None:
     def confirm(body: _Confirm) -> dict[str, bool]:
         if not body.confirmed:
             raise HTTPException(400, "请先核对原文和档案。")
-        with store.batch_write(), store._tx(False) as conn:
+        with legacy_write(store) as conn:
             profile, view = _pending(store, conn, body.kind, body.key)
             if not view["can_confirm"]:
                 raise HTTPException(403, _BLOCKED)

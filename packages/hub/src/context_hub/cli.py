@@ -11,6 +11,7 @@ import json
 import os
 import re
 import select
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,72 @@ def _short_date(ms: Any) -> str:
     if val <= 0:
         return ""
     return datetime.datetime.fromtimestamp(val / 1000.0, tz=datetime.UTC).strftime("%Y-%m-%d")
+
+
+def _calendar_labels(store: HubStore, payload: dict[str, Any]) -> dict[tuple[str, str, int], str]:
+    """Recover date precision stripped by wire compaction, only for returned evidence."""
+    selected = {
+        (r["id"], r["source"], r["t_start"])
+        for key in ("raw_evidence", "live_context")
+        for r in payload.get(key) or []
+        if isinstance(r, dict)
+        and str(r.get("source")).startswith("calendar.")
+        and isinstance(r.get("id"), str)
+        and type(r.get("t_start")) is int
+    }
+    if not selected:
+        return {}
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    from .context_brief import _matches_local_day
+
+    ids = list({key[0] for key in selected})
+    labels = {}
+    with store._tx(False) as conn:
+        scope = store._raw_expansion_scope(conn, agent=True)
+        rows = conn.execute(
+            f"""SELECT r.id, r.source, r.t_start, r.episode_id,
+                       json_extract(r.event_json,'$.context.all_day') AS all_day,
+                       json_extract(r.event_json,'$.context.date_only') AS date_only,
+                       json_extract(r.event_json,'$.context.start_inferred') AS inferred,
+                       json_extract(r.event_json,'$.context.start_local_date') AS local_date,
+                       json_extract(r.event_json,'$.context.start') AS declared,
+                       COALESCE(json_extract(r.event_json,'$.context.timezone'),
+                                json_extract(r.event_json,'$.context.time_zone')) AS zone
+                FROM raw_events r WHERE r.id IN ({','.join('?' for _ in ids)})
+                AND r.source LIKE 'calendar.%' AND r.kind='calendar_event' AND {scope}
+                AND json_valid(r.event_json) AND json_type(r.event_json,'$.context')='object'""",
+            ids,
+        )
+        for row in rows:
+            start = row["t_start"]
+            key = (row["id"], row["source"], start)
+            if key not in selected or row["inferred"] or start <= 0:
+                continue
+            try:
+                local = datetime.datetime.fromtimestamp(start / 1000)
+                day = row["local_date"]
+                if not day and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(row["declared"])):
+                    day = row["declared"]
+                if day:
+                    date = datetime.date.fromisoformat(str(day))
+                    if not _matches_local_day(start, date, row["zone"]):
+                        continue
+                    label = date.isoformat()
+                elif row["all_day"] or row["date_only"]:
+                    zone = ZoneInfo(str(row["zone"])) if row["zone"] else None
+                    label = datetime.datetime.fromtimestamp(start / 1000, zone).date().isoformat()
+                else:
+                    label = local.strftime("%Y-%m-%d %H:%M")
+            except (ValueError, OverflowError, OSError, ZoneInfoNotFoundError):
+                continue
+            labels[key] = label
+            # An episode may group different meetings. Never assign it a member's clock.
+            if row["episode_id"]:
+                episode = (row["episode_id"], row["source"], start)
+                if labels.setdefault(episode, label[:10]) != label[:10]:
+                    labels[episode] = local.date().isoformat()
+    return labels
 
 
 def _compact_snip(text: Any, max_chars: int) -> str:
@@ -125,11 +192,27 @@ def _format_recall_plain(
     *,
     budget: int = 600,
     brief: bool = False,
+    calendar_labels: dict[tuple[str, str, int], str] | None = None,
 ) -> tuple[str, int, int]:
     """Render compact LLM-friendly plain text for `raw-memory recall`, strictly honoring `budget`."""
     snip_cap = 85 if brief else 165
     sections: list[tuple[str, list[str]]] = []
     hit_ids: list[str] = []
+
+    def display_date(row: dict, src: str, fallback: Any) -> str:
+        if not src.startswith("calendar."):
+            return _short_date(fallback)
+        # Use the start in the device's local zone on this date, not today's
+        # UTC offset, an episode's end or the expiration of a validity lease.
+        start = row.get("t_start")
+        if type(start) is not int or start <= 0:
+            return ""
+        if label := (calendar_labels or {}).get((row.get("id"), src, start)):
+            return label
+        try:
+            return datetime.datetime.fromtimestamp(start / 1000).date().isoformat()
+        except (ValueError, OverflowError, OSError):
+            return ""
 
     up = payload.get("user_profile")
     if isinstance(up, dict):
@@ -202,8 +285,8 @@ def _format_recall_plain(
             eid = str(ep.get("id") or "")
             if eid:
                 hit_ids.append(eid)
-            dt = _short_date(ep.get("t_end") or ep.get("t_start"))
             src = str(ep.get("primary_source") or ep.get("source") or "episode")
+            dt = display_date(ep, src, ep.get("t_end") or ep.get("t_start"))
             title = _compact_snip(ep.get("title") or "", 80)
             summary = _compact_snip(ep.get("summary") or "", snip_cap)
             prefix = f"{dt} " if dt else ""
@@ -220,8 +303,8 @@ def _format_recall_plain(
             rid = str(r.get("id") or "")
             if rid:
                 hit_ids.append(rid)
-            dt = _short_date(r.get("t_start"))
             src = str(r.get("source") or "raw")
+            dt = display_date(r, src, r.get("t_start"))
             voice_tag = _voice_status_tag(r)
             title = _compact_snip(r.get("title") or "", 70)
             snip = _compact_snip(r.get("snippet") or r.get("body_text") or "", snip_cap)
@@ -239,8 +322,8 @@ def _format_recall_plain(
             lid = str(item.get("id") or "")
             if lid:
                 hit_ids.append(lid)
-            dt = _short_date(item.get("t_start") or item.get("valid_until"))
             src = str(item.get("source") or "live")
+            dt = display_date(item, src, item.get("t_start") or item.get("valid_until"))
             st = str(item.get("state") or "").strip()
             st_tag = f"/{st}" if st else ""
             title = _compact_snip(item.get("title") or "", 70)
@@ -1038,7 +1121,17 @@ def main(argv: list[str] | None = None) -> int:
     index_sem_cmd.add_argument(
         "--model",
         default=None,
-        help="Optional ONNX embedding model override (default: BAAI/bge-small-en-v1.5)",
+        help="Override the local ONNX embedding model (defaults to RAW_MEMORY_EMBED_MODEL or multilingual MiniLM)",
+    )
+    index_sem_cmd.add_argument(
+        "--download-model",
+        action="store_true",
+        help="Fetch the chosen embedding model into the local cache first. Normal indexing stays offline.",
+    )
+    index_sem_cmd.add_argument(
+        "--download-reranker",
+        action="store_true",
+        help="Also fetch the configured search reranker. Normal search stays offline.",
     )
     index_sem_cmd.add_argument(
         "--use-cache",
@@ -1170,7 +1263,7 @@ def main(argv: list[str] | None = None) -> int:
     migrate_md.add_argument(
         "--force",
         action="store_true",
-        help="Back up existing memory/ directory before rebuilding",
+        help="Back up and replace an independent export before cutover. Never replaces the active library",
     )
     migrate_md.add_argument(
         "--aggregate-only",
@@ -1748,6 +1841,11 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 max_tokens=budget,
                 redact_outbound=True,
             )
+            calendar_labels = {}
+            if not args.as_json:
+                # If precision cannot be verified, keep only the supplied local date.
+                with contextlib.suppress(sqlite3.Error):
+                    calendar_labels = _calendar_labels(store, payload)
         except HubStoreError as exc:
             if args.as_json:
                 _emit_agent_read(args, json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
@@ -1764,7 +1862,9 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             )
             _emit_agent_read(args, json.dumps(out_obj, ensure_ascii=False, indent=2))
         else:
-            rendered, _, _ = _format_recall_plain(payload, budget=budget, brief=bool(args.brief))
+            rendered, _, _ = _format_recall_plain(
+                payload, budget=budget, brief=bool(args.brief), calendar_labels=calendar_labels
+            )
             _emit_agent_read(args, rendered)
         return 0
 
@@ -1890,7 +1990,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
         from .privacy import redact_agent_payload, redact_sensitive_text
 
-        store = HubStore(root)
+        store = HubStore(root, initialize_memory=not args.dry_run)
         try:
             if is_markdown_memory_active(root):
                 if args.dry_run:
@@ -1948,6 +2048,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     source_quote=quote,
                     replace_memory_id=args.replace_memory_id,
                     author="agent-cli",
+                    check_agent_pause=True,
                 )
             elif args.dry_run:
                 norm_project, scope, expires_at = store.memory_target(args.project, args.replace_memory_id)
@@ -2020,12 +2121,15 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     source_quote=quote,
                     replace_memory_id=args.replace_memory_id,
                     author="agent-cli",
+                    check_agent_pause=True,
                     allow_local_only=False,
                 )
-        except HubStoreError as exc:
+        except (HubStoreError, sqlite3.OperationalError) as exc:
             if is_agent_injection_paused(root):
                 _emit_remember_paused(args)
                 return 0
+            if not isinstance(exc, HubStoreError):
+                raise
             safe_err = redact_sensitive_text(str(exc))[0]
             exit_code = 2 if exc.status == 403 else 1
             if args.as_json:
@@ -2036,7 +2140,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         finally:
             store.close()
 
-        if is_agent_injection_paused(root):
+        if res.get("paused") or is_agent_injection_paused(root):
             _emit_remember_paused(args)
             return 0
         safe_res = redact_agent_payload({"ok": True, **res})
@@ -2279,6 +2383,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
 
     if args.command == "migrate-markdown-first":
         from .md_memory import migrate_sqlite_to_markdown_memory
+        from .memory_layout import memory_root_dir
 
         data_dir = Path(args.data_dir).expanduser()
         try:
@@ -2289,10 +2394,14 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     output_dir=args.output_dir,
                     dry_run=bool(args.dry_run),
                     force=bool(args.force),
+                    preserve_card_ids=(
+                        args.output_dir is None
+                        or args.output_dir.expanduser().resolve() == memory_root_dir(data_dir).resolve()
+                    ),
                 )
             finally:
                 ro_store.close()
-        except (FileExistsError, FileNotFoundError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
             return 1
         if args.aggregate_only:
@@ -2345,8 +2454,6 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0 if res.get("ok") else 1
 
     if args.command == "slim-index":
-        import sqlite3
-
         is_dry = not bool(args.yes)
         data_dir = Path(args.data_dir).expanduser()
         try:
@@ -2493,7 +2600,10 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             action in {"history", "triage-chats"}
             or (action == "repair-episodes" and bool(args.dry_run))
         )
-        store = HubStore(dream_data_dir, read_only=dream_read_only)
+        store = HubStore(
+            dream_data_dir, read_only=dream_read_only,
+            initialize_memory=action in {"run", "prepare", "apply"} and not getattr(args, "dry_run", False),
+        )
         try:
             if action == "prepare":
                 brief = prepare_daily_dream_brief(
@@ -2603,7 +2713,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
 
         print(json.dumps(paused_result(), ensure_ascii=False, indent=2))
         return 0
-    store = HubStore(args.data_dir)
+    store = HubStore(args.data_dir, initialize_memory=args.command == "seed-demo")
     try:
         if args.command == "dream-status":
             from .agent_pause import paused_result
@@ -2644,7 +2754,23 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 )
             )
         elif args.command == "index-semantic":
-            from .semantic import PersistentEmbedCache
+            from .semantic import (
+                DEFAULT_EMBED_MODEL,
+                PersistentEmbedCache,
+                get_embedder,
+                get_reranker,
+            )
+
+            if args.download_model or args.download_reranker:
+                try:
+                    if args.download_model:
+                        get_embedder(args.model or DEFAULT_EMBED_MODEL, download=True)
+                    if args.download_reranker:
+                        get_reranker(download=True)
+                except (ImportError, ValueError, OSError, RuntimeError) as exc:
+                    print(f"Model setup failed ({type(exc).__name__}). Check the semantic extra and connectivity.",
+                          file=sys.stderr)
+                    return 1
 
             kinds = tuple(k.strip() for k in str(args.kinds).split(",") if k.strip()) or ("episode", "memory")
             embed_cache = PersistentEmbedCache(store.data_dir / "embed_cache.sqlite3") if args.use_cache else None

@@ -183,6 +183,28 @@ def test_search_origin_totals_match_and_exclude_raw_terms(personal, monkeypatch)
         assert client.post(ENDPOINT, json={"collector": "browser"}).json() == {"status": "comparison_failed"}
 
 
+def test_browser_hints_must_partition_outstanding_evidence_and_drop_private_values(personal, monkeypatch):
+    client, _ = personal
+    obj = example("browser")
+    obj["counts"].update(matched=0, time_only=1, unmatched=1)
+    obj["by_kind"]["page_visit"] = dict(counts(1), matched=0, unmatched=1)
+    obj["by_kind"]["search_query"] = dict(counts(1), matched=0, time_only=1)
+    page = dict(possible_short_revisit=1, changed_route=0, unverified=0)
+    search = dict(legacy_day_with_page=0, changed_search_source=1, changed_term_or_route=0, unverified=0)
+    hints = obj["gap_hints"] = {"page_visit": page, "search_query": search, "debug": "never-forward"}
+    page["identity"] = "never-forward"
+    monkeypatch.setattr(capture_audit, "compare_capture", lambda *a, **kw: obj)
+    response = client.post(ENDPOINT, json={"collector": "browser"})
+    assert "never-forward" not in response.text
+    assert response.json()["gap_hints"]["search_query"] == search
+    for bad in (True, -1, 0, 2, "1"):
+        search["changed_search_source"] = bad
+        assert client.post(ENDPOINT, json={"collector": "browser"}).json() == {"status": "comparison_failed"}
+    search["changed_search_source"] = 1
+    del hints["page_visit"]["unverified"]
+    assert client.post(ENDPOINT, json={"collector": "browser"}).json() == {"status": "comparison_failed"}
+
+
 def test_fixed_projection_and_shared_lock(personal, monkeypatch):
     client, _ = personal
     obj = example("browser")
@@ -250,6 +272,46 @@ def test_owner_capture_gates_live_workbench(tmp_path, monkeypatch):
         assert called == [(root, "voice")]
 
 
+def test_coverage_uses_reviewed_calendar_names_only_for_exact_visible_pairs(personal):
+    from contextlib import closing
+
+    from context_eval.bundled_connectors import list_bundled
+    from context_eval.plugin_manager import PluginManager
+    from context_hub.models import now_ms
+
+    client, root = personal
+    local, other = "calendar.local", "calendar.lark"
+    catalog = {v["source_namespace"]: v for v in list_bundled(PluginManager(root))}
+    with closing(HubStore(root)) as store:
+        for index, (source, connector, tier) in enumerate([
+            (local, catalog[local]["id"], "shareable"),
+            (other, catalog[other]["id"], "shareable"),
+            (other, "manual-import", "shareable"),
+            ("calendar.custom", catalog[other]["id"], "shareable"),
+            (other, "restricted", "local_only"),
+        ]):
+            store.ingest_event({
+                "source": source, "kind": "task", "t_start": now_ms() - 900_000,
+                "actor": "self", "project": "canvas", "privacy": {"tier": tier},
+                "content": {"text": f"Untrusted sample {index}"},
+                "provenance": {"connector": connector, "source_id": str(index)},
+            })
+    url = "/api/todos/coverage"
+    all_rows = client.get(url).json()["channels"]
+    scoped = client.post(url, json={"project": "canvas"}).json()
+    assert "capture_windows" not in scoped
+    assert len(all_rows) == 5 and len(scoped["channels"]) == 4
+    assert next(r for r in all_rows if r["connector"] == "restricted")["withheld"] == 1
+    for rows in (all_rows, scoped["channels"]):
+        assert sum(r["available"] for r in rows) == 4
+        assert {r["source"]: r["source_label"] for r in rows if "source_label" in r} == {
+            name: catalog[name]["name"] for name in (local, other)
+        }
+        assert all("source_label" not in r for r in rows
+                   if r["connector"] == "manual-import" or r["source"] == "calendar.custom")
+    assert client.post(ENDPOINT, json={"collector": "plugins"}).status_code == 422
+
+
 def test_comparison_is_explicit_and_late_results_do_not_reopen(personal):
     import json
     import subprocess
@@ -284,8 +346,20 @@ const prompt=()=>find("dialog").textContent;
 const next=()=>new Promise(resolve=>setImmediate(resolve));
 (async()=>{
   w.eval(f.script); await next();
+  const sampleChannel={available:1,withheld:0,days_utc:[],unobserved_days_utc:[]};
+  f.coverage.channels.push(
+    {...sampleChannel,source:"calendar.local",source_label:"Local calendar",connector:"calendar-one"},
+    {...sampleChannel,source:"calendar.second",source_label:"Other calendar",connector:"calendar-two"},
+    {...sampleChannel,source:"calendar.unknown",connector:"other <b>import</b>"});
   click("coverage"); await next();
   assert.equal(request.length,0);
+  const rows=[...w.document.querySelectorAll('dialog details.td-coverage')];
+  assert.equal(rows.length,3);
+  assert.match(rows[0].querySelector("summary").textContent,/Local calendar · calendar\.local/);
+  assert.match(rows[1].querySelector("summary").textContent,/Other calendar · calendar\.second/);
+  assert.match(rows[1].textContent,/calendar-two/);
+  assert.match(rows[2].textContent,/calendar\.unknown · other <b>import<\/b>/);
+  assert.equal(rows[2].querySelector('b'),null);
   const select=k=>find('[data-td="compare"][data-collector="'+k+'"]').click();
   assert.equal(w.document.querySelectorAll('[data-td="compare"]').length,4);
   select('browser'); await next();
@@ -297,6 +371,8 @@ const next=()=>new Promise(resolve=>setImmediate(resolve));
   const sample={status:'partial',through_ms:1700000000000,counts:{eligible:16,matched:8,unmatched:6,time_only:1,deleted:1},
     sources:{compared:1,profiles:2,untracked:1,distinct_visits:12,any_matched_visits:7,fully_matched_visits:5},
     by_kind:{page_visit:{matched:7,eligible:11},search_query:{matched:1,eligible:5}},
+    gap_hints:{page_visit:{possible_short_revisit:2,unverified:1},
+      search_query:{legacy_day_with_page:3,changed_search_source:1,private:"untrusted-label"}},
     by_search_source:{url:{matched:1,eligible:2},content_annotations:{matched:0,eligible:0},
       keyword_search_terms:{matched:0,eligible:3}}};
   request[0].send(sample); await next();
@@ -310,6 +386,11 @@ const next=()=>new Promise(resolve=>setImmediate(resolve));
   assert.match(prompt(),/网址中的搜索词.*1\s*\/\s*2/);
   assert.match(prompt(),/网址关联词.*0\s*\/\s*3/);
   assert.match(prompt(),/不代表.*主动搜索/);
+  assert.match(prompt(),/复访.*2 条/);
+  assert.match(prompt(),/同日同词记录.*3 条/);
+  assert.match(prompt(),/搜索词来源变化.*1 条/);
+  assert.match(prompt(),/不会自动补录/);
+  assert.doesNotMatch(prompt(),/untrusted-label/);
   assert.doesNotMatch(prompt(),/访问标注词/);
   find('dialog [data-td="coverage"]').click(); await next();
   select('clipboard');await next();
@@ -422,7 +503,7 @@ def test_real_collector_compares_tracked_synthetic_conversation_in_preview(
         "".join(
             json.dumps(obj) + "\n"
             for obj in (
-                {"type": "session_meta", "timestamp": stamp, "payload": {"id": "fictional-scan"}},
+                {"type": "session_meta", "timestamp": stamp, "payload": {"id": "fictional-scan", "source": "cli"}},
                 {
                     "type": "event_msg",
                     "timestamp": stamp,

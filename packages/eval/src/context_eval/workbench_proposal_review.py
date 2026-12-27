@@ -22,6 +22,8 @@ from context_hub.privacy import detect_outbound_sensitive
 from context_hub.store import HubStore, HubStoreError
 from context_hub.temporal import relative_date_phrases
 
+from .workbench_owner_memory import legacy_write
+
 _CHANGED = "记忆或原文有更新，请关闭后重新核对。"
 _BLOCKED = "依据缺失、受限或已失效。这条记忆不能提供给 Agent。"
 
@@ -170,7 +172,7 @@ def register_proposal_review(router: APIRouter, store: HubStore) -> None:
             body.dismiss and (body.values or body.project is not None)
         ):
             raise HTTPException(400, "请选择确认或放弃这条建议。")
-        with store.batch_write(), store._tx(True) as conn:
+        with legacy_write(store) as conn:
             item, view = _snapshot(store, conn, body.key)
             if view["fingerprint"] != body.fingerprint:
                 raise HTTPException(409, _CHANGED)

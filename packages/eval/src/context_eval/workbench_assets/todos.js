@@ -21,6 +21,9 @@
   const sources = {ai_chat:"AI 对话",voice:"语音","calendar.local":"日历",browser:"浏览记录",window:"窗口",
     clipboard:"剪贴板","notes.manual":"笔记","actions.local":"执行记录"};
   const reasons = {
+    agent_paused:"已暂停 Agent 访问。恢复访问后，请重新预览。",
+    dispatch_revoked:"跟踪已终止。先到原会话核对执行结果，避免重复发送。",
+    preview_limit:"打开的预览太多，请关闭不用的预览，稍后再试。",
     audit_busy:"上一次核对仍在进行，请稍后再试。",
     host_unavailable:"本机宿主暂不可用，请确认已安装并登录。", other_device:"原会话在其他设备上。",
     thread_busy:"原会话仍在执行。请稍后重新预览。",thread_missing:"本机没有找到可恢复的原会话。",
@@ -51,6 +54,10 @@
   const closed = ["done","ignored","cancelled","merged"];
   let data=null, selected=null, current=null, mode="open", project="", kind="", query="", filter="";
   let epoch=0, focus=0, dialogRun=0, pageSize=60, poll=null, preview=null, scanning=false, busy=false;
+  let lifecycle=0, previewClock=null, pauseScan=false;
+  const paused = c => c?.dispatch_paused ?? data?.dispatch_paused ?? false;
+  const canHandoff = c => c.can_dispatch && !paused(c) &&
+    (c.targets.more || c.targets.items.some(t=>!t.reason && t.handle));
   const nice = (s,len=140) => stripMarkdownForPreview(String(s||""),len);
   const date = (ms,full=false) => {
     if (!ms) return "未知";
@@ -176,6 +183,9 @@
       <div id="td-tools-panel" role="group" aria-label="更多工具" hidden>
         ${button("leads","查漏","outlined")}${button("coverage","来源覆盖","outlined")}
       </div>
+      <div id="td-scan" hidden>
+        <span role="status"></span>${button("pause-scan","暂停整理","text md-btn--compact")}
+      </div>
       <div id="td-notice" role="status" hidden></div>
       <div class="td-panes">
         <div class="td-rail md-surface-card" aria-label="事项清单">
@@ -184,7 +194,7 @@
         </div>
         <article class="td-work md-surface-card" id="td-work" aria-label="事项详情" tabindex="-1">${loading("正在读取本机记录…")}</article>
       </div><dialog class="td-dialog" aria-labelledby="td-dialog-title"></dialog>`;
-    $("dialog").addEventListener("cancel",ev=>{ev.preventDefault(); dismiss();});
+    $("dialog").addEventListener("cancel",ev=>{ev.preventDefault(); if (!busy) dismiss();});
   }
   function toggleTools(open) {
     const toggle=$('[data-td="tools"]');
@@ -219,7 +229,7 @@
       ${data.more?"":button("lookup","查原文","text md-btn--compact")}</div>
       <div class="td-selects">
         <select aria-label="筛选项目" data-filter="project">${options({"":"全部项目",...Object.fromEntries(projects.map(p=>[p,p]))},project)}</select>
-        <select aria-label="筛选状态" data-filter="status">${options({"":"状态",...Object.fromEntries([...priority,"verify","reported","elapsed","done","cancelled","ignored"].map(k=>[k,status[k]]))},filter)}</select>
+        <select aria-label="筛选状态" data-filter="status">${options({"":"状态",...Object.fromEntries([...priority,"verify","reported","elapsed","done","cancelled","ignored","merged"].map(k=>[k,status[k]]))},filter)}</select>
         <select aria-label="筛选信号" data-filter="kind">${options({"":"类型",...kinds},kind)}</select>
       </div>`;
   }
@@ -259,7 +269,12 @@
       const empty=data.more && data.processed?"还没有整理完，未处理的材料可能包含新事项。":!data.as_of_ms?"先从已授权记录整理近 30 天的事项。":
         !data.processed?"范围内没有可读取的记录，请检查来源覆盖。":all.length?"这个分组暂时为空，还可以查看全部事项。":
         (query||filter||kind||project)?"没有匹配的事项。":"没有提取到明确事项。请检查来源和未核实材料。";
-      list.innerHTML=loading(empty);
+      const filtered=!!(query||filter||kind||project);
+      const action=filtered?button("reset","清除筛选","tonal"):all.length
+        ?button("mode","查看全部","tonal",'data-mode="all"'):data.more
+        ?button("sync",data.processed?"继续整理":"整理近 30 天","filled")
+        :button("coverage","检查来源覆盖","tonal");
+      list.innerHTML=`<div class="td-empty td-empty-list"><p>${e(empty)}</p>${action}</div>`;
     }
     list.scrollTop=pos;
     if (pick && !(preserveDetail && current && current.id===selected)) showDetail(selected);
@@ -269,8 +284,11 @@
     if (!d) return;
     const text=d.more?(d.processed?"整理未完成":"尚未整理"):"更新于 "+date(d.as_of_ms,true);
     $("#td-fresh").textContent=text+(d.gaps?" · "+d.gaps+" 条原文不可读":"");
-    const btn=$('[data-td="sync"]');
+    const btn=$('.td-tools [data-td="sync"]');
     btn.disabled=scanning;
+    $("#td-scan").hidden=!scanning;
+    $("#td-filters").toggleAttribute("inert",scanning);
+    $(".td-panes").setAttribute("aria-busy",String(scanning));
     if (!scanning) btn.innerHTML=icon("M20 6v5h-5M4 18v-5h5M5 8a8 8 0 0 1 14-1l1 4M4 13l1 4a8 8 0 0 0 14-1")+(d.more?d.processed?"继续整理":"整理近 30 天":"更新清单");
   }
   async function reload({keep=false,adjacent=null}={}) {
@@ -287,9 +305,11 @@
       layout();
       $("#td-list").innerHTML=loading("没能读取清单。")+button("reload","重试","tonal");
       $("#td-work").innerHTML=loading(err.message);
+      notice(err.message,true);
       throw err;
     }
     if (run!==epoch || STATE.tab!=="todos") return;
+    if ($("#td-notice")?.classList.contains("td-error")) notice("");
     data=response;
     if (!keep && !response.items.some(c=>triage(c)==="open")) mode=response.items.some(c=>triage(c)==="verify")?"verify":"all";
     if (adjacent && selected===adjacent.id) {
@@ -308,24 +328,32 @@
   async function scan(restart=false) {
     if (scanning) return;
     const run=++epoch;
-    scanning=true; stamp(); clearTimeout(poll);
-    notice("正在本机逐批核对可用记录…");
+    scanning=true; pauseScan=false; ++focus; clearTimeout(poll);
+    const progress=$("#td-scan span"), stop=$('[data-td="pause-scan"]');
+    stop.disabled=false;
+    progress.textContent="正在本机逐批核对可用记录…";
+    notice(""); stamp();
     try {
       let first=restart;
       while(run===epoch) {
         const result=await api("/scan",{restart:first});
         first=false;
         if (run!==epoch) return;
-        notice("已核对 "+fmt(result.processed)+" 条可用记录，进度保存在本机。");
-        if (!result.more) break;
+        progress.textContent="已核对 "+fmt(result.processed)+" 条可用记录。";
+        if (!result.more || pauseScan) break;
       }
       if (run!==epoch) return;
-      scanning=false;
-      notice("");
-      await reload();
-    } finally { if (run===epoch) { scanning=false; stamp(); } }
+      scanning=false; stamp();
+      if (pauseScan) notice("已保留整理进度。");
+      await reload({keep:!!selected});
+    } finally {
+      if (run===epoch) { scanning=false; stamp(); }
+    }
   }
   function noSelection() {
+    if (query||filter||kind||project) return `<div class="td-start">${icon("M18 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M16 15l5 6")}
+      <h2>没有符合当前筛选的事项</h2><p>清除筛选后重新选择，也可以在已授权记录中查原文。</p>
+      <div class="td-actions">${button("reset","清除筛选","tonal")}${data.more?"":button("lookup","查原文","text")}</div></div>`;
     return `<div class="td-start">${icon("M4 5h16M4 12h9M4 19h6M14 17l3 3 5-7")}
       <h2>${data.more?(data.processed?"继续整理事项":"找出需要跟进的事"):data.processed?"查看事项和依据":"暂无可读取的记录"}</h2>
       <p>${data.more?"在本机核对已授权的对话、记录和日程。可以随时暂停，整理不会自动派发任务。":
@@ -348,6 +376,7 @@
       // background poll returns the same task. Always render actual changes.
       const changed=!quiet || JSON.stringify(current)!==JSON.stringify(c);
       current=c;
+      if (c.dispatch_paused!==undefined) data.dispatch_paused=c.dispatch_paused;
       const old=data.items.find(i=>i.id===id);
       if (old && (old.version!==c.version || old.unavailable!==c.unavailable || old.status!==c.status)) {
         for (const key of Object.keys(old)) old[key]=c[key];
@@ -375,7 +404,7 @@
     if (latest?.status==="review") {
       main=(latest.artifact?button("done","验收通过","filled"):"")+button("reject","退回修改","outlined");
       if (c.manual!=="taken") more.push(["take","我来做"]);
-    } else if (c.can_dispatch) {
+    } else if (canHandoff(c)) {
       if (original) {
         main=button("resume","预览交接","filled",`data-handle="${e(original.handle)}" aria-label="预览交接给原会话"`);
         more.unshift(["choose","指定其他会话","先预览，再确认发送"]);
@@ -403,12 +432,14 @@
     if (!c.attempts.length) return "";
     return `<section class="td-section"><h3>执行记录</h3>${[...c.attempts].reverse().map(a=>{
       const unknown=a.status==="unknown", id=`data-run="${e(a.dispatch)}"`;
+      const recheck=a.status==="blocked" && a.reason==="unexpected_tool" && a.accepted && a.thread && !paused(c);
       return `<div class="td-attempt">
         <div class="td-between"><strong>${a.superseded?"历史回执 · ":""}${e(status[a.status]||"未知")}</strong><time>${date(a.updated,true)}</time></div>
         <p class="td-meta">${e(a.host)} · ${a.fresh?"新会话":"已有会话"} · ${a.accepted?"宿主已接收":"未证实接收"} · 第 ${a.version} 版</p>
         ${a.reason?`<p class="td-warning">${e(reason(a.reason))}</p>`:""}
         ${a.unavailable?'<p class="td-warning">关联依据或产物已失效。</p>':a.artifact?`<pre class="td-result">${e(a.artifact)}</pre>`:""}
-        ${unknown?`<div class="td-actions">${a.thread?button("reconcile","核对回执","tonal",id):""}${button("settle","已自行核对","text",id)}</div>`:""}
+        ${unknown?`<div class="td-actions">${a.thread&&!paused(c)?button("reconcile","核对回执","tonal",id):""}${button("settle","已自行核对","text",id)}</div>`:""}
+        ${recheck?button("reconcile","重新读取原会话结果","tonal",id):""}
         <details><summary>关联信息</summary><p>派发编号 ${e(a.dispatch)}<br>会话 ${e(a.thread||"尚未确认")}${a.artifact_id?`<br>产物 ${e(a.artifact_id)}`:""}</p></details>
       </div>`;
     }).join("")}</section>`;
@@ -422,8 +453,9 @@
       return `<div class="td-reply"><strong>Agent · ${e(verbs[q.response.outcome])}${q.response.partial?" · 节选":""}</strong><p>${e(q.response.quote)}</p></div>`;
     }
     return `<section class="td-section"><h3>变化依据 <span>${fmt(c.evidence_count)} 条记录</span></h3>
-      <ol class="td-trail">${c.evidence.map((q,i)=>`<li>
-        <div class="td-between"><strong>${e(roles[q.role])} · ${e(verbs[q.event]||"记录")}</strong><time>${date(q.at,true)}</time></div>
+      <ol class="td-trail">${c.evidence.map((q,i)=>`<li class="${i===c.evidence.length-1?"td-latest":""}">
+        <span class="td-dot" aria-hidden="true"></span>
+        <div class="td-between"><strong>${e(roles[q.role]||"记录")} · ${e(verbs[q.event]||"记录")}</strong><time>${date(q.at,true)}</time></div>
         <p class="td-quote">${e(q.quote)}</p>
         ${reply(q)}
         <div class="td-links"><span>${e(q.provider||source(q.source))}${q.session_id?" · "+e(q.session_id.slice(-8)):""}${q.mode==="proposal"?" · Agent 建议":""}${q.inferred?" · 项目待核":""}</span>
@@ -435,21 +467,33 @@
         </div></details></div></li>`).join("")}</ol></section>`;
   }
   function originalCheck(c,incomplete) {
-    if (c.status!=="agent" || c.unavailable || incomplete) return "";
+    if (c.unavailable || incomplete || closed.includes(c.status)) return "";
+    if (paused(c) && (c.status==="agent" || c.busy || c.status==="unknown")) {
+      return `<div class="td-route td-paused">${icon("M8 5v14M16 5v14")}<div>
+        <strong>已暂停 Agent 访问</strong><p>你仍可自行处理和核对结果。已发出的请求可能继续执行。</p>
+        </div></div>`;
+    }
+    if (c.status!=="agent" || root.dataset.trial==="local") return "";
     const original=c.targets.items.find(t=>t.mode==="original");
     const check=c.original_check || (original ? (original.reason||"indexed") : "");
-    const note=!c.project ? "缺少项目归属。请先核实项目。"
-      : check==="indexed" ? "已找到原会话，尚未核实是否可用。"
-      : check ? reason(check) : "没有可核实的原会话。";
+    const available=canHandoff(c), matched=available && original && !original.reason;
+    const note=!c.project ? "请先在「纠正事项」里核实项目。"
+      : matched ? "预览时会核对会话和工作区。只有你确认后才会发送。"
+      : check && check!=="indexed" ? reason(check)
+      : available ? "没有可核实的原会话。你可以另选目标，先预览要发送的内容。"
+      : reason(c.targets.reason||c.targets.items.find(t=>t.reason)?.reason||"target_unavailable");
+    const label=matched?"原会话 · "+(original.host||"已找到")+(original.session_id?" · "+original.session_id.slice(-8):"")
+      : available?"选择交接目标":"暂时无法交接";
     const missing=[!c.deliverable && "交付物",!c.acceptance && "验收要求"].filter(Boolean);
-    return `<p class="td-meta">${e(note)}${missing.length?`可在「更多操作」补充${missing.join("和")}。`:""}</p>`;
+    return `<div class="td-route">${icon(matched?"M5 6h14v10H9l-4 4zM9 10h6M9 13h3":"M12 8v5m0 3v.1M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0")}
+      <div><strong>${e(label)}</strong><p>${e(note)}${available && missing.length?`可在「更多操作」补充${missing.join("和")}。`:""}</p></div></div>`;
   }
   function detail(c) {
     const changed=c.latest && c.latest!==c.next_step && c.latest!==c.title;
     const incomplete=data?.more && !c.unavailable;
     return `<div class="td-detail">
       <div class="td-back">${button("back","‹  返回清单","text")}</div>
-      <div class="td-overline"><span>${e(c.project||"未归项目")}</span>
+      <div class="td-overline"><span>${icon("M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z")}${e(c.project||"未归项目")}</span>
         <strong class="${["unknown","blocked","verify"].includes(c.status)?"td-warning":c.status==="done"?"td-ok":""}">${e(status[c.status])}</strong></div>
       <h2>${e(title(c))}</h2>
       ${revised(c)?`<p class="td-original"><span>原任务</span> ${e(c.title)}</p>`:""}
@@ -457,9 +501,12 @@
         <div class="td-actions">${c.conflicts.filter(id=>data.items.some(i=>i.id===id)).map((id,i)=>button("conflict","查看可能的变更"+(i?" "+(i+1):""),"tonal",`data-id="${e(id)}"`)).join("")}</div>`:""}
       ${incomplete?'<p class="td-warning">材料还未核对完。请先完成整理再交给会话。</p>':""}
       ${c.unavailable?'<p class="td-warning">有依据已失效。为避免恢复过时判断，已隐藏原来的安排。</p>':`
-        <dl class="td-facts"><dt>负责人</dt><dd>${e(owners[c.owner])}</dd>
-        <dt>${c.trigger?"等待条件":c.proposed_ms?"拟定时间":c.due_ms?"约定时间":"时间"}</dt><dd>${e(due(c)||"未约定")}${c.due && c.due_origin?` <span>据 ${date(c.due_origin)} 原文</span>`:""}</dd>
-        ${c.deliverable&&c.deliverable!==c.title?`<dt>交付物</dt><dd>${e(c.deliverable)}</dd>`:""}
+        <dl class="td-summary">
+          <div><dt>负责人</dt><dd>${e(owners[c.owner]||"待确认")}</dd></div>
+          <div><dt>${c.trigger?"等待条件":c.proposed_ms?"拟定时间":c.due_ms?"约定时间":"时间"}</dt>
+          <dd>${e(due(c)||"未约定")}${c.due && c.due_origin?` <span>据 ${date(c.due_origin)} 原文</span>`:""}</dd></div>
+        </dl>
+        <dl class="td-facts">${c.deliverable&&c.deliverable!==c.title?`<dt>交付物</dt><dd>${e(c.deliverable)}</dd>`:""}
         ${c.acceptance?`<dt>验收要求</dt><dd>${e(c.acceptance)}</dd>`:""}</dl>
         ${!revised(c)&&!closed.includes(c.status) && c.next_step&&c.next_step!==c.title?`<div class="td-next"><h3>下一步</h3><p>${e(c.next_step)}</p></div>`:""}
         ${changed?`<p class="td-change"><strong>${e(verbs[c.reason]||"最新变化")}</strong> ${e(nice(c.latest,240))}</p>`:""}
@@ -486,7 +533,13 @@
     comparison?.abort();
     comparison=null;
   }
-  window.addEventListener("pagehide",()=>{ if (comparison) dismiss(); });
+  function clearPreview() {
+    clearTimeout(previewClock); previewClock=null;
+    const pr=preview;
+    preview=null;
+    if (pr) api(taskPath(pr.id)+"/discard",{token:pr.token}).catch(()=>{});
+  }
+  window.addEventListener("pagehide",()=>{ if (comparison||preview) dismiss(); });
   function modal(label,body,footer="") {
     const box=$("dialog");
     if (!box) return;
@@ -510,10 +563,9 @@
   function dismiss() {
     stopComparison();
     ++dialogRun;
-    const box=$("dialog"), pr=preview;
+    const box=$("dialog");
     reviewRows=[];
-    preview=null; modalTask=null; leads=null; lookup=null; briefItems=[]; briefProject="";
-    if (pr) api(taskPath(pr.id)+"/discard",{token:pr.token}).catch(()=>{});
+    clearPreview(); modalTask=null; leads=null; lookup=null; briefItems=[]; briefProject="";
     if (box?.open) {
       if (box.close) box.close(); else box.removeAttribute("open");
       box.replaceChildren();
@@ -534,7 +586,7 @@
     let offset=0,full="";
     async function readMore() {
       const reply=q.pin?await api(path,{pin:q.pin,offset,nearby:paired}):
-        await api(path+"&offset="+offset+"&nearby="+(paired?"true":"false"));
+        await api(path+"&offset="+offset+(q.lead?"":"&nearby="+paired));
       if (key!==dialogRun) return;
       const body=$(".td-dbody");
       if (paired) {
@@ -555,7 +607,10 @@
         offset=reply.next_offset;
         $("[data-td=more-raw]")?.addEventListener("click",async ev=>{
           ev.currentTarget.disabled=true;
-          try { await readMore(); } catch (err) { if (key===dialogRun) { body.replaceChildren(); full=""; alertError(err); } }
+          try {
+            await readMore();
+            if (key===dialogRun) ($("[data-td=more-raw]")||$("dialog .td-dfoot button"))?.focus({preventScroll:true});
+          } catch (err) { if (key===dialogRun) { body.replaceChildren(); full=""; alertError(err); } }
         });
       }
     }
@@ -750,11 +805,38 @@
     const key=dialogRun;
     const next=await api(taskPath(modalTask.id)+"/targets?offset="+Number(btn.dataset.offset));
     if (key!==dialogRun) return;
+    if (next.dispatch_paused) {
+      modal("已暂停 Agent 访问",`<p>${e(reason("agent_paused"))}</p>`,button("reload","返回清单","tonal"));
+      return;
+    }
     $("#td-targets").insertAdjacentHTML("beforeend",next.items.filter(t=>t.mode==="other").map(targetRow).join(""));
     if (next.more) btn.dataset.offset=String(next.next_offset);
     else btn.remove();
   }
+  function countDown(pr,key) {
+    clearTimeout(previewClock);
+    if (key!==dialogRun || preview!==pr) return;
+    const seconds=Math.max(0,Math.ceil((pr.expires-Date.now())/1000));
+    const clock=$("#td-clock");
+    if (!clock) return;
+    if (seconds>0) {
+      clock.textContent=`${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,"0")} 后失效`;
+      previewClock=setTimeout(()=>countDown(pr,key),Math.min(1000,pr.expires-Date.now()));
+      return;
+    }
+    const sendButton=$("dialog [data-td=send]");
+    const focused=sendButton===document.activeElement;
+    clearPreview();
+    clock.textContent="预览已过期";
+    sendButton?.remove();
+    $(".td-dfoot").insertAdjacentHTML("beforeend",button("resume","重新预览","filled",`data-handle="${e(pr.handle)}"`));
+    const message=$("#td-problem");
+    message.hidden=false;
+    message.textContent="尚未发送。重新预览时会再次核对会话和最新依据。";
+    if (focused) $("dialog [data-td=resume]")?.focus();
+  }
   async function resume(c,handle) {
+    if (!c || paused(c) || !handle) throw new Error(reason(paused(c)?"agent_paused":"target_unavailable"));
     const key=modal("核对目标",loading("正在核对本机线程、最新依据和工作区…"));
     let result;
     try { result=await api(taskPath(c.id)+"/preview",{version:c.version,handle}); }
@@ -766,10 +848,19 @@
       await api(taskPath(c.id)+"/discard",{token:result.token}).catch(()=>{});
       return;
     }
-    const packet=JSON.parse(result.material.slice(result.material.indexOf("\n{")+1));
-    preview=result;
+    let packet;
+    try {
+      if (result.id!==c.id || result.version!==c.version || !result.token || !result.dispatch ||
+          !Number.isFinite(result.expires) || !result.target) throw new Error();
+      packet=JSON.parse(result.material.slice(result.material.indexOf("\n{")+1));
+      if (!Array.isArray(packet.evidence) || !packet.next_step) throw new Error();
+    } catch (_) {
+      if (result.token) api(taskPath(c.id)+"/discard",{token:result.token}).catch(()=>{});
+      modal("无法核实交接内容","<p>这次预览不完整，尚未发送。请刷新清单后重新选择。</p>",button("reload","刷新清单","tonal"));
+      return;
+    }
     const t=result.target;
-    modal(t.new?"确认新建会话":"确认交给会话",`<dl class="td-facts">
+    const previewRun=modal(t.new?"确认新建会话":"确认交给会话",`<dl class="td-facts">
         <dt>宿主</dt><dd>${e(t.host)} · ${e(t.project)}</dd>
         <dt>工作区</dt><dd>${e(t.workspace)}</dd>
         <dt>目标会话</dt><dd>${e(t.new?"确认后新建":t.session_id)}</dd>
@@ -784,21 +875,32 @@
       <p class="td-warning">${root.dataset.trial==="demo"?"这是本机模拟，不会调用模型或发送到真实会话。":`只请求一次文本结果。宿主可能把这些材料${t.new?"":"和原会话历史"}发给云端模型。`}</p>
       <details class="td-source"><summary>查看完整发送内容 · 第 ${result.version} 版</summary>
         <pre>${e(result.material)}</pre></details>`,
-      `<span class="td-meta">3 分钟内有效</span>`+footer("send",t.new?"确认新建并发送":"确认发送"));
+      `<span class="td-meta" id="td-clock" role="timer" aria-live="off"></span>`+footer("send",t.new?"确认新建并发送":"确认发送"));
+    preview={...result,handle};
+    countDown(preview,previewRun);
   }
   async function send(ev) {
     const p=preview;
     if (!p || !ev.isTrusted || window.top!==window) throw new Error("请从本机工作台亲自确认。");
-    preview=null;
+    if (p.expires<=Date.now()) { countDown(p,dialogRun); return; }
+    if (selected!==p.id || modalTask?.version!==p.version || paused(current)) {
+      clearPreview();
+      modal("需要重新核对","<p>事项或访问权限已变化，本次没有发送。</p>",button("reload","刷新清单","tonal"));
+      return;
+    }
+    const owner=lifecycle;
+    clearTimeout(previewClock); previewClock=null; preview=null;
     const key=modal("正在确认",loading("正在核对材料是否变化，请勿重复提交…"));
     try {
       await api(taskPath(p.id)+"/confirm",{token:p.token,dispatch:p.dispatch,approved:true});
     } catch(err) {
+      if (owner!==lifecycle) return;
       if (key===dialogRun) modal("请核对派发状态",`<p class="td-warning">${e(err.message)}</p>
         <p>请先查看执行记录。系统不会重发或切换会话。</p>`,button("reload","刷新清单","tonal"));
       else if (STATE.tab==="todos") notice("派发状态未确认。请先核对执行记录，避免重复发送。",true);
       return;
     }
+    if (owner!==lifecycle) return;
     if (key===dialogRun) dismiss();
     if (STATE.tab==="todos") await reload({keep:true});
   }
@@ -967,7 +1069,7 @@
   const chatProviders={codex:"Codex",antigravity:"Antigravity",antigravity_cli:"Antigravity CLI",claude:"Claude Code",cursor:"Cursor",
     opencode:"OpenCode",gemini_cli:"Gemini CLI",workbuddy:"WorkBuddy",qclaw:"QClaw",deepseek:"DeepSeek Harness"};
   let selectedChat="codex";
-  function sourceChecks(windows={}) {
+  function sourceChecks(windows={},selectId="td-compare-provider") {
     const action=(id,label)=>button("compare",label+" · "+windows[id]+" 天","outlined",
       `data-collector="${id}" data-days="${windows[id]}"`);
     const actions=Object.entries(captureNames)
@@ -975,8 +1077,8 @@
       .map(([id,name])=>action(id,name)).join("");
     const chat=Number.isInteger(windows.ai_chat)?`
       <div class="td-compare-chat">
-        <label for="td-compare-provider">本机对话</label>
-        <select id="td-compare-provider">${Object.entries(chatProviders).map(([k,v])=>
+        <label for="${selectId}">本机对话</label>
+        <select id="${selectId}">${Object.entries(chatProviders).map(([k,v])=>
           `<option value="${k}"${k===selectedChat?" selected":""}>${v}</option>`).join("")}</select>
         ${action("ai_chat","核对")}
       </div>`:"";
@@ -1037,6 +1139,20 @@
         detail+=row(label,b.eligible?fmt(b.matched)+" / "+fmt(b.eligible):"无样本");
       }
       hint=`${fmt(s.distinct_visits)} 次访问中，${fmt(s.any_matched_visits)} 次有记录，${fmt(s.fully_matched_visits)} 次证据齐全。一次访问可能同时产生页面和搜索证据。`;
+      if (a.gap_hints && (c.unmatched || c.time_only)) {
+        const reasons = {
+          page_visit:{possible_short_revisit:"短停留，可能因复访才达到门槛",changed_route:"页面路径变化",unverified:"页面证据不足"},
+          search_query:{legacy_day_with_page:"有当次页面和同日同词记录",changed_search_source:"搜索词来源变化",
+            changed_term_or_route:"搜索词或路径变化",unverified:"搜索证据不足"}
+        };
+        for (const [kind,labels] of Object.entries(reasons)) {
+          for (const [key,label] of Object.entries(labels)) {
+            const n = a.gap_hints[kind]?.[key];
+            if (Number.isSafeInteger(n) && n>0) detail+=row(label,fmt(n)+" 条");
+          }
+        }
+        hint+=" 以上线索只细分未匹配和仅时间相近的记录。同日同词按 UTC 日计算，无法证明当次搜索已采集。核对不会自动补录。";
+      }
       const origins=a.by_search_source;
       if (origins && a.by_kind.search_query.eligible) {
         for (const [key,label] of [["url","网址中的搜索词"],["content_annotations","访问标注词"],["keyword_search_terms","网址关联词"]]) {
@@ -1110,6 +1226,10 @@
       }
     }
   }
+  const coverageTitle = ch => ch.source_label
+    ? `${e(ch.source_label)} · ${e(ch.source)}`
+    : `${e(source(ch.source))} · ${e(ch.connector)}`;
+  const coverageConnector = ch => ch.source_label ? `<p>连接器 ${e(ch.connector)}</p>` : "";
   async function coverage(scope) {
     if (!scope && !data) {
       modal("来源覆盖",loading("请先读取事项清单。"),button("reload","重试","tonal"));
@@ -1137,8 +1257,9 @@
         <div class="td-stats">${stat("可读记录",readable)}
           ${stat("来源",sourceCount)}${stat("有记录日",days)}</div>
         <section class="td-section"><h3>近 30 天的项目记录</h3>
-        ${channels.map(ch=>`<details class="td-coverage"><summary>${e(source(ch.source))} · ${e(ch.connector)}
+        ${channels.map(ch=>`<details class="td-coverage"><summary>${coverageTitle(ch)}
           <span>${fmt(ch.available)} 可读${ch.days_utc?.length?` · ${fmt(ch.days_utc.length)} 天有记录`:""}</span></summary>
+          ${coverageConnector(ch)}
           <p>最早可读 ${date(ch.first_ms,true)} · 最近可读 ${date(ch.latest_ms,true)}</p>
           </details>`).join("")||"<p>该项目在这段时间内没有可读记录，可查看全库来源或检查项目归属。</p>"}</section>`,
         button("coverage-all","查看全库来源","outlined")+button("close","返回","tonal"));
@@ -1163,8 +1284,9 @@
         ${batches.items.map(b=>`<p>${date(b.at,true)} · ${fmt(b.count)} 条 · 撤回 ${fmt(b.withdrawn)}
           <br>${e(Object.entries(b.channels).map(([k,v])=>source(k)+" "+fmt(v)).join(" · "))}</p>`).join("")}</details></div>
       <section class="td-section"><h3>近 30 天的记录</h3>
-      ${cov.channels.map(ch=>`<details class="td-coverage"><summary>${e(source(ch.source))} · ${e(ch.connector)}
+      ${cov.channels.map(ch=>`<details class="td-coverage"><summary>${coverageTitle(ch)}
         <span>${fmt(ch.available)} 可读 · ${fmt(ch.withheld)} 受限</span></summary>
+        ${coverageConnector(ch)}
         <p>最早可读 ${date(ch.first_ms,true)} · 最近可读 ${date(ch.latest_ms,true)} · 最近观测 ${date(ch.latest_observed_ms,true)}</p>
         <p>未观测到记录的日期（UTC） ${ch.unobserved_days_utc.map(day=>new Date(day*86400000).toISOString().slice(5,10)).join("、")||"无"}</p>
         </details>`).join("")||"<p>范围内没有观测到记录，覆盖情况未知。</p>"}</section>
@@ -1238,14 +1360,22 @@
         paintList();
         if (ev.detail===0) $("#td-work").focus({preventScroll:true});
         break;
+      case "reset":
+        mode="all"; project=kind=filter=query="";
+        filters(); paintList({reset:true}); $("#td-search")?.focus(); break;
       case "conflict":
         mode="all"; project=kind=filter=query=""; selected=d.id;
-        filters(); paintList(); break;
+        filters(); paintList(); $("#td-work")?.focus({preventScroll:true}); break;
       case "back":
         root.classList.remove("td-picked");
         $('.td-row[aria-current="true"]')?.focus();
         break;
-      case "next": pageSize+=60; paintList({pick:false}); break;
+      case "next": {
+        const index=pageSize;
+        pageSize+=60; paintList({pick:false});
+        root.querySelectorAll(".td-row")[index]?.focus();
+        break;
+      }
       case "close": dismiss(); break;
       case "reload": dismiss(); await reload({keep:true}); break;
       case "sync": await scan(); break;
@@ -1342,31 +1472,46 @@
     "coverage","coverage-all","leads","lead-clear","lead-search","audit","lookup",
     "lookup-run","lookup-back","lookup-next","lookup-prev","lookup-leads","lookup-read",
     "lookup-around","lead-raw","lead-reply","evidence","exchange","related","reviews",
-    "resume","review-pick","more-targets"
+    "resume","more-targets"
   ]);
   root.addEventListener("click",async ev=>{
     const btn=ev.target.closest("[data-td]");
     if (btn?.dataset.td!=="tools" && $("#td-tools-panel")?.hidden===false) toggleTools(false);
     if (!btn || btn.disabled || btn.dataset.td==="more-raw") return;
-    if (btn.dataset.td==="close") { dismiss(); return; }
+    if (scanning && btn.dataset.td==="pause-scan") {
+      pauseScan=true; btn.disabled=true;
+      $("#td-scan span").textContent="完成当前这一批后暂停…";
+      return;
+    }
     if (busy || scanning) return;
+    if (btn.dataset.td==="close") { dismiss(); return; }
     if (dialogReads.has(btn.dataset.td)) {
       const more=btn.dataset.td==="more-targets";
       if (more) btn.disabled=true;
+      const form=$("dialog .td-dbody");
+      const canRetry=["lookup-run","lookup-next","lookup-prev","lead-search","lead-clear"].includes(btn.dataset.td);
+      const retry=canRetry && form ? {body:form, footer:$("dialog .td-dfoot"), title:$("#td-dialog-title").textContent, leads,lookup}:null;
       const request=act(btn,ev), key=dialogRun;
       try { await request; }
       catch(err) {
         if (key===dialogRun && STATE.tab==="todos") {
-          if (!more) $(".td-dbody")?.replaceChildren();
+          if (retry) {
+            lookup=retry.lookup; leads=retry.leads;
+            $("#td-dialog-title").textContent=retry.title;
+            $(".td-dbody")?.replaceWith(retry.body);
+            $(".td-dfoot")?.replaceWith(retry.footer);
+            btn.focus();
+          } else if (!more) $(".td-dbody")?.replaceChildren();
           alertError(err);
         }
       } finally { if (more) btn.disabled=false; }
       return;
     }
+    const owner=lifecycle;
     busy=true;
     try { await act(btn,ev); }
-    catch(err) { if (STATE.tab==="todos") alertError(err); }
-    finally { busy=false; }
+    catch(err) { if (owner===lifecycle && STATE.tab==="todos") alertError(err); }
+    finally { if (owner===lifecycle) busy=false; }
   });
   root.addEventListener("keydown",ev=>{
     if (ev.key==="Escape" && $("#td-tools-panel")?.hidden===false) {
@@ -1383,24 +1528,32 @@
   });
   root.addEventListener("input",ev=>{
     if (ev.target.id!=="td-search") return;
+    if (busy || scanning) { ev.target.value=query; return; }
     query=ev.target.value.trim(); paintList({reset:true,preserveDetail:true});
   });
   root.addEventListener("change",ev=>{
     const key=ev.target.dataset.filter, value=ev.target.value;
+    if ((busy||scanning) && key) { ev.target.value=({project,kind,status:filter})[key]||""; return; }
     if (key==="project") project=value;
     else if (key==="kind") kind=value;
     else if (key==="status") { filter=value; if (value) mode="all"; }
     else return;
     paintList({reset:true});
   });
+  window.openCaptureHealth=()=>showCaptureHealth({
+    checks: windows=>sourceChecks(windows,"ch-provider"),
+    result: captureResult,
+    providers: chatProviders,
+    compare: (body,signal)=>api("/sources/compare",body,signal)
+  });
   window.openWorkInventory=()=>{
     if (!$(".td-bar")) layout();
     if (!scanning && (!busy || !data) && !$("dialog")?.open) reload({keep:!!data}).catch(alertError);
   };
   window.closeWorkInventory=()=>{
-    ++epoch; ++focus;
+    ++epoch; ++focus; ++lifecycle;
     clearTimeout(poll); dismiss();
-    scanning=false;
+    busy=false; scanning=false; pauseScan=false;
     data=null; current=null; selected=null; leads=null;
     query=project=kind=filter=""; mode="open";
     root.classList.remove("td-picked");

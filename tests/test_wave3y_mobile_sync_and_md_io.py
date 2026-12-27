@@ -477,7 +477,12 @@ def test_p0_2_candidate_projects_and_fast_episodes_match_store_exact(tmp_path: P
             actual = _shareable_candidate_projects(conn, store, candidates, at_ms=now)
         assert actual == expected
         assert "proj-regular" in actual
-        assert "proj-dec-only" in actual
+        # The seeded decision lacks explicit confirmation. It must not publish its project.
+        assert "proj-dec-only" not in actual
+        with store._tx(True) as conn:
+            conn.execute("UPDATE decisions SET authority='user_confirmed' WHERE id='dec_proj_only'")
+        with store.read_snapshot() as conn:
+            assert "proj-dec-only" in _shareable_candidate_projects(conn, store, candidates, at_ms=now)
         assert "proj-cal-real" in actual
         assert "proj-voice" in actual
         assert "proj-private" not in actual

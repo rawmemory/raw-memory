@@ -422,6 +422,7 @@ const dom = new JSDOM(payload.html, {
   console.log(JSON.stringify({
     errs: w.__errs,
     builtinTitle,
+    builtinBadge: builtinSec.querySelector('.origin-badge.first-party')?.textContent?.trim(),
     commTitle,
     builtinSources,
     commSources,
@@ -442,7 +443,8 @@ const dom = new JSDOM(payload.html, {
 """
     res = _run_jsdom(tmp_path, "rec275_builtins_ui", script)
     assert res["errs"] == []
-    assert "内置官方模块" in res["builtinTitle"]
+    assert res["builtinTitle"] == "内置模块"
+    assert res["builtinBadge"] == "官方"
     assert "社区连接器" in res["commTitle"]
     assert ".rmplugin" in res["commTitle"]
     assert {"browser", "calendar.local", "notes.obsidian", "dev.github"} <= set(res["builtinSources"])

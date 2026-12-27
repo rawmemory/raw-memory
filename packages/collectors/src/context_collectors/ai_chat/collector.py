@@ -10,7 +10,6 @@ import os
 import re
 import sqlite3
 import stat
-import subprocess
 import time
 from dataclasses import dataclass, field
 from http.client import HTTPException
@@ -18,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from context_hub.atomic_io import atomic_write_json
+from context_hub.cloud_files import is_placeholder, safe_directory
 from context_hub.models import RawEventIn
 from context_hub.store import HubStoreError
 
@@ -50,7 +50,7 @@ _CAPTURE_ERRORS = (
     AttributeError,
     HTTPException,
     sqlite3.Error,
-    subprocess.SubprocessError,
+    HubStoreError,
 )
 
 DEFAULT_MAX_CYCLE_SECONDS: float = 20.0
@@ -69,22 +69,6 @@ _CODEX_IDLE_MAX_TOOL_CALLS: int = 32
 _CODEX_GC_COMPACT_MIN_BYTES: int = 16 * 1024  # 16 KiB
 _CODEX_GC_COMPACT_BATCH_SIZE: int = 200
 _CHECKPOINT_GC_MARKER_FILENAME = "ai_chat_checkpoint_gc.json"
-# Only prune checkpoints whose `source_key` stores an explicit filesystem path.
-# Hashed opt-in desktop stores (`grok-bot`, `zcode`, `qwen-work`) are never path-probed.
-_PATH_BACKED_CHECKPOINT_PREFIXES = frozenset(
-    {
-        "antigravity",
-        "antigravity_cli",
-        "codex",
-        "claude",
-        "workbuddy",
-        "qclaw",
-        "deepseek",
-        "cursor",
-        "opencode",
-        "gemini_cli",
-    }
-)
 _UNSET: Any = object()
 
 
@@ -310,7 +294,7 @@ def _boundary(path: Path, *, inode: int, offset: int) -> str:
 
 def _start_read(path: Path, expected_inode: int | None) -> tuple[os.stat_result, str]:
     before = path.stat(follow_symlinks=False)
-    if not stat.S_ISREG(before.st_mode) or (
+    if not stat.S_ISREG(before.st_mode) or is_placeholder(path, before) or (
         expected_inode is not None and before.st_ino != expected_inode
     ):
         raise OSError("transcript changed since discovery")
@@ -833,6 +817,11 @@ class AIChatCollector:
         files, _ = self._discover_glob_files(root, patterns)
         return files
 
+    def _archived_codex(self, path: Path) -> bool:
+        archive = self.paths.codex_archived
+        active = self.paths.codex_sessions
+        return bool(archive and path.is_relative_to(archive) and not (active and path.is_relative_to(active)))
+
     def _scan_codex_entries(self) -> tuple[list[tuple[int, int, int, Path]], int, int]:
         """Discover Codex rollouts across both active `sessions` and `archived_sessions`.
 
@@ -871,7 +860,7 @@ class AIChatCollector:
     def _scan_suffix_entries_unfiltered(
         self, root: Path | None, suffixes: tuple[str, ...]
     ) -> list[tuple[int, int, int, Path]]:
-        if not root or not root.is_dir():
+        if not root or not safe_directory(root):
             return []
         entries: list[tuple[int, int, int, Path]] = []
         stack: list[str] = [str(root)]
@@ -982,7 +971,7 @@ class AIChatCollector:
             cli, cli_total = self._scan_antigravity_entries(cli=True)
             checks["antigravity_cli"] = {
                 "available": cli_total > 0, "files": len(cli),
-                "total_files": cli_total, "local_only": True,
+                "total_files": cli_total, "device_bound": True,
             }
         codex_entries, codex_total, codex_archived_total = self._scan_codex_entries()
         checks["codex"] = {
@@ -1245,6 +1234,15 @@ class AIChatCollector:
             if not _resume_jsonl(cp, path, before.st_ino, before.st_size):
                 cp = None
             resumed_cursor = (cp or {}).get("cursor") or {}
+            # A pre-visibility checkpoint may end just after a private prompt.
+            # Only rescan changed, verified logs. Rebuild the guard without
+            # re-emitting acknowledged rows, including across a budget pause.
+            acknowledged = 0
+            if cp and provider in ("antigravity", "antigravity_cli"):
+                acknowledged = int(resumed_cursor.get("visibility_through_line") or 0)
+                if resumed_cursor["state"].get("visibility_checked") is not True:
+                    acknowledged = int(resumed_cursor.get("line_no"))
+                    cp = None
             malformed = (
                 int(resumed_cursor.get("malformed") or 0)
                 if isinstance(resumed_cursor, dict) and resumed_cursor.get("budget_paused")
@@ -1260,7 +1258,12 @@ class AIChatCollector:
                     report.sources_unchanged += 1
                     return
                 prev_state = {} if batch.rotated else ((cp or {}).get("cursor") or {}).get("state") or {}
-                events, next_state = parse_fn(batch.records, prev_state)
+                records = batch.records
+                if acknowledged and records and records[0][0] <= acknowledged:
+                    split = next((i for i, (n, _) in enumerate(records) if n > acknowledged), len(records))
+                    _, prev_state = parse_fn(records[:split], prev_state)
+                    records = records[split:]
+                events, next_state = parse_fn(records, prev_state)
                 malformed += int(next_state.pop("malformed", 0))
                 boundary, after = _verified_boundary_stat(path, before, original, offset=batch.next_offset)
                 self._emit(sink, events, report)
@@ -1284,6 +1287,8 @@ class AIChatCollector:
                 }
                 if pause_mid_file:
                     next_cursor["budget_paused"] = True
+                if batch.next_line_no < acknowledged:
+                    next_cursor["visibility_through_line"] = acknowledged
                 cp = checkpoints.put(
                     self.name,
                     source_key,
@@ -1362,6 +1367,8 @@ class AIChatCollector:
             return
         report.sources_scanned += 1
         try:
+            if not safe_directory(path.parent):
+                raise OSError("Transcript parent changed after discovery")
             if cp_stats is not None:
                 cp = checkpoints.get(self.name, source_key) if stat_cp is not None else None
                 cursor = (cp or {}).get("cursor")
@@ -1411,7 +1418,14 @@ class AIChatCollector:
                 and isinstance(prev_state, dict)
                 and prev_state.get("format_version") == 1
                 and _can_resume_turns("codex", prev_state)
+                and not prev_state.get("closed_tail")
             )
+            # An old state contains no private-session guard. The verified
+            # prefix supplies that state, never another delivery.
+            acknowledged = 0
+            if can_resume and type(prev_state.get("private_session")) is not bool:
+                acknowledged = int(prev_state.get("line_no"))
+                can_resume = False
             start_offset = cp_offset if can_resume else 0
             next_state: dict[str, Any] = {}
             events = parse_codex_file(
@@ -1419,7 +1433,10 @@ class AIChatCollector:
                 byte_offset=start_offset,
                 state=prev_state if can_resume else None,
                 state_out=next_state,
+                allow_complete_tail=self._archived_codex(path),
             )
+            if acknowledged:
+                events = [e for e in events if e.context["source_order"] > acknowledged]
             raw_next_offset = next_state.get("next_offset")
             saved_offset = (
                 raw_next_offset
@@ -1454,6 +1471,7 @@ class AIChatCollector:
                 budget.record_bytes(bytes_read)
                 budget.record_file_done()
             _report_jsonl_gaps(report, "codex", saved_cp)
+            report.gap("codex", "unrecognized_messages", next_state.get("unrecognized_messages", 0))
             if cp_cache is not None:
                 cp_cache[source_key] = saved_cp
             if cp_stats is not None:
@@ -1713,40 +1731,58 @@ class AIChatCollector:
             if reason == "malformed_records":
                 report.skipped_errors += count
 
-    @staticmethod
-    def _extract_checkpoint_file_path(source_key: str) -> Path | None:
-        """Extract an absolute filesystem path from a path-backed `ai_chat` checkpoint key."""
-        prefix, sep, raw_path = source_key.partition(":")
-        if not sep or prefix not in _PATH_BACKED_CHECKPOINT_PREFIXES:
+    def _checkpoint_scope(self, source_key: str) -> tuple[Path, Path] | None:
+        """Restrict metadata probes to currently enabled, configured source directories."""
+        provider, _, raw = source_key.partition(":")
+        if provider not in self.paths.enabled_providers or not raw or "\x00" in raw:
             return None
-        if not raw_path or "\x00" in raw_path or not os.path.isabs(raw_path):
+        path = Path(raw)
+        if not path.is_absolute() or ".." in path.parts or path.name.endswith(".icloud"):
             return None
-        return Path(raw_path)
+        p = self.paths
+        # Hashed opt-in stores are never interpreted as paths. SQLite cursors
+        # use WAL progress, not a complete JSONL byte offset.
+        roots = {
+            "antigravity": (p.antigravity_brain, *p.antigravity_extra_brains, *p.antigravity_session_roots),
+            "antigravity_cli": (p.antigravity_cli_brain,),
+            "codex": (p.codex_sessions, p.codex_archived),
+            "claude": (p.claude_projects,),
+            "workbuddy": (p.workbuddy_dir,),
+            "qclaw": (p.qclaw_dir,),
+            "deepseek": (p.deepseek_dir,),
+            "gemini_cli": (p.gemini_cli_dir,),
+        }
+        for root in roots.get(provider, ()):
+            if root is not None and root in path.parents:
+                return root, path
+        return None
 
     @staticmethod
-    def _is_path_definitively_missing(path: Path) -> bool:
-        """Fail-safe read-only existence check.
-
-        Returns True ONLY on `ENOENT`/`ENOTDIR` for a mounted filesystem (never on
-        `EACCES`/`EPERM`/TCC errors or unmounted `/Volumes/<name>` external drives).
-        """
-        raw = str(path)
-        if raw.startswith("/Volumes/"):
-            parts = Path(raw).parts
-            if len(parts) >= 3:
-                vol_mount = Path(parts[0]) / parts[1] / parts[2]
+    def _is_path_definitively_missing(root: Path, path: Path) -> bool:
+        """Never resolve links, materialize cloud files or guess through a missing root."""
+        if path.parts[:2] == ("/", "Volumes") and (
+            len(path.parts) < 4 or not os.path.ismount(Path("/Volumes") / path.parts[2])
+        ):
+            return False
+        for part in (*reversed(path.parents), path):
+            try:
+                info = os.lstat(part)
+            except FileNotFoundError:
+                if root not in part.parents:
+                    return False
+                # Older iCloud Drive stores only a hidden sidecar for an evicted file.
                 try:
-                    if not vol_mount.is_dir():
-                        return False
+                    os.lstat(part.with_name(f".{part.name}.icloud"))
+                except FileNotFoundError:
+                    return True
                 except OSError:
                     return False
-        try:
-            os.lstat(path)
-            return False
-        except (FileNotFoundError, NotADirectoryError):
-            return True
-        except OSError:
-            return False
+                return False
+            except OSError:
+                return False
+            if not stat.S_ISDIR(info.st_mode) or is_placeholder(part, info):
+                return False
+        return False
 
     def _resolve_gc_marker_path(self, checkpoints: CheckpointBackend) -> Path | None:
         base_dir = self.data_dir
@@ -1763,7 +1799,7 @@ class AIChatCollector:
         if base_dir is None:
             return None
         base = Path(base_dir)
-        if base.is_symlink() or not base.is_dir():
+        if not safe_directory(base) or is_placeholder(base, os.lstat(base)):
             return None
         return base / _CHECKPOINT_GC_MARKER_FILENAME
 
@@ -1771,11 +1807,15 @@ class AIChatCollector:
     def _read_gc_marker_ms(marker_path: Path) -> int | None:
         try:
             st = os.lstat(marker_path)
-            if not stat.S_ISREG(st.st_mode):
-                return None
-            payload = json.loads(marker_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return None
+        if not stat.S_ISREG(st.st_mode) or is_placeholder(marker_path, st) or st.st_size > 1024:
+            raise OSError("unsafe_checkpoint_marker")
+        fd = os.open(marker_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not os.path.samestat(st, os.fstat(fd)):
+                raise OSError("changed_checkpoint_marker")
+            payload = json.loads(stream.read(1025))
         if not isinstance(payload, dict):
             return None
         raw_ts = payload.get("last_gc_at_ms")
@@ -1841,8 +1881,10 @@ class AIChatCollector:
                 cursor = cp.get("cursor")
                 if not isinstance(cursor, dict) or not isinstance(cursor.get("state"), dict):
                     continue
-                file_path = self._extract_checkpoint_file_path(source_key)
-                is_compressed = bool(file_path and file_path.suffix in {".zst", ".zstd"})
+                scope = self._checkpoint_scope(source_key)
+                if scope is None or cp.get("byte_offset") != cp.get("file_size"):
+                    continue
+                is_compressed = scope[1].suffix in {".zst", ".zstd"}
                 old_state = cursor["state"]
                 new_state = _compact_codex_state(
                     old_state,
@@ -1889,7 +1931,7 @@ class AIChatCollector:
         active, recent, hashed, or unreadable files are never pruned. Also compacts pre-existing
         bloated Codex checkpoints in bounded batches.
         """
-        if not checkpoint_rows:
+        if not checkpoint_rows or not self.paths.enabled_providers:
             return 0
         delete_many = getattr(checkpoints, "delete_many", None)
         if not callable(delete_many):
@@ -1904,14 +1946,15 @@ class AIChatCollector:
             return 0
 
         marker_path = self._resolve_gc_marker_path(checkpoints)
-        if marker_path is not None:
-            marker_ts = self._read_gc_marker_ms(marker_path)
-            if marker_ts is not None and (now_ms_val - marker_ts) < interval_ms:
-                self._last_gc_at_ms = marker_ts
-                return 0
+        if marker_path is None:
+            return 0
+        marker_ts = self._read_gc_marker_ms(marker_path)
+        if marker_ts is not None and 0 <= (now_ms_val - marker_ts) < interval_ms:
+            self._last_gc_at_ms = marker_ts
+            return 0
 
         min_age_ms = int(self.checkpoint_gc_min_age_days * 86_400 * 1000)
-        candidates: list[tuple[int, str, Path]] = []
+        candidates: list[tuple[int, str, Path, Path]] = []
         for source_key, row in checkpoint_rows.items():
             if source_key in active_source_keys:
                 continue
@@ -1921,31 +1964,35 @@ class AIChatCollector:
             updated_at = int(raw_updated)
             if updated_at <= 0 or (now_ms_val - updated_at) <= min_age_ms:
                 continue
-            file_path = self._extract_checkpoint_file_path(source_key)
-            if file_path is None:
+            if row.get("malformed") or row.get("byte_offset") != row.get("file_size"):
                 continue
-            candidates.append((updated_at, source_key, file_path))
+            scope = self._checkpoint_scope(source_key)
+            if scope is not None:
+                candidates.append((updated_at, source_key, *scope))
 
         # Prune oldest stale checkpoints first under a bounded probe + delete budget.
         candidates.sort(key=lambda item: (item[0], item[1]))
         max_probes = max(10_000, self.checkpoint_gc_batch_size * 10)
-        to_delete: list[str] = []
-        for _updated_at, source_key, file_path in candidates[:max_probes]:
+        to_delete: dict[str, int] = {}
+        for updated_at, source_key, root, file_path in candidates[:max_probes]:
             if len(to_delete) >= self.checkpoint_gc_batch_size:
                 break
-            if self._is_path_definitively_missing(file_path):
-                to_delete.append(source_key)
+            if self._is_path_definitively_missing(root, file_path):
+                to_delete[source_key] = updated_at
 
         deleted = 0
         if to_delete:
+            keys = list(to_delete)
             for idx in range(0, len(to_delete), _CHECKPOINT_GC_DELETE_CHUNK_SIZE):
-                sub_batch = to_delete[idx : idx + _CHECKPOINT_GC_DELETE_CHUNK_SIZE]
+                sub_batch = {key: to_delete[key] for key in keys[idx : idx + _CHECKPOINT_GC_DELETE_CHUNK_SIZE]}
                 try:
-                    deleted += int(delete_many(self.name, sub_batch))
+                    count = int(delete_many(self.name, sub_batch))
+                    deleted += count
                 except (OSError, sqlite3.Error, HubStoreError):
                     return deleted
-                for key in sub_batch:
-                    checkpoint_rows.pop(key, None)
+                if count == len(sub_batch):
+                    for key in sub_batch:
+                        checkpoint_rows.pop(key, None)
 
         with contextlib.suppress(Exception):
             self._compact_bloated_codex_checkpoints(
@@ -1954,8 +2001,7 @@ class AIChatCollector:
             )
 
         self._last_gc_at_ms = now_ms_val
-        if marker_path is not None:
-            self._write_gc_marker_ms(marker_path, now_ms_val, deleted)
+        self._write_gc_marker_ms(marker_path, now_ms_val, deleted)
         return deleted
 
     def sync(
@@ -2001,7 +2047,7 @@ class AIChatCollector:
             cli = provider == "antigravity_cli"
             ag_entries, _ = self._scan_antigravity_entries(cli=cli)
             if cli and ag_entries and isinstance(sink, HttpHubSink):
-                # Do not put locked history in a queue that could later be
+                # Do not put device-bound history in a queue that could later be
                 # drained by another process against a different Hub.
                 report.gap(provider, "local_store_required", len(ag_entries))
                 continue
@@ -2271,7 +2317,7 @@ class AIChatCollector:
                 cp_stats if cp_stats is not None else cp_cache,
                 active_source_keys=active_source_keys,
             )
-        except Exception:  # noqa: BLE001
+        except _CAPTURE_ERRORS:
             report.orphaned_checkpoints_pruned = 0
 
         report.budget_deferred = budget.deferred

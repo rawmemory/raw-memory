@@ -1,8 +1,13 @@
 /** This entry point is included only in the manual desktop package. */
-import { allowed, fromPopup } from './gate';
+import { permits, fromPopup } from './gate';
 import { readAiPage } from './sites';
 
 const documentKey = crypto.randomUUID();
+
+async function allowed(url: string) {
+  const config = await chrome.runtime.sendMessage({ type: 'GET_CONFIG' });
+  return !!config?.settings && !config.incognito && permits(url, config.settings);
+}
 
 function sameDocument(url: string): boolean {
   return self === top && !chrome.extension.inIncognitoContext && document.visibilityState === 'visible'

@@ -73,6 +73,7 @@ const _KN_ATLAS = {
   neighbors: [],
   nodes: [],
   remainingSettleIters: 0,
+  settleFocus: null,
   scale: 1,
   targetScale: 1,
   panX: 0,
@@ -161,6 +162,7 @@ function _knResetAtlasState() {
   _KN_ATLAS.edges = [];
   _KN_ATLAS.neighbors = [];
   _KN_ATLAS.remainingSettleIters = 0;
+  _KN_ATLAS.settleFocus = null;
 }
 
 function _knSourceDisplayLabel(rawLabel, rawSource) {
@@ -968,7 +970,6 @@ async function stageRawCandidateToVault(opts) {
   else if (options.rawId) payload.raw_id = options.rawId;
   else if (options.episodeId) payload.episode_id = options.episodeId;
   else return;
-  if (options.allowLocalOnly) payload.allow_local_only = true;
 
   const rk = String(options.sourceKey || options.voiceClusterId || options.rawId || options.episodeId || "");
   KN_STATE.vaultLastResult = null;
@@ -1078,7 +1079,6 @@ async function organizeSelectedInboxItems() {
       else if (rc.raw_id) payload.raw_id = rc.raw_id;
       else if (rc.episode_id) payload.episode_id = rc.episode_id;
       else continue;
-      if (rc.allow_local_only_override) payload.allow_local_only = true;
 
       const sData = await _knFetchJson("/api/v1/knowledge/vault/stage", {
         method: "POST",
@@ -1555,7 +1555,6 @@ async function openKnowledgeForSession(sessionId) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           session_id: sessionId,
-          allow_local_only: true,
           trigger_ingest: false,
         }),
       });
@@ -1578,7 +1577,7 @@ async function openKnowledgeForSession(sessionId) {
     const data = await _knFetchJson("/api/v1/knowledge/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: sessionId, trigger_reason: "manual", use_runner: true, allow_local_only: true }),
+      body: JSON.stringify({ session_id: sessionId, trigger_reason: "manual", use_runner: true }),
     });
     if (!data || !data.card) throw new Error((data && data.detail) || "该会话暂无可提炼内容");
     KN_STATE.cardCache[data.card.id] = data.card;
@@ -1603,7 +1602,6 @@ async function openKnowledgeForCandidate(opts) {
   else if (options.episodeId) payload.episode_id = options.episodeId;
   else if (options.sessionId) payload.session_id = options.sessionId;
   else return;
-  if (options.allowLocalOnly) payload.allow_local_only = true;
 
   KN_STATE.busyAction = "generate";
   if (STATE.tab === "knowledge") renderKnowledge();
@@ -2249,6 +2247,7 @@ function _knAtlasStepPhysics(damping) {
 }
 
 function _knAtlasFitAll(canvas, immediate) {
+  _KN_ATLAS.settleFocus = null;
   if (!_KN_ATLAS.nodes.length) return;
   const rect = canvas && canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { width: 1080, height: 660 };
   const w = rect.width > 40 ? rect.width : 1080;
@@ -2293,15 +2292,25 @@ function _knAtlasFlyTo(idx) {
   const rect = canvas && canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { width: 1080 };
   const w = rect.width > 40 ? rect.width : 1080;
   const inspEl = document.querySelector("#knAtlasInspectorSlot .kn-atlas-inspector");
-  const inspW = (inspEl && inspEl.getBoundingClientRect) ? inspEl.getBoundingClientRect().width : 0;
+  const preview = inspEl?.getBoundingClientRect?.();
+  const inspW = preview?.width || 0;
   let offset = 0;
-  if (w > 540) {
+  let offsetY = 0;
+  if (inspW > w * 0.75 && preview.height > 0 && rect.height > 0) {
+    // On narrow screens the preview sits above the bottom controls. Aim
+    // between its top and the title, not at the covered canvas midpoint.
+    const header = canvas.closest(".kn-atlas-stage")?.querySelector(".kn-atlas-title-hud");
+    const top = Math.max(0, (header?.getBoundingClientRect().bottom || rect.top) - rect.top);
+    const bottom = Math.max(top, preview.top - rect.top);
+    offsetY = Math.round((top + bottom - rect.height) / 2);
+  } else if (w > 540) {
     const effectiveInspW = inspW > 0 ? inspW + 20 : (w > 960 ? 380 : 336);
-    offset = -Math.round(Math.min(effectiveInspW / 2, w * 0.24));
+    offset = -Math.round(Math.min(effectiveInspW / 2, w * 0.34));
   }
   _KN_ATLAS.targetScale = Math.max(1.22, Math.min(1.55, _KN_ATLAS.targetScale < 1.15 ? 1.32 : _KN_ATLAS.targetScale));
+  _KN_ATLAS.settleFocus = _KN_ATLAS.remainingSettleIters > 0 ? { idx, offset, offsetY } : null;
   _KN_ATLAS.targetPanX = -n.x * _KN_ATLAS.targetScale + offset;
-  _KN_ATLAS.targetPanY = -n.y * _KN_ATLAS.targetScale;
+  _KN_ATLAS.targetPanY = -n.y * _KN_ATLAS.targetScale + offsetY;
   _knAtlasStartLoop();
 }
 
@@ -2333,13 +2342,15 @@ function _knAtlasSyncData(ov) {
   const vPath = (ov && ov.storage && ov.storage.path) || (ov && ov.config && ov.config.vault_path) || "";
   const isTruncatedInput = pages.length > _KN_ATLAS_MAX_NODES;
   const focusedRel = isTruncatedInput ? String(KN_STATE.vaultSelectedPath || "").trim() : "";
-  const focusedAlreadyVisible = Boolean(
-    focusedRel && _KN_ATLAS.pages.some((p) => p && p.rel_path === focusedRel),
-  );
-  const focusKeyPart = isTruncatedInput && focusedRel && !focusedAlreadyVisible ? `|focus:${focusedRel}` : "";
-  const dataKey = `${vPath}|${pages.length}|${allEdges.length}|${pages.slice(0, 6).map((p) => p.rel_path).join(",")}${focusKeyPart}`;
+  // Selection is a view concern. Rebuild only if the new focus lies outside
+  // the current slice or the actual graph data changed, even at equal counts.
+  const dataKey = JSON.stringify([vPath, pages.map((p) => [
+    p.rel_path, p.category, p.title, p.mtime_ms, p.privacy_tier,
+  ]), allEdges]);
   const expectedVisibleLen = Math.min(pages.length, _KN_ATLAS_MAX_NODES);
-  if (_KN_ATLAS.dataKey === dataKey && _KN_ATLAS.nodes.length === expectedVisibleLen && _KN_ATLAS.allPages.length === pages.length) {
+  if (_KN_ATLAS.dataKey === dataKey && _KN_ATLAS.nodes.length === expectedVisibleLen &&
+      (!focusedRel || _KN_ATLAS.pages.some((p) => p.rel_path === focusedRel) ||
+       !pages.some((p) => p.rel_path === focusedRel))) {
     return false;
   }
 
@@ -2398,6 +2409,7 @@ function _knAtlasSyncData(ov) {
     visibleNeighbors[e[1]].push(e[0]);
   });
 
+  _KN_ATLAS.settleFocus = null;
   _KN_ATLAS.dataKey = dataKey;
   _KN_ATLAS.allPages = allEnriched;
   _KN_ATLAS.pages = visiblePages;
@@ -2489,6 +2501,16 @@ function _knAtlasDrawFrame() {
       _knAtlasCenterNodes();
     } else {
       needsMore = true;
+    }
+    // Follow the selected node through the final recenter. A pointer or
+    // wheel gesture gives control back to the user immediately.
+    const focus = _KN_ATLAS.settleFocus;
+    if (focus) {
+      const node = _KN_ATLAS.nodes[focus.idx];
+      _KN_ATLAS.targetPanX = -node.x * _KN_ATLAS.targetScale + focus.offset;
+      _KN_ATLAS.targetPanY = -node.y * _KN_ATLAS.targetScale + focus.offsetY;
+      needsMore = true;
+      if (!_KN_ATLAS.remainingSettleIters) _KN_ATLAS.settleFocus = null;
     }
   }
   if (_KN_ATLAS.energy > 0.02) {
@@ -2937,6 +2959,7 @@ function _knAtlasBindCanvas() {
   };
 
   canvas.addEventListener("pointerdown", (e) => {
+    _KN_ATLAS.settleFocus = null;
     if (typeof canvas.setPointerCapture === "function") {
       try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
     }
@@ -2999,8 +3022,8 @@ function _knAtlasBindCanvas() {
       KN_STATE.vaultSelectedPath = nextRp;
       KN_STATE.vaultShowInbox = false;
       KN_STATE.showSettings = false;
-      _knAtlasFlyTo(clicked);
       _knRefreshAtlasInspectorOnly();
+      _knAtlasFlyTo(clicked);
       if (KN_STATE.vaultReaderExpanded) loadVaultPageFull(nextRp);
     } else if (clickedBg && KN_STATE.vaultSelectedPath) {
       KN_STATE.vaultSelectedPath = "";
@@ -3012,6 +3035,7 @@ function _knAtlasBindCanvas() {
   });
 
   canvas.addEventListener("wheel", (e) => {
+    _KN_ATLAS.settleFocus = null;
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.12 : 0.89;
     _KN_ATLAS.targetScale = Math.max(0.45, Math.min(2.5, _KN_ATLAS.targetScale * factor));
@@ -3192,7 +3216,7 @@ function renderKnowledgeVaultView(el) {
                           <div class="kn-stage-item-sub">${rc.project ? `${esc(rc.project)} · ` : ""}${fmtNum(rc.event_count)} 条记录</div>
                           <div class="kn-stage-item-acts">
                             <span></span>
-                            <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-stage-raw" data-source-key="${esc(rk)}" data-episode-id="${esc(rc.episode_id || "")}" data-voice-cluster-id="${esc(rc.voice_cluster_id || "")}" data-raw-id="${esc(rc.raw_id || "")}" data-allow-local-only="${rc.allow_local_only_override ? "1" : ""}" data-trigger-ingest="0" ${isOrg || KN_STATE.busyAction ? "disabled" : ""}>仅保存原文素材</button>
+                            <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-stage-raw" data-source-key="${esc(rk)}" data-episode-id="${esc(rc.episode_id || "")}" data-voice-cluster-id="${esc(rc.voice_cluster_id || "")}" data-raw-id="${esc(rc.raw_id || "")}" data-trigger-ingest="0" ${isOrg || KN_STATE.busyAction ? "disabled" : ""}>仅保存原文素材</button>
                           </div>
                         </div>
                       `;
@@ -3871,7 +3895,6 @@ function renderKnowledge() {
                 data-episode-id="${esc(c.episode_id || "")}"
                 data-voice-cluster-id="${esc(c.voice_cluster_id || "")}"
                 data-raw-id="${esc(c.raw_id || "")}"
-                data-allow-local-only="${c.allow_local_only_override ? "1" : ""}"
                 ${KN_STATE.busyAction ? "disabled" : ""}
               >生成重点图</button>
             </div>
@@ -4252,8 +4275,8 @@ function _knBindEvents(host) {
         KN_STATE.showSettings = false;
         const idx = _KN_ATLAS.pages.findIndex((p) => p.rel_path === rp);
         if (KN_STATE.vaultViewMode === "graph" && idx >= 0) {
-          _knAtlasFlyTo(idx);
           _knRefreshAtlasInspectorOnly();
+          _knAtlasFlyTo(idx);
         } else {
           renderKnowledge();
           if (KN_STATE.vaultViewMode === "graph") {
@@ -4308,8 +4331,8 @@ function _knBindEvents(host) {
         KN_STATE.showSettings = false;
         const idx = _KN_ATLAS.pages.findIndex((p) => p.rel_path === hit.rel_path);
         if (KN_STATE.vaultViewMode === "graph" && idx >= 0) {
-          _knAtlasFlyTo(idx);
           _knRefreshAtlasInspectorOnly();
+          _knAtlasFlyTo(idx);
         } else {
           renderKnowledge();
           if (KN_STATE.vaultViewMode === "graph") {
@@ -4415,7 +4438,6 @@ function _knBindEvents(host) {
         episodeId: actEl.dataset.episodeId || "",
         voiceClusterId: actEl.dataset.voiceClusterId || "",
         rawId: actEl.dataset.rawId || "",
-        allowLocalOnly: actEl.dataset.allowLocalOnly === "1",
         triggerIngest: actEl.dataset.triggerIngest === "1",
       });
     } else if (act === "vault-trigger") {
@@ -4440,7 +4462,6 @@ function _knBindEvents(host) {
         episodeId: actEl.dataset.episodeId || "",
         voiceClusterId: actEl.dataset.voiceClusterId || "",
         rawId: actEl.dataset.rawId || "",
-        allowLocalOnly: actEl.dataset.allowLocalOnly === "1",
       });
     } else if (act === "gen-episode") {
       openKnowledgeForEpisode(actEl.dataset.episodeId || "");

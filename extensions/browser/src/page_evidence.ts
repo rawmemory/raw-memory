@@ -1,5 +1,6 @@
 /** A document, a sanitized route and a single visit are different identities.
  * No URLs, profile names or DOM strings in the primary key. */
+import { observationPrivacy } from './observation_privacy';
 import { canonicalizeUrl, stableShortHash } from './sanitizer';
 import type { BrowserRawEvent, PageAction } from './types';
 
@@ -56,7 +57,7 @@ export function buildActivity(params: {
       parent_source_id: parent, word_count: 0, curation_tier: 'raw', content_source: 'none',
     },
     provenance: { connector: 'browser-mv3', source_id: parent + '#act-' + params.seq, locator: norm },
-    privacy: { tier: 'local_only' },
+    privacy: observationPrivacy(),
   };
 }
 

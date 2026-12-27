@@ -36,7 +36,7 @@ afterEach(() => {
 it('keeps Note local, independent of reactions, and sanitized at the worker boundary', () => {
   const mark = buildContentNote(noteAnchor(document.body, visit), params)!;
   expect(mark).toMatchObject({
-    kind: 'content_note', actor: 'self', privacy: { tier: 'local_only' },
+    kind: 'content_note', actor: 'self', privacy: { tier: 'shareable', device_bound: true, locked: true },
     context: { action: 'note', action_source: 'extension_command', note_target: 'page', content_source: 'dom' },
     provenance: { source_id: 'mv3:' + visit + '#note-9' },
   });
@@ -48,6 +48,9 @@ it('keeps Note local, independent of reactions, and sanitized at the worker boun
   expect(mayDeliver(mark, DEFAULT_SETTINGS)).toBe(true);
   expect(mayDeliver(mark, { ...DEFAULT_SETTINGS, blockedDomains: ['board.example'] })).toBe(false);
   expect(mayDeliver({ ...mark, privacy: { tier: 'shareable' } }, DEFAULT_SETTINGS)).toBe(false);
+  expect(mayDeliver({ ...mark, privacy: { tier: 'shareable', locked: true } }, DEFAULT_SETTINGS)).toBe(false);
+  expect(mayDeliver({ ...mark, privacy: { tier: 'shareable', device_bound: true } }, DEFAULT_SETTINGS)).toBe(false);
+  expect(mayDeliver({ ...mark, privacy: { tier: 'local_only' } }, DEFAULT_SETTINGS)).toBe(true);
 });
 
 it('ignores automatic word selection after right click but never widens a stale explicit selection', () => {

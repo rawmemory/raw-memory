@@ -979,18 +979,16 @@ def test_p3_10_plugin_routes_propagate_sqlite_operational_error_to_503_and_500(
         raise sqlite3.OperationalError("database is locked")
 
     with monkeypatch.context() as mp:
-        mp.setattr(HubStore, "upsert_privacy_rule", _raise_busy)
+        mp.setattr(PluginManager, "save_config", _raise_busy)
         r_priv = client.post(
             "/api/plugins/demo-sql-plug/privacy",
             json={"privacy_tier": "shareable", "apply_existing": False},
         )
-        assert r_priv.status_code == 503
-        assert r_priv.headers.get("retry-after") == "2"
-        assert r_priv.json() == {"detail": "database_busy", "retryable": True}
+        assert r_priv.status_code == 410
 
         r_cfg = client.post(
             "/api/plugins/demo-sql-plug/config",
-            json={"config": {"default_privacy_tier": "shareable"}},
+            json={"config": {}},
         )
         assert r_cfg.status_code == 503
         assert r_cfg.headers.get("retry-after") == "2"
@@ -1001,18 +999,17 @@ def test_p3_10_plugin_routes_propagate_sqlite_operational_error_to_503_and_500(
         raise sqlite3.OperationalError("no such table: internal_secret_tbl")
 
     with monkeypatch.context() as mp:
-        mp.setattr(HubStore, "upsert_privacy_rule", _raise_schema)
+        mp.setattr(PluginManager, "save_config", _raise_schema)
         r_priv_500 = client.post(
             "/api/plugins/demo-sql-plug/privacy",
             json={"privacy_tier": "shareable", "apply_existing": False},
         )
-        assert r_priv_500.status_code == 500
-        assert r_priv_500.json() == {"detail": "database_error"}
+        assert r_priv_500.status_code == 410
         assert "internal_secret_tbl" not in r_priv_500.text
 
         r_cfg_500 = client.post(
             "/api/plugins/demo-sql-plug/config",
-            json={"config": {"default_privacy_tier": "shareable"}},
+            json={"config": {}},
         )
         assert r_cfg_500.status_code == 500
         assert r_cfg_500.json() == {"detail": "database_error"}

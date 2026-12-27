@@ -86,7 +86,12 @@ def test_p0_procedure_kind_create_annotate_promote_and_distill(tmp_path: Path) -
         context={"session_id": "sess_ops", "session_name": "工程群", "is_group": True},
     )
 
+    # Existing pre-migration libraries retain SQL procedure flags and Atlas labels.
+    store.save_manual_memory(MemoryCurationIn(
+        title="Legacy fixture", body="Existing library", evidence_ids=[ev_raw], kind="fact",
+    ))
     client = TestClient(create_workbench_app(hub_dir))
+    assert not store.markdown_authority
 
     # 1. Create `procedure` memory via /api/timeline/memory/create -> HTTP 200 (never 422)
     r_create = client.post(

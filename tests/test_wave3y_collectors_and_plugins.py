@@ -561,36 +561,29 @@ def test_read_incremental_jsonl_bounds_plain_and_zstd_and_refuses_symlinks_and_f
         + b"".join((json.dumps({"seq": i, "msg": "ok"}) + "\n").encode("utf-8") for i in range(3, 50))
     )
 
-    terminated = {"count": 0}
+    import sys
 
-    class _FakeZstdProc:
-        def __init__(self, data: bytes) -> None:
-            self.stdout = io.BytesIO(data)
-            self._rc: int | None = None
+    if sys.version_info >= (3, 14):
+        from compression import zstd
+    else:
+        from backports import zstd
 
-        def poll(self) -> int | None:
-            return self._rc
+    zst_path.write_bytes(zstd.compress(zst_stream_bytes))
+    opened = []
+    decoder = zstd.ZstdFile
 
-        def wait(self, timeout: float | None = None) -> int:
-            assert timeout is not None
-            if self._rc is None:
-                self._rc = 0
-            return self._rc
+    def track_decoder(*args: Any, **kwargs: Any) -> Any:
+        stream = decoder(*args, **kwargs)
+        opened.append(stream)
+        return stream
 
-        def terminate(self) -> None:
-            terminated["count"] += 1
-            self._rc = -15
-
-        def kill(self) -> None:
-            self._rc = -9
-
-    monkeypatch.setattr(runtime_mod.subprocess, "Popen", lambda *_a, **_kw: _FakeZstdProc(zst_stream_bytes))
+    monkeypatch.setattr(zstd, "ZstdFile", track_decoder)
     zb = read_incremental_jsonl(zst_path, None, max_lines=5, max_line_bytes=256, max_batch_bytes=4096)
     assert len(zb.records) == 5
     assert [r[1]["seq"] for r in zb.records] == [1, 3, 4, 5, 6]
     assert zb.skipped_errors == 1
     assert zb.batch_limit_reached is True
-    assert terminated["count"] == 1
+    assert len(opened) == 1 and opened[0].closed
 
 
 def test_open_loopback_aware_rejects_non_http_and_request_json_bounds_response(
@@ -738,13 +731,13 @@ def test_aichat_orphan_gc_tightened_defaults_subbatches_and_codex_state_compacti
 
         # Seed 450 missing-file orphans aged 10 days (>7d, <30d)
         for i in range(450):
-            key = f"codex:{tmp_path / 'gone' / f'dead-{i:04d}.jsonl'}"
-            cps.put("ai_chat", key, file_size=512, cursor={"boundary": "b", "state": {"x": i}})
+            key = f"codex:{codex_dir / 'gone' / f'dead-{i:04d}.jsonl'}"
+            cps.put("ai_chat", key, file_size=512, byte_offset=512, cursor={"boundary": "b", "state": {"x": i}})
             _set_checkpoint_updated_at(store, "ai_chat", key, now_ms_val - 10 * day_ms + i)
 
         # Seed 1 recent missing-file checkpoint aged 5 days (<7d -> MUST stay!)
-        recent_key = f"codex:{tmp_path / 'gone' / 'recent-5d.jsonl'}"
-        cps.put("ai_chat", recent_key, file_size=512, cursor={"boundary": "b"})
+        recent_key = f"codex:{codex_dir / 'gone' / 'recent-5d.jsonl'}"
+        cps.put("ai_chat", recent_key, file_size=512, byte_offset=512, cursor={"boundary": "b"})
         _set_checkpoint_updated_at(store, "ai_chat", recent_key, now_ms_val - 5 * day_ms)
 
         # Seed 1 pre-existing bloated ~300 KB Codex checkpoint pointing to `live_codex`
@@ -777,7 +770,7 @@ def test_aichat_orphan_gc_tightened_defaults_subbatches_and_codex_state_compacti
         orig_delete_many = cps.delete_many
         delete_chunk_sizes: list[int] = []
 
-        def _spy_delete_many(collector: str, keys: list[str]) -> int:
+        def _spy_delete_many(collector: str, keys: dict[str, int]) -> int:
             delete_chunk_sizes.append(len(keys))
             return orig_delete_many(collector, keys)
 

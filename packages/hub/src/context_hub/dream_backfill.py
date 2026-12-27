@@ -34,6 +34,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -49,6 +50,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +60,7 @@ from .atomic_io import atomic_write_json, atomic_write_text
 from .audio_highlights import highlighted_excerpt
 from .conversation_signals import OCRWindow, event_context, project_reply
 from .curation_safety import (
+    StaleCurationError,
     acknowledge_annotations,
     annotation_revisions,
     check_curation_inputs,
@@ -67,14 +70,20 @@ from .curation_safety import (
     eligible_annotations,
     evidence_revisions,
     failed_ids,
-    review_bound_sources,
     tentative_evidence,
     untrusted_excerpt,
+)
+from .decision_review import authority, least_authority, review_sources
+from .dream_checkpoints import (
+    aggregate_report,
+    digest,
+    read_checkpoint,
+    run_directory,
+    write_checkpoint,
 )
 from .dream_checkpoints import (
     clone_hub_for_shadow_dream as clone_hub_for_shadow_dream,
 )
-from .dream_checkpoints import digest, read_checkpoint, run_directory, write_checkpoint
 from .evidence_visibility import (
     curation_rows,
     evidence_sql,
@@ -82,6 +91,11 @@ from .evidence_visibility import (
     withheld_project_refs,
 )
 from .evidence_withdrawal import plan_decision_updates
+from .md_curation import _snapshot as markdown_snapshot
+from .md_curation import protected as protected_card
+from .md_memory import MarkdownCard, MarkdownConflictError, MarkdownMemoryStore
+from .md_memory_bridge import _map_sqlite_memory_kind, load_active_markdown_cards, memory_root_dir
+from .md_profiles import profile_view
 from .models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -98,7 +112,7 @@ from .privacy import detect_outbound_sensitive, redact_agent_payload, redact_sen
 from .project_resolver import _GENERIC_DIRS, normalize_project_slug
 from .recording_calendar import recording_time_label
 from .speaker_review import render_sample, review_hint, spoken_notes, unconfirmed_words
-from .store import HubStore
+from .store import HubStore, HubStoreError
 from .tokenizer import index_tokens
 from .voice_calendar import draft_date_conflicts
 from .wiki_v6 import (
@@ -1664,7 +1678,7 @@ Return ONLY ONE valid JSON object matching this exact schema:
     {"date": "YYYY-MM-DD", "title": "...", "pitfall": "...", "fix": "...", "evidence_ids": ["ev_..."]}
   ],
   "candidate_decisions": [
-    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
+    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "authority": "user_confirmed|assistant_suggested|observed", "evidence_ids": ["ev_..."]}
   ],
   "superseded_history": [
     {"date": "YYYY-MM-DD", "topic": "...", "summary": "Older rule replaced by newer dated rule", "evidence_ids": ["ev_..."]}
@@ -1718,7 +1732,7 @@ Return ONLY ONE valid JSON object matching this exact schema:
     {"date": "YYYY-MM-DD", "title": "...", "pitfall": "...", "fix": "...", "evidence_ids": ["ev_..."]}
   ],
   "decisions": [
-    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
+    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "authority": "user_confirmed|assistant_suggested|observed", "evidence_ids": ["ev_..."]}
   ],
   "superseded_history": [
     {"date": "YYYY-MM-DD", "topic": "...", "summary": "...", "evidence_ids": ["ev_..."]}
@@ -1783,7 +1797,7 @@ Return ONLY ONE valid JSON object matching this exact schema (EVERY field name i
     {"date": "YYYY-MM-DD", "title": "...", "pitfall": "...", "fix": "...", "evidence_ids": ["ev_..."]}
   ],
   "candidate_decisions": [
-    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
+    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "authority": "user_confirmed|assistant_suggested|observed", "evidence_ids": ["ev_..."]}
   ],
   "superseded_history": [
     {"date": "YYYY-MM-DD", "topic": "...", "summary": "Older rule or view replaced by newer dated view", "evidence_ids": ["ev_..."]}
@@ -1822,7 +1836,7 @@ Return ONLY ONE valid JSON object matching this exact schema:
     {"date": "YYYY-MM-DD", "title": "...", "pitfall": "...", "fix": "...", "evidence_ids": ["ev_..."]}
   ],
   "decisions": [
-    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
+    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "authority": "user_confirmed|assistant_suggested|observed", "evidence_ids": ["ev_..."]}
   ],
   "superseded_history": [
     {"date": "YYYY-MM-DD", "topic": "...", "summary": "...", "evidence_ids": ["ev_..."]}
@@ -1848,6 +1862,7 @@ You receive:
 
 CRITICAL SYNTHESIS INVARIANTS:
 1. STRICT BI-TEMPORAL NO-HEDGING SUPERSESSION (REC-203):
+   - Mark each decision user_confirmed only when the evidence shows the user explicitly adopted it. Preserve assistant_suggested and observed labels across stages. Neither can supersede an existing decision.
    - Latest chronological rule wins cleanly and decisively with absolute `YYYY-MM-DD` dates.
    - NEVER hedge or blend obsolete conditions into active text. Put superseded evolutions strictly in `superseded_decisions`.
 2. STRICT SCOPE PURITY & PROJECT HIERARCHY (ZERO MISATTRIBUTIONS):
@@ -1881,7 +1896,7 @@ Return ONLY ONE valid JSON object matching this exact schema:
     {"date": "YYYY-MM-DD", "kind": "preference|fact|commitment|workflow|person", "scope": "global|project", "project": "slug-or-null", "confidence": "confirmed|tentative", "title": "...", "body": "...", "evidence_ids": ["ev_..."]}
   ],
   "decisions": [
-    {"date": "YYYY-MM-DD", "project": "slug-or-global", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
+    {"date": "YYYY-MM-DD", "project": "slug-or-global", "topic": "short_topic_key", "statement": "...", "authority": "user_confirmed|assistant_suggested|observed", "evidence_ids": ["ev_..."]}
   ],
   "superseded_decisions": [
     {"date": "YYYY-MM-DD", "project": "slug-or-global", "topic": "...", "summary": "Why/when superseded", "evidence_ids": ["ev_..."]}
@@ -1944,12 +1959,278 @@ def _current_decision_sql(at_ms: int) -> str:
     return f"""privacy_tier IN ('shareable','redacted') AND {evidence_sql("decision", at_ms=at_ms)}"""
 
 
-def _snapshot_l3_state(store: HubStore) -> dict[str, Any]:
+def _file_version(files: dict[str, bytes]) -> str:
+    """Compare the same managed files the Markdown publisher will replace."""
+    return digest({path: hashlib.sha256(content).hexdigest() for path, content in files.items()})
+
+
+def _card_key(project: str | None, title: str) -> tuple[str, str]:
+    return (project or "global").strip().casefold(), _memory_dedupe_norm(title) or title.strip()
+
+
+@dataclass
+class _MarkdownHistory:
+    version: str
+    cards: list[MarkdownCard]
+    protected_ids: set[str]
+    revision: dict[str, int]
+    archived: dict[tuple[str, tuple[str, str]], set[str]]
+    withheld_projects: set[str]
+
+    @classmethod
+    def read(cls, store: HubStore, conn: sqlite3.Connection) -> _MarkdownHistory:
+        ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
+        version = _file_version(markdown_snapshot(ms))
+        manifest = ms.load_manifest()
+        entries = manifest["entries"]
+        # A local-only episode is never permission to republish a private,
+        # mixed or expired file. Check the whole citation set for every card.
+        cards = load_active_markdown_cards(store.data_dir, conn=conn)
+        archived = defaultdict(set)
+        # Reuse the snapshot scan. A hidden profile cannot be exposed via
+        # another card, even if the latter cites a public source.
+        visible_paths = {card.rel_path for card in cards}
+        visible_projects = {card.project for card in cards}
+        withheld_projects: set[str] = set()
+        for card in ms._scan_all_cards(include_archived=True, manifest=manifest):
+            if card.project and (
+                card.project not in visible_projects
+                or (card.kind == "project" and card.rel_path not in visible_paths
+                    and not card.rel_path.startswith("archive/"))
+            ):
+                withheld_projects.add(card.project)
+            if (card.rel_path.startswith("archive/") or card.status in {
+                "archived", "retracted", "superseded",
+            } or not card.available()):
+                # A prior dismissal for one item must not block unrelated
+                # findings from that conversation or a different project.
+                archived[card.kind, _card_key(card.project, card.title)].update(card.evidence_ids)
+        if version != _file_version(markdown_snapshot(ms)):
+            raise StaleCurationError("Markdown changed while reading history. Prepare a fresh run.")
+        revision = {}
+        guarded = set()
+        removed = set(manifest.get("deleted_ids", []))
+        for card in cards:
+            if card.id in revision or card.id in removed:
+                raise MarkdownConflictError("Conflicting Markdown identities")
+            entry = entries.get(card.rel_path, {})
+            revision[card.id] = int(entry.get("revision") or entry.get("sqlite_revision") or 1)
+            if (protected_card(card, entry) or not card.evidence_ids
+                    or {"owner_reviewed", "tentative"}.intersection(t.casefold() for t in card.tags)):
+                guarded.add(card.id)
+        return cls(version, cards, guarded, revision, archived, withheld_projects)
+
+    def prompt(self, *, today: str, preserve_manual: bool) -> tuple[list, list, list, list, set]:
+        manual, memories, decisions, profiles = [], [], [], []
+        refs = set()
+        for card in self.cards:
+            if not card.evidence_ids or card.kind == "user_profile":
+                continue
+            project = card.project
+            if card.kind == "project":
+                if project:
+                    profiles.append({
+                        "project": project, "display_name": _clean_excerpt(card.title, 140),
+                        "summary": _clean_excerpt(card.summary or card.body, 300),
+                    })
+                    refs.update(card.evidence_ids)
+                continue
+            history = {"date": card.as_of or today, "evidence_ids": card.evidence_ids}
+            if card.kind == "decision":
+                if len(decisions) < 40:
+                    decisions.append({
+                        **history, "id": card.id, "project": project or "global",
+                        "topic": _clean_excerpt(card.title, 140),
+                        "statement": _clean_excerpt(card.body or card.summary, 400),
+                    })
+                continue
+            item = {
+                "id": card.id, "kind": card.kind, "scope": card.scope, "project": project,
+                "title": _clean_excerpt(card.title, 140),
+                "body": _clean_excerpt(card.body or card.summary, 400),
+            }
+            if card.id in self.protected_ids:
+                if preserve_manual:
+                    manual.append(item)
+                    refs.update(card.evidence_ids)
+            elif len(memories) < 60:
+                memories.append({**item, **history, "revision": self.revision[card.id]})
+        return manual, memories, decisions, profiles, refs
+
+    def verify(self, store: HubStore, conn: sqlite3.Connection, *, commit: bool = False) -> None:
+        # The public readers can change on expiry even when no file changed.
+        # Pin the private draft first. Publication also checks it under lock.
+        if not store.markdown_authority:
+            raise StaleCurationError("Markdown is no longer available.")
+        files = store.markdown_draft().before if commit else markdown_snapshot(
+            MarkdownMemoryStore(memory_root_dir(store.data_dir))
+        )
+        live = load_active_markdown_cards(store.data_dir, conn=conn)
+        if (_file_version(files) != self.version
+                or {c.id for c in live} != set(self.revision)):
+            raise StaleCurationError("Markdown changed during inference. Prepare a fresh run.")
+
+    def reconcile(
+        self, conn: sqlite3.Connection, memories: list[MemoryCurationIn],
+        decisions: list[DecisionCurationIn], *, reviewed: set[str], keep: set[str],
+        held: set[str], replace: bool,
+    ) -> tuple[list[MemoryCurationIn], list[DecisionCurationIn]]:
+        """Only newer, cited, same-topic findings can replace a reviewed card."""
+        refs = {ref for x in [*memories, *decisions, *self.cards] for ref in x.evidence_ids}
+        times = dict(conn.execute(
+            """SELECT r.id, r.t_start FROM json_each(?) ids CROSS JOIN raw_events r
+               WHERE r.id=ids.value AND r.deleted=0""", (json.dumps(sorted(refs)),),
+        ))
+
+        def newest(item: Any) -> int:
+            return max((times.get(ref, 0) for ref in item.evidence_ids), default=0)
+
+        by_title = defaultdict(list)
+        for card in self.cards:
+            if card.kind not in {"project", "user_profile"}:
+                by_title[card.kind == "decision", _card_key(card.project, card.title)].append(card)
+
+        def may_replace(old: MarkdownCard, new: Any) -> bool:
+            title = new.title if isinstance(new, MemoryCurationIn) else new.topic
+            return (
+                replace and old.id in reviewed and old.id not in keep
+                # Fuzzy matches can suppress duplicates but must never authorize
+                # an overwrite of a similarly named item.
+                and old.title.strip().casefold() == title.strip().casefold()
+                and old.id not in self.protected_ids and newest(new) > newest(old)
+                and not held.intersection([*old.evidence_ids, *new.evidence_ids])
+            )
+
+        additions = []
+        seen = set()
+        for m in sorted(memories, key=newest, reverse=True):
+            key = _card_key(m.project, m.title)
+            pending = bool(held.intersection(m.evidence_ids))
+            archived = self.archived.get((_map_sqlite_memory_kind(m.kind), key), set())
+            if (key, pending) in seen or set(m.evidence_ids) <= archived:
+                continue
+            seen.add((key, pending))
+            matches = by_title[False, key]
+            if matches and not pending:
+                old = matches[0]
+                if (len(matches) != 1 or old.kind != _map_sqlite_memory_kind(m.kind)
+                        or old.body.strip() == m.body.strip() or not may_replace(old, m)):
+                    continue
+                m = m.model_copy(update={"id": old.id, "expected_revision": self.revision[old.id]})
+            additions.append(m)
+
+        changes = []
+        seen.clear()
+        for d in sorted(decisions, key=lambda item: (newest(item), item.valid_at or 0), reverse=True):
+            key = _card_key(d.project, d.topic)
+            if key in seen or set(d.evidence_ids) <= self.archived.get(("decision", key), set()):
+                continue
+            seen.add(key)
+            matches = by_title[True, key]
+            if matches and d.authority == "user_confirmed":
+                old = matches[0]
+                valid = old.valid_at_ms or _parse_date_to_ms(old.as_of, 0)
+                if (len(matches) != 1 or old.body.strip() == d.statement.strip()
+                        or not valid <= (d.valid_at or 0) <= now_ms() or not may_replace(old, d)):
+                    continue
+                d = d.model_copy(update={"supersedes_decision_id": old.id})
+            changes.append(d)
+        return additions, changes
+
+    def accepts_profile(self, conn: sqlite3.Connection, data: UserProfileIn | ProjectProfileIn) -> bool:
+        project = data.project if isinstance(data, ProjectProfileIn) else None
+        kind = "project" if project else "user_profile"
+        cards = [c for c in self.cards if c.kind == kind and c.project == project]
+        if not cards:
+            return not any(
+                k == kind and p == (project or "global").strip().casefold() and set(data.evidence_ids) <= ids
+                for (k, (p, _)), ids in self.archived.items()
+            )
+        card = cards[0]
+        if len(cards) != 1 or card.id in self.protected_ids:
+            return False
+        # Repeating a run cannot renew a focus TTL, promote an older claim
+        # or drop a user's existing sources from the personal profile.
+        if not project and not set(card.evidence_ids).issubset(data.evidence_ids):
+            return False
+
+        def latest(refs):
+            return conn.execute(
+                """SELECT MAX(r.t_start) FROM json_each(?) ids CROSS JOIN raw_events r
+                   WHERE r.id=ids.value AND r.deleted=0""", (json.dumps(refs),),
+            ).fetchone()[0] or 0
+
+        return latest(data.evidence_ids) > latest(card.evidence_ids)
+
+
+def _checkpoint_path_safe(path: Path, root: Path) -> bool:
+    return (
+        not root.is_symlink() and not root.parent.is_symlink()
+        and not path.is_symlink()
+        and path.resolve() == root.resolve() / path.relative_to(root)
+    )
+
+
+def _resume_markdown_files(root: Path) -> dict[Path, str]:
+    """Only claim verified files of an explicitly resumed file-backed run."""
+    if json.loads((root / "plan.json").read_text()).get("storage") != "markdown":
+        raise ValueError("A legacy run cannot resume against Markdown. Prepare a fresh run.")
+    records = {}
+    for path in [root / "final_reduce.json", *(root / "clusters").glob("*/*.json")]:
+        if not _checkpoint_path_safe(path, root) or not path.is_file():
+            continue
+        if path.parent != root and not (
+            re.fullmatch(r"[a-z0-9_\u4e00-\u9fff]{1,40}-[a-f0-9]{12}", path.parent.name)
+            and re.fullmatch(r"(shard_\d{3,}|epoch_\d{2,}|playbook)\.json", path.name)
+        ):
+            continue
+        if path.stat().st_mode & 0o077 or path.stat().st_nlink != 1:
+            raise ValueError("Unsafe Markdown checkpoint permissions")
+        payload = path.read_bytes()
+        data = json.loads(payload)
+        proof = data.pop("_checkpoint", {}) if isinstance(data, dict) else {}
+        if (not isinstance(proof, dict) or not re.fullmatch(r"[a-f0-9]{64}", str(proof.get("input")))
+                or proof.get("output") != digest(data)):
+            raise ValueError("A checkpoint changed outside this run. Prepare a fresh run.")
+        records[path] = hashlib.sha256(payload).hexdigest()
+    return records
+
+
+def _clear_checkpoints(paths: dict[Path, str], root: Path) -> None:
+    """Remove only verified checkpoints of the current completed or invalidated run."""
+    for path, expected in paths.items():
+        with contextlib.suppress(OSError, ValueError):
+            if not _checkpoint_path_safe(path, root) or not path.is_file() or path.stat().st_nlink != 1:
+                continue
+            if hashlib.sha256(path.read_bytes()).hexdigest() == expected:
+                path.unlink()
+
+
+def _snapshot_l3_state(store: HubStore, *, file_first: bool | None = None) -> dict[str, Any]:
     with store._tx(False) as conn:
         ep_counts = {
             str(r["status"]): int(r["cnt"])
             for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM episodes GROUP BY status").fetchall()
         }
+        active = store.markdown_authority
+        if file_first is not None and file_first != active:
+            raise StaleCurationError("Memory storage changed during backfill.")
+        if active:
+            cards = load_active_markdown_cards(store.data_dir, conn=conn)
+            counts = Counter(c.kind for c in cards)
+            toc = memory_root_dir(store.data_dir) / "MEMORY.md"
+            # No copy of card prose in run receipts or historical reports.
+            return {
+                "episodes_by_status": ep_counts,
+                "active_memories_count": sum(
+                    c.kind not in {"decision", "project", "user_profile"} for c in cards
+                ),
+                "active_decisions_count": counts["decision"],
+                "project_profiles_count": counts["project"],
+                "memory_md_lines": len(toc.read_text().splitlines()) if (
+                    not toc.is_symlink() and toc.is_file()
+                ) else 0,
+            }
         at_ms = now_ms()
         mem_rows = conn.execute(
             f"""SELECT id, kind, scope, project, origin, manual_edited, title FROM memories
@@ -1966,14 +2247,9 @@ def _snapshot_l3_state(store: HubStore) -> dict[str, Any]:
             {field: p[field] for field in ("project", "display_name", "summary")} for p in permitted
         ]
         uprof = store.get_user_profile("self", agent=True)
-    from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
-
-    if not store.in_memory and is_markdown_memory_active(store.data_dir):
-        mem_md = memory_root_dir(store.data_dir) / "MEMORY.md"
-    else:
-        mem_md = store.data_dir / "markdown" / "MEMORY.md"
-        if not mem_md.is_file():
-            mem_md = store.data_dir / "before_markdown" / "MEMORY.md"
+    mem_md = store.data_dir / "markdown" / "MEMORY.md"
+    if not mem_md.is_file():
+        mem_md = store.data_dir / "before_markdown" / "MEMORY.md"
     mem_md_lines = (
         len(mem_md.read_text(encoding="utf-8").splitlines())
         if (mem_md.is_file() and not mem_md.is_symlink())
@@ -2237,6 +2513,7 @@ def _validate_cluster_shard_output(
                 "project": cluster_slug,
                 "topic": topic,
                 "statement": stmt,
+                **({"authority": authority(d)} if "authority" in d else {}),
                 "evidence_ids": evs,
             }
         )
@@ -2392,15 +2669,20 @@ def _make_generic_json_caller(
         return _call_oai, f"autodream:openai_compat:{model}"
 
     from .dream_runner import (
+        CLI_RUNNER_ORDER,
         HEADLESS_DREAM_SENTINEL,
         _classify_runner_error,
         _extended_search_path,
         _run_cli_with_model_fallback,
         _unwrap_cli_response_text,
         _which_cli,
+        require_cli_connection,
         resolve_cli_model_for_stage,
     )
 
+    if runner_kind not in CLI_RUNNER_ORDER:
+        raise ValueError("Unknown history runner")
+    require_cli_connection(store.data_dir, runner_kind)
     exe = _which_cli(runner_kind)
     if not exe:
         raise RuntimeError(f"CLI runner `{runner_kind}` not found in PATH")
@@ -2433,7 +2715,9 @@ def _make_generic_json_caller(
             env=env,
             model=light_model,
             effort=light_effort,
+            before_send=lambda: require_cli_connection(store.data_dir, runner_kind),
         )
+        require_cli_connection(store.data_dir, runner_kind)
         if timed_out:
             raise TimeoutError(f"CLI runner `{runner_kind}` timed out")
         if rc != 0:
@@ -2672,46 +2956,46 @@ def _sanitize_backfill_project_parents(
     store: HubStore,
     conn: sqlite3.Connection,
     profiles: list[ProjectProfileIn],
+    *,
+    history: _MarkdownHistory | None = None,
 ) -> list[ProjectProfileIn]:
-    """Strip LLM-selected (or static) parent_project links targeting private-only/withheld projects."""
+    """Resolve aliases and check explicit, configured and retained parent references in one batch."""
     if not profiles:
         return profiles
+    if history is None and store.markdown_authority:
+        history = _MarkdownHistory.read(store, conn)
+    retained = {
+        card.project: profile_view(card).get("parent_project")
+        for card in history.cards if card.kind == "project"
+    } if history else {}
+
+    def resolve(raw: str) -> str:
+        return (store.project_resolver.resolve({"project": raw}) or raw) if raw else ""
+
     candidates: set[str] = set()
-    resolved_parents: dict[str, tuple[str | None, str | None]] = {}
+    parents = []
     for pp in profiles:
-        slug = store.project_resolver.resolve({"project": pp.project}) or pp.project.strip()
-        raw_par = (pp.parent_project or "").strip() if pp.parent_project is not None else ""
-        resolved_par = (
-            (store.project_resolver.resolve({"project": raw_par}) or raw_par)
-            if raw_par
-            else None
-        )
-        static_raw = store.project_resolver.parent_of(slug)
-        static_par = (
-            (store.project_resolver.resolve({"project": static_raw}) or static_raw)
-            if static_raw
-            else None
-        )
-        resolved_parents[pp.project] = (resolved_par, static_par)
-        for cand in (raw_par, resolved_par, static_raw, static_par):
-            if cand:
-                candidates.add(cand)
-    hidden = withheld_project_refs(conn, candidates) if candidates else set()
-    if not hidden:
-        return profiles
-    sanitized: list[ProjectProfileIn] = []
-    for pp in profiles:
-        resolved_par, static_par = resolved_parents[pp.project]
-        raw_par = (pp.parent_project or "").strip() if pp.parent_project is not None else ""
-        if (raw_par and raw_par in hidden) or (resolved_par and resolved_par in hidden):
-            # Prefer a visible static parent; otherwise pass "" (not None) so
-            # store.upsert_project_profile will not re-populate a withheld static parent.
-            fallback_par = static_par if (static_par and static_par not in hidden) else ""
-            sanitized.append(pp.model_copy(update={"parent_project": fallback_par}))
-        elif pp.parent_project is None and static_par and static_par in hidden:
-            sanitized.append(pp.model_copy(update={"parent_project": ""}))
-        else:
-            sanitized.append(pp)
+        slug = resolve(pp.project.strip())
+        configured = store.project_resolver.parent_of(slug) or ""
+        parent = pp.parent_project
+        if parent is None:
+            parent = configured or retained.get(slug) or ""
+        raw = parent.strip()
+        # Keep each proposal independent even for repeated child slugs.
+        names = (raw, resolve(raw), configured, resolve(configured))
+        parents.append(names)
+        candidates.update(name for name in names if name)
+    hidden = withheld_project_refs(
+        conn, candidates, markdown_withheld=history.withheld_projects if history else None,
+    )
+    sanitized = []
+    for pp, (raw, resolved, configured, fallback) in zip(profiles, parents, strict=True):
+        if raw in hidden or resolved in hidden:
+            # An explicit empty value prevents both static and file fallback.
+            if configured in hidden or fallback in hidden:
+                fallback = ""
+            pp = pp.model_copy(update={"parent_project": fallback})
+        sanitized.append(pp)
     return sanitized
 
 
@@ -2719,6 +3003,8 @@ def _sanitize_backfill_user_profile_focus(
     store: HubStore,
     conn: sqlite3.Connection,
     profile: UserProfileIn | None,
+    *,
+    history: _MarkdownHistory | None = None,
 ) -> UserProfileIn | None:
     """Drop LLM-selected dynamic_focus entries linked to private-only/withheld projects."""
     if profile is None or not profile.dynamic_focus:
@@ -2730,7 +3016,11 @@ def _sanitize_backfill_user_profile_focus(
             resolved = store.project_resolver.resolve({"project": raw}) or raw
             focus_slugs.add(raw)
             focus_slugs.add(resolved)
-    hidden = withheld_project_refs(conn, focus_slugs) if focus_slugs else set()
+    if history is None and store.markdown_authority:
+        history = _MarkdownHistory.read(store, conn)
+    hidden = withheld_project_refs(
+        conn, focus_slugs, markdown_withheld=history.withheld_projects if history else None,
+    )
     if not hidden:
         return profile
     kept = [
@@ -3175,11 +3465,14 @@ def run_historical_dream_backfill(
     llm_caller: Callable[[str, str, int], tuple[dict[str, Any], dict[str, int]]] | None = None,
 ) -> dict[str, Any]:
     """Run 3-in-1 Project-Clustered Chronological Map-Reduce + Wiki-v6 Historical AutoDream."""
+    from . import delivery
     from .dream_runner import (
+        VALID_RUNNER_MODES,
         DreamRunLock,
         detect_dream_runners,
         load_dream_config,
         local_calendar_day_bounds_ms,
+        model_input_scope,
     )
 
     if mode not in {"rebuild", "incremental"}:
@@ -3197,7 +3490,6 @@ def run_historical_dream_backfill(
         or max_shards is not None
         or max_episodes is not None
     )
-    full_replacement = mode == "rebuild" and not limited
     if max_shards is not None and max_shards <= 0:
         raise ValueError("max_shards must be positive")
     if max_episodes is not None and max_episodes <= 0:
@@ -3210,13 +3502,24 @@ def run_historical_dream_backfill(
         selected_runner = (runner_override or "custom_caller").strip().lower()
     else:
         req_runner = (runner_override or "").strip().lower()
-        if req_runner:
+        # A preview can carry a label without resolving or launching a runner.
+        if not dry_run and req_runner and req_runner not in VALID_RUNNER_MODES:
+            raise ValueError("Unknown history runner")
+        if req_runner and req_runner != "auto":
             selected_runner = req_runner
         elif dry_run:
             selected_runner = "preview"
         else:
             det = detect_dream_runners(store.data_dir, config=cfg)
             selected_runner = det["active_runner"]
+
+    input_route = "custom" if llm_caller is not None else selected_runner
+    with model_input_scope(input_route, cfg):
+        external = delivery.is_external()
+    # A model with a narrower audience receives an additive slice. It cannot
+    # prune the rest of the library, rewrite profiles or triage other sessions.
+    limited = limited or external
+    full_replacement = mode == "rebuild" and not limited
 
     # Hard security guard: `local_only` data MUST NEVER leave the machine to cloud APIs
     if allow_local_only and not dry_run and llm_caller is None:
@@ -3244,6 +3547,14 @@ def run_historical_dream_backfill(
             "message": "Voice Fast-Path 正在运行中，请稍后重试",
         }
 
+    # Explicit runner overrides select among connected clients and do not create a connection.
+    if not dry_run and llm_caller is None:
+        from .dream_runner import require_cli_connection
+
+        require_cli_connection(store.data_dir, selected_runner)
+        if selected_runner == "manual":
+            return {"ok": False, "status": "skipped_unconnected", "message": "请先在「接入 AI」中连接整理助手"}
+
     lock = DreamRunLock(store.data_dir, run_key=run_key, max_stale_seconds=3600)
     if not dry_run and not lock.acquire():
         return {"ok": False, "status": "locked", "run_key": run_key, "message": "另一个 AutoDream 整理任务正在运行中"}
@@ -3261,8 +3572,15 @@ def run_historical_dream_backfill(
 
     run_id: str | None = None
     applied = False
+    checkpoints: dict[Path, str] = {}
     try:
-        before_snapshot = _snapshot_l3_state(store)
+        file_first = store.markdown_authority
+        if resume and not dry_run:
+            if file_first:
+                checkpoints.update(_resume_markdown_files(run_dir))
+            elif json.loads((run_dir / "plan.json").read_text()).get("storage") == "markdown":
+                raise ValueError("A Markdown run cannot resume against legacy tables.")
+        before_snapshot = _snapshot_l3_state(store, file_first=file_first)
 
         # Stage 0: Privacy-tainted & voice-swallowed episode repair + project hygiene + ambient noise triage + Wiki-v6 prescreen
         tainted_repair_stats: dict[str, Any] = {}
@@ -3287,7 +3605,7 @@ def run_historical_dream_backfill(
                         break
 
         prescreen: dict[str, Any] = {}
-        if not store.in_memory and store.db_path.is_file():
+        if not external and not store.in_memory and store.db_path.is_file():
             with contextlib.suppress(Exception):
                 prescreen = run_stage1_prescreen(store.db_path, as_of_date=today_str)
 
@@ -3296,32 +3614,23 @@ def run_historical_dream_backfill(
             for q in ((prescreen.get("project_membership_gate") or {}).get("qualified_projects") or [])
             if q.get("project")
         }
-        from .md_memory_bridge import is_markdown_memory_active, load_active_markdown_cards
-
-        existing_profile_slugs = {
+        project_hierarchy = {} if external else store.project_resolver.hierarchy_map()
+        existing_profile_slugs = set() if external else {
             str(pp["project"]).strip().lower()
             for pp in store.list_project_profiles(agent=True)
             if pp.get("project")
         }
-        if not store.in_memory and is_markdown_memory_active(store.data_dir):
-            with store._tx(False) as _pconn:
-                md_proj_cards = load_active_markdown_cards(
-                    store.data_dir,
-                    kind="project",
-                    allow_local_only=allow_local_only,
-                    conn=_pconn,
-                )
-            existing_profile_slugs = {
-                str(c.project).strip().lower() for c in md_proj_cards if c.project
-            }
 
         # Stage 1: Load eligible shareable episodes (with event-level safety for legacy mixed episodes)
         status_clause = (
             "status IN ('pending_curation', 'curated')" if mode == "rebuild" else "status = 'pending_curation'"
         )
+        # Even a trusted local runner cannot write private inputs into a
+        # shareable Markdown card. Keep that data outside the synthesis.
+        include_private = allow_local_only and not file_first and not external
         priv_clause = (
             ""
-            if allow_local_only
+            if include_private
             else (
                 "(privacy_tier != 'local_only' OR EXISTS ("
                 "SELECT 1 FROM episode_events ee JOIN raw_events r ON r.id = ee.raw_id "
@@ -3351,17 +3660,17 @@ def run_historical_dream_backfill(
         ev_ts_map: dict[str, int] = {}
         vault_receipts: list[dict[str, Any]] = []
 
-        with store._tx(False) as conn:
+        with model_input_scope(input_route, cfg), store._tx(False) as conn:
             ep_rows = conn.execute(
                 f"""SELECT id, title, project, primary_source, t_start, t_end, status, created_at, privacy_tier, revision
                     FROM episodes
-                    WHERE {where_sql}
+                    WHERE {where_sql} AND {delivery.eligible_episode_sql()}
                     ORDER BY COALESCE(t_start, created_at) ASC, id ASC""",
                 params,
             ).fetchall()
 
             def _pack_episode_row(ep: Any) -> bool:
-                raw_rows = curation_rows(conn, ep["id"], allow_local_only=allow_local_only)
+                raw_rows = curation_rows(conn, ep["id"], allow_local_only=include_private)
                 # Session boundaries can straddle the requested day.
                 if since_ms is not None or until_ms is not None:
                     raw_rows = [
@@ -3454,183 +3763,114 @@ def run_historical_dream_backfill(
                     "snippet": pointer["snippet"],
                 })
 
-            inventory_at = now_ms()
-            preserved_manual_rows = (
-                conn.execute(
-                    """SELECT id, kind, scope, project, title, body
-                       FROM memories
-                       WHERE deleted = 0 AND privacy_tier != 'local_only'
-                         AND (manual_edited = 1 OR origin = 'manual')
-                       ORDER BY updated_at DESC"""
-                ).fetchall()
-                if preserve_manual
-                else []
-            )
-            preserved_manual_list = [
-                {
-                    "id": str(r["id"]),
-                    "kind": str(r["kind"]),
-                    "scope": str(r["scope"]),
-                    "project": r["project"],
-                    "title": str(r["title"]),
-                    "body": _clean_excerpt(str(r["body"] or ""), 240),
-                }
-                for r in preserved_manual_rows if derivative_allowed(conn, "memory", r["id"])
-            ]
-
-            prior_mems: list[dict[str, Any]] = []
-            for mr in conn.execute(
-                f"""SELECT id, kind, scope, project, title, body, created_at, revision
-                   FROM memories
-                   WHERE {_current_memory_sql(inventory_at)}
-                     AND COALESCE(manual_edited, 0) = 0 AND COALESCE(origin, 'curated') != 'manual'
-                   ORDER BY updated_at DESC LIMIT 60"""
-            ).fetchall():
-                mevs = [
-                    str(er[0])
-                    for er in conn.execute(
-                        """SELECT me.raw_id FROM memory_evidence me
-                           JOIN raw_events r ON r.id = me.raw_id
-                           WHERE me.memory_id = ? AND r.deleted = 0 AND r.privacy_tier != 'local_only'""",
-                        (mr["id"],),
-                    ).fetchall()
-                ]
-                if mevs:
-                    all_valid_ev_ids.update(mevs)
-                    prior_mems.append(
-                        {
-                            "id": str(mr["id"]),
-                            "revision": mr["revision"],
-                            "date": _format_date_local(int(mr["created_at"] or 0)),
-                            "kind": str(mr["kind"]),
-                            "scope": str(mr["scope"]),
-                            "project": mr["project"],
-                            "title": _clean_excerpt(str(mr["title"] or ""), 140),
-                            "body": _clean_excerpt(str(mr["body"] or ""), 400),
-                            "evidence_ids": mevs,
-                        }
-                    )
-            prior_decs: list[dict[str, Any]] = []
-            for dr in conn.execute(
-                f"""SELECT id, project, topic, statement, valid_at
-                   FROM decisions
-                   WHERE status = 'active' AND {_current_decision_sql(inventory_at)}
-                   ORDER BY valid_at DESC LIMIT 40"""
-            ).fetchall():
-                devs = [
-                    str(er[0])
-                    for er in conn.execute(
-                        """SELECT de.raw_id FROM decision_evidence de
-                           JOIN raw_events r ON r.id = de.raw_id
-                           WHERE de.decision_id = ? AND r.deleted = 0 AND r.privacy_tier != 'local_only'""",
-                        (dr["id"],),
-                    ).fetchall()
-                ]
-                if devs:
-                    all_valid_ev_ids.update(devs)
-                    prior_decs.append(
-                        {
-                            "date": _format_date_local(int(dr["valid_at"] or 0)),
-                            "project": str(dr["project"]),
-                            "topic": str(dr["topic"]),
-                            "statement": _clean_excerpt(str(dr["statement"] or ""), 400),
-                            "evidence_ids": devs,
-                        }
-                    )
-            profile_rows = visible_profiles(
-                conn, conn.execute("SELECT * FROM project_profiles ORDER BY project").fetchall()
-            )
-            prior_profiles = [
-                {
-                    "project": str(pr["project"]),
-                    "display_name": str(pr["display_name"]),
-                    "summary": _clean_excerpt(str(pr["summary"] or ""), 300),
-                }
-                for pr in profile_rows if json.loads(pr["evidence_ids_json"])
-            ]
-            if not store.in_memory and is_markdown_memory_active(store.data_dir):
-                md_cards = load_active_markdown_cards(
-                    store.data_dir,
-                    allow_local_only=allow_local_only,
-                    conn=conn,
+            history = _MarkdownHistory.read(store, conn) if file_first else None
+            if history:
+                (preserved_manual_list, prior_mems, prior_decs,
+                 prior_profiles, guard_refs) = history.prompt(
+                    today=today_str, preserve_manual=preserve_manual and not limited,
                 )
-                # Always validate Markdown card evidence_ids against live non-deleted, non-vault raw_events
-                # (including under allow_local_only=True) so stale/vault/nonexistent IDs never enter all_valid_ev_ids.
-                raw_md_ev_candidates = sorted(
+                for prior in [*prior_mems, *prior_decs]:
+                    all_valid_ev_ids.update(prior["evidence_ids"])
+            else:
+                inventory_at = now_ms()
+                preserved_manual_rows = (
+                    conn.execute(
+                        """SELECT id, kind, scope, project, title, body
+                           FROM memories
+                           WHERE deleted = 0 AND privacy_tier != 'local_only'
+                             AND (manual_edited = 1 OR origin = 'manual')
+                           ORDER BY updated_at DESC"""
+                    ).fetchall()
+                    if preserve_manual and not external
+                    else []
+                )
+                preserved_manual_list = [
                     {
-                        str(e).strip()
-                        for card in md_cards
-                        for e in (card.evidence_ids or ())
-                        if str(e).strip()
+                        "id": str(r["id"]),
+                        "kind": str(r["kind"]),
+                        "scope": str(r["scope"]),
+                        "project": r["project"],
+                        "title": str(r["title"]),
+                        "body": _clean_excerpt(str(r["body"] or ""), 240),
                     }
-                )
-                valid_md_ev_ids: set[str] = set()
-                if raw_md_ev_candidates:
-                    priv_filter = "" if allow_local_only else "AND r.privacy_tier IN ('shareable', 'redacted')"
-                    valid_md_ev_ids = {
-                        str(r[0])
-                        for r in conn.execute(
-                            f"""SELECT r.id FROM json_each(?) x CROSS JOIN raw_events r
-                                WHERE r.id = x.value AND r.deleted = 0
-                                  AND r.source != 'vault' COLLATE NOCASE AND r.source NOT LIKE 'vault.%'
-                                  AND (r.valid_until IS NULL OR r.valid_until > ?)
-                                  {priv_filter}""",
-                            (json.dumps(raw_md_ev_candidates), now_ms()),
+                    for r in preserved_manual_rows if derivative_allowed(conn, "memory", r["id"])
+                ]
+
+                prior_mems: list[dict[str, Any]] = []
+                for mr in conn.execute(
+                    f"""SELECT id, kind, scope, project, title, body, created_at, revision
+                       FROM memories
+                       WHERE {_current_memory_sql(inventory_at)}
+                         AND COALESCE(manual_edited, 0) = 0 AND COALESCE(origin, 'curated') != 'manual'
+                       ORDER BY updated_at DESC LIMIT 60"""
+                ).fetchall():
+                    mevs = [
+                        str(er[0])
+                        for er in conn.execute(
+                            """SELECT me.raw_id FROM memory_evidence me
+                               JOIN raw_events r ON r.id = me.raw_id
+                               WHERE me.memory_id = ? AND r.deleted = 0 AND r.privacy_tier != 'local_only'""",
+                            (mr["id"],),
                         ).fetchall()
-                    }
-                sql_mem_map = {m["id"]: m for m in prior_mems}
-                md_prior_mems: list[dict[str, Any]] = []
-                md_prior_decs: list[dict[str, Any]] = []
-                md_prior_profiles: list[dict[str, Any]] = []
-                for card in md_cards:
-                    card_evs = [
-                        e
-                        for e in (str(x).strip() for x in card.evidence_ids)
-                        if e and e in valid_md_ev_ids
                     ]
-                    if card_evs:
-                        all_valid_ev_ids.update(card_evs)
-                    if card.kind == "decision":
-                        md_prior_decs.append(
+                    if mevs:
+                        all_valid_ev_ids.update(mevs)
+                        prior_mems.append(
                             {
-                                "date": card.as_of or today_str,
-                                "project": str(card.project or "global"),
-                                "topic": card.title,
-                                "statement": _clean_excerpt(card.body or card.summary, 400),
-                                "evidence_ids": card_evs,
+                                "id": str(mr["id"]),
+                                "revision": mr["revision"],
+                                "date": _format_date_local(int(mr["created_at"] or 0)),
+                                "kind": str(mr["kind"]),
+                                "scope": str(mr["scope"]),
+                                "project": mr["project"],
+                                "title": _clean_excerpt(str(mr["title"] or ""), 140),
+                                "body": _clean_excerpt(str(mr["body"] or ""), 400),
+                                "evidence_ids": mevs,
                             }
                         )
-                    elif card.kind == "project" and card.project:
-                        md_prior_profiles.append(
+                prior_decs: list[dict[str, Any]] = []
+                for dr in conn.execute(
+                    f"""SELECT id, project, topic, statement, valid_at
+                       FROM decisions
+                       WHERE status = 'active' AND {_current_decision_sql(inventory_at)}
+                       ORDER BY valid_at DESC LIMIT 40"""
+                ).fetchall():
+                    devs = [
+                        str(er[0])
+                        for er in conn.execute(
+                            """SELECT de.raw_id FROM decision_evidence de
+                               JOIN raw_events r ON r.id = de.raw_id
+                               WHERE de.decision_id = ? AND r.deleted = 0 AND r.privacy_tier != 'local_only'""",
+                            (dr["id"],),
+                        ).fetchall()
+                    ]
+                    if devs:
+                        all_valid_ev_ids.update(devs)
+                        prior_decs.append(
                             {
-                                "project": card.project,
-                                "display_name": card.title or card.project,
-                                "summary": _clean_excerpt(card.summary or card.body, 300),
+                                "date": _format_date_local(int(dr["valid_at"] or 0)),
+                                "project": str(dr["project"]),
+                                "topic": str(dr["topic"]),
+                                "statement": _clean_excerpt(str(dr["statement"] or ""), 400),
+                                "evidence_ids": devs,
                             }
                         )
-                    elif card.kind != "user_profile" and card.rel_path != "user/profile.md":
-                        sql_m = sql_mem_map.get(card.id)
-                        md_prior_mems.append(
-                            {
-                                "id": card.id,
-                                "revision": sql_m["revision"] if sql_m else None,
-                                "date": card.as_of or today_str,
-                                "kind": card.kind,
-                                "scope": card.scope,
-                                "project": card.project,
-                                "title": _clean_excerpt(card.title, 140),
-                                "body": _clean_excerpt(card.body or card.summary, 400),
-                                "evidence_ids": card_evs,
-                            }
-                        )
-                prior_mems = md_prior_mems[:60]
-                prior_decs = md_prior_decs[:40]
-                prior_profiles = md_prior_profiles
-            guard_refs = {e for pr in profile_rows for e in json.loads(pr["evidence_ids_json"])}
-            for m in preserved_manual_list:
-                guard_refs.update(row[0] for row in conn.execute(
-                    "SELECT raw_id FROM memory_evidence WHERE memory_id=?", (m["id"],)
-                ))
+                profile_rows = visible_profiles(
+                    conn, conn.execute("SELECT * FROM project_profiles ORDER BY project").fetchall()
+                )
+                prior_profiles = [
+                    {
+                        "project": str(pr["project"]),
+                        "display_name": str(pr["display_name"]),
+                        "summary": _clean_excerpt(str(pr["summary"] or ""), 300),
+                    }
+                    for pr in profile_rows if json.loads(pr["evidence_ids_json"])
+                ]
+                guard_refs = {e for pr in profile_rows for e in json.loads(pr["evidence_ids_json"])}
+                for m in preserved_manual_list:
+                    guard_refs.update(row[0] for row in conn.execute(
+                        "SELECT raw_id FROM memory_evidence WHERE memory_id=?", (m["id"],)
+                    ))
             revisions = evidence_revisions(conn, all_valid_ev_ids | guard_refs)
 
         # Project/Domain-first clustering BEFORE sharding (FrontierMemory v3)
@@ -3638,7 +3878,7 @@ def run_historical_dream_backfill(
             episodes_packed,
             qualified_projects=qualified_proj_set,
             existing_profile_slugs=existing_profile_slugs,
-            resolver_apply_alias=store.project_resolver.apply_alias,
+            resolver_apply_alias=(lambda slug: slug) if external else store.project_resolver.apply_alias,
             max_clusters=24,
         )
 
@@ -3713,7 +3953,7 @@ def run_historical_dream_backfill(
             "mode": mode,
             "runner_kind": selected_runner,
             "preserve_manual": preserve_manual,
-            "replacement_scope": "full" if full_replacement else "additive",
+            "replacement_scope": ("matched" if file_first else "full") if full_replacement else "additive",
             "planned_episodes": sum(len(sh) for shs in cluster_shards.values() for sh in shs),
             "sources_selected": sources_selected,
             "preserved_manual_count": len(preserved_manual_list),
@@ -3730,14 +3970,18 @@ def run_historical_dream_backfill(
             "outcomes": dict(outcome_counts),
             "communication_fingerprint": prescreen.get("communication_fingerprint") or {},
             "tainted_episodes_repair": tainted_repair_stats,
-            "project_hierarchy": store.project_resolver.hierarchy_map(),
+            "project_hierarchy": project_hierarchy,
             "reconcile_projects": reconcile_stats,
         }
 
+        if history:
+            plan_summary["storage"] = "markdown"
+            plan_summary["includes_local_only"] = False
         if dry_run:
             return {"ok": True, "status": "dry_run", "plan": plan_summary, "before": before_snapshot}
 
         if not cluster_shards:
+            _clear_checkpoints(checkpoints, run_dir)
             return {
                 "ok": True,
                 "status": "skipped_empty",
@@ -3791,7 +4035,11 @@ def run_historical_dream_backfill(
         )
         run_id = str(run_row["id"])
         atomic_write_json(run_dir / "before_snapshot.json", before_snapshot, mode=0o600)
-        atomic_write_json(run_dir / "plan.json", plan_summary, mode=0o600)
+        plan_log = {
+            "run_key": run_key, "storage": "markdown",
+            **aggregate_report({"plan": plan_summary})["plan"],
+        } if history else plan_summary
+        atomic_write_json(run_dir / "plan.json", plan_log, mode=0o600)
 
         usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "thoughts_tokens": 0, "cached_tokens": 0}
         usage_lock = threading.Lock()
@@ -3802,9 +4050,42 @@ def run_historical_dream_backfill(
             "project": vertex_project, "allow_local_only": allow_local_only,
             "mode": mode, "preserve_manual": preserve_manual,
         })
+        if history:
+            route = digest(["file-history-v1", route, history.version, revisions, episode_revisions])
+
+        def _recheck(episodes: list[dict] | None = None) -> None:
+            if not history:
+                return
+            if not store.markdown_authority:
+                raise StaleCurationError("Memory storage changed during inference.")
+            refs, versions = revisions, episode_revisions
+            if episodes is not None:
+                refs = {s["id"]: revisions[s["id"]] for ep in episodes for s in ep["samples"]}
+                versions = {ep["id"]: episode_revisions[ep["id"]] for ep in episodes}
+            with model_input_scope(input_route, cfg), store._tx() as conn:
+                check_curation_inputs(conn, evidence=refs, episodes=versions)
+                if episodes is None:
+                    history.verify(store, conn)
+
+        def _check_checkpoint(path: Path) -> None:
+            if history and (not _checkpoint_path_safe(path, run_dir) or (
+                path.exists() and (
+                    not path.is_file() or path.stat().st_nlink != 1 or path.stat().st_mode & 0o077
+                    or checkpoints.get(path) != hashlib.sha256(path.read_bytes()).hexdigest()
+                )
+            )):
+                raise StaleCurationError("Checkpoint changed during inference.")
+
+        def _record(path: Path, inputs: str, data: dict) -> None:
+            _check_checkpoint(path)
+            write_checkpoint(path, inputs, data)
+            if history:
+                with usage_lock:
+                    checkpoints[path] = hashlib.sha256(path.read_bytes()).hexdigest()
 
         def _cached(path: Path, inputs: str) -> dict | None:
             nonlocal reused_checkpoints
+            _check_checkpoint(path)
             found = read_checkpoint(path, inputs, resume=resume)
             if found is not None:
                 with usage_lock:
@@ -3854,6 +4135,7 @@ def run_historical_dream_backfill(
             signature = digest(["reviewed-episodes-v2", route, map_sys_prompt, shard_md, ep_ev_map])
             if (prior := _cached(ckpt, signature)) is not None:
                 return c_slug, idx_1, prior
+            _recheck(ep_list)
             try:
                 parsed, u = caller(map_sys_prompt, shard_md, 24576)
                 _add_usage(u)
@@ -3888,7 +4170,7 @@ def run_historical_dream_backfill(
                 "episode_count": len(ep_list),
                 **validated,
             }
-            write_checkpoint(ckpt, signature, record)
+            _record(ckpt, signature, record)
             return c_slug, idx_1, record
 
         eff_workers = (
@@ -3945,6 +4227,7 @@ def run_historical_dream_backfill(
                 }
 
         def _reduce_one_cluster(c_slug: str) -> tuple[str, dict[str, Any]]:
+            cluster_episodes = [ep for shard in cluster_shards[c_slug] for ep in shard]
             c_dir = clusters_dir / f"{_safe_filename_slug(c_slug, 40)}-{digest(c_slug)[:12]}"
             ckpt = c_dir / "playbook.json"
             ordered_shards = [shard_by_cluster[c_slug][i] for i in sorted(shard_by_cluster[c_slug])]
@@ -3969,10 +4252,10 @@ def run_historical_dream_backfill(
                 }
 
             # 2-level chronological Epoch Reduce for very large clusters (>16 shards, e.g. global or multi-month projects)
+            epoch_outs: list[dict[str, Any]] = []
             if len(ordered_shards) > 16:
                 bucket_sz = max(10, (len(ordered_shards) + 5) // 6)
                 buckets = [ordered_shards[i : i + bucket_sz] for i in range(0, len(ordered_shards), bucket_sz)]
-                epoch_outs: list[dict[str, Any]] = []
                 for b_idx, b_shards in enumerate(buckets, 1):
                     ep_ckpt = c_dir / f"epoch_{b_idx:02d}.json"
                     ep_payload = {
@@ -3992,6 +4275,7 @@ def run_historical_dream_backfill(
                         epoch_outs.append(prior_epoch)
                         continue
                     epoch_failed = False
+                    _recheck(cluster_episodes)
                     try:
                         ep_parsed, ep_u = caller(reduce_sys_prompt, json.dumps(ep_payload, ensure_ascii=False), 24576)
                         _add_usage(ep_u)
@@ -4020,7 +4304,7 @@ def run_historical_dream_backfill(
                             "user_focus_hints": [f for s in b_shards for f in (s.get("user_focus_hints") or [])][-6:],
                         }
                     if not epoch_failed:
-                        write_checkpoint(ep_ckpt, epoch_signature, ep_rec)
+                        _record(ep_ckpt, epoch_signature, ep_rec)
                     epoch_outs.append(ep_rec)
 
                 payload = {
@@ -4054,6 +4338,7 @@ def run_historical_dream_backfill(
                 if c_slug == PERSONAL_MULTICHANNEL_CLUSTER
                 else _CLUSTER_REDUCE_SYSTEM_PROMPT
             )
+            _recheck(cluster_episodes)
             try:
                 parsed, u = caller(final_cluster_reduce_prompt, json.dumps(redact_agent_payload(payload), ensure_ascii=False), 24576)
                 _add_usage(u)
@@ -4078,7 +4363,13 @@ def run_historical_dream_backfill(
                     "fallback": True,
                 }
             if not cluster_failed:
-                write_checkpoint(ckpt, signature, out)
+                # Epoch decisions may be rephrased or stripped of labels in
+                # the cluster output. Keep their source restrictions on retry.
+                out["_epoch_decisions"] = [
+                    {"authority": label, "evidence_ids": [ref]}
+                    for ref, label in review_sources(epoch_outs, all_valid_ev_ids).items()
+                ]
+                _record(ckpt, signature, out)
             return c_slug, out
 
         if multi_clusters:
@@ -4123,11 +4414,13 @@ def run_historical_dream_backfill(
                 )
 
         # Stage 3: Global Bi-Temporal Anti-Rot Reduce + Wiki-v6 Synthesis
+        if store.markdown_authority != file_first:
+            raise StaleCurationError("Memory storage changed during inference.")
         pending_annotations = [] if limited else eligible_annotations(store, 30)
         global_reduce_payload = {
             "as_of_date": today_str,
             "mode": mode,
-            "project_hierarchy": store.project_resolver.hierarchy_map(),
+            "project_hierarchy": project_hierarchy,
             "stage1_prescreen": {
                 "communication_fingerprint": prescreen.get("communication_fingerprint") or {},
                 "channels": prescreen.get("channels") or {},
@@ -4183,6 +4476,7 @@ def run_historical_dream_backfill(
         sys.stderr.flush()
         global_reduce_payload = redact_agent_payload(global_reduce_payload)
         final_signature = digest([route, _GLOBAL_REDUCE_SYSTEM_PROMPT, global_reduce_payload])
+        _recheck()
         final_raw = _cached(final_ckpt, final_signature)
         if final_raw is None:
             final_raw, u_fin = caller(
@@ -4191,12 +4485,14 @@ def run_historical_dream_backfill(
                 65536,
             )
             _add_usage(u_fin)
-            write_checkpoint(final_ckpt, final_signature, final_raw)
+            _record(final_ckpt, final_signature, final_raw)
 
         # Verify & evidence-ground all Stage-3 outputs strictly against non-local_only IDs
         allowed_kinds = {"preference", "fact", "commitment", "workflow", "person"}
         with store._tx(False) as conn:
-            review_bound = review_bound_sources(conn, all_valid_ev_ids)
+            if store.markdown_authority != file_first:
+                raise StaleCurationError("Memory storage changed during inference.")
+            review_bound = store.review_sources(conn, all_valid_ev_ids)
             notes = spoken_notes(conn, all_valid_ev_ids)
             calendar_conflicts, blocked_changes = draft_date_conflicts(conn, final_raw, all_valid_ev_ids)
         held = calendar_conflicts | tentative_evidence(final_raw, all_valid_ev_ids, review_bound=review_bound)
@@ -4212,7 +4508,13 @@ def run_historical_dream_backfill(
         # paraphrase nor a generic profile, wiki or replacement has that scope.
         proposed = held
         held = proposed | blocked_changes
-        promotable = all_valid_ev_ids - rejected - held - review_bound - notes.keys()
+        decision_refs = all_valid_ev_ids - rejected - held - review_bound - notes.keys()
+        suggested = review_sources([
+            final_raw, *cluster_playbooks.values(),
+            *(shard for group in shard_by_cluster.values() for shard in group.values()),
+        ], all_valid_ev_ids)
+        held.update(suggested)
+        promotable = decision_refs - suggested.keys()
         partial_synthesis = bool(held) or bool(notes and any(
             notes.keys() & set(citations(item, all_valid_ev_ids))
             for group in ("decisions", "superseded_decisions", "project_profiles", "user_profile", "wiki_cards")
@@ -4224,6 +4526,8 @@ def run_historical_dream_backfill(
             if not isinstance(m, dict):
                 continue
             evs = citations(m, all_valid_ev_ids)
+            if suggested.keys() & set(evs):
+                continue
             title = str(m.get("title") or "").strip()
             body = str(m.get("body") or "").strip()
             if not evs or not title or not body:
@@ -4260,10 +4564,13 @@ def run_historical_dream_backfill(
         for d in final_raw.get("decisions") or []:
             if not isinstance(d, dict):
                 continue
-            evs = citations(d, promotable)
+            evs = citations(d, decision_refs)
             topic = str(d.get("topic") or "").strip()
             stmt = str(d.get("statement") or "").strip()
             if not evs or rejected.intersection(evs) or not topic or not stmt:
+                continue
+            label = least_authority(suggested[e] for e in evs if e in suggested)
+            if label != "user_confirmed" and not history:
                 continue
             proj_raw = str(d.get("project") or "global").strip()
             proj = (
@@ -4278,6 +4585,7 @@ def run_historical_dream_backfill(
                     project=proj,
                     topic=topic[:140],
                     statement=stmt[:800],
+                    authority=label,
                     valid_at=valid_at,
                     evidence_ids=evs,
                 )
@@ -4357,7 +4665,9 @@ def run_historical_dream_backfill(
                     updated_by=curator_agent,
                 )
 
-        if not final_memories_in and not final_decisions_in:
+        if not final_memories_in and not final_decisions_in and not (
+            history and suggested and review_bound.issuperset(suggested)
+        ):
             raise RuntimeError("Global Reduce produced zero evidence-verified memories or decisions; aborting before mutating DB")
 
         reviewed = {r["id"]: r["revision"] for r in prior_mems if r.get("revision") is not None}
@@ -4367,75 +4677,96 @@ def run_historical_dream_backfill(
             s for s in final_raw.get("keep_profile_slugs") or [] if isinstance(s, str)
         )
 
+        if llm_caller is None:
+            require_cli_connection(store.data_dir, selected_runner)
+
         # Only the database mutation belongs in this short transaction. Never hold
         # a writer lock across model calls, file generation or validation work.
         with store.batch_write():
-            with store._tx(False) as conn:
+            with model_input_scope(input_route, cfg), store._tx(False) as conn:
+                if store.markdown_authority != file_first:
+                    raise StaleCurationError("Memory storage changed during inference.")
+                if history:
+                    history.verify(store, conn, commit=True)
                 check_curation_inputs(conn, evidence=revisions, episodes=episode_revisions)
-                if review_bound_sources(conn, all_valid_ev_ids) != review_bound:
-                    raise RuntimeError("Memory review changed during reconciliation. Prepare a fresh run.")
+                if store.review_sources(conn, all_valid_ev_ids) != review_bound:
+                    raise StaleCurationError("Memory review changed during reconciliation. Prepare a fresh run.")
             # Stage 4: Clean Atomic Commit (zero phantom retracted decisions!)
             replaced_memories_n = 0
             replaced_profiles_n = 0
-            old_mem_ids: list[str] = []
-            # A rebuild with unconfirmed suggestions cannot infer that omitted
-            # inventory has become obsolete. Only insert independent findings.
-            if full_replacement and not partial_synthesis:
+            if history:
+                initial_count = len(final_memories_in)
                 with store._tx(False) as conn:
-                    if preserve_manual:
-                        # Never prune a row the model could not see (e.g. beyond
-                        # the inventory limit) or one that changed while it worked.
-                        old_mem_ids = [
-                            str(r["id"]) for r in conn.execute(
-                                """SELECT id, revision FROM memories
-                                   WHERE deleted=0 AND privacy_tier!='local_only'
-                                     AND COALESCE(manual_edited,0)=0 AND COALESCE(origin,'curated')!='manual'"""
-                            )
-                            if r["id"] not in keep_memory_ids and reviewed.get(r["id"]) == r["revision"]
-                        ]
-                    else:
-                        old_mem_ids = [
-                            str(r[0])
-                            for r in conn.execute(
-                                "SELECT id FROM memories WHERE deleted = 0 AND privacy_tier != 'local_only'"
-                            ).fetchall()
-                        ]
-
-            # Deduplicate incoming memories against retained active rows (excluding `old_mem_ids`
-            # slated for replacement) and open `needs_review=1` cards BEFORE deleting `old_mem_ids`,
-            # so dedup shrinking to empty can never wipe existing memories without replacements.
-            with store._tx(False) as conn:
-                final_memories_in, skipped_duplicate_memories, review_merges = _dedupe_incoming_memories(
-                    conn,
-                    final_memories_in,
-                    excluded_ids=set(old_mem_ids),
-                    now_t=now_t,
-                    allow_local_only=allow_local_only,
-                    held=held,
-                    review_bound=review_bound,
-                )
-            merged_needs_review_n = 0
-            if review_merges:
-                with store._tx(True) as conn:
-                    merged_needs_review_n = _merge_needs_review_evidence(
-                        conn, review_merges, now_t=now_t
+                    final_memories_in, final_decisions_in = history.reconcile(
+                        conn, final_memories_in, final_decisions_in,
+                        reviewed=set(reviewed) | {d["id"] for d in prior_decs},
+                        keep=keep_memory_ids,
+                        held=held | review_bound | notes.keys(),
+                        replace=full_replacement and not partial_synthesis,
                     )
+                skipped_duplicate_memories = initial_count - len(final_memories_in)
+                merged_needs_review_n = 0
+                replaced_memories_n = sum(bool(m.id) for m in final_memories_in)
+            else:
+                old_mem_ids: list[str] = []
+                # A rebuild with unconfirmed suggestions cannot infer that omitted
+                # inventory has become obsolete. Only insert independent findings.
+                if full_replacement and not partial_synthesis:
+                    with store._tx(False) as conn:
+                        if preserve_manual:
+                            # Never prune a row the model could not see (e.g. beyond
+                            # the inventory limit) or one that changed while it worked.
+                            old_mem_ids = [
+                                str(r["id"]) for r in conn.execute(
+                                    """SELECT id, revision FROM memories
+                                       WHERE deleted=0 AND privacy_tier!='local_only'
+                                         AND COALESCE(manual_edited,0)=0 AND COALESCE(origin,'curated')!='manual'"""
+                                )
+                                if r["id"] not in keep_memory_ids and reviewed.get(r["id"]) == r["revision"]
+                            ]
+                        else:
+                            old_mem_ids = [
+                                str(r[0])
+                                for r in conn.execute(
+                                    "SELECT id FROM memories WHERE deleted = 0 AND privacy_tier != 'local_only'"
+                                ).fetchall()
+                            ]
 
-            if full_replacement and not partial_synthesis:
-                for mid in old_mem_ids if final_memories_in else []:
-                    store.delete_memory(mid, sync_md=False)
-                    replaced_memories_n += 1
-                if final_project_profiles:
-                    keep_slugs = keep_profiles | {pp.project for pp in final_project_profiles}
+                # Deduplicate incoming memories against retained active rows (excluding `old_mem_ids`
+                # slated for replacement) and open `needs_review=1` cards BEFORE deleting `old_mem_ids`,
+                # so dedup shrinking to empty can never wipe existing memories without replacements.
+                with store._tx(False) as conn:
+                    final_memories_in, skipped_duplicate_memories, review_merges = _dedupe_incoming_memories(
+                        conn,
+                        final_memories_in,
+                        excluded_ids=set(old_mem_ids),
+                        now_t=now_t,
+                        allow_local_only=allow_local_only,
+                        held=held,
+                        review_bound=review_bound,
+                    )
+                merged_needs_review_n = 0
+                if review_merges:
                     with store._tx(True) as conn:
-                        existing_p = [str(r[0]) for r in conn.execute(
-                            "SELECT project FROM project_profiles "
-                            "WHERE needs_review=0 AND lower(coalesce(updated_by,'')) NOT IN ('owner', 'manual')"
-                        ).fetchall()]
-                        for slug in existing_p:
-                            if slug not in keep_slugs and slug in {r["project"] for r in prior_profiles}:
-                                conn.execute("DELETE FROM project_profiles WHERE project = ?", (slug,))
-                                replaced_profiles_n += 1
+                        merged_needs_review_n = _merge_needs_review_evidence(
+                            conn, review_merges, now_t=now_t
+                        )
+
+                if full_replacement and not partial_synthesis:
+                    for mid in old_mem_ids if final_memories_in else []:
+                        store.delete_memory(mid, sync_md=False)
+                        replaced_memories_n += 1
+                    if final_project_profiles:
+                        keep_slugs = keep_profiles | {pp.project for pp in final_project_profiles}
+                        with store._tx(True) as conn:
+                            existing_p = [str(r[0]) for r in conn.execute(
+                                "SELECT project FROM project_profiles "
+                                "WHERE needs_review=0 AND lower(coalesce(updated_by,'')) NOT IN ('owner', 'manual')"
+                            ).fetchall()]
+                            for slug in existing_p:
+                                if slug not in keep_slugs and slug in {r["project"] for r in prior_profiles}:
+                                    conn.execute("DELETE FROM project_profiles WHERE project = ?", (slug,))
+                                    replaced_profiles_n += 1
 
             episode_hold = held | review_bound | notes.keys()
             cand_episodes: list[dict[str, Any]] = []
@@ -4530,7 +4861,7 @@ def run_historical_dream_backfill(
                 summary_text = "已按已核对的证据范围整理，未经确认的改写未用于替换既有规则。"
 
             # Clean decision upsert (in-place update on matching (project, topic) -> ZERO phantom retracted ghosts!)
-            if mode == "rebuild":
+            if mode == "rebuild" and not history:
                 dec_commit_stats = _reconcile_rebuild_decisions(
                     store,
                     new_decisions=final_decisions_in,
@@ -4557,20 +4888,35 @@ def run_historical_dream_backfill(
                         curator_agent=curator_agent,
                         decisions=final_decisions_in,
                         memories=final_memories_in,
-                        notes=summary_text,
+                        notes="" if history else summary_text,
                     ),
                     allow_local_only=allow_local_only,
                     enforce_trust_gate=True,
                     sync_md=False,
                 )
                 decisions_committed_n = len(res_l3["committed"]["decisions"])
-                dec_commit_stats = {"inserted": decisions_committed_n, "updated": 0, "superseded": 0, "cleaned_stale": 0}
+                replaced = 0
+                if history:
+                    pending = set(res_l3["committed"].get("pending_review", []))
+                    decisions_committed_n -= len(pending.intersection(res_l3["committed"]["decisions"]))
+                    replaced = sum(bool(d.supersedes_decision_id) for d in final_decisions_in)
+                dec_commit_stats = {
+                    "inserted": decisions_committed_n - replaced, "updated": replaced,
+                    "superseded": replaced, "cleaned_stale": 0,
+                }
 
             if limited:
                 # A slice has no authority to replace the user's full profiles or wiki.
                 final_project_profiles = []
                 final_user_profile = None
-            if preserve_manual:
+            if history:
+                with store._tx() as conn:
+                    final_project_profiles = [
+                        pp for pp in final_project_profiles if history.accepts_profile(conn, pp)
+                    ]
+                    if final_user_profile and not history.accepts_profile(conn, final_user_profile):
+                        final_user_profile = None
+            elif preserve_manual:
                 owners = {"owner", "manual"}
                 personal = store.get_user_profile() or {}
                 if personal and (str(personal.get("updated_by") or "").casefold() in owners
@@ -4580,39 +4926,46 @@ def run_historical_dream_backfill(
                 protected = {p["project"] for p in store.list_project_profiles()
                              if p["project"] not in visible or str(p.get("updated_by") or "").casefold() in owners}
                 final_project_profiles = [p for p in final_project_profiles if p.project not in protected]
-            if final_project_profiles:
-                with store._tx(False) as conn:
+            if final_project_profiles or final_user_profile is not None:
+                with model_input_scope(input_route, cfg), store._tx() as conn:
                     final_project_profiles = _sanitize_backfill_project_parents(
-                        store, conn, final_project_profiles
+                        store, conn, final_project_profiles, history=history,
                     )
-            for pp in final_project_profiles:
-                store.upsert_project_profile(pp)
-            if final_user_profile is not None:
-                with store._tx(False) as conn:
                     final_user_profile = _sanitize_backfill_user_profile_focus(
-                        store, conn, final_user_profile
+                        store, conn, final_user_profile, history=history,
                     )
+            written_profiles = []
+            for pp in final_project_profiles:
+                result = store.upsert_project_profile(pp)
+                if not history or not result.get("skipped"):
+                    written_profiles.append(pp)
+            final_project_profiles = written_profiles
             if final_user_profile is not None:
-                store.upsert_user_profile(final_user_profile)
+                result = store.upsert_user_profile(final_user_profile)
+                if history and result.get("skipped"):
+                    final_user_profile = None
 
             consumed_ann = acknowledge_annotations(
                 store, annotation_revisions(pending_annotations), final_raw
             ) if not limited and not partial_synthesis else 0
+            if history:
+                # Emit pointer-only receipts from this exact draft. Publishing
+                # and indexing must share the episode / profile transaction.
+                prune_res = store.prune_and_reindex(curator_agent=curator_agent, auto_decay_unused=False)
         applied = True
         atomic_write_json(run_dir / "committed.json", {"run_id": run_id}, mode=0o600)
-        prune_res = store.prune_and_reindex(
-            curator_agent=curator_agent,
-            summary=summary_text,
-            allow_local_only=allow_local_only,
-            auto_decay_unused=False,
-        )
-        store.sync_markdown_memory_layer(refresh_projects=True)
-
-        from .md_memory_bridge import is_markdown_memory_active
+        if not history:
+            prune_res = store.prune_and_reindex(
+                curator_agent=curator_agent,
+                summary=summary_text,
+                allow_local_only=allow_local_only,
+                auto_decay_unused=False,
+            )
+            store.sync_markdown_memory_layer(refresh_projects=True)
 
         # Materialize minimalist Wiki-v6 flat card bundle under `markdown/wiki/` ONLY in legacy mode;
         # never recreate deprecated `markdown/` when Markdown-First (`memory/`) is active.
-        if not store.in_memory and is_markdown_memory_active(store.data_dir):
+        if history:
             wiki_bundle_stats: dict[str, Any] = {"skipped": "markdown_first_active", "cards_count": 0}
         elif limited:
             wiki_bundle_stats = {"skipped": "partial_scope", "cards_count": 0}
@@ -4628,7 +4981,9 @@ def run_historical_dream_backfill(
             )
 
         pending_review = len(res_l3["committed"].get("pending_review", ()))
-        active_insertions = len(res_l3["committed"]["memories"]) - pending_review
+        active_insertions = len(
+            set(res_l3["committed"]["memories"]) - set(res_l3["committed"].get("pending_review", []))
+        )
         sys.stderr.write(
             f"[backfill-v3] Applied {episodes_committed} episode summaries, "
             f"{active_insertions} active memories, {pending_review} awaiting review, "
@@ -4636,7 +4991,7 @@ def run_historical_dream_backfill(
             f"{wiki_bundle_stats.get('cards_count', 0) if wiki_bundle_stats.get('published') else 0} published wiki cards\n"
         )
         sys.stderr.flush()
-        after_snapshot = _snapshot_l3_state(store)
+        after_snapshot = _snapshot_l3_state(store, file_first=file_first)
         elapsed_s = round(time.monotonic() - started_wall, 2)
 
         done_run = store.finish_dream_run(
@@ -4652,7 +5007,7 @@ def run_historical_dream_backfill(
             annotations_consumed=consumed_ann,
             brief_path=str(run_dir / "plan.json"),
             log_path=str(run_dir / "report.md"),
-            summary=summary_text,
+            summary="" if history else summary_text,
         )
 
         report = {
@@ -4691,7 +5046,7 @@ def run_historical_dream_backfill(
                 "reusable_skills": wiki_bundle_stats.get("skills_count", 0) if wiki_bundle_stats.get("published") else 0,
             },
             "wiki_v6_bundle": wiki_bundle_stats,
-            "superseded_decisions_notes": final_raw.get("superseded_decisions") or [],
+            "superseded_decisions_notes": [] if history else final_raw.get("superseded_decisions") or [],
             "before": {
                 "episodes_by_status": before_snapshot["episodes_by_status"],
                 "active_memories_count": before_snapshot["active_memories_count"],
@@ -4709,13 +5064,16 @@ def run_historical_dream_backfill(
             "run": done_run,
             "report_path": str(run_dir / "report.md"),
         }
-        atomic_write_json(run_dir / "report.json", report, mode=0o600)
-        atomic_write_text(
-            run_dir / "report.md",
-            _render_backfill_report_md(report, before_snapshot, after_snapshot),
-        )
+        report_md = _render_backfill_report_md(report, before_snapshot, after_snapshot)
+        # The report is published after the ledger closes. Seal the writer's
+        # own inputs so retention cannot later claim an edited report or plan.
+        receipt = digest([before_snapshot, plan_log, {"run_id": run_id}, report, report_md])
+        atomic_write_json(run_dir / "report.json", {**report, "_retention_digest": receipt}, mode=0o600)
+        atomic_write_text(run_dir / "report.md", report_md, mode=0o600)
         return report
     except Exception as exc:
+        if isinstance(exc, (StaleCurationError, MarkdownConflictError, HubStoreError)):
+            _clear_checkpoints(checkpoints, run_dir)
         if run_id is not None:
             # Keep prompt content and provider errors out of the long-lived ledger.
             with contextlib.suppress(Exception):
@@ -4726,6 +5084,8 @@ def run_historical_dream_backfill(
                 )
         raise
     finally:
+        if applied:
+            _clear_checkpoints(checkpoints, run_dir)
         lock.release()
 
 
@@ -4763,9 +5123,10 @@ def _render_backfill_report_md(
         f"| Pending Episodes | {b['episodes_by_status'].get('pending_curation', 0)} | {a['episodes_by_status'].get('pending_curation', 0)} |",
         f"| Skipped Low-Signal | {b['episodes_by_status'].get('skipped_low_signal', 0)} | {a['episodes_by_status'].get('skipped_low_signal', 0)} |",
         "",
-        "## Current Project Profiles",
-        "",
     ]
+    if "project_profiles" not in after:
+        return "\n".join(lines)
+    lines.extend(["## Current Project Profiles", ""])
     for pp in after.get("project_profiles") or []:
         lines.append(f"- **{pp['display_name']}** (`{pp['project']}`): {pp['summary']}")
     lines += ["", "## Current Active Decisions", ""]

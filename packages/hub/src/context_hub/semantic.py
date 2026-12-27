@@ -226,21 +226,21 @@ def text_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
 
 
-def get_embedder(model_name: str = DEFAULT_EMBED_MODEL) -> Any:
-    """Lazily load and cache a local ONNX `fastembed.TextEmbedding` model."""
+def get_embedder(model_name: str = DEFAULT_EMBED_MODEL, *, download: bool = False) -> Any:
+    """Use the local model cache during normal reads, search and background indexing."""
     if model_name not in _MODEL_CACHE:
         from fastembed import TextEmbedding
 
-        _MODEL_CACHE[model_name] = TextEmbedding(model_name=model_name)
+        _MODEL_CACHE[model_name] = TextEmbedding(model_name=model_name, local_files_only=not download)
     return _MODEL_CACHE[model_name]
 
 
-def get_reranker(model_name: str = DEFAULT_RERANK_MODEL) -> Any:
+def get_reranker(model_name: str = DEFAULT_RERANK_MODEL, *, download: bool = False) -> Any:
     """Lazily load and cache a local ONNX `fastembed.TextCrossEncoder` model."""
     if model_name not in _RERANKER_CACHE:
         from fastembed.rerank.cross_encoder import TextCrossEncoder
 
-        _RERANKER_CACHE[model_name] = TextCrossEncoder(model_name=model_name)
+        _RERANKER_CACHE[model_name] = TextCrossEncoder(model_name=model_name, local_files_only=not download)
     return _RERANKER_CACHE[model_name]
 
 

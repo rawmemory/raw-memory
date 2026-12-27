@@ -78,6 +78,7 @@ def test_authorized_local_response_roundtrips_through_edge(tmp_path):
     now = now_ms()
     with closing(HubStore(root)) as hub:
         def put(i, title):
+            # Replay records from before device-scoped calendar capture was introduced.
             hub.ingest_event({
                 "id": "ev_row" + str(i), "source": "calendar.local", "kind": "calendar_event",
                 "actor": "owner", "project": "other" if i == 4 else "orchard",
@@ -86,7 +87,7 @@ def test_authorized_local_response_roundtrips_through_edge(tmp_path):
                 "privacy": {"tier": {2: "local_only", 3: "redacted"}.get(i, "shareable")},
                 "content": {"title": title, "text": "Design facts " * 50 + title},
                 "provenance": {"connector": "fixture", "source_id": str(i)},
-            })
+            }, write_l0=False)
         for i, title in enumerate(["Layout review", "Proofs", "Private test", "Masked test", "Other project"]):
             put(i, title)
         app = create_remote_mcp_app(root, public_base_url_getter=lambda: "https://bridge.example.test")
@@ -149,7 +150,7 @@ def test_authorized_local_response_roundtrips_through_edge(tmp_path):
                     "privacy": {"tier": "shareable"},
                     "content": {"title": "Check " + str(i), "text": "Materials"},
                     "provenance": {"connector": "fixture", "source_id": "quick" + str(i)},
-                })
+                }, write_l0=False)
             args["max_tokens"] = 4000
             brief = read()
             quick = [r for r in brief["structuredContent"]["items"] if r["id"].startswith("ev_quick")]

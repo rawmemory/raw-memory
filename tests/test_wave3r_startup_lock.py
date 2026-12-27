@@ -455,11 +455,12 @@ def test_pending_withdrawal_jobs_still_flushed_on_fast_path_startup(tmp_path: Pa
 # ---------------------------------------------------------------------------
 
 
-def test_live_read_only_db_satisfies_zero_write_startup_fast_path() -> None:
-    live_dir = Path.home() / ".local/share/context-hub-v2"
-    live_db = live_dir / "hub.sqlite3"
-    if not live_db.is_file():
-        pytest.skip("Live local hub.sqlite3 not present in this environment")
+def test_reopened_read_only_db_satisfies_zero_write_startup_fast_path(tmp_path: Path) -> None:
+    # Test the current schema without depending on a personal installation
+    # or requiring the owner's older archive to have been migrated.
+    live_dir = tmp_path / "existing"
+    with closing(HubStore(live_dir)) as fixture:
+        fixture.ingest_event(_sample_event())
 
     t0 = time.perf_counter()
     with closing(HubStore(live_dir, read_only=True)) as ro_store:
@@ -468,4 +469,4 @@ def test_live_read_only_db_satisfies_zero_write_startup_fast_path() -> None:
             assert int(conn.execute("PRAGMA query_only").fetchone()[0]) == 1
         assert ro_store.is_schema_current() is True
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    assert elapsed_ms < 2000.0, f"Read-only schema check on live DB took {elapsed_ms:.1f} ms"
+    assert elapsed_ms < 2000.0, f"Read-only schema check took {elapsed_ms:.1f} ms"

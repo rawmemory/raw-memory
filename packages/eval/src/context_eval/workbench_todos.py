@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import sqlite3
+from collections.abc import Callable, Iterator
 from threading import Event, Lock
 from typing import Any
 
@@ -15,6 +16,7 @@ from context_hub.context_audit import report
 from context_hub.context_brief import build_brief, read_citation
 from context_hub.context_exchange import around, exchange
 from context_hub.context_http import check_query
+from context_hub.dream_runner import is_capture_privacy_paused
 from context_hub.models import now_ms
 from context_hub.store import HubStore, HubStoreError
 from context_hub.todo_attention import recent_reviews
@@ -24,8 +26,11 @@ from context_hub.todo_model import Lead, Pin, Record
 from context_hub.todo_review import Review
 from context_hub.todo_sources import Sources
 
+from . import workbench_capture_alerts, workbench_capture_health
 from . import workbench_capture_audit as capture
+from .bundled_connectors import BUNDLED_SOURCE_LABELS
 from .codex_resume import CodexResume
+from .plugin_manager import PluginManager
 
 
 class Scan(Record):
@@ -142,7 +147,8 @@ def service(store: HubStore) -> Handoffs:
 
 
 def build_todo_router(
-    handoff: Handoffs, *, hints: tuple[Lead, ...] = (), source_checks: bool = False
+    handoff: Handoffs, *, hints: tuple[Lead, ...] = (), source_checks: bool = False,
+    plugins: PluginManager | None = None,
 ) -> APIRouter:
     api = APIRouter(prefix="/api/todos", dependencies=[Depends(_local)])
     todos = handoff.todos
@@ -153,8 +159,7 @@ def build_todo_router(
     @api.get("")
     def listing(request: Request, history: bool = False) -> dict[str, Any]:
         check_query(request, "history")
-        handoff.recover()
-        return todos.listing(history=history)
+        return handoff.listing(history=history)
 
     @api.post("/reviews")
     def reviews(body: ReviewScope) -> dict[str, Any]:
@@ -176,17 +181,25 @@ def build_todo_router(
     def brief_read(body: BriefCitation) -> dict[str, Any]:
         return read_citation(todos.hub, body.id, body.stamp, offset=body.offset, project=body.project)
 
+    def coverage_labels(result: dict[str, Any]) -> dict[str, Any]:
+        # Label only channels already returned for this scope. A connector
+        # sharing just the namespace must retain its own identity.
+        for row in result["channels"]:
+            if label := BUNDLED_SOURCE_LABELS.get((row["connector"], row["source"])):
+                row["source_label"] = label
+        return result
+
     @api.get("/coverage")
     def coverage(request: Request) -> dict[str, Any]:
         check_query(request)
-        result = todos.stream.coverage(owner=True)
+        result = coverage_labels(todos.stream.coverage(owner=True))
         return {**result, "capture_windows": capture.capture_windows(todos.hub, source_checks)}
 
     @api.post("/coverage")
     def project_coverage(body: BriefScope) -> dict[str, Any]:
         # Only the evidence visible in this project. No device-wide
         # collector activity, exclusions, batch metadata or audit controls.
-        return todos.stream.coverage(project=body.project)
+        return coverage_labels(todos.stream.coverage(project=body.project))
 
     @api.get("/batches")
     def batches(request: Request, offset: int = 0, limit: int = 30) -> dict[str, Any]:
@@ -224,6 +237,83 @@ def build_todo_router(
     def flag(key: str, body: Flag) -> dict[str, Any]:
         return review.flag(key, body.quote)
 
+    async def read_until_disconnect(
+        request: Request, read: Callable[[Event], dict[str, Any]]
+    ) -> dict[str, Any]:
+        stopped = Event()
+
+        async def listen(*, task_status: anyio.abc.TaskStatus[None]) -> None:
+            # Both endpoints take no unconsumed request data. Wait for
+            # disconnect without another timer, job ID or cancellation API.
+            try:
+                task_status.started()
+                while (await request.receive())["type"] != "http.disconnect":
+                    # A replayed body frame is not a disconnect. Do not spin
+                    # on middleware that keeps returning the completed body.
+                    await anyio.sleep(0.05)
+            finally:
+                stopped.set()
+
+        def run() -> dict[str, Any] | None:
+            # Keep ownership with the worker even if its awaiting task exits.
+            if not audit_lock.acquire(blocking=False):
+                return None
+            try:
+                return read(stopped)
+            finally:
+                audit_lock.release()
+
+        async with anyio.create_task_group() as group:
+            await group.start(listen)
+            try:
+                result = await anyio.to_thread.run_sync(run)
+            finally:
+                group.cancel_scope.cancel()
+        if result is None:
+            raise HTTPException(409, "audit_busy")
+        return result
+
+    alert_lock = Lock()
+
+    @api.get("/sources/alerts")
+    def source_alerts(request: Request) -> dict[str, int | bool]:
+        check_query(request)
+        if todos.hub.in_memory or not alert_lock.acquire(timeout=0.25):
+            raise HTTPException(503, "Capture check unavailable")
+        try:
+            path = todos.hub.db_path
+            installed = []
+            if plugins and not is_capture_privacy_paused(path.parent, read_only=True):
+                installed = plugins.list_capture_sources(read_only=True)
+            return workbench_capture_alerts.summary(path, now_ms(), installed)
+        except (sqlite3.Error, ValueError, TypeError, KeyError, OSError, AttributeError, OverflowError):
+            raise HTTPException(503, "Capture check unavailable") from None
+        finally:
+            alert_lock.release()
+
+    @api.get("/sources/health")
+    async def source_health(request: Request) -> dict[str, Any]:
+        check_query(request)
+
+        def read(stopped: Event) -> dict[str, Any]:
+            if todos.hub.in_memory:
+                return {"unavailable": True}
+            try:
+                installed = plugins.list_capture_sources() if plugins else []
+                data = workbench_capture_health.snapshot(
+                    todos.hub.db_path, now_ms(), plugins=installed, stopped=stopped,
+                )
+                data["capture_windows"] = capture.capture_windows(todos.hub, source_checks)
+                return data
+            except (sqlite3.Error, ValueError, TypeError, IndexError, OSError):
+                # Return no partial counters and no details about the local database.
+                return {"unavailable": True}
+
+        result = await read_until_disconnect(request, read)
+        if result.get("unavailable"):
+            raise HTTPException(503, "Snapshot unavailable")
+        return result
+
     @api.post("/sources/audit")
     def audit_sources(body: Record) -> dict[str, Any]:
         # No caller-controlled path, arbitrary range, or background job.
@@ -241,39 +331,12 @@ def build_todo_router(
     async def compare_source(request: Request, body: capture.CompareSource) -> dict[str, Any]:
         if body.collector not in capture.capture_windows(todos.hub, source_checks):
             raise HTTPException(403, "Unavailable for this archive")
-        stopped = Event()
 
-        async def listen(*, task_status: anyio.abc.TaskStatus[None]) -> None:
-            # FastAPI already consumed the validated JSON body. Wait for
-            # disconnect without another timer, job ID or cancellation API.
-            try:
-                task_status.started()
-                while (await request.receive())["type"] != "http.disconnect":
-                    # A replayed body frame is not a disconnect. Do not spin
-                    # on middleware that keeps returning the completed body.
-                    await anyio.sleep(0.05)
-            finally:
-                stopped.set()
+        def read(stopped: Event) -> dict[str, Any]:
+            with stop_comparison_on(stopped):
+                return capture.compare(todos.hub, body.collector, body.provider)
 
-        def run() -> dict[str, Any] | None:
-            # Keep ownership with the worker even if its awaiting task exits.
-            if not audit_lock.acquire(blocking=False):
-                return None
-            try:
-                with stop_comparison_on(stopped):
-                    return capture.compare(todos.hub, body.collector, body.provider)
-            finally:
-                audit_lock.release()
-
-        async with anyio.create_task_group() as group:
-            await group.start(listen)
-            try:
-                result = await anyio.to_thread.run_sync(run)
-            finally:
-                group.cancel_scope.cancel()
-        if result is None:
-            raise HTTPException(409, "audit_busy")
-        return result
+        return await read_until_disconnect(request, read)
 
     @api.post("/sources/search")
     def search_sources(body: Lookup) -> dict[str, Any]:

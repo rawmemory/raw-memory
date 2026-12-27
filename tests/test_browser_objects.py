@@ -64,6 +64,19 @@ def sample(kind="object_view", *, visit="v1", elapsed=1200, **extra):
     }
 
 
+def test_companion_observations_expose_individual_evidence_on_device_only(tmp_path):
+    from context_hub.delivery import external_delivery
+
+    store = HubStore(tmp_path)
+    events = [sample("object_action"), sample("media_progress"), sample(elapsed=0)]
+    for event in events:
+        event["privacy"].update(locked=True, device_bound=True)
+    store.ingest_batch(events)
+    assert {r["kind"] for r in store.list_raw(agent=True)} == {"object_action", "media_progress", "object_view"}
+    with external_delivery():
+        assert not store.list_raw(agent=True)
+
+
 @pytest.mark.parametrize("factory", [create_app, create_workbench_app])
 def test_observations_remain_local_and_isolated_through_replay(tmp_path, factory):
     root = tmp_path / "original"

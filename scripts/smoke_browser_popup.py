@@ -13,47 +13,128 @@ import shutil
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
 
-def toolbar_size(context) -> list[int]:
-    page = context.pages[0]
-    worker = next(iter(context.service_workers), None) or context.wait_for_event("serviceworker", timeout=10000)
+class ToolbarPopup:
+    """Drive a real toolbar target, which Playwright does not expose as a Page."""
+
+    def __init__(self, page, session, target: str) -> None:
+        self.page = page
+        self.session = session
+        self.target = target
+        self.sequence = 0
+        self.replies = {}
+
+        def receive(event):
+            if event["sessionId"] == target:
+                reply = json.loads(event["message"])
+                if "id" in reply:
+                    self.replies[reply["id"]] = reply
+
+        session.on("Target.receivedMessageFromTarget", receive)
+
+    def send(self, method: str, **params):
+        self.sequence += 1
+        message = {"id": self.sequence, "method": method, "params": params}
+        self.session.send(
+            "Target.sendMessageToTarget", {"sessionId": self.target, "message": json.dumps(message)}
+        )
+        deadline = time.monotonic() + 8
+        while self.sequence not in self.replies:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"Toolbar did not reply to {method}")
+            self.page.wait_for_timeout(20)
+        reply = self.replies.pop(self.sequence)
+        assert "error" not in reply, reply.get("error")
+        return reply["result"]
+
+    def evaluate(self, expression: str):
+        result = self.send(
+            "Runtime.evaluate", expression=expression, awaitPromise=True, returnByValue=True
+        )
+        assert "exceptionDetails" not in result, result.get("exceptionDetails")
+        return result["result"]["value"]
+
+    def wait_for(self, expression: str) -> None:
+        deadline = time.monotonic() + 6
+        while not self.evaluate(expression):
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"Toolbar condition failed: {expression}")
+            self.page.wait_for_timeout(40)
+
+    def click(self, selector: str) -> None:
+        # Hit-test visible controls after scrolling. Send actual pointer input
+        # so the packaged listeners, focus and permission checks all run.
+        point = self.evaluate(
+            """(async () => {
+          const el = document.querySelector("""
+            + json.dumps(selector)
+            + """);
+          if (!el || el.disabled) return null;
+          el.scrollIntoView({block:'center', behavior:'instant'});
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const r = el.getBoundingClientRect();
+          const x = r.x + r.width / 2, y = r.y + r.height / 2;
+          return r.width && r.height && el.contains(document.elementFromPoint(x,y)) ? {x,y} : null;
+        })()"""
+        )
+        assert point, f"Toolbar control is not clickable: {selector}"
+        for kind in ("mousePressed", "mouseReleased"):
+            self.send("Input.dispatchMouseEvent", type=kind, button="left", clickCount=1, **point)
+
+
+@contextmanager
+def toolbar_popup(page, worker):
+    """Attach only to the new popup opened by this extension's toolbar action."""
     expected = worker.evaluate("chrome.runtime.getURL('popup.html')")
-    session = context.new_cdp_session(page)
-    replies = []
+    session = page.context.new_cdp_session(page)
 
-    def receive(event):
-        reply = json.loads(event["message"])
-        if event["sessionId"] == target and reply.get("id") == 1:
-            replies.append(reply)
+    def targets():
+        return {
+            t["targetId"]
+            for t in session.send("Target.getTargets")["targetInfos"]
+            if t["url"] == expected
+        }
 
-    worker.evaluate("chrome.action.openPopup()")
-    deadline = time.monotonic() + 8
-    while time.monotonic() < deadline:
-        popups = [t for t in session.send("Target.getTargets")["targetInfos"] if t["url"] == expected]
-        if popups:
-            break
-        page.wait_for_timeout(50)
-    else:
-        raise AssertionError("The toolbar popup did not open")
-    popup, = popups
-    target = session.send("Target.attachToTarget", {"targetId": popup["targetId"], "flatten": False})["sessionId"]
-    session.on("Target.receivedMessageFromTarget", receive)
-    # Measure only after layout. No simulated dimensions or extension API mocks.
-    message = {"id": 1, "method": "Runtime.evaluate", "params": {
-        "awaitPromise": True, "returnByValue": True,
-        "expression": """new Promise(resolve => setTimeout(() => resolve([
-            innerWidth, innerHeight, document.body.scrollWidth, document.body.scrollHeight
-        ]), 500))""",
-    }}
-    session.send("Target.sendMessageToTarget", {"sessionId": target, "message": json.dumps(message)})
-    while not replies and time.monotonic() < deadline:
-        page.wait_for_timeout(50)
-    assert replies, "No measurement received from the toolbar"
-    return replies[0]["result"]["result"]["value"]
+    try:
+        previous = targets()
+        worker.evaluate("chrome.action.openPopup()")
+        deadline = time.monotonic() + 8
+        while not (opened := targets() - previous):
+            if time.monotonic() >= deadline:
+                raise AssertionError("The toolbar popup did not open")
+            page.wait_for_timeout(50)
+        (popup,) = opened
+        target = session.send("Target.attachToTarget", {"targetId": popup, "flatten": False})[
+            "sessionId"
+        ]
+        try:
+            yield ToolbarPopup(page, session, target)
+        finally:
+            if popup in targets():
+                session.send("Target.closeTarget", {"targetId": popup})
+    finally:
+        session.detach()
+
+
+def toolbar_size(context) -> list[int]:
+    worker = next(iter(context.service_workers), None) or context.wait_for_event(
+        "serviceworker", timeout=10000
+    )
+    with toolbar_popup(context.pages[0], worker) as popup:
+        # Measure only after layout. No simulated dimensions or extension API mocks.
+        values = popup.evaluate("""(async () => {
+            await new Promise(resolve => setTimeout(resolve, 500));
+            const flush = await chrome.runtime.sendMessage({type: 'FLUSH_SPOOL'});
+            return [innerWidth, innerHeight, document.body.scrollWidth, document.body.scrollHeight, flush];
+        })()""")
+        result = values.pop()
+        assert result.get("sent") == result.get("remaining") == 0, result
+        return values
 
 
 def verify(browser, build: Path) -> None:

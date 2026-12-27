@@ -333,7 +333,7 @@ def test_onboarding_step3_agent_connect_preserves_should_auto_show(tmp_path: Pat
 # 4. Sticky working runner consistency across Workbench, Hub API, and CLI
 # ---------------------------------------------------------------------------
 def test_sticky_working_runner_consistent_across_workbench_api_and_cli(
-    tmp_path: Path, monkeypatch, capsys
+    tmp_path: Path, monkeypatch, capsys, connect_test_agents
 ) -> None:
     store = HubStore(tmp_path)
     ts = now_ms()
@@ -352,7 +352,13 @@ def test_sticky_working_runner_consistent_across_workbench_api_and_cli(
             return f"/usr/local/bin/{name}"
         return None
 
-    monkeypatch.setattr("context_hub.dream_runner.shutil.which", _fake_which)
+    monkeypatch.setattr("context_hub.dream_runner._which_cli", _fake_which)
+    # A previous successful call is a preference, never a connection.
+    from context_hub.dream_runner import detect_dream_runners
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert not detect_dream_runners(tmp_path, preferred_sticky_runner="agy")["candidate_order"]
+    connect_test_agents(tmp_path, "claude_code", "antigravity")
 
     # 1. Workbench endpoints
     wb_client = TestClient(create_workbench_app(tmp_path, enable_plugin_scheduler=False))
@@ -378,14 +384,15 @@ def test_sticky_working_runner_consistent_across_workbench_api_and_cli(
 # 5. Skills Center suppresses contradictory resolved_lightweight_model on strong/standard
 # ---------------------------------------------------------------------------
 def test_skills_resolved_lightweight_model_empty_when_strong_or_standard(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, connect_test_agents
 ) -> None:
+    connect_test_agents(tmp_path, "claude_code")
     monkeypatch.setattr(
         "context_eval.workbench_skills_onboarding.get_agents_connect_status",
-        lambda *_a, **_kw: {"connected_count": 0, "installed_count": 0, "clients": []},
+        lambda *_a, **_kw: {"connected_count": 1, "installed_count": 1, "clients": [{"id": "claude_code", "connected": True}]},
     )
     monkeypatch.setattr(
-        "context_hub.dream_runner.shutil.which",
+        "context_hub.dream_runner._which_cli",
         lambda name, *_a, **_kw: "/usr/local/bin/claude" if name == "claude" else None,
     )
     client = TestClient(create_workbench_app(tmp_path, enable_plugin_scheduler=False))

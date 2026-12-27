@@ -2,7 +2,7 @@
 # Raw Memory · Privacy-Scrubbed Beta Diagnostics Exporter
 # Usage:
 #   rawmemory-diagnostics
-#   curl -fsSL https://rawmemory.app/diagnostics.sh | bash
+#   "$HOME/.local/bin/rawmemory-diagnostics"  (if ~/.local/bin is absent from PATH)
 #
 # Privacy Guarantee:
 #   - NEVER reads hub.sqlite3 contents, messages, clipboard items, transcripts, MEMORY.md, or Vault secrets.

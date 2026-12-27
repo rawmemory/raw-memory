@@ -22,6 +22,10 @@ _CLAIM = re.compile(
     re.I,
 )
 _QUESTION = re.compile(r"问句|疑问句|question(?:\s+only)?\b", re.I)
+_ENGLISH_QUESTION = re.compile(
+    r"英[文语](?:的)?(?:一般|特殊)?(?:疑)?问句|\benglish\s+question\b|\bquestion\s+in\s+english\b",
+    re.I,
+)
 _SINGLE = re.compile(r"只保留|一[句条个]|只要|仅[限返回]|只输出|\b(?:only|single|one)\b", re.I)
 
 
@@ -41,6 +45,9 @@ def validate(text: str, view: dict[str, Any]) -> str:
             or not text.endswith(("?", "？"))
             or "\n" in text
             or re.match(r"^(?:\d+[.、)]|[-*] )", text)
+            # Reject a wholly non-Latin answer to an explicitly English
+            # question task. The owner still judges meaning and fluency.
+            or (_ENGLISH_QUESTION.search(criteria) and not re.search(r"[A-Za-z]{2,}", text))
         )
     ):
         return "format_mismatch"

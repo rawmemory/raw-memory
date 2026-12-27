@@ -361,6 +361,176 @@ def test_settle_unknown_requires_explicit_review_and_never_retries(transfer):
     assert len(x.host.calls) == 1
 
 
+def test_pause_after_reservation_or_host_lookup_stops_delivery(transfer, monkeypatch):
+    x, item = transfer
+    pause = x.hub.data_dir / "agent_pause_snapshot.json"
+    p = preview(x, item)
+    delayed = []
+    with monkeypatch.context() as m:
+        m.setattr(x, "_work", delayed.append)
+        submit(x, p)
+    pause.write_text('{"paused":true}')
+    x._work(delayed.pop())
+    current = x.detail(item["id"])
+    (attempt,) = current["attempts"]
+    assert attempt["status"] == "blocked" and attempt["reason"] == "agent_paused"
+    assert not x.host.calls and not current["can_dispatch"]
+    pause.unlink()
+    assert x.detail(item["id"])["can_dispatch"] and not x.host.calls
+
+    original = x.host.prepare
+
+    def interrupted(*args, **kwargs):
+        result = original(*args, **kwargs)
+        pause.write_text('{"paused":true}')
+        return result
+
+    monkeypatch.setattr(x.host, "prepare", interrupted)
+    with pytest.raises(Unavailable, match="agent_paused"):
+        preview(x, current)
+    assert not x.host.calls and not x.pending
+
+
+@pytest.mark.parametrize("state", ["cancel", "take", "pause", "withdraw", "expired", "new"])
+def test_check_at_host_stdin_boundary_revalidates_owner_and_evidence(transfer, state, monkeypatch):
+    x, item = transfer
+    p = preview(x, item)
+
+    def deliver(target, dispatch, prompt, progress):
+        assert dispatch == p["dispatch"]
+        progress.check(False)
+        if state in {"cancel", "take"}:
+            current = x.detail(item["id"])
+            x.todos.mutate(item["id"], Mutation(op=state, version=current["version"]))
+        elif state == "pause":
+            (x.hub.data_dir / "privacy_pause.json").write_text('{"paused":true}')
+        elif state == "withdraw":
+            x.hub.update_raw_privacy("ev_step3", "local_only")
+        elif state == "expired":
+            monkeypatch.setattr("context_hub.todo_dispatch.now_ms", lambda: p["expires"])
+        else:
+            put(x.hub, 6, C, "POND-87 取消这个任务。")
+        with pytest.raises(Unavailable) as exc:
+            progress.check(True)
+        return Receipt(dispatch, target.thread, "blocked", reason=str(exc.value))
+
+    monkeypatch.setattr(x.host, "deliver", deliver)
+    submit(x, p)
+    (attempt,) = x.detail(item["id"])["attempts"]
+    assert not attempt["accepted"] and not attempt.get("artifact")
+    assert attempt["reason"] == {
+        "cancel": "dispatch_revoked",
+        "take": "dispatch_revoked",
+        "pause": "agent_paused",
+        "withdraw": "evidence_changed",
+        "expired": "preview_expired",
+        "new": "new_context",
+    }[state]
+
+
+@pytest.mark.parametrize("effect", ["cancel", "take", "pause"])
+def test_active_revoke_needs_reconciliation_before_another_dispatch(transfer, effect, monkeypatch):
+    x, item = transfer
+    p = preview(x, item)
+    pause = x.hub.data_dir / "agent_pause_snapshot.json"
+
+    def deliver(target, dispatch, prompt, progress):
+        progress.check(True)
+        x.host.calls.append((target.thread, dispatch, prompt))
+        assert progress("accepted", target.thread)
+        assert progress("running", target.thread)
+        progress.check(False)
+        if effect == "pause":
+            pause.write_text('{"paused":true}')
+        else:
+            current = x.detail(item["id"])
+            x.todos.mutate(item["id"], Mutation(op=effect, version=current["version"]))
+        with pytest.raises(Unavailable) as exc:
+            progress.check(False)
+        return Receipt(dispatch, target.thread, "unknown", True, str(exc.value))
+
+    monkeypatch.setattr(x.host, "deliver", deliver)
+    submit(x, p)
+    current = x.detail(item["id"])
+    (attempt,) = current["attempts"]
+    assert current["busy"] and not current["can_dispatch"]
+    assert attempt["accepted"] and attempt["status"] == "unknown"
+    if effect == "pause":
+        assert attempt["reason"] == "agent_paused"
+        with pytest.raises(Unavailable, match="agent_paused"):
+            x.reconcile(item["id"], p["dispatch"], current["version"])
+        pause.unlink()
+    else:
+        assert attempt["reason"] == "dispatch_revoked" and attempt["superseded"]
+    current = x.reconcile(item["id"], p["dispatch"], current["version"])
+    assert current["status"] == {"pause": "review", "cancel": "cancelled", "take": "self"}[effect]
+    assert current["attempts"][0]["artifact"] == x.host.output
+    assert len(x.host.calls) == 1
+
+
+def test_pause_after_receipt_keeps_owner_artifact_and_does_not_reactivate_a_dispatch(transfer):
+    x, item = transfer
+    p = preview(x, item)
+    submit(x, p)
+    (x.hub.data_dir / "agent_pause_snapshot.json").write_text('{"paused":true}')
+    current = x.detail(item["id"])
+    assert current["attempts"][0]["artifact"] == x.host.output
+    x.todos.mutate(item["id"], Mutation(op="done", version=current["version"]))
+    assert x.detail(item["id"])["status"] == "done" and len(x.host.calls) == 1
+
+
+def test_opening_one_card_recovers_abandoned_work_while_paused_without_host_access(
+    transfer, monkeypatch
+):
+    x, item = transfer
+    p = preview(x, item)
+    x.host.state = "unknown"
+    submit(x, p)
+    with x.todos.file.change() as board:
+        attempt = board.tasks[item["id"]].attempts[-1]
+        attempt.status = "running"
+        attempt.pid = 0
+    pause = x.hub.data_dir / "agent_pause_snapshot.json"
+    pause.write_text('{"paused":true}')
+    reopened = Handoffs(TodoBoard(x.hub), x.host)
+    current = reopened.detail(item["id"])
+    assert current["status"] == "unknown" and current["dispatch_paused"]
+    assert current["attempts"][0]["reason"] == "interrupted"
+    assert reopened.detail(item["id"])["version"] == current["version"]
+    pause.unlink()
+    lookup = x.host.reconcile
+
+    def paused_during_read(*args):
+        receipt = lookup(*args)
+        pause.write_text('{"paused":true}')
+        return receipt
+
+    with monkeypatch.context() as m:
+        m.setattr(x.host, "reconcile", paused_during_read)
+        with pytest.raises(Unavailable, match="agent_paused"):
+            reopened.reconcile(item["id"], p["dispatch"], current["version"])
+    assert reopened.detail(item["id"])["status"] == "unknown"
+    pause.unlink()
+    result = reopened.reconcile(item["id"], p["dispatch"], current["version"])
+    assert result["attempts"][0]["artifact"] == x.host.output and len(x.host.calls) == 1
+
+
+def test_english_question_format_requires_latin_text_only_when_explicitly_requested(transfer):
+    x, item = transfer
+    x.todos.mutate(
+        item["id"],
+        Mutation(op="edit", version=item["version"], edits={"acceptance": "仅返回一个英文问句"}),
+    )
+    x.host.output = "今晚有星星吗？"
+    submit(x, preview(x, x.detail(item["id"])))
+    current = x.detail(item["id"])
+    assert current["status"] == "blocked"
+    assert current["attempts"][0]["reason"] == "format_mismatch"
+    x.host.output = "Do Herons Follow the Moon?"
+    submit(x, preview(x, current))
+    assert x.detail(item["id"])["status"] == "review"
+
+
 def test_approval_stops_on_unprocessed_cross_thread_cancellation(transfer):
     x, item = transfer
     submit(x, preview(x, item))
@@ -511,6 +681,50 @@ def test_workbench_owner_preview_and_real_version_transitions(owner):
     assert client.get(root + "/evidence", params=params).status_code in (404, 409)
     response = client.get(root)
     assert response.json()["unavailable"] and "Herons Follow" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("filename", "state"),
+    [
+        ("agent_pause_snapshot.json", '{"paused":true}'),
+        ("agent_pause_snapshot.json", '{"paused":false,"restore":{}}'),
+        ("agent_pause_snapshot.json", 'invalid'),
+        ("privacy_pause.json", '{"paused":true}'),
+        ("privacy_pause.json", '{"paused_until_ms":9999999999999}'),
+        ("privacy_pause.json", '{}'),
+    ],
+)
+def test_pause_hides_destinations_invalidates_approval_and_keeps_owner_access(owner, filename, state):
+    client, x = owner
+    client.headers.update(LOCAL)
+    assert client.post("/api/todos/scan", json={}).is_success
+    result = client.get("/api/todos").json()
+    assert not result["dispatch_paused"]
+    (item,) = result["items"]
+    path = "/api/todos/" + item["id"]
+    target = client.get(path + "/targets").json()["items"][0]
+    body = {"version": item["version"], "handle": target["handle"]}
+    preview = client.post(path + "/preview", json=body).json()
+    request = {"approved": True, "token": preview["token"], "dispatch": preview["dispatch"]}
+    pause = x.hub.data_dir / filename
+    pause.write_text(state)
+    blocked = client.post(path + "/confirm", json=request)
+    assert blocked.status_code == 409 and blocked.json()["detail"] == "agent_paused"
+    assert client.post(path + "/preview", json=body).json()["detail"] == "agent_paused"
+    listing = client.get("/api/todos").json()
+    info = client.get(path).json()
+    options = client.get(path + "/targets").json()
+    assert listing["dispatch_paused"] and not listing["items"][0]["can_dispatch"]
+    assert info["dispatch_paused"] and not info["can_dispatch"]
+    assert info["evidence"] and not info["targets"]["items"]
+    assert options["dispatch_paused"] and options["items"] == []
+    pause.unlink()
+    assert client.post(path + "/confirm", json=request).status_code == 409
+    assert client.get(path).json()["can_dispatch"]
+    pause.write_text(state)
+    assert client.post(path + "/action", json={"op": "take", "version": item["version"]}).is_success
+    assert client.get(path).json()["status"] == "self"
+    assert not x.host.calls
 
 
 def test_confirmed_proposal_retains_conflicting_evidence_and_rechecks_it(transfer):

@@ -1,4 +1,4 @@
-"""Local-only attention observations from MV3 to owner views and L0 replay."""
+"""Device-bound browser observations, historical audiences and L0 replay."""
 
 from __future__ import annotations
 
@@ -86,12 +86,78 @@ def test_transport_confines_observations_to_owner(tmp_path: Path, factory):
             store.get_raw(row["id"], agent=True)
 
 
-def test_visit_projection_uses_exact_identity_and_separate_evidence(tmp_path):
+@pytest.mark.parametrize("factory", [create_app, create_workbench_app])
+def test_new_attention_is_available_on_device_and_keeps_original_audience(tmp_path, factory):
+    from context_hub.delivery import external_delivery
+
+    store = HubStore(tmp_path / "source")
+    client = TestClient(factory(tmp_path / "source"), headers=_ORIGIN)
+    grant = {"tier": "shareable", "locked": True, "device_bound": True}
+    observations = [sample("reading_progress"), sample("link_follow"),
+                    sample("feed_view", "timeline"), sample("feed_reaction", "timeline")]
+    batch = [{**r, "privacy": grant} for r in observations]
+    assert client.post(_BATCH, json={"events": batch}).json()["created"] == len(batch)
+    assert client.post(_BATCH, json={"events": batch}).json()["existing"] == len(batch)
+    # A new copy of an observation already delivered by a previous client
+    # must not grant access, even with a higher sequence and a longer read.
+    store.ingest_event(sample("reading_progress", "old"))
+    store.ingest_event({**sample("reading_progress", "old", seq=4, dwell=23_000), "privacy": grant})
+    rebuilt = HubStore(tmp_path / "rebuilt")
+    shutil.copytree(store.raw_log.root, rebuilt.raw_log.root, dirs_exist_ok=True)
+    rebuilt.rebuild_from_l0()
+    for hub in (store, rebuilt):
+        assert len(hub.list_raw(agent=False)) == len(batch) + 1
+        rows = hub.list_raw(agent=True)
+        assert {r["kind"] for r in rows} == {r["kind"] for r in batch} and len(rows) == len(batch)
+        for r in rows:
+            assert hub.get_raw(r["id"], agent=True)["privacy"]["device_bound"] is True
+            assert r["privacy"]["locked"] and r["context"]["visit_id"] != "old"
+        with external_delivery():
+            assert not hub.list_raw(agent=True)
+            for r in rows:
+                with pytest.raises(HubStoreError):
+                    hub.get_raw(r["id"], agent=True)
+
+
+@pytest.mark.parametrize("priority", [10, 100, 110])
+def test_navigation_inherits_restricted_origin_and_rejects_missing_grants(tmp_path, priority):
+    store = HubStore(tmp_path)
+    grant = {"tier": "shareable", "locked": True, "device_bound": True}
+    store.upsert_privacy_rule(PrivacyRuleIn(scope="source", match_value="browser",
+                                           default_tier="shareable", priority=1))
+    store.upsert_privacy_rule(PrivacyRuleIn(scope="domain", match_value="private.example.org",
+                                           default_tier="local_only", priority=priority))
+    linked = sample("feed_view", "linked", item_url="https://sub.private.example.org/docs")
+    linked["content"].update(url="https://sub.private.example.org/home", url_norm="https://sub.private.example.org/home")
+    linked["provenance"]["locator"] = linked["content"]["url"]
+    store.ingest_event({**linked, "privacy": grant})
+    main = sample("reading_progress", "private")
+    main["content"].update(url="https://private.example.org/", url_norm="https://private.example.org/")
+    main["provenance"]["locator"] = main["content"]["url"]
+    store.ingest_event({**main, "privacy": grant})
+    for n, host in enumerate(("mail.google.com", "private.example.org")):
+        link = sample("link_follow", f"v{n}")
+        link["content"]["source_url"] = f"https://{host}/inbox"
+        store.ingest_event({**link, "privacy": grant})
+    for n, missing in enumerate(grant):
+        access = {k: v for k, v in grant.items() if k != missing}
+        store.ingest_event({**sample("reading_progress", f"p{n}"), "privacy": access})
+    assert len(store.list_raw(agent=False)) == 7
+    assert not store.list_raw(agent=True)
+
+
+@pytest.mark.parametrize("on_device", [True, False])
+def test_visit_projection_uses_exact_identity_and_separate_evidence(tmp_path, on_device):
     store = HubStore(tmp_path)
     store.upsert_privacy_rule(PrivacyRuleIn(scope="source", match_value="browser", default_tier="shareable", priority=1))
-    store.ingest_batch([sample("link_follow"), sample("reading_progress"), sample("page_read", dwell=5000),
-                        sample("feed_view", "timeline"), sample("feed_reaction", "timeline"),
-                        sample("page_read", "revisit", dwell=2000)])
+    events = [sample("link_follow"), sample("reading_progress"), sample("page_read", dwell=5000),
+              sample("feed_view", "timeline"), sample("feed_reaction", "timeline"),
+              sample("page_read", "revisit", dwell=2000)]
+    if on_device:
+        for event in events:
+            if event["kind"] != "page_read":
+                event["privacy"].update(device_bound=True, locked=True)
+    store.ingest_batch(events)
     client = TestClient(create_workbench_app(tmp_path))
     for path in ("/api/channels/source/browser/events", "/api/channels/browser/recent"):
         data = client.get(path).json()["items"]
@@ -117,15 +183,16 @@ def test_visit_projection_uses_exact_identity_and_separate_evidence(tmp_path):
         assert body["local_visit"]["item"]["id"] == by_kind["feed_view"]["id"]
         assert "Synthetic" in body["local_visit"]["item"]["title"]
     shared = client.get("/api/channels/source/browser/events?privacy=shareable").json()["items"]
-    assert len(shared) == 2 and all(not row["local_visit"] for row in shared)
-    assert {r["dwell_ms"] for r in shared} == {2000, 5000}
+    assert len(shared) == (6 if on_device else 2)
+    assert all(not row["local_visit"] for row in shared)
+    assert {r["dwell_ms"] for r in shared if r["kind"] == "page_read"} == {2000, 5000}
     filtered = client.get("/api/channels/source/browser/events?domain=feed.example.org").json()["items"]
     assert {i["kind"] for i in filtered} == {"feed_view", "feed_reaction"}
-    assert _FEED not in json.dumps(store.list_raw(agent=True))
+    assert (_FEED in json.dumps(store.list_raw(agent=True))) is on_device
     hidden = by_kind["feed_view"]["id"]
     with_focus = client.get("/api/channels/source/browser/events",
                             params={"privacy": "shareable", "focus_event_id": hidden}).json()
-    assert hidden not in {row["id"] for row in with_focus["items"]}
+    assert (hidden in {row["id"] for row in with_focus["items"]}) is on_device
     store.delete_raw(hidden)
     removed = client.get("/api/channels/source/browser/events").json()["items"]
     assert not any(row["local_visit"].get("item") for row in removed)
@@ -228,8 +295,10 @@ def test_browser_workspace_renders_provenance_and_escapes_private_previews(tmp_p
     const el = w.document.createElement("div");
     el.innerHTML = html;
     assert.equal(el.querySelectorAll(".feed-row").length, 5);
-    assert.equal(el.querySelectorAll("[data-ch-action=toggle-raw-privacy]").length, 1);
-    assert.equal(el.querySelectorAll("[data-ch-action=promote-raw]").length, 1);
+    assert.equal(el.querySelectorAll("[data-ch-action=toggle-raw-privacy]").length, 0);
+    const available = payload.rows.items.filter(item => item.privacy_tier !== "local_only");
+    assert.equal(el.querySelectorAll("[data-ch-action=promote-raw]").length, available.length);
+    assert.equal(el.querySelectorAll(".ch-legacy-label").length, 5 - available.length);
     assert.equal(el.querySelectorAll("[onerror]").length, 0);
     assert.equal(el.querySelectorAll("details.browser-proof:not([open])").length, 5);
     const summaries = [...el.querySelectorAll(".browser-proof summary")].map(e=>e.textContent).join(" ");

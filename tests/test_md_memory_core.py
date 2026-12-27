@@ -284,21 +284,32 @@ def test_security_privacy_firewalls_corrupt_manifest_and_withdrawal(tmp_path: Pa
         evidence_ids=["ev_keep_1", "ev_withdraw_me"],
     )
     manifest_path = mem_dir / ".raw-memory-manifest.json"
+    manifest_backup = manifest_path.read_bytes()
+    original_card = (mem_dir / c1.rel_path).read_bytes()
     manifest_path.write_text("{not valid json", encoding="utf-8")
     with pytest.raises(ValueError, match="(?i)corrupt"):
         ms.load_manifest()
     assert list(mem_dir.glob(".raw-memory-manifest.json.corrupt-*"))
 
-    # Restore manifest via reindex and verify withdraw_evidence archives affected card.
+    # A caller resubmitting IDs cannot prove the list is complete. Reindexing
+    # must not certify an incomplete set and make a later withdrawal ineffective.
     manifest_path.unlink()
-    ms.upsert_card(
-        card_id=c1.id,
-        title="Grounded Rule",
-        body="Rule backed by L0 evidence.",
-        kind="preference",
-        scope="global",
-        evidence_ids=["ev_keep_1", "ev_withdraw_me"],
-    )
+    for refs in ([], ["ev_keep_1"], ["ev_keep_1", "ev_withdraw_me"]):
+        with pytest.raises(MarkdownConflictError):
+            ms.upsert_card(
+                card_id=c1.id,
+                title="Grounded Rule",
+                body="Rule backed by L0 evidence.",
+                kind="preference",
+                scope="global",
+                evidence_ids=refs,
+            )
+        assert (mem_dir / c1.rel_path).read_bytes() == original_card
+        assert not manifest_path.exists()
+    manifest_path.write_bytes(manifest_backup)
+    ms.reindex_toc()
+    assert (mem_dir / c1.rel_path).read_bytes() == original_card
+    assert ms.get_card(c1.id).evidence_ids == ["ev_keep_1", "ev_withdraw_me"]
     w_res = ms.withdraw_evidence({"ev_withdraw_me"})
     assert c1.id in w_res["archived_ids"]
     after_w = ms.get_card(c1.id)
@@ -468,7 +479,7 @@ def test_lossless_sqlite_migration_dry_run_privacy_dedup_and_cli(tmp_path: Path,
         )
 
         # 1. Dry-run creates zero files.
-        out_dir = hub_dir / "memory"
+        out_dir = hub_dir / "independent-export"
         dry = migrate_sqlite_to_markdown_memory(store, output_dir=out_dir, dry_run=True)
         assert dry["ok"] and dry["dry_run"]
         assert not out_dir.exists()
@@ -481,6 +492,8 @@ def test_lossless_sqlite_migration_dry_run_privacy_dedup_and_cli(tmp_path: Path,
                 "migrate-markdown-first",
                 "--data-dir",
                 str(hub_dir),
+                "--output-dir",
+                str(out_dir),
                 "--aggregate-only",
             ]
         )
@@ -513,13 +526,16 @@ def test_lossless_sqlite_migration_dry_run_privacy_dedup_and_cli(tmp_path: Path,
         assert "Tentative Draft Observation" not in (out_dir / "MEMORY.md").read_text(encoding="utf-8")
         assert any(c.title == "Tentative Draft Observation" for c in ms.list_cards(status="needs_review"))
 
-        # Re-running without --force fails closed; with --force backs up previous memory/ first!
+        # Standalone exports can still be explicitly backed up and replaced before cutover.
         with pytest.raises(FileExistsError):
             migrate_sqlite_to_markdown_memory(store, output_dir=out_dir, force=False)
+        previous_index = (out_dir / "MEMORY.md").read_bytes()
         res_force = migrate_sqlite_to_markdown_memory(store, output_dir=out_dir, force=True)
         assert res_force["ok"]
         assert res_force["backup_dir"] is not None
         assert Path(res_force["backup_dir"]).is_dir()
+        assert not (hub_dir / "memory").exists()
+        assert (Path(res_force["backup_dir"]) / "MEMORY.md").read_bytes() == previous_index
     finally:
         store.close()
 

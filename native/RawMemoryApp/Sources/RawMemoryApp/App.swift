@@ -105,6 +105,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
+enum RawMemoryEntryPoint {
+    @MainActor static func main() {
+        // The verifier must never instantiate the normal app delegate, menu,
+        // crash reporter or WebView, even on malformed installation checks.
+        if StandaloneInstallationCheck.requested {
+            StandaloneInstallationCheck.run()
+        }
+        RawMemoryDesktopApp.main()
+    }
+}
+
 struct RawMemoryDesktopApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
@@ -199,7 +210,10 @@ private struct MenuBarIconView: View {
 
     var body: some View {
         Group {
-            if let nsImg = Self.cachedTemplateImage {
+            if (state.captureCheck?.blocked ?? 0) > 0 {
+                Image(systemName: "exclamationmark.circle")
+                    .accessibilityLabel("Raw Memory 采集受阻")
+            } else if let nsImg = Self.cachedTemplateImage {
                 Image(nsImage: nsImg)
                     .renderingMode(.template)
                     .opacity(state.isPrivacyPaused ? 0.45 : 1.0)

@@ -185,8 +185,12 @@ def test_p1_4_live_swift_blob_url_validator_matrix(tmp_path: Path) -> None:
     harness = f"""
 import Foundation
 
+enum EngineManager {{
+    static var isStandalone = false
+}}
 final class FakeEngine {{
     var port: Int = 8765
+    var canContactWorkbench = true
 }}
 final class FakeState {{
     let engine = FakeEngine()
@@ -218,6 +222,16 @@ assert(h.isTrustedWorkbenchBlobURL(URL(string: "blob:http://localhost:8765/\\(go
 h.webView?.url = URL(string: "http://localhost:8765/?native=1")
 assert(h.isTrustedWorkbenchBlobURL(URL(string: "blob:http://localhost:8765/\\(goodUUID)")!) == true)
 assert(h.isTrustedWorkbenchBlobURL(URL(string: "blob:http://127.0.0.1:8765/\\(goodUUID)")!) == false)
+
+// An embedded Workbench must own the running engine and use its numeric loopback address.
+EngineManager.isStandalone = true
+assert(!h.isTrustedWorkbenchBlobURL(URL(string: "blob:http://localhost:8765/\\(goodUUID)")!))
+h.webView?.url = URL(string: "http://127.0.0.1:8765/?native=1")
+assert(h.isTrustedWorkbenchBlobURL(URL(string: "blob:http://127.0.0.1:8765/\\(goodUUID)")!))
+h.state.engine.canContactWorkbench = false
+assert(!h.isTrustedWorkbenchBlobURL(URL(string: "blob:http://127.0.0.1:8765/\\(goodUUID)")!))
+h.state.engine.canContactWorkbench = true
+EngineManager.isStandalone = false
 
 // Adversarial / malformed blob URLs MUST ALL fail
 h.webView?.url = URL(string: "http://127.0.0.1:8765/?native=1")

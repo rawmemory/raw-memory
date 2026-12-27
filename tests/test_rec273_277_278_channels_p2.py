@@ -80,7 +80,7 @@ def test_pr2_css_and_js_hygiene() -> None:
         ".ch-cal-row",
         ".ch-cal-act-slot",
         ".ch-cal-tag",
-        ".ch-cal-priv",
+        ".ch-legacy-label",
     ):
         assert token in css, f"Missing PR2 CSS rule: {token}"
 
@@ -157,7 +157,7 @@ const dom = new JSDOM(payload.html, {
             { id: 't2', role: 'assistant', turn_index: 1, provider: 'claude_code', body_text: '[tool_call: read_file] {"path":"channels.js"}', t_start: now - 7000, privacy_tier: 'shareable' },
             { id: 't3', role: 'assistant', turn_index: 2, provider: 'claude_code', body_text: '[tool_result: read_file]\n420 lines\ndiff --git a/x b/x', t_start: now - 6500, privacy_tier: 'shareable' },
             { id: 't3b', role: 'assistant', turn_index: 3, provider: 'claude_code', body_text: '[tool_result (error, exit=1)]\nTraceback: sample error', t_start: now - 6200, privacy_tier: 'shareable' },
-            { id: 't4', role: 'assistant', turn_index: 4, provider: 'claude_code', body_text: '[tool_call: run_command] pytest\n[tool_result: run_command]\n12 passed\n\nSee [thinking](https://example.com) and code:\n```\n[tool_call: read_file] literal inside fence\n```\nEverything looks clean now.', t_start: now - 5000, privacy_tier: 'shareable' },
+            { id: 't4', role: 'assistant', turn_index: 4, provider: 'claude_code', body_text: '[tool_call: run_command] pytest\n[tool_result: run_command]\n12 passed\n\nSee [thinking](https://example.com) and code:\n```\n[tool_call: read_file] literal inside fence\n```\nEverything looks clean now.', t_start: now - 5000, privacy_tier: 'local_only' },
           ],
         });
       }
@@ -185,6 +185,8 @@ async function run() {
   const railHasSeg = Boolean(railHead && railHead.querySelector('.md-seg'));
   const railHasProviderChipWall = Boolean(railHead && railHead.querySelector('.md-chip'));
   const filterBtnCount = railHead ? railHead.querySelectorAll('.ch-filter-row .ch-filter-btn').length : 0;
+  const noVisibilityMenu = !chTab.querySelector('[data-ch-action*="privacy"], [data-action*="privacy"]');
+  const canWithdrawSession = Boolean(chTab.querySelector('[data-ch-action="withdraw-ai-session"][data-session-id="ai_s1"]'));
 
   // Open provider dropdown, verify normalized label & select codex
   chTab.querySelector('[data-ch-action="toggle-ai-provider-menu"]').click();
@@ -211,6 +213,8 @@ async function run() {
 
   // Inline tool lines in t4 collapsed into details.ch-tool-fold while prose, markdown link [thinking](url) & fenced code stay intact
   const t4El = chTab.querySelector('article.ai-turn[data-turn-id="t4"]');
+  const legacyProtected = t4El?.querySelector('.ch-legacy-label')?.textContent === '旧版受限记录'
+    && !t4El.querySelector('[data-ch-action="promote-ai-turn"]');
   const t4InlineFolds = t4El ? t4El.querySelectorAll('details.ch-tool-fold').length : 0;
   const t4ProseText = t4El?.querySelector('.md-prose')?.textContent?.trim() || '';
   const t4LinkHref = t4El?.querySelector('.md-prose a')?.getAttribute('href') || '';
@@ -230,7 +234,7 @@ async function run() {
     errs: w.__errs,
     railHasSeg,
     railHasProviderChipWall,
-    filterBtnCount,
+    filterBtnCount, noVisibilityMenu, canWithdrawSession, legacyProtected,
     provMenuItems,
     provMenuClosedAfterSelect,
     provQueries: w.__provQueries,
@@ -257,7 +261,10 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
     assert out["railHasSeg"] is False
     assert out["railHasProviderChipWall"] is False
-    assert out["filterBtnCount"] == 2
+    assert out["filterBtnCount"] == 1
+    assert out["noVisibilityMenu"] is True
+    assert out["canWithdrawSession"] is True
+    assert out["legacyProtected"] is True
     assert any("Claude Code" in s for s in out["provMenuItems"])
     assert any("Codex" in s for s in out["provMenuItems"])
     assert out["provMenuClosedAfterSelect"] is True
@@ -529,6 +536,10 @@ async function run() {
 
   const toolbarHasSeg = Boolean(chTab.querySelector('.conn-toolbar .md-seg'));
   const toolbarHasPrivacyPop = Boolean(chTab.querySelector('.conn-toolbar [data-ch-action="toggle-cal-privacy-menu"]'));
+  const restricted = chTab.querySelector('[data-event-id="rem_1"]');
+  const restrictedProtected = restricted?.querySelector('.ch-legacy-label')?.textContent === '旧版受限记录'
+    && !restricted.querySelector('[data-ch-action="promote-raw"]');
+  const normalPromotable = Boolean(chTab.querySelector('[data-event-id="cal_1"] [data-ch-action="promote-raw"]'));
   const hasPlaceholderSubtitle = chTab.textContent.includes('Apple 日历日程') || chTab.textContent.includes('Apple 提醒事项');
   const cal1Sub = chTab.querySelector('[data-event-id="cal_1"] .feed-sub');
   const rem1Sub = chTab.querySelector('[data-event-id="rem_1"] .feed-sub')?.textContent?.trim() || '';
@@ -548,7 +559,7 @@ async function run() {
   console.log(JSON.stringify({
     errs: w.__errs,
     toolbarHasSeg,
-    toolbarHasPrivacyPop,
+    toolbarHasPrivacyPop, restrictedProtected, normalPromotable,
     hasPlaceholderSubtitle,
     cal1HasSub: Boolean(cal1Sub),
     rem1Sub,
@@ -566,7 +577,9 @@ run().catch((e) => { console.error(e); process.exit(1); });
     out = _run_jsdom(tmp_path, "rec278_calendar", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
     assert out["toolbarHasSeg"] is False
-    assert out["toolbarHasPrivacyPop"] is True
+    assert out["toolbarHasPrivacyPop"] is False
+    assert out["restrictedProtected"] is True
+    assert out["normalPromotable"] is True
     assert out["hasPlaceholderSubtitle"] is False
     assert out["cal1HasSub"] is False
     assert "Room 4B" in out["rem1Sub"]

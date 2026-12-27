@@ -42,6 +42,19 @@ class ExtensionChoice(BaseModel):
     extension_id: str
 
 
+def extension_approval_status(root: Path) -> str:
+    """Check local approval without returning the extension ID or triggering a backup."""
+    config, broken = read_json_dict_safe(root / "ai_web_capture.json", backup_invalid=False)
+    if broken:
+        return "unavailable"
+    if config is None:
+        return "unpaired"
+    value = config.get("extension_id")
+    if value == "":
+        return "unpaired"
+    return "approved" if isinstance(value, str) and _ID.fullmatch(value) else "unavailable"
+
+
 def install_ai_capture(router: APIRouter, store: HubStore, invalidate: Callable[[], None]) -> None:
     policy = store.data_dir / "ai_web_capture.json"
 

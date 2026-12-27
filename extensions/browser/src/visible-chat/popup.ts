@@ -1,4 +1,4 @@
-import { current, READ, same, SETTINGS, type Target } from './gate';
+import { current, READ, same, type Target } from './gate';
 import type { AiPage } from './sites';
 
 interface View {
@@ -141,7 +141,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) { generation++; active = null; reset(); box.hidden = true; }
   else void refresh();
 });
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && SETTINGS in changes) void refresh();
+chrome.runtime.onMessage.addListener(msg => {
+  if (msg?.type === 'BROWSER_SETTINGS_CHANGED') void refresh();
 });
 void refresh();
