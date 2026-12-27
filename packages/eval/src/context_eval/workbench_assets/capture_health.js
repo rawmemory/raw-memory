@@ -73,6 +73,16 @@ function captureHealthContent(data, checks, labels, providers, actions=false) {
     return `<p><strong>${esc(webLabel(w.provider))}</strong> · ${fmt(w.visits)} 条访问 · ${fmt(w.turns)} 条结构化消息，其中 ${fmt(chat?.live_turns||0)} 条有实时采集标记${last}</p>`;
   }).join("");
   const webGaps = web.filter(w=>w.visits && !bySite.get(w.provider)?.live_turns).length;
+  function bookmarkDevices(check) {
+    if (!check) return "";
+    if (check.limit_exceeded) return '<p class="ch-note">有效书签超过 2 万条，本次未完成设备字段核对。</p>';
+    const note = check.different ? " · "+fmt(check.different)+" 条设备字段不一致" : "";
+    return `<details class="ch-verify" ${check.different || check.unverified ? "open" : ""}>
+      <summary>已入库书签 · ${fmt(check.checked)} 条${note}</summary>
+      <div class="ch-syncs">两处设备标识相同 ${fmt(check.agree)} 条，存在差异 ${fmt(check.different)} 条，无法核对 ${fmt(check.unverified)} 条。</div>
+      <p class="ch-note">这里比较每条有效书签的索引列和事件记录，包含 30 天以前的书签。仅凭字段差异无法判断是否漏采。未读取浏览器的当前书签列表，也未合并设备。</p>
+    </details>`;
+  }
   const syncs = data.syncs || [];
   function syncDetail(row) {
     const label = esc(labels.get(row.source) || row.source);
@@ -102,6 +112,7 @@ function captureHealthContent(data, checks, labels, providers, actions=false) {
     ${captureRecoveryRows(data, labels, time, fmt, actions)}
     ${alerts.length ? `<section class="ch-warnings" aria-label="需要检查">${alerts.map(warning).join("")}</section>` : ""}
     ${web.length?`<details class="ch-verify"><summary>网页版 AI 对话${webGaps?" · "+webGaps+" 个站点有访问记录，未见实时采集标记":""}</summary><div class="ch-syncs">${webSummary}</div><p class="ch-note">按近 30 天支持的域名与对话来源分别计数。访问可能只是打开首页。历史导入不代表扩展正在采集，合并记录可能不再保留实时标记。</p></details>`:""}
+    ${bookmarkDevices(data.bookmark_devices)}
     ${syncs.length?`<details class="ch-verify" ${failures.length?"open":""}><summary>插件同步记录${failures.length?" · "+failures.length+" 项未完成":""}</summary>
        <div class="ch-syncs">${syncs.map(syncDetail).join("")}</div>
        <p class="ch-note">回执只覆盖已配置的同步范围。后台常驻采集可能没有同步回执。首次异常时间按本机开始记录后观察到的结果计算。</p></details>`:""}

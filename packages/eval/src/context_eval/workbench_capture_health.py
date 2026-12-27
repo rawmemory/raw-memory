@@ -106,6 +106,45 @@ def _web_activity(db: sqlite3.Connection, start: int, end: int, channels: list[d
     ]
 
 
+def _bookmark_devices(db: sqlite3.Connection, end: int) -> dict[str, Any] | None:
+    """Compare two fields of one live receipt, never infer device ownership or coverage.
+
+    Bookmarks may be years older than their first sync. This inventory has no
+    start date. Bound JSON work independently of the rolling event chart.
+    """
+    limit = 20_000
+    counts = {"checked": 0, "agree": 0, "different": 0, "unverified": 0}
+    rows = db.execute(
+        """WITH candidates AS MATERIALIZED (
+               SELECT rowid AS pos FROM raw_events
+               WHERE source='browser' AND kind='bookmark' AND deleted=0
+                   AND created_at<? AND t_start<? AND (valid_until IS NULL OR valid_until>?)
+               LIMIT ?
+           )
+           SELECT CASE
+               WHEN length(CAST(event_json AS BLOB))>1048576 OR NOT json_valid(event_json)
+                   THEN NULL
+               WHEN json_type(event_json,'$.device_id')='text'
+                   AND length(trim(json_extract(event_json,'$.device_id')))>0
+                   AND typeof(device_id)='text' AND length(trim(device_id))>0
+                   AND json_extract(event_json,'$.source')=source
+                   AND json_extract(event_json,'$.kind')=kind
+                   AND json_extract(event_json,'$.id')=id
+                   AND json_extract(event_json,'$.provenance.connector')=connector
+                   AND json_extract(event_json,'$.provenance.source_id')=source_id
+                   AND json_extract(event_json,'$.t_start')=t_start
+               THEN json_extract(event_json,'$.device_id')=device_id END
+           FROM candidates CROSS JOIN raw_events AS r ON r.rowid=candidates.pos""",
+        (end, end, end, limit + 1),
+    )
+    for (same,) in rows:
+        if counts["checked"] == limit:
+            return {"limit_exceeded": True}
+        counts["checked"] += 1
+        counts["unverified" if same is None else "agree" if same else "different"] += 1
+    return counts if counts["checked"] else None
+
+
 def _titles(db: sqlite3.Connection, start: int, end: int) -> dict[str, Any]:
     """A run starts at the first empty sample *after* the most recent good timestamp."""
     rows = db.execute(
@@ -294,6 +333,7 @@ def snapshot(
             "channels": channels,
             "recovery": capture_conditions(path.parent, plugins or [], end),
             "syncs": syncs,
+            "bookmark_devices": _bookmark_devices(db, end),
             "web": _web_activity(db, start, end, channels),
             "writes_48h": written,
             "older_than_30d": older,

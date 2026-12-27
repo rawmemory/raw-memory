@@ -246,6 +246,14 @@ and structured conversation turns are different units. None of these
 signals can establish the number of missing records. A comparison with
 a local source still requires an explicit owner action.
 
+Report bookmark device fields separately from the rolling chart. Check
+unexpired, undeleted indexed bookmarks of all ages. Check receipt identity
+before comparing device fields. Missing fields, unreadable JSON and
+unrelated receipts are unverified. At more than 20,000 records report
+an incomplete check without partial totals. Never infer that matching
+fields prove ownership or that a mismatch means an item is missing.
+The panel must never consult the live browser or rewrite an identity.
+
 The recovery panel reads settings without rewriting or backing up a broken
 file. A privacy pause or disabled source suppresses repair prompts. Keep the
 time of the first blank sample distinct from the first explicit denial.

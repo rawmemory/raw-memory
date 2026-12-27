@@ -18,8 +18,13 @@ ENDPOINT = "/api/todos/sources/health"
 def archive(path, samples):
     with sqlite3.connect(path) as conn:
         conn.execute("""CREATE TABLE raw_events(source TEXT, kind TEXT, connector TEXT,
-                     t_start INTEGER, created_at INTEGER, deleted INTEGER, event_json TEXT)""")
-        conn.executemany("INSERT INTO raw_events VALUES(?,?,?,?,?,?,?)", samples)
+                     t_start INTEGER, created_at INTEGER, deleted INTEGER, event_json TEXT,
+                     valid_until INTEGER, id TEXT, device_id TEXT, source_id TEXT)""")
+        conn.executemany(
+            """INSERT INTO raw_events(source,kind,connector,t_start,created_at,deleted,event_json)
+            VALUES(?,?,?,?,?,?,?)""",
+            samples,
+        )
 
 
 def event(
@@ -203,6 +208,11 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
   };
   assert.equal(panel().querySelector(".ch-warnings, [data-recovery], .ch-caution"),null);
   assert.match(panel().textContent,/未见实时采集标记/);
+  report.bookmark_devices={checked:3,agree:1,different:1,unverified:1};
+  assert.match(panel().textContent,/已入库书签 · 3 条 · 1 条设备字段不一致/);
+  assert.match(panel().textContent,/无法核对 1 条/);
+  report.bookmark_devices={limit_exceeded:true};
+  assert.match(panel().textContent,/未完成设备字段核对/);
   report.recovery.window="enabled";
   report.recovery.web="unpaired";
   assert.ok(panel().querySelector('[data-recovery="accessibility"]'));
@@ -288,3 +298,65 @@ def test_denial_and_blank_intervals_are_independent(tmp_path):
     report = snapshot(tmp_path / "recovered", END)["channels"][0]["title"]
     assert report["empty_run"] == 0
     assert report["latest_permission"] is None and report["denied_since_ms"] is None
+
+
+def test_bookmark_inventory_distinguishes_device_conflicts_without_inference(tmp_path):
+    db = tmp_path / "bookmarks"
+    archive(db, [])
+    old = START - 100 * DAY
+    with sqlite3.connect(db) as conn:
+
+        def put(key, device="private-new", *, stamp=old, until=None, deleted=False, **edits):
+            doc = {
+                "id": key,
+                "device_id": "private-new",
+                "kind": "bookmark",
+                "source": "browser",
+                "provenance": {"connector": "private-connector", "source_id": key},
+                "t_start": stamp,
+                **edits,
+            }
+            conn.execute(
+                "INSERT INTO raw_events VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "browser",
+                    "bookmark",
+                    "private-connector",
+                    stamp,
+                    old,
+                    deleted,
+                    json.dumps(doc) if key != "invalid" else "{",
+                    until,
+                    key,
+                    device,
+                    key,
+                ),
+            )
+
+        put("normal")
+        put("old-device", "private-old")
+        put("other", "private-old", id="unrelated")
+        put("blank", None)
+        put("no-dev", device_id="")
+        put("invalid")
+        put("expired", until=END)
+        put("withdrawn", deleted=True)
+        put("future", stamp=END)
+    before = db.read_bytes()
+    stats = snapshot(db, END)
+    assert stats["channels"] == []
+    assert stats["bookmark_devices"] == {"checked": 6, "agree": 1, "different": 1, "unverified": 4}
+    assert "private" not in json.dumps(stats)
+    assert before == db.read_bytes()
+
+
+def test_large_bookmark_inventory_does_not_report_a_partial_match(tmp_path):
+    db = tmp_path / "bookmarks"
+    archive(db, [])
+    with sqlite3.connect(db) as conn:
+        conn.executemany(
+            """INSERT INTO raw_events (source,kind,deleted,t_start,created_at)
+            VALUES ('browser','bookmark',0,1,?)""",
+            [(1,)] * 20_001,
+        )
+    assert snapshot(db, END)["bookmark_devices"] == {"limit_exceeded": True}
