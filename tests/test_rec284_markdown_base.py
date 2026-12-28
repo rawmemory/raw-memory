@@ -637,8 +637,9 @@ async function run() {
 
   const hasRawMd = (txt) => /\*\*|~~|```|\[\!NOTE\]|\]\(https?:|\[\[/.test(txt) || /(?:^|\s)#{1,6}\s/.test(txt);
 
-  // ===== 1. Today =====
-  const todayTab = doc.getElementById('tab-today');
+  // ===== 1. Memory activity =====
+  w.switchTab('memory-review');
+  const todayTab = doc.getElementById('tab-memory-review');
   const todayBody = todayTab.querySelector('.hb-fcard .hb-fcard-body');
   const todayHasCompactClass = Boolean(todayBody && todayBody.classList.contains('md-prose') && todayBody.classList.contains('md-prose--compact'));
   const todayHasTable = Boolean(todayBody && todayBody.querySelector('.md-table-wrap table'));

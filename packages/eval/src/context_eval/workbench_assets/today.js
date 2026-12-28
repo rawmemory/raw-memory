@@ -3040,7 +3040,6 @@ function _renderHomeFeedCard(row, topoModel) {
 }
 
 function renderTodayFeedHtml() {
-  const qsHtml = renderQuickStartCard();
   const st = _collectHomeFeedState();
   const topo = _resolveConnectTopologyModel();
   const activeFilter = _resolveActiveHomeFilter(st.unreadRows.length);
@@ -3050,7 +3049,6 @@ function renderTodayFeedHtml() {
       const visible = st.unreadRows.slice(0, TODAY_PULSE_STATE.feedLimit);
       const remaining = Math.max(0, st.unreadRows.length - visible.length);
       return `
-        ${qsHtml}
         <div class="hb-feed-list" data-feed-filter="pending">
           ${visible.map((row) => _renderHomeFeedCard(row, topo)).join("")}
           ${remaining > 0 ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact hb-load-more" data-home-action="show-more-feed">显示更多（还有 ${fmtNum(remaining)} 条）</button>` : ""}
@@ -3060,7 +3058,6 @@ function renderTodayFeedHtml() {
 
     const hasHistory = st.reviewedRows.length > 0 || Boolean(TODAY_PULSE_STATE.lastAckUndo);
     return `
-      ${qsHtml}
       <div class="hb-feed-list" data-feed-filter="pending">
         <div class="hb-zero-card" data-inbox-state="zero">
           <div class="hb-zero-l">
@@ -3096,7 +3093,6 @@ function renderTodayFeedHtml() {
         ? "暂无近期工程或产品决策记录。"
         : "还没有沉淀任何记忆，接入 AI 助手并开始对话后会自动生成。");
     return `
-      ${qsHtml}
       <div class="hb-feed-list" data-feed-filter="${esc(activeFilter)}">
         <div class="hb-empty-card">
           <div class="hb-zero-title">${esc(emptyMsg)}</div>
@@ -3111,7 +3107,6 @@ function renderTodayFeedHtml() {
   const visible = list.slice(0, TODAY_PULSE_STATE.feedLimit);
   const remaining = Math.max(0, list.length - visible.length);
   return `
-    ${qsHtml}
     <div class="hb-feed-list" data-feed-filter="${esc(activeFilter)}">
       ${visible.map((row) => _renderHomeFeedCard(row, topo)).join("")}
       ${remaining > 0 ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact hb-load-more" data-home-action="show-more-feed">显示更多（还有 ${fmtNum(remaining)} 条）</button>` : ""}
@@ -3852,7 +3847,7 @@ async function submitHomeRowAnnotation(rowKey) {
   const rows = _collectHomeRecentRows();
   const row = rows.find((r) => r.rowKey === rowKey);
   if (!row || TODAY_PULSE_STATE.busyRowKey) return;
-  const tabEl = document.getElementById("tab-today");
+  const tabEl = document.getElementById("tab-memory-review");
   const editInputs = tabEl ? Array.from(tabEl.querySelectorAll("[data-home-edit-key]")) : [];
   const inputEl = editInputs.find((n) => n.getAttribute("data-home-edit-key") === rowKey) || null;
   const note = String(inputEl ? inputEl.value : TODAY_PULSE_STATE.editDraft).trim();
@@ -4206,28 +4201,137 @@ function _resolveConnectTopologyModel() {
   };
 }
 
+// The home page projects two existing, permission-checked reads. No scan,
+// handoff or memory mutation runs when the owner views or refreshes it.
+let dayRead = null;
+let dayPlan = null;
+let dayRefresh = null;
+
+function stopDayPlan() {
+  clearTimeout(dayRefresh);
+  dayRefresh = null;
+  dayRead?.abort();
+  dayRead = dayPlan = null;
+  document.getElementById("hb-day-plan")?.replaceChildren();
+}
+
+function renderDayPlan() {
+  const plan = dayPlan;
+  const scope = STATE.project || "";
+  if (!plan || plan.scope !== scope) return '<p role="status">正在核对日程和事项…</p>';
+  const { brief, tasks } = plan;
+  const parts = [];
+  const nav = (act, label) => `<button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="${act}">${label}</button>`;
+  const section = (title, rows, note, link = "") => {
+    const body = rows.map(row => `<button type="button" class="day-row" data-home-action="day-open" data-index="${plan.rows.indexOf(row)}">
+        <span>${esc(row.label)}</span><strong>${esc(row.title)}</strong>
+      </button>`).join("");
+    parts.push(`<section class="day-section"><header><h2>${title}</h2>${link}</header>${body}
+      ${note ? `<p>${esc(note)}</p>` : ""}</section>`);
+  };
+  const agenda = plan.rows.filter(r => r.group === "agenda");
+  const todo = plan.rows.filter(r => r.group === "task");
+  const readings = plan.rows.filter(r => r.group === "reading");
+  const earlier = plan.rows.filter(r => r.group === "review");
+  const unavailable = !brief?.available;
+  const first = agenda[0];
+  const lead = first ? "接下来" : todo.length ? "可以接着做" : "今天的安排";
+  parts.push(`<div class="day-head"><strong>${lead}</strong>
+    <span>${esc(scope || "全部项目")} · ${esc(new Date(plan.at).toLocaleTimeString("zh-CN",{hour:"2-digit", minute:"2-digit",hour12:false}))} 更新</span>
+    ${nav("day-refresh", "刷新")}</div>`);
+  const agendaNote = unavailable ? "暂时无法读取日程，请重试。" :
+    brief.paused ? "上下文已暂停，日程暂不可见。" :
+    brief.truncated ? "仅展示部分记录，约时间前请核对日历。" :
+    !agenda.length ? "简报中未找到日程，请以原日历为准。" : "";
+  section("未来 24 小时", agenda, agendaNote, nav("day-brief", "简报"));
+  const taskNote = !tasks?.available ? "暂时无法读取事项，请重试。" :
+    tasks.paused ? "已暂停，清单暂不可见。" :
+    !tasks.as_of_ms ? "还没有整理过事项，可到清单开始。" :
+    tasks.more || tasks.gaps ? "清单还不完整，请到事项页核对。" :
+    !todo.length ? "清单中未找到归属明确的本人待办。" : "";
+  section("我来做", todo, taskNote, nav("day-tasks", "事项"));
+  if (readings.length) section("继续阅读", readings, "", nav("day-knowledge", "知识"));
+  if (earlier.length) section("值得回顾", earlier, "");
+  return parts.join("");
+}
+
+async function loadDayPlan() {
+  if (STATE.tab !== "today" || typeof window.readDayPlan !== "function") return;
+  clearTimeout(dayRefresh);
+  dayRefresh = null;
+  dayRead?.abort();
+  const ctrl = dayRead = new AbortController();
+  const scope = STATE.project || "";
+  const timeout = setTimeout(() => ctrl.abort(), 12000);
+  // A timeout invalidates only the outstanding slots. A navigation or
+  // newer request invalidates the entire response, including partial data.
+  const result = await window.readDayPlan(scope, ctrl.signal).catch(() => ({ rows: [] }));
+  clearTimeout(timeout);
+  if (dayRead !== ctrl || STATE.tab !== "today" || scope !== (STATE.project || "")) return;
+  dayPlan = { ...result, scope, at: Date.now() };
+  const slot = document.getElementById("hb-day-plan");
+  if (slot) {
+    const html = renderDayPlan();
+    if (typeof patchInnerHtmlPreservingState === "function") patchInnerHtmlPreservingState(slot, html);
+    else slot.innerHTML = html;
+  }
+  const date = document.querySelector("#tab-today .hb-page-date");
+  if (date) date.textContent = _homeShortDate();
+  if (!document.hidden && document.hasFocus()) {
+    dayRefresh = setTimeout(loadDayPlan, 120000);
+  }
+}
+
+window.addEventListener("focus", () => {
+  if (STATE.tab === "today" && !document.hidden && (!dayPlan || !dayRefresh || Date.now()-dayPlan.at > 15000)) loadDayPlan();
+});
+document.addEventListener("visibilitychange", () => {
+  if (STATE.tab !== "today") return;
+  if (document.hidden) stopDayPlan();
+  else loadDayPlan();
+});
+
+function renderMemoryReview() {
+  if (STATE.tab !== "memory-review") return;
+  const el = document.getElementById("tab-memory-review");
+  if (!el) return;
+  const feed = _collectHomeFeedState();
+  el.innerHTML = `<div class="hb-shell">
+    <header class="hb-topbar">
+      <div class="hb-topbar-l">
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-home-action="open-all-memories">返回记忆</button>
+        <h1 class="hb-page-title">记忆动态</h1>
+        <div id="hb-topbar-seg-host">${renderTodayTopbarFiltersHtml(feed)}</div>
+      </div>
+      <div id="hb-header-ack-host">${renderTodayTopbarAckHtml(feed)}</div>
+    </header>
+    <section id="hb-feed-host" class="hb-feed-col" aria-label="近期记忆动态">${renderTodayFeedHtml()}</section>
+  </div>`;
+  _bindTodayActions(el);
+}
+
 function renderToday() {
   const restorePillFocus = document.activeElement?.matches(".hb-sched-pill");
   const el = document.getElementById("tab-today");
   if (!el) return;
 
-  const feedState = _collectHomeFeedState();
   const html = `
     <div class="hb-shell">
       <header class="hb-topbar">
         <div class="hb-topbar-l">
           <h1 class="hb-page-title">今天</h1>
           <span class="hb-page-date">${esc(_homeShortDate())}</span>
-          <div id="hb-topbar-seg-host">${renderTodayTopbarFiltersHtml(feedState)}</div>
         </div>
         <div class="hb-topbar-r">
           <div id="hb-header-sched-host">${renderDreamHeaderPillHtml()}</div>
-          <div id="hb-header-ack-host">${renderTodayTopbarAckHtml(feedState)}</div>
         </div>
       </header>
 
       <div class="hb-grid">
-        <section id="hb-feed-host" class="hb-feed-col" aria-label="近期记忆动态">${renderTodayFeedHtml()}</section>
+        <section class="hb-feed-col" aria-label="今天的安排">
+          ${renderQuickStartCard()}
+          <div id="hb-day-plan">${renderDayPlan()}</div>
+        </section>
         <aside id="hb-rail-host" class="hb-rail-col" aria-label="状态与召回看板">${renderTodayRailHtml()}</aside>
       </div>
     </div>
@@ -4274,7 +4378,7 @@ function _bindTodayActions(host) {
     document.addEventListener("click", (ev) => {
       if (!TODAY_PULSE_STATE.openMenuKey) return;
       const t = ev.target;
-      if (t instanceof Element && (t.closest("#tab-today .pop-wrap") || !document.contains(t))) return;
+      if (t instanceof Element && (t.closest("#tab-memory-review .pop-wrap") || !document.contains(t))) return;
       TODAY_PULSE_STATE.openMenuKey = "";
       renderTodayFeedSlot();
     });
@@ -4316,7 +4420,15 @@ function _bindTodayActions(host) {
     const homeBtn = ev.target instanceof Element ? ev.target.closest("[data-home-action]") : null;
     if (homeBtn && host.contains(homeBtn)) {
       const hAct = homeBtn.dataset.homeAction;
-      if (hAct === "set-filter") {
+      if (hAct === "day-refresh") {
+        loadDayPlan();
+      } else if (hAct === "day-knowledge") {
+        switchTab("knowledge");
+      } else if (hAct === "day-open" || hAct === "day-tasks" || hAct === "day-brief") {
+        const target = hAct === "day-open" ? dayPlan?.rows[Number(homeBtn.dataset.index)] :
+          {group:hAct === "day-brief" ? "brief" : "tasks"};
+        if (target && dayPlan) window.openDayEntry(target, dayPlan.scope);
+      } else if (hAct === "set-filter") {
         const nextF = homeBtn.dataset.filter || "all";
         TODAY_PULSE_STATE.filter = nextF;
         TODAY_PULSE_STATE.filterUserChosen = true;

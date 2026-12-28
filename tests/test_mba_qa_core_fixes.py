@@ -850,7 +850,8 @@ async function run() {
   const tab = w.document.getElementById('tab-today');
   tab.querySelector('.hb-sched-pill').click();
   await new Promise((r) => setTimeout(r, 60));
-  const feedTxt = tab.querySelector('#hb-feed-host')?.textContent || '';
+  w.switchTab('memory-review');
+  const feedTxt = w.document.querySelector('#hb-feed-host')?.textContent || '';
   const schedTxt = w.document.querySelector('#tab-organize .dc-sched-note')?.textContent || '';
   console.log(JSON.stringify({ errs: w.__errs, feedTxt, schedTxt }));
   process.exit(0);

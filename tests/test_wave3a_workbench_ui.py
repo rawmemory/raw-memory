@@ -201,7 +201,7 @@ const dom = new JSDOM(payload.html, {
   const assert = require("node:assert/strict");
   assert.equal(tools.open, false);
   assert.deepEqual(Array.from(tools.querySelectorAll("button"), e => e.dataset.maAction),
-    ["project-profiles", "md-reveal", "md-reindex"]);
+    ["memory-review", "project-profiles", "md-reveal", "md-reindex"]);
   const toggle = tools.querySelector("summary");
   toggle.click();
   assert.equal(tools.open, true);
@@ -507,6 +507,7 @@ const dom = new JSDOM(payload.html, {
   const staleRail = readRail();
 
   // D. Shift-Left card pop-menu -> zero toggle-row-privacy / 切换为仅本机
+  w.switchTab('memory-review');
   doc.querySelector('.hb-fcard [data-home-action="toggle-card-menu"]')?.click();
   const menuItems = Array.from(doc.querySelectorAll('.hb-card-pop .pop-item')).map((b) => b.textContent.trim());
   const hasPrivacyToggle = Boolean(doc.querySelector('[data-home-action="toggle-row-privacy"]'));

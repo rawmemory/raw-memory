@@ -345,6 +345,11 @@
     if (run!==epoch || STATE.tab!=="todos") return;
     if ($("#td-notice")?.classList.contains("td-error")) notice("");
     data=response;
+    if (!keep && selected && !response.items.some(c=>c.id===selected && canFinish(c))) {
+      selected=null;
+      root.classList.remove("td-picked");
+      notice("刚才的事项有变化，请重新核对清单。",true);
+    }
     if (!keep && !response.items.some(c=>triage(c)==="open")) mode=response.items.some(c=>triage(c)==="verify")?"verify":"all";
     if (adjacent && selected===adjacent.id) {
       // Use the current filters and fresh permissions. A neighbouring card
@@ -950,7 +955,7 @@
     dismiss(); await reload({keep:true});
   }
   const briefLabels={
-    meeting:"日程",tentative:"待答复",all_day:"全天",tentative_day:"全天 · 待答复",due:"到期",
+    reading:"阅读",meeting:"日程",tentative:"待答复",all_day:"全天",tentative_day:"全天 · 待答复",due:"到期",
     blocked:"受阻",review:"待评审",decision:"已确认",check_with_owner:"待核实"
   };
   let briefItems=[], briefProject="";
@@ -1619,6 +1624,59 @@
     providers: chatProviders,
     compare: (body,signal)=>api("/sources/compare",body,signal)
   });
+  window.readDayPlan=async (scope,signal)=>{
+    const [summary, inventory]=await Promise.allSettled([
+      api("/brief",scope?{project:scope}:undefined,signal), api("/day",scope?{project:scope}:undefined,signal)
+    ]);
+    const brief=summary.value, tasks=inventory.value;
+    const rows=[];
+    if (Array.isArray(brief?.items) && !brief.paused) {
+      for (const item of brief.items) {
+        if (!item?.id || !item.stamp || !item.title) continue;
+        if (!["meeting","tentative","tentative_day","all_day","due"].includes(item.type)) continue;
+        const overlap=overlapLabel(item,brief.items);
+        rows.push({group:"agenda",item,title:item.title,
+          label:[briefLabels[item.type],briefTime(item),overlap].filter(Boolean).join(" · ")});
+      }
+      const midnight=new Date();
+      midnight.setHours(0,0,0,0);
+      const yesterday=new Date(midnight);
+      yesterday.setDate(yesterday.getDate()-1);
+      const sources=Array.isArray(brief.browser_context)?brief.browser_context:[];
+      for (const page of sources) {
+        if (!page?.evidence_id || !page.stamp || !page.title || !Number.isFinite(page.last_seen_ms) ||
+            page.last_seen_ms<=0 || page.last_seen_ms>Date.now()) continue;
+        const earlier=page.last_seen_ms<midnight.getTime();
+        const when=page.last_seen_ms<yesterday.getTime()?date(page.last_seen_ms):earlier?"昨天":"今天";
+        rows.push({group:earlier?"review":"reading",label:when+" · "+(page.visit_count>1?"多次访问":"网页"),
+          title:page.title,item:{id:page.evidence_id,stamp:page.stamp,type:"reading",
+            title:page.title,at:new Date(page.last_seen_ms).toISOString()}});
+      }
+    }
+    if (Array.isArray(tasks?.items) && !tasks.paused && tasks.as_of_ms) {
+      const open=tasks.items.filter(c=>canFinish(c) && (!scope || c.project===scope));
+      open.sort((a,b)=>(a.due_ms||Infinity)-(b.due_ms||Infinity) || b.last_ms-a.last_ms);
+      for (const c of open.slice(0,5)) rows.push({
+        group:"task", id:c.id, title:title(c), label:[due(c) || "待办",c.project].filter(Boolean).join(" · ")
+      });
+    }
+    return {rows,brief:{available:Array.isArray(brief?.items),
+      paused:brief?.paused,truncated:brief?.truncated},
+      tasks:{available:Array.isArray(tasks?.items),paused:tasks?.paused,as_of_ms:tasks?.as_of_ms,more:tasks?.more,gaps:tasks?.gaps}};
+  };
+  window.openDayEntry=(row,scope)=>{
+    if (scope!==(STATE.project||"")) return;
+    switchTab("todos");
+    if (STATE.tab!=="todos") return;
+    project=scope;
+    if (row?.group==="task") {
+      selected=row.id;
+      root.classList.add("td-picked");
+    } else if (row?.item) {
+      briefItems=[row.item]; briefProject=scope;
+      void briefRead(0).catch(alertError);
+    } else if (row?.group==="brief") void showBrief(scope).catch(alertError);
+  };
   window.openWorkInventory=()=>{
     if (!$(".td-bar")) layout();
     if (!scanning && (!busy || !data) && !$("dialog")?.open) reload({keep:!!data}).catch(alertError);

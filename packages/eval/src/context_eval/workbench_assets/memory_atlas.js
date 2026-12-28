@@ -3755,6 +3755,7 @@ function renderMemory() {
         </div>
 
         <div class="mv2-header-r">
+          ${!isGraph ? '<button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="memory-review">记忆动态</button>' : ""}
           ${!isGraph && STATE.maRedactPreview && effectiveLens !== "history" ? `
             <button type="button" class="ma-active-chip" data-ma-action="clear-filter" data-filter="redact" title="退出 Agent 脱敏视角">
               <span>Agent 脱敏视角</span>
@@ -5033,6 +5034,12 @@ function _maBindEvents(host) {
       return;
     }
     const act = btn.dataset.maAction || "";
+    if (act === "memory-review") {
+      const menu = btn.closest("details");
+      if (menu) menu.open = false;
+      switchTab("memory-review");
+      return;
+    }
     if (STATE.maMdOffline) {
       if (act === "md-retry-library") _maRetryMdLibrary();
       if (act === "md-discard-held") _maRetryMdLibrary(true);
@@ -6875,6 +6882,7 @@ function _maRenderMarkdownOnlyPage(el) {
                 </svg>
               </summary>
               <div class="mdm-extra-choices">
+                <button type="button" data-ma-action="memory-review">记忆动态</button>
                 <button type="button" data-ma-action="project-profiles">项目档案</button>
                 <button type="button" data-ma-action="md-reveal" data-mode="finder">在 Finder 中打开</button>
                 <button type="button" data-ma-action="md-reindex" title="扫描外部修改并重新生成 MEMORY.md">刷新目录</button>

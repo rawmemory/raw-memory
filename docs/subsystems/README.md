@@ -304,6 +304,21 @@ No extra collection, model call or automated handoff is involved.
 
 Verify with `uv run pytest tests/test_todo_board.py tests/test_context_stream.py tests/test_hub_v2_api_mcp.py tests/test_context_reviews.py tests/test_todo_reply_intent.py`.
 
+### Today and memory activity (REC-328)
+
+The default home uses the existing local 24-hour brief and a bounded read of
+the owner inventory under `/api/todos/day`. Use POST with a project in the
+body for scoped reads. Only clear, actionable self tasks are shown. Opening
+Today does not scan, dispatch or run pending-attempt recovery. Keep failed,
+paused and incomplete reads separate from a verified empty result. High-signal
+browser sources in the brief support a seven-day reading review. Read their
+pinned versions through the same checked citation route as calendar entries.
+Refresh on return, manual refresh and every two minutes while focused. Discard
+late responses after leaving or changing scope. Memory activity lives under
+`#memory-review` with the original correction, provenance and undo controls.
+Verify with `tests/test_todo_board.py`, `tests/test_m3_sidebar_today_vault_ui.py`
+and the two-width offline journey in `scripts/smoke_workbench_routes.py`.
+
 ### Workbench summary caches
 
 `aggregate_changes.py` installs two integer revisions in the normal Hub

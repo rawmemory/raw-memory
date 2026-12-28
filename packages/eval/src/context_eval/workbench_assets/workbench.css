@@ -16488,3 +16488,33 @@
   .ch-range { font-size: 13px; }
   .ch-next { color: var(--muted); font-size: 12px; }
   .ch-next.seen { color: var(--ch-signal); }
+
+/* Today uses the same arm's-length reading layout as the memory inbox. */
+#tab-memory-review .hb-shell { max-width: 840px; }
+#tab-memory-review .hb-topbar { flex-wrap: wrap; }
+#hb-day-plan { min-width: 0; display: grid; gap: 16px; }
+.day-head, .day-section header {
+  display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+}
+.day-head strong { font-size: 17px; margin-right: auto; }
+.day-head span, .day-section p, .day-row span { color: var(--muted); font-size: 13px; }
+.day-head span, .day-row span { overflow-wrap: anywhere; }
+.day-section {
+  background: var(--card); border: 1px solid var(--md-sys-color-card-border);
+  border-radius: var(--md-sys-shape-corner-md); padding: 12px 18px;
+}
+.day-section header { justify-content: space-between; min-height: 32px; }
+.day-section h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.day-section p { margin: 8px 0 4px; line-height: 1.6; }
+.day-row {
+  display: grid; grid-template-columns: minmax(112px, 32%) minmax(0, 1fr);
+  align-items: baseline; gap: 12px; width: 100%; text-align: left; font: inherit;
+  border: 0; border-top: 1px solid var(--md-sys-color-card-border);
+  background: transparent; color: inherit; padding: 14px 0; cursor: pointer;
+}
+.day-row:hover { background: var(--md-sys-color-surface-rail-hover); }
+.day-row strong { font-size: 15px; font-weight: 500; line-height: 1.5; overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+  .day-row { grid-template-columns: 1fr; gap: 4px; }
+  #tab-memory-review .hb-topbar-l { flex-wrap: wrap; }
+}

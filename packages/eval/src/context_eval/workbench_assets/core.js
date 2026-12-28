@@ -2582,7 +2582,7 @@ function scheduleSidebarRender() {
   });
 }
 
-const WORKBENCH_TABS = ["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug", "organize", "capture-health"];
+const WORKBENCH_TABS = ["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "memory-review", "profiles", "debug", "organize", "capture-health"];
 
 function _syncRouteHash() {
   try {
@@ -2737,6 +2737,7 @@ function switchTab(name, channelSource, returnRoute) {
   }
   if (STATE.tab === "capture-health") unmountCaptureHealth();
   if (STATE.tab === "profiles") cancelProfileLoad();
+  if (STATE.tab === "today" && name !== "today") stopDayPlan();
   if (name === "capture-health" && returnRoute === undefined) {
     returnRoute = { ...workbenchOrigin(), focus: document.activeElement };
   }
@@ -2783,7 +2784,8 @@ function switchTab(name, channelSource, returnRoute) {
   });
   _forceScrollNextNav = true;
   renderSidebar();
-  if (STATE.tab === "today") loadTimeline();
+  if (STATE.tab === "today") { loadDayPlan(); loadTimeline(); }
+  if (STATE.tab === "memory-review") renderMemoryReview();
   if (STATE.tab === "organize") showDreamSettings();
   if (STATE.tab === "capture-health") window.mountCaptureHealth();
   if (STATE.tab === "todos") window.openWorkInventory?.();
@@ -2872,6 +2874,8 @@ function selectSidebarProject(proj) {
   } else if (STATE.tab === "knowledge" && typeof loadKnowledge === "function") {
     loadKnowledge({ silent: true });
   } else if (STATE.tab === "today") {
+    stopDayPlan();
+    loadDayPlan();
     loadTimeline();
   } else {
     reloadAll(false);
@@ -2934,6 +2938,8 @@ async function reloadAll(announce) {
   safeRender(renderSidebar);
   if (STATE.tab === "todos") window.openWorkInventory?.();
   if (!STATE.timeline) safeRender(renderToday, "tab-today");
+  if (STATE.tab === "memory-review") safeRender(renderMemoryReview, "tab-memory-review");
+  if (STATE.tab === "today" && (announce || !dayRead)) loadDayPlan();
   if (STATE.tab === "capture-health") safeRender(window.mountCaptureHealth, "tab-capture-health");
   if (STATE.tab === "organize") safeRender(renderDreamStatusSlot, "tab-organize");
   try {
@@ -3317,7 +3323,7 @@ function renderSidebar() {
     {
       tab: "memory",
       label: "记忆全景",
-      activeTabs: ["memory", "profiles"],
+      activeTabs: ["memory", "profiles", "memory-review"],
       ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 0-7 7c0 2.5 1.3 4.7 3.3 6L9 19h6l.7-4c2-1.3 3.3-3.5 3.3-6a7 7 0 0 0-7-7z"/><line x1="9" y1="22" x2="15" y2="22"/></svg>`,
     },
     {
