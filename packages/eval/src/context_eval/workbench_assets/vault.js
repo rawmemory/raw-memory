@@ -206,18 +206,22 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 }
 
 async function _refreshVaultNativeCaps() {
+  // Older native builds couple shortcut storage to background consent.
+  // Missing or incomplete capabilities must leave only password unlock.
+  _VAULT_NATIVE_CAPS = { checked: false, hasKeychainPassphrase: false, needsKeychainConfirmation: false };
   if (typeof hasNativeActionBridge !== "function" || !hasNativeActionBridge()) return;
   try {
     const res = await callNativeAction("vaultNativeStatus", {}, 3000);
-    if (res && res.ok) {
+    if (res?.ok === true && typeof res.hasKeychainPassphrase === "boolean"
+        && typeof res.needsKeychainConfirmation === "boolean") {
       _VAULT_NATIVE_CAPS = {
         checked: true,
-        hasKeychainPassphrase: Boolean(res.hasKeychainPassphrase) && !res.needsKeychainConfirmation,
-        needsKeychainConfirmation: Boolean(res.hasKeychainPassphrase && res.needsKeychainConfirmation),
+        hasKeychainPassphrase: res.hasKeychainPassphrase && !res.needsKeychainConfirmation,
+        needsKeychainConfirmation: res.hasKeychainPassphrase && res.needsKeychainConfirmation,
       };
     }
   } catch (_) {
-    // Ignore native bridge probe errors
+    // Keep manual unlock available when the bridge cannot confirm support.
   }
 }
 
@@ -3074,7 +3078,8 @@ async function loadAutofillPreview() {
 }
 
 async function vaultTouchIDUnlock(allowPreviousKeychain = false) {
-  if (_vaultUnlockBusy || (allowPreviousKeychain && !_VAULT_NATIVE_CAPS.needsKeychainConfirmation)) return;
+  if (_vaultUnlockBusy) return;
+  if (!(allowPreviousKeychain ? _VAULT_NATIVE_CAPS.needsKeychainConfirmation : _VAULT_NATIVE_CAPS.hasKeychainPassphrase)) return;
   const err = document.getElementById("vaultAuthErr");
   if (err) err.textContent = "";
   _vaultUnlockBusy = true;
@@ -3114,7 +3119,8 @@ async function vaultAuth(mode) {
 async function _vaultPassphraseAuth(mode) {
   const pwInput = document.getElementById("vaultPw");
   const pw = pwInput?.value || "";
-  const saveKeychain = Boolean(document.getElementById("vaultSaveKeychainCb")?.checked);
+  const saveKeychain = _VAULT_NATIVE_CAPS.checked && !_VAULT_NATIVE_CAPS.hasKeychainPassphrase
+    && !_VAULT_NATIVE_CAPS.needsKeychainConfirmation && Boolean(document.getElementById("vaultSaveKeychainCb")?.checked);
   const err = document.getElementById("vaultAuthErr");
   let j;
   try {

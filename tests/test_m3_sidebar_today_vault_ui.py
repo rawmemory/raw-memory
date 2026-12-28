@@ -2651,7 +2651,7 @@ const dom = new JSDOM(data.html, {
       const answer = {requestId: msg.requestId, ok: true};
       if (msg.action === "vaultNativeStatus") {
         answer.hasKeychainPassphrase = keychain;
-        answer.needsKeychainConfirmation = previous;
+        if (previous !== undefined) answer.needsKeychainConfirmation = previous;
       } else if (msg.action === "vaultTouchIDUnlock") {
         touches.push([msg.allowPreviousKeychain, msg.rememberShortcut]);
         answer.ok = false;
@@ -2741,7 +2741,24 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
   button("touch-id-unlock").click();
   await tick();
   assert.deepEqual(touches, [[true, false], [true, true], [false, false]]);
+
+  // A workbench update may precede the native update. Drop cached capabilities.
+  for (previous of [undefined, "false"]) {
+    for (keychain of [true, false]) {
+      await w.loadVault();
+      assert.ok(pw());
+      assert.equal(box(), null);
+      assert.equal(button("touch-id-unlock"), null);
+      assert.equal(button("confirm-keychain"), null);
+      await w.vaultTouchIDUnlock();
+      await w.vaultTouchIDUnlock(true);
+    }
+  }
+  assert.equal(touches.length, 3);
+  pw().value = "fixture";
+  await w.vaultAuth("unlock");
+  assert.equal(saves, 1);
   console.log(JSON.stringify({saves, requests}));
 })().catch(err => {console.error(err); process.exitCode = 1;}).finally(() => w.close());
 """)
-    assert result == {"saves": 1, "requests": 5}
+    assert result == {"saves": 1, "requests": 6}
