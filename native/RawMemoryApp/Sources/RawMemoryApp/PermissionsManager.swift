@@ -86,22 +86,40 @@ enum PermissionsManager {
         cachedSigningStatus
     }
 
-    private static func _probeSigningStatus() -> SigningStatus {
+    private static let signingInfo: [String: Any]? = {
         var code: SecCode?
         guard SecCodeCopySelf([], &code) == errSecSuccess, let selfCode = code else {
-            return .unknown
+            return nil
         }
         var staticCode: SecStaticCode?
         guard SecCodeCopyStaticCode(selfCode, [], &staticCode) == errSecSuccess, let sCode = staticCode else {
-            return .unknown
+            return nil
         }
         var infoCF: CFDictionary?
         let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
         guard SecCodeCopySigningInformation(sCode, flags, &infoCF) == errSecSuccess,
               let info = infoCF as? [String: Any]
         else {
-            return .unknown
+            return nil
         }
+        return info
+    }()
+
+    // A prompt-avoidance hint, never an authentication credential. Ad-hoc signatures
+    // change with the executable even when the version number is unchanged.
+    static var keychainBuildID: String? {
+        guard let info = signingInfo,
+              let identifier = info[kSecCodeInfoIdentifier as String] as? String, !identifier.isEmpty
+        else { return nil }
+        if let team = info[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty {
+            return "team:\(team):\(identifier)"
+        }
+        guard let hash = info[kSecCodeInfoUnique as String] as? Data, !hash.isEmpty else { return nil }
+        return "adhoc:\(hash.base64EncodedString())"
+    }
+
+    private static func _probeSigningStatus() -> SigningStatus {
+        guard let info = signingInfo else { return .unknown }
         if let team = info[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty {
             return .teamSigned
         }

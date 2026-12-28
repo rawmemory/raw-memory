@@ -586,6 +586,7 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                     "requestId": requestId,
                     "ok": true,
                     "hasKeychainPassphrase": state.vaultApprovals.hasKeychainPassphrase,
+                    "needsKeychainConfirmation": state.vaultApprovals.hasKeychainPassphrase && !state.vaultApprovals.canUseTouchID,
                     "blindDelegateKeychain": state.vaultApprovals.blindDelegateEnabledInKeychain,
                     "blindDelegateArmed": state.vaultApprovals.blindDelegateArmed,
                     "watcherActive": state.isVaultApprovalWatcherActive,
@@ -594,9 +595,13 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                 ])
 
             case "vaultTouchIDUnlock":
+                let allowPrevious = (body["allowPreviousKeychain"] as? Bool) == true
+                let rememberShortcut = (body["rememberShortcut"] as? Bool) == true
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    let res = await self.state.vaultApprovals.unlockWithTouchID()
+                    let res = await self.state.vaultApprovals.unlockWithTouchID(
+                        allowPrevious: allowPrevious, rememberShortcut: rememberShortcut
+                    )
                     self.state.periodicRefresh()
                     self.deliverNativeResult([
                         "requestId": requestId,
@@ -608,11 +613,9 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
 
             case "vaultSaveKeychain":
                 let pw = (body["passphrase"] as? String) ?? ""
-                let enableBlind = (body["enableBlindDelegate"] as? Bool) ?? true
-                let saved = !pw.isEmpty && state.vaultApprovals.saveMasterPassphraseToKeychain(
-                    pw,
-                    alsoEnableBlindDelegate: enableBlind
-                )
+                let confirmed = (body["saveForTouchID"] as? Bool) == true
+                let saved = confirmed && !pw.isEmpty && !state.vaultApprovals.hasKeychainPassphrase
+                    && state.vaultApprovals.saveMasterPassphraseToKeychain(pw)
                 deliverNativeResult([
                     "requestId": requestId,
                     "ok": saved,

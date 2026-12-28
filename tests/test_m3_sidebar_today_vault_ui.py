@@ -2632,3 +2632,116 @@ const click=async op=>{assert.ok(act(op),op);act(op).click();await wait();};
 })().catch(err=>{console.error(err);process.exit(1);});
 """)
     assert result == {"sends": 0, "discards": 4, "scans": 1}
+
+
+def test_rec346_vault_unlock_requires_deliberate_keychain_interaction(tmp_path: Path) -> None:
+    """Exercise the actual unlock card and bridge. Never contact macOS or a running hub."""
+    result = _run_jsdom_script(tmp_path, "rec346", r"""
+const { JSDOM } = require("jsdom");
+const assert = require("node:assert/strict");
+const data = JSON.parse(require("fs").readFileSync(process.argv[1], "utf-8"));
+let keychain = false, previous = false, rejectPassword = false;
+let saves = 0, requests = 0;
+const touches = [], notices = [], saveChoices = [];
+const dom = new JSDOM(data.html, {
+  url: "http://127.0.0.1:8765/#vault", runScripts: "dangerously", pretendToBeVisual: true,
+  beforeParse(win) {
+    win.matchMedia = () => ({matches: false, addEventListener() {}, removeEventListener() {}});
+    win.webkit = {messageHandlers: {nativeAction: {postMessage(msg) {
+      const answer = {requestId: msg.requestId, ok: true};
+      if (msg.action === "vaultNativeStatus") {
+        answer.hasKeychainPassphrase = keychain;
+        answer.needsKeychainConfirmation = previous;
+      } else if (msg.action === "vaultTouchIDUnlock") {
+        touches.push([msg.allowPreviousKeychain, msg.rememberShortcut]);
+        answer.ok = false;
+        answer.error = "已取消验证。请改用资料库主口令。";
+      } else if (msg.action === "vaultSaveKeychain") {
+        saves++;
+        saveChoices.push([msg.saveForTouchID, msg.enableBlindDelegate]);
+        answer.ok = false;
+      }
+      queueMicrotask(() => win.__onNativeActionResult(answer));
+    }}}};
+    win.fetch = async (url) => {
+      const path = String(url);
+      const ok = body => ({ok: true, status: 200, json: async () => body});
+      if (path === "/api/vault/status") return ok({ initialized: true, unlocked: false });
+      if (path === "/api/vault/unlock") {
+        requests++;
+        if (rejectPassword === "missingToken") return ok({unlocked: true});
+        if (rejectPassword) return {ok: false, status: 401, json: async () => ({detail: "incorrect passphrase"})};
+        return ok({ok: true, unlocked: true, owner_token: "test-only"});
+      }
+      return ok({});
+    };
+  }
+});
+const w = dom.window, d = w.document;
+const box = () => d.getElementById("vaultSaveKeychainCb");
+const pw = () => d.getElementById("vaultPw");
+const button = name => d.querySelector('[data-v-action="' + name + '"]');
+const tick = () => new Promise(resolve => setImmediate(resolve));
+(async () => {
+  await tick();
+  w.showToast = msg => notices.push(msg);
+  await w.loadVault();
+  assert.equal(box().checked, false);
+  pw().value = "fixture";
+  button("vault-auth").click();
+  button("vault-auth").click();
+  await tick();
+  assert.equal(requests, 1);
+  assert.equal(saves, 0);
+
+  rejectPassword = true;
+  pw().value = "fixture";
+  box().checked = true;
+  await w.vaultAuth("unlock");
+  assert.equal(saves, 0);
+  rejectPassword = "missingToken";
+  await w.vaultAuth("unlock");
+  assert.equal(saves, 0);
+  assert.match(d.getElementById("vaultAuthErr").textContent, /未保存/);
+  rejectPassword = false;
+  pw().value = "fixture";
+  await w.vaultAuth("unlock");
+  assert.equal(saves, 1);
+  assert.deepEqual(saveChoices, [[true, undefined]]);
+  assert.match(notices.at(-1), /已解锁.*未能确认/);
+
+  keychain = true;
+  previous = true;
+  await w.loadVault();
+  assert.equal(button("touch-id-unlock"), null);
+  assert.equal(box(), null);
+  const old = button("confirm-keychain");
+  assert.equal(old.closest("details").open, false);
+  assert.match(old.closest("details").textContent, /登录密码/);
+  assert.deepEqual(touches, []);
+  old.closest("details").open = true;
+  const shortcut = d.getElementById("vaultRememberShortcut");
+  assert.equal(shortcut.checked, false);
+  old.click();
+  await tick();
+  assert.deepEqual(touches, [[true, false]]);
+  shortcut.checked = true;
+  old.click();
+  await tick();
+  assert.equal(shortcut.checked, false);
+  assert.deepEqual(touches, [[true, false], [true, true]]);
+  assert.equal(d.activeElement, pw());
+  assert.match(d.getElementById("vaultAuthErr").textContent, /主口令/);
+  pw().value = "fixture";
+  await w.vaultAuth("unlock");
+  assert.equal(saves, 1);
+  previous = false;
+  await w.loadVault();
+  assert.equal(button("confirm-keychain"), null);
+  button("touch-id-unlock").click();
+  await tick();
+  assert.deepEqual(touches, [[true, false], [true, true], [false, false]]);
+  console.log(JSON.stringify({saves, requests}));
+})().catch(err => {console.error(err); process.exitCode = 1;}).finally(() => w.close());
+""")
+    assert result == {"saves": 1, "requests": 5}
