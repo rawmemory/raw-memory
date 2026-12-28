@@ -16,7 +16,7 @@ from .todo_projection import unlisted
 from .todo_signals import extract, refers_back, with_response
 
 REPLY_VIEW = "reply-reasons-v4"
-SIGNAL_VIEW = "action-boundaries-v1"
+SIGNAL_VIEW = "action-boundaries-v2"
 
 
 class InventoryScope(Scope):

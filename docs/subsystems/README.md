@@ -247,7 +247,11 @@ Ignore/close is sticky, split/merge never deletes evidence, and only a verified
 user statement or explicit owner action can close a task. Ambiguous questions,
 long input and machine reports are not promises. `todo_language.py` guards
 literal deadlines, refusals, takeovers and closure statements. Refusals
-cannot become requests. Reassignments require review on conflicting
+cannot become requests. A bare skill or habit cannot assign work. The
+action-boundaries-v2 inventory reset replays evidence without resetting edits.
+Run `uv run python scripts/evaluate_work_inventory.py` for separate miss and
+extra lists across the four signals. See the [owner review sheet](../context-workbench.md#owner-review-sheet)
+for the separate personal check. Reassignments require review on conflicting
 ownership. A later owner mention of an exact project ticket suppresses
 the earlier brief candidate and its brief-scoped citation. `todo_review.py` rechecks evidence
 before showing, searching or flagging a lead. Proposals always require review.

@@ -540,17 +540,39 @@ def test_followup_does_not_cross_private_gap_or_ambiguous_request(board):
     assert len(locked) == 2 and all(x["status"] == "verify" for x in locked)
 
 
-def test_inventory_matrix_replay_order_and_page_size(tmp_path):
+def test_inventory_matrix_replay_order_and_page_size(tmp_path, monkeypatch):
+    import re
     import runpy
+    from contextlib import contextmanager
     from pathlib import Path
 
     run = runpy.run_path(
         str(Path(__file__).resolve().parents[1] / "scripts/evaluate_work_inventory.py")
     )["run"]
+    # Observe real reads without altering the privacy projection or replacing
+    # SQLite's authorizer. Fail if the inventory reaches for L2/L3 derivatives.
+    seen = set()
+    snapshot = HubStore.read_snapshot
+
+    @contextmanager
+    def traced(hub):
+        with snapshot(hub) as conn:
+            conn.set_trace_callback(
+                lambda sql: seen.update(re.findall(r'(?i)\b(?:from|join)\s+["\`]?([a-z_]+)', sql.lower()))
+            )
+            yield conn
+
+    monkeypatch.setattr(HubStore, "read_snapshot", traced)
     report = run(tmp_path / "normal")
     assert report["issues"] == {}
-    assert sum(x["truth"] for x in report["counts"].values()) >= 25
+    assert report["errors_by_signal"] == {
+        key: {"missed": [], "extra": []}
+        for key in ("project", "commitment", "change", "recurring")
+    }
+    assert sum(x["truth"] for x in report["counts"].values()) >= 35
     assert report == run(tmp_path / "reversed", reverse=True, page_size=1)
+    assert "raw_events" in seen
+    assert not seen.intersection({"episode_events", "episodes", "memories", "decisions"})
 
 
 @pytest.mark.parametrize("reverse", [False, True])

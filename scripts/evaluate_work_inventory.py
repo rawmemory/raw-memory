@@ -62,6 +62,23 @@ CASES = (
     Case(P, "calculate", ("S 我会计算装订成本。",), (Expected((0,), "self"),)),
     Case(P, "origin-and-task", ("A 我来自杭州，我会提交校样。",), (Expected((0,), "self"),)),
     Case(T, "filter", ("A 你来过滤重复的记录。",), (Expected((0,), "agent"),)),
+    Case(P, "ability", ("A 我会游泳。",)),
+    Case(P, "language", ("A 我会说两种语言。",)),
+    Case(P, "ability-list", ("A 我会画画、弹琴，还会摄影。",)),
+    Case(P, "habit", ("A 我会经常忘记带钥匙。",)),
+    Case(P, "fiction", ("A I can swim.",)),
+    Case(P, "concrete", ("S 我会画一张海报。",), (Expected((0,), "self"),)),
+    Case(P, "ability-and-plan", ("A 我会游泳，我会提交分组名单。",), (Expected((0,), "self"),)),
+    Case(T, "ability-and-request", ("A 我会游泳，请你整理分组名单。",), (Expected((0,), "agent"),)),
+    Case(T, "status-only", ("A WAVE-11 有进展吗？",)),
+    Case(T, "two-threads", ("A WAVE-12 请你修复目录。", "B WAVE-12 请你修复目录。",
+                            "I WAVE-12 请你修复目录。"), (Expected((0, 1, 2), "agent"),)),
+    Case(R, "two-tickets", ("A WAVE-13 为什么不见了？", "B WAVE-14 为什么不见了？")),
+    Case(R, "revisit", ("A WAVE-15 为什么还没同步？", "B WAVE-15 为什么还没同步？"),
+         (Expected((0, 1), "verify"),)),
+    Case(C, "move", ("A WAVE-16 我来周五提交海报。", "B WAVE-16 改到周二。"),
+         (Expected((0, 1), "self", "周二"),)),
+    Case(C, "absent-owner", ("a WAVE-17 我已提交全部材料。",)),
     Case(P, "shortlist", ("M 初筛通过，面试另行通知。",)),
     Case(P, "invite", ("M 周二一起吃饭吗？",)),
     Case(P, "expiry", ("M 画稿下载链接周五到期，请及时处理。",)),
@@ -344,7 +361,16 @@ def run(path: Path, *, page_size: int = 23, reverse: bool = False) -> dict:
         if notes:
             issues[case.key] = notes
     hub.close()
-    return {"counts": rows, "issues": issues, "scanned": snapshot["processed"]}
+    # Always include the empty groups so a clean run can be distinguished
+    # from a skipped category. Keep this report free of raw text.
+    errors = {
+        category: {
+            "missed": [c.key for c in CASES if c.category == category and "missing" in issues.get(c.key, ())],
+            "extra": [c.key for c in CASES if c.category == category and "extra" in issues.get(c.key, ())],
+        }
+        for category in rows
+    }
+    return {"counts": rows, "issues": issues, "errors_by_signal": errors, "scanned": snapshot["processed"]}
 
 
 if __name__ == "__main__":

@@ -294,8 +294,8 @@ uv run pytest tests/test_todo_board.py tests/test_todo_dispatch.py tests/test_co
 make check-all
 ```
 
-The synthetic matrix covers 49 cases with 29 expected outcomes in four
-categories. Its 70 readable rows and one withheld row exercise negative
+The synthetic matrix covers 63 cases with 35 expected outcomes in four
+categories. Its 89 readable rows and one withheld row exercise negative
 examples as well as merges, changes and cancellation. The local scan uses
 rules. Full MCP proposals are a separate, opt-in review mechanism. A rule
 upgrade invalidates only the inventory cursor. An untouched proposal with
@@ -307,6 +307,24 @@ without the revision and a single question with B's constraint. A Workbench
 run initially stopped before acceptance on a disabled-capability diagnostic.
 After recognizing that exact diagnostic, a fresh isolated run reached owner
 review in the original thread. Keep that failure in the denominator.
+
+### Owner review sheet
+
+Freeze one cutoff and the projects in scope before comparing. Keep the sheet
+outside the repository on this device. Start from a time sample independent of
+the proposed tasks. Include quiet days and at least one negative per group.
+
+| Local sample | Signal | Expected owner and next step | Exact date or condition | Evidence and later changes | Predicted item | Error |
+| --- | --- | --- | --- | --- | --- | --- |
+| A | Commitment | None, swimming ability only | — | A1 | — | — |
+| B | Project | Agent, prepare handout | Wait for revised copy | B1, B2 | | |
+| C | Repeated unresolved question | Unknown, check first | — | C1, C2 | | |
+| D | Change | Cancelled by owner | Remove previous Friday | D1, D2 | | |
+
+Fill the first five columns before viewing the list. Compare the same frozen
+sample after each change. Count a wrong owner, phantom deadline, cross-project
+merge or invalid closure separately from a miss or an extra. Report inaccessible
+or ambiguous evidence separately. Keep real examples out of prompts and CI.
 
 For an experience test, record important items and their state independently
 before showing the list. Compare the existing workflow and Raw Context with
