@@ -7636,6 +7636,28 @@
   .hb-action-row:hover {
     background: var(--md-sys-color-surface-rail-hover);
   }
+  .hb-sync-details > summary {
+    padding: 6px;
+    border-radius: var(--md-sys-shape-corner-xs);
+    font-size: 12.5px;
+    font-weight: 550;
+    cursor: pointer;
+  }
+  .hb-sync-details > summary:hover { background: var(--md-sys-color-surface-rail-hover); }
+  .hb-sync-details > summary:focus-visible { outline: 2px solid var(--accent); }
+  /* A visible sidebar warning owns the headline. A failed check only
+     suppresses success claims. Setup hints and paused Agent access are separate. */
+  .sidebar:not([hidden],.hidden):has(#captureAlert:not([hidden])[data-tone="warn"]) ~ .app-main .hb-status-tag:not(.is-paused),
+  .sidebar:not([hidden],.hidden):has(#captureAlert:not([hidden])[data-tone="unknown"]) ~ .app-main .hb-status-tag.is-ok,
+  .hb-rail-card:has(.hb-sync-details[open]) .hb-status-tag:is(.is-error,.is-warn) {
+    display: none;
+  }
+  .sidebar:not([hidden],.hidden):has(#captureAlert:not([hidden]):is([data-tone="warn"],[data-tone="unknown"])) ~ .app-main {
+    --hb-source-link: inline;
+    --hb-source-success: none;
+  }
+  .hb-source-link { display: var(--hb-source-link, none); font-size: 12.5px; }
+  .hb-source-link + .hb-action-row-l { display: var(--hb-source-success, flex); }
   .hb-action-row-l {
     display: flex;
     align-items: center;
