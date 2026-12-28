@@ -1188,7 +1188,10 @@ setTimeout(async () => {
   w.switchTab('today');
   await new Promise(r => setTimeout(r, 220));
   const railText = doc.getElementById('hb-rail-host')?.textContent || '';
-  const hasAlertRow = Boolean(doc.querySelector('[data-home-action="open-dream-settings"]'));
+  const alertRow = doc.querySelector('[data-home-action="open-dream-settings"]');
+  alertRow?.click();
+  const hasAlertRow = Boolean(alertRow) && w.location.hash === '#organize'
+    && !!doc.querySelector('#tab-organize #dc_time') && !doc.querySelector('#tab-today .dc-drawer');
 
   console.log(JSON.stringify({
     errs: w.__errs,

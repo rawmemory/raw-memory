@@ -504,7 +504,7 @@ const DREAM_CTRL_STATE = {
   reqSeq: 0,
   data: null,
   runs: [],
-  showSettings: false,
+  configError: false,
   saving: false,
   triggering: false,
   pollTimer: null,
@@ -519,6 +519,9 @@ const DREAM_CTRL_STATE = {
   lifecycleError: false,
   showLifecycle: false,
   lifecycleBusyId: "",
+  // Unsaved preferences live only in this window, never in the route or local storage.
+  draftFields: {},
+  draftSchedule: null,
   draftEnabled: null,
   draftAutoTriage: null,
   dismissedConflictKeys: _loadDismissedDreamConflicts(),
@@ -772,11 +775,10 @@ async function loadDreamControlStatus(force) {
       _todayFetchJson("/api/v1/dream/runs?limit=6"),
     ]);
     if (seq !== DREAM_CTRL_STATE.reqSeq) return;
+    DREAM_CTRL_STATE.configError = cfgRes.status !== "fulfilled" || !cfgRes.value?.config;
+    DREAM_CTRL_STATE.loaded = !DREAM_CTRL_STATE.configError;
     if (cfgRes.status === "fulfilled" && cfgRes.value) {
       DREAM_CTRL_STATE.data = cfgRes.value;
-      DREAM_CTRL_STATE.loaded = true;
-      DREAM_CTRL_STATE.draftEnabled = null;
-      DREAM_CTRL_STATE.draftAutoTriage = null;
       if (DREAM_CTRL_STATE.data && DREAM_CTRL_STATE.data.running_now) {
         _startDreamPoll();
       }
@@ -940,7 +942,7 @@ async function saveDreamSettingsForm() {
   if (scheduler?.app_schedule) {
     // Bind the action to the form that was rendered, even if another window
     // saved settings while this form was open.
-    const previous = enabledEl?.dataset;
+    const previous = DREAM_CTRL_STATE.draftSchedule || enabledEl?.dataset;
     payload.schedule_revision = previous?.scheduleRevision;
     const wasOn = previous?.scheduleEnabled === "true";
     if (DREAM_CTRL_STATE.draftEnabled !== null && wasOn !== payload.enabled) {
@@ -970,13 +972,14 @@ async function saveDreamSettingsForm() {
       body: JSON.stringify(payload),
     });
     DREAM_CTRL_STATE.data = { ...(DREAM_CTRL_STATE.data || {}), ...data };
-    DREAM_CTRL_STATE.draftEnabled = null;
-    DREAM_CTRL_STATE.draftAutoTriage = null;
+    clearDreamSettingsDraft();
     showToast(scheduler?.app_schedule && !payload.schedule_action ? "已保存整理偏好，定时任务未变" : "已保存每日自动整理设置");
     await loadDreamControlStatus(true);
   } catch (err) {
     if (scheduler?.app_schedule && err?.status === 409) {
       DREAM_CTRL_STATE.draftEnabled = null;
+      DREAM_CTRL_STATE.draftSchedule = null;
+      delete DREAM_CTRL_STATE.draftFields.dc_time;
       await loadDreamControlStatus(true);
     }
     showToast("保存失败：" + String(err.message || err));
@@ -1163,7 +1166,7 @@ function _appScheduleWarning(sched) {
 
 function renderDreamHeaderPillHtml() {
   const d = DREAM_CTRL_STATE.data;
-  const cfg = (d && d.config) || { enabled: true, schedule_hour: 23, schedule_minute: 30 };
+  const cfg = d?.config || {};
   const sched = (d && d.scheduler) || {};
   const runnersInfo = (d && d.runners) || {};
   const latest = (d && d.latest_run) || null;
@@ -1174,7 +1177,10 @@ function renderDreamHeaderPillHtml() {
 
   let dotCls = cfg.enabled && hasAuto && !sched.privacy_paused && !hasErr ? "ok" : "amber";
   let label = `${timeVal} 自动整理`;
-  if (isRunning) {
+  if (!d?.config || DREAM_CTRL_STATE.configError) {
+    label = "自动整理";
+    dotCls = "";
+  } else if (isRunning) {
     dotCls = "accent";
     label = "整理中…";
   } else if (_appScheduleWarning(sched)) {
@@ -1191,9 +1197,8 @@ function renderDreamHeaderPillHtml() {
     <button
       type="button"
       class="hb-sched-pill"
-      data-dc-action="toggle-settings"
-      aria-expanded="${DREAM_CTRL_STATE.showSettings ? "true" : "false"}"
-      title="自动整理与维护设置"
+      data-dc-action="open-settings"
+      title="前往设置 · 自动整理"
     >
       <span class="hb-dot ${dotCls}"></span>
       <span class="tnum">${esc(label)}</span>
@@ -1247,7 +1252,9 @@ function _sanitizeDreamRunText(raw) {
 }
 
 function renderDreamStatusHtml() {
-  if (!DREAM_CTRL_STATE.showSettings) return "";
+  if (DREAM_CTRL_STATE.configError && !DREAM_CTRL_STATE.loaded) {
+    return '<div class="empty" role="status">未能读取自动整理设置。<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="retry-config">重新加载</button></div>';
+  }
   const d = DREAM_CTRL_STATE.data;
   if (!d || !d.config) {
     return `<section class="dream-strip hb-settings-card"><div class="dc-drawer"><div style="font-size:12.5px;color:var(--muted);">正在加载整理设置…</div></div></section>`;
@@ -1320,7 +1327,7 @@ function renderDreamStatusHtml() {
     ? "当前已通过配置锁定主力档（未受 Skill 轻量约束）"
     : `${routeTxt} · ${escAllow ? "仅高冲突时允许按需升级" : "严格锁定轻量档不升级"}`;
   const oai = cfg.openai_compat || {};
-  const showOai = cfg.runner_mode === "openai_compat";
+  const showOai = (DREAM_CTRL_STATE.draftFields.dc_runner_mode || cfg.runner_mode) === "openai_compat";
 
   const runsHtml = (DREAM_CTRL_STATE.runs || []).length
     ? `<div class="dc-runs">
@@ -1382,8 +1389,10 @@ function renderDreamStatusHtml() {
   const isEnabledOn = DREAM_CTRL_STATE.draftEnabled !== null ? Boolean(DREAM_CTRL_STATE.draftEnabled) : Boolean(cfg.enabled);
   const isTriageOn = DREAM_CTRL_STATE.draftAutoTriage !== null ? Boolean(DREAM_CTRL_STATE.draftAutoTriage) : Boolean(cfg.auto_triage_noise);
 
+  const hasDraft = Object.keys(DREAM_CTRL_STATE.draftFields).length > 0 ||
+    DREAM_CTRL_STATE.draftEnabled !== null || DREAM_CTRL_STATE.draftAutoTriage !== null;
   const drawerHtml = `<div class="dc-drawer">
-       <div class="dc-form-grid">
+       <div class="dc-form-grid" ${DREAM_CTRL_STATE.saving ? "inert" : ""}>
          <label class="dc-chk-row">
            <button
              id="dc_enabled"
@@ -1455,9 +1464,9 @@ function renderDreamStatusHtml() {
          </div>
          <div class="dc-field dc-oai-row" style="${showOai ? "" : "display:none;"}">
            <label for="dc_oai_model">模型名称与环境变量 Key（不保存明文密钥）</label>
-           <div style="display:flex;gap:6px;">
-             <input id="dc_oai_model" type="text" style="flex:1;" value="${esc(oai.model || "")}" placeholder="如 gemini-2.5-flash" />
-             <input id="dc_oai_env" type="text" style="flex:1;min-width:190px;" value="${esc(oai.api_key_env || "")}" placeholder="环境变量名，如 GEMINI_API_KEY" />
+           <div class="dc-model-inputs">
+             <input id="dc_oai_model" type="text" value="${esc(oai.model || "")}" placeholder="如 gemini-2.5-flash" />
+             <input id="dc_oai_env" type="text" value="${esc(oai.api_key_env || "")}" placeholder="环境变量名，如 GEMINI_API_KEY" />
            </div>
          </div>
        </div>
@@ -1472,6 +1481,7 @@ function renderDreamStatusHtml() {
                ? "点击「保存设置」立即启用后台每日定时"
                : "点击「保存设置」启用 macOS 后台每日定时"))}</span>
          <div style="display:flex;gap:6px;">
+           <button type="button" class="md-btn md-btn--text md-btn--compact" data-dc-action="discard-settings" ${hasDraft && !DREAM_CTRL_STATE.saving ? "" : "hidden"}>放弃修改</button>
            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-dc-action="save-settings" ${DREAM_CTRL_STATE.saving ? "disabled" : ""}>${DREAM_CTRL_STATE.saving ? "保存中…" : "保存设置"}</button>
          </div>
        </div>
@@ -1489,7 +1499,6 @@ function renderDreamStatusHtml() {
         </div>
         <div class="dc-actions">
           <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="run-now" ${isRunning || !hasAuto ? "disabled" : ""}>${isRunning ? "整理中…" : "立即整理"}</button>
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="toggle-settings" title="收起整理设置">收起</button>
         </div>
       </div>
       ${errHint}
@@ -1498,9 +1507,32 @@ function renderDreamStatusHtml() {
   `;
 }
 
+function clearDreamSettingsDraft() {
+  DREAM_CTRL_STATE.draftFields = {};
+  DREAM_CTRL_STATE.draftSchedule = null;
+  DREAM_CTRL_STATE.draftEnabled = null;
+  DREAM_CTRL_STATE.draftAutoTriage = null;
+}
+
+function markDreamField(field) {
+  if (!field?.id || !field.closest(".dc-form-grid")) return;
+  if (field.id === "dc_skill_editor_ta") {
+    DREAM_CTRL_STATE.skillMarkdown = field.value;
+    return;
+  }
+  if (field.id === "dc_time" || field.id === "dc_enabled") {
+    // Polls may see another window's revision. Keep the one the user edited.
+    DREAM_CTRL_STATE.draftSchedule ??= { ...document.getElementById("dc_enabled").dataset };
+  }
+  if (field.matches("input, select")) DREAM_CTRL_STATE.draftFields[field.id] = field.value;
+  const reset = document.querySelector('[data-dc-action="discard-settings"]');
+  if (reset) reset.hidden = false;
+}
+
 function bindDreamStatusEvents(host) {
   if (!host || host.dataset.dcBound === "1") return;
   host.dataset.dcBound = "1";
+  host.addEventListener("input", (event) => markDreamField(event.target));
   host.addEventListener("click", (e) => {
     const presetBtn = e.target.closest("[data-dc-preset]");
     if (presetBtn) {
@@ -1530,6 +1562,7 @@ function bindDreamStatusEvents(host) {
         if (uEl) uEl.value = p.url;
         if (mEl) mEl.value = p.model;
         if (kEl) kEl.value = p.env;
+        [uEl, mEl, kEl].forEach(markDreamField);
         showToast(`已填入 ${p.model} 预设，确认环境变量后保存生效`);
       }
       return;
@@ -1539,10 +1572,16 @@ function bindDreamStatusEvents(host) {
     const act = btn.getAttribute("data-dc-action");
     if (act === "run-now") {
       triggerDreamRunNow();
-    } else if (act === "toggle-settings") {
-      DREAM_CTRL_STATE.showSettings = !DREAM_CTRL_STATE.showSettings;
-      if (DREAM_CTRL_STATE.showSettings) loadDreamLifecycle(false);
+    } else if (act === "open-settings") {
+      openDreamSettings(false, ".hb-sched-pill");
+    } else if (act === "back") {
+      returnFromDreamSettings();
+    } else if (act === "discard-settings") {
+      clearDreamSettingsDraft();
       renderDreamStatusSlot();
+      document.getElementById("dc_time")?.focus();
+    } else if (act === "retry-config") {
+      loadDreamControlStatus(true);
     } else if (act === "save-settings") {
       saveDreamSettingsForm();
     } else if (act === "open-skills-center") {
@@ -1572,6 +1611,7 @@ function bindDreamStatusEvents(host) {
     } else if (act === "lc-promote") {
       promoteDreamLifecycleMemory(btn.getAttribute("data-mem-id") || "", true);
     } else if (act === "toggle-switch") {
+      markDreamField(btn);
       const nextOn = !btn.classList.contains("on");
       btn.classList.toggle("on", nextOn);
       btn.setAttribute("aria-checked", nextOn ? "true" : "false");
@@ -1609,6 +1649,7 @@ function bindDreamStatusEvents(host) {
     }
   });
   host.addEventListener("change", (e) => {
+    markDreamField(e.target);
     const selKind = e.target ? e.target.getAttribute("data-dc-select") : "";
     if (selKind === "runner") {
       const show = e.target.value === "openai_compat";
@@ -1619,20 +1660,62 @@ function bindDreamStatusEvents(host) {
   });
 }
 
+// Today and Settings both route to this one editor. Opening it never saves or runs a job.
+function openDreamSettings(fromSettings, focusSelector) {
+  if (STATE.tab !== "organize") {
+    switchTab("organize", undefined, { ...workbenchOrigin(), fromSettings, focusSelector });
+    if (STATE.tab !== "organize") return;
+  }
+  document.getElementById("dream-title").focus({ preventScroll: true });
+}
+
+function showDreamSettings() {
+  document.getElementById("dream-back").textContent = STATE.returnRoute?.fromSettings ? "返回设置" : "返回今天";
+  document.getElementById("tab-organize").scrollTop = 0;
+  renderDreamStatusSlot();
+  loadDreamControlStatus(false);
+  loadDreamLifecycle(false);
+}
+
+function returnFromDreamSettings() {
+  const origin = STATE.returnRoute;
+  const tab = origin?.tab || "today";
+  switchTab(tab, undefined, origin?.parent ?? null);
+  const source = document.getElementById("tab-" + tab);
+  if (source && origin) source.scrollTop = origin.scrollTop;
+  if (origin?.fromSettings) {
+    openSettingsModal();
+    document.querySelector('[data-settings-action="open-organize"]')?.focus();
+  } else {
+    const target = origin?.focusSelector && source?.querySelector(origin.focusSelector);
+    (target || source?.querySelector(".hb-sched-pill"))?.focus({ preventScroll: true });
+  }
+}
+
 function renderDreamStatusSlot() {
   const pillHost = document.getElementById("hb-header-sched-host");
   if (pillHost) {
+    const focused = pillHost.contains(document.activeElement);
     pillHost.innerHTML = renderDreamHeaderPillHtml();
+    if (focused) pillHost.querySelector("button")?.focus({ preventScroll: true });
   }
+  if (STATE.tab !== "organize") return;
+  const page = document.getElementById("tab-organize");
   const host = document.getElementById("dream-status-host");
-  if (host) {
-    host.innerHTML = renderDreamStatusHtml();
+  if (!page || !host) return;
+  bindDreamStatusEvents(page);
+  const focused = host.contains(document.activeElement) ? document.activeElement : null;
+  host.innerHTML = renderDreamStatusHtml();
+  for (const [id, value] of Object.entries(DREAM_CTRL_STATE.draftFields)) {
+    const field = document.getElementById(id);
+    if (field && host.contains(field)) field.value = value;
   }
-  const tab = document.getElementById("tab-today");
-  if (tab) {
-    bindDreamStatusEvents(tab);
-  } else if (host) {
-    bindDreamStatusEvents(host);
+  if (focused?.id) {
+    const field = document.getElementById(focused.id);
+    field?.focus({ preventScroll: true });
+    if (field && focused.selectionStart != null) {
+      field.setSelectionRange(focused.selectionStart, focused.selectionEnd);
+    }
   }
 }
 
@@ -4119,6 +4202,7 @@ function _resolveConnectTopologyModel() {
 }
 
 function renderToday() {
+  const restorePillFocus = document.activeElement?.matches(".hb-sched-pill");
   const el = document.getElementById("tab-today");
   if (!el) return;
 
@@ -4137,8 +4221,6 @@ function renderToday() {
         </div>
       </header>
 
-      <div id="dream-status-host">${renderDreamStatusHtml()}</div>
-
       <div class="hb-grid">
         <section id="hb-feed-host" class="hb-feed-col" aria-label="近期记忆动态">${renderTodayFeedHtml()}</section>
         <aside id="hb-rail-host" class="hb-rail-col" aria-label="状态与召回看板">${renderTodayRailHtml()}</aside>
@@ -4154,6 +4236,7 @@ function renderToday() {
 
   _bindTodayActions(el);
   bindDreamStatusEvents(el);
+  if (restorePillFocus) el.querySelector(".hb-sched-pill")?.focus({ preventScroll: true });
   if (!TODAY_PULSE_STATE.loaded) {
     loadTodayPulse(false);
   }
@@ -4249,14 +4332,7 @@ function _bindTodayActions(host) {
         const targetTab = homeBtn.dataset.tab || "plugins";
         switchTab(targetTab);
       } else if (hAct === "open-dream-settings") {
-        DREAM_CTRL_STATE.showSettings = true;
-        if (!DREAM_CTRL_STATE.loaded) loadDreamControlStatus(false);
-        loadDreamLifecycle(false);
-        renderDreamStatusSlot();
-        const slot = document.getElementById("dream-status-host");
-        if (slot && typeof slot.scrollIntoView === "function") {
-          slot.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        }
+        openDreamSettings(false, '[data-home-action="open-dream-settings"]');
       } else if (hAct === "toggle-card-provenance") {
         toggleHomeCardProvenance(
           homeBtn.dataset.rowKey || "",

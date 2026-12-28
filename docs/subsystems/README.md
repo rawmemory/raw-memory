@@ -19,6 +19,14 @@ Authoritative map of Raw Memory's subsystems, source-of-truth files, core invari
 | **Native macOS Desktop Shell (`Raw Memory.app`)** | `native/RawMemoryApp/Sources/RawMemoryApp/`<br>`native/RawMemoryApp/scripts/build_app.sh` | Neutral menu-bar shell (`LSUIElement`), 0ms event-driven focus sensor, dual-layer AppKit drag (`TitlebarDragNSView` + `windowDrag` JS bridge), explicit Edit menu & `⌘R` reload, clean ad-hoc signing (`SIGN_IDENTITY="-"`) for public releases. | `make app` |
 | **Meta Eval & Benchmarks** | `packages/eval/src/context_eval/fidelity.py`<br>`packages/eval/src/context_eval/frozen_bench.py`<br>`packages/eval/src/context_eval/standard_benchmarks.py` | Reproducible LoCoMo / LongMemEval / RFC-0003 benchmarks and Claim-to-Evidence fidelity checks. (Legacy `/daily-review` and `shadow_compare.py` retired in `REC-307`.) | `uv run pytest tests/test_standard_benchmarks_and_workbench.py` |
 
+### Automatic organization settings (REC-350)
+
+* Today’s schedule shortcut, backlog action and Settings open the same
+  `#organize` editor in `workbench_assets/today.js`. Opening it must not
+  save preferences or run a job. Return to the originating view. Preserve
+  unsaved preferences and the schedule revision across in-session refreshes.
+  Exercise with `uv run pytest tests/test_standalone_dream_ui.py tests/test_m3_sidebar_today_vault_ui.py`.
+
 ### Local Agent connections and Vault unlock (REC-345, REC-346)
 
 * `workbench_assets/agents_plugins.js` groups local clients by connection
@@ -60,6 +68,12 @@ its original payload. The durable queue deduplicates and retries these appends.
 Read-only audit reports archived IDs missing these markers as
 `unlogged_deletions`. Retain the authoritative database until migration and
 verification succeed. A file-only backup cannot reconstruct unrecorded deletions.
+
+On live delivery, `HubStore.ingest_event` locks a device-bound record as soon as
+its effective tier becomes `local_only`. Repeating the same capture must leave its
+revision unchanged. Rebuilds enforce this ceiling for older device-bound archives
+without changing the files. Explicit per-record receipts still replay afterward.
+See `tests/test_capture_audience.py` (REC-339).
 
 Source replay defers generated links until the final pass, after applying
 revisions and privacy overrides. That pass bounds one clipboard search by
@@ -713,6 +727,13 @@ Verify with `uv run pytest tests/test_context_flow_integrity.py tests/test_daily
 
 ### Project recall and memory corrections
 
+- Dated meeting lookups share local wall-clock windows in `overview_query.py`.
+  For both named and general agendas, 中午, noon and midday select intervals
+  overlapping [11:00, 13:00) on the requested day. Morning and afternoon keep
+  their existing noon boundary. A distinctive leading project code still scopes
+  a dated meeting request after its last heading is withdrawn. Meeting notes
+  and summaries retain normal search. Verify with `uv run pytest tests/test_meeting_kinds.py` (REC-326).
+
 - `overview_query.py` recognizes named progress questions using headings in already
   visible search results, including meeting titles and mentions in Chinese prose.
   An exact name can support a progress request even when the record does not repeat
@@ -735,6 +756,11 @@ Verify with `uv run pytest tests/test_context_flow_integrity.py tests/test_daily
   import the Wiki integration, omit its results and finish normal filtering
   and redaction of the core pack. Never fall back to direct file reads.
   Verify all three local profiles with `tests/test_recall_grounding.py`.
+- Targeted MCP recall (REC-332) can trade optional Workbench links for
+  `budget_truncated.expand_ids` when structured evidence does not fit. Only
+  already filtered, ranked evidence IDs qualify. The list may itself be partial.
+  Use `expand_evidence` (`expand` in lite) to recheck access and read the source.
+  Verify with `tests/test_wave3j_mcp_related_and_budget.py`.
 - `context_pack.py` budgets the rendered Markdown, including headings and verification labels.
   Profile excerpts share at most half of that budget. Structured results expose the same
   excerpts. The estimate excludes transport metadata and optional supplemental lookups.
@@ -937,3 +963,25 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
     `VACUUM` (when `>= 2x` free disk space permits), and verifies row/privacy invariants +
     `PRAGMA quick_check(1)`.
 - Verify with `uv run pytest tests/test_l0_authority_and_slim_index.py tests/test_derivative_visibility.py tests/test_engineering_guards.py`.
+
+### Workbench navigation and startup (REC-322, REC-324, REC-347, REC-349, REC-351, REC-352)
+
+* Settings retains feedback and update checks. Memory owns the project picker and
+  profile link. Keep a selected global scope visible. The profile page reads
+  `GET /api/memory/project-profiles` using the same owner view as the debug
+  overview. Opening project files does not run the compression audit. Pending,
+  unavailable and empty results have separate UI states. Cancel a pending request
+  when leaving the page.
+* Data Sources, capture warnings and native deep links share `#capture-health`.
+  Abort ongoing comparisons on exit. Keep diagnostics separate from source edits.
+  Automatic organization and capture health can interrupt each other. Back
+  restores the previous view and its own return destination, including Settings.
+  Preserve unsaved edits. Ordinary navigation starts a new return path.
+* Local Agent setup, verification of an isolated sample and actual use in a new
+  session are separate. The startup screen waits for the local service.
+  The onboarding state decides whether to show the guide. Recheck dismissal
+  after an asynchronous load and allow the user to reopen the guide in Settings.
+* Run `uv run --with playwright python scripts/smoke_workbench_routes.py` with
+  Playwright Chromium installed or supply `--browser PATH`. Optional
+  `--screenshots DIR` captures the synthetic journeys. This offline smoke test
+  complements the signed application and real permission checks (REC-343).

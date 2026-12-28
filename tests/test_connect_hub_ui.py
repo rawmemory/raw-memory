@@ -536,7 +536,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert len(out["segLabels"]) == 4
     assert "本机 Agent" in out["segLabels"][0]
     assert "云端 Agent" in out["segLabels"][1]
-    assert "便携投喂" in out["segLabels"][2]
+    assert "一次性简报" in out["segLabels"][2]
     assert "Skills" in out["segLabels"][3]
     assert out["localFilled"] == ["测试连接"]
     assert len(out["clientIds"]) == 9

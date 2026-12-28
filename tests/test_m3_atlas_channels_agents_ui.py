@@ -113,7 +113,7 @@ def test_rec147_static_hygiene_and_single_layer_css_rules() -> None:
     flat_row = _extract_rule_block(css, ".ma-flat-rows .ma-related-row")
     assert "background: transparent" in flat_row and "border: 0" in flat_row
 
-    assert ".sb-proj-more" in css
+    assert ".ma-project-picker" in css
 
 
 def test_rec147_memory_atlas_single_layer_and_m3_buttons_jsdom(tmp_path: Path) -> None:
@@ -544,7 +544,7 @@ const dom = new JSDOM(data.html, {
     win.fetch = async (url) => {
       const u = String(url);
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
-      if (u.startsWith('/api/debug/overview')) {
+      if (u.startsWith('/api/debug/overview') || u.startsWith('/api/memory/project-profiles')) {
         return ok({
           projects: [
             { project: 'ev-only-1', event_count: 500 },
@@ -597,32 +597,16 @@ async function run() {
   await new Promise((r) => setTimeout(r, 260));
   w.renderSidebar();
 
-  const collapsedList = Array.from(doc.querySelectorAll('.sb-proj-item')).map((b) => b.dataset.project);
-  const moreBtn0 = doc.querySelector('.sb-proj-more');
-  const moreText0 = moreBtn0?.textContent?.trim();
-  const moreExp0 = moreBtn0?.getAttribute('aria-expanded');
-
-  // Expand all projects
-  moreBtn0?.click();
-  const expandedList = Array.from(doc.querySelectorAll('.sb-proj-item')).map((b) => b.dataset.project);
-  const moreText1 = doc.querySelector('.sb-proj-more')?.textContent?.trim();
-  const moreExp1 = doc.querySelector('.sb-proj-more')?.getAttribute('aria-expanded');
-
-  // Select the 8th curated project ('curated-6'), then collapse -> active project stays visible in collapsed cap of 5
-  doc.querySelector('.sb-proj-item[data-project="curated-6"]')?.click();
-  doc.querySelector('.sb-proj-more')?.click();
-  const collapsedWithActive = Array.from(doc.querySelectorAll('.sb-proj-item')).map((b) => b.dataset.project);
-
+  w.switchTab("memory");
+  await new Promise(r=>setTimeout(r,140));
+  const picker=()=>doc.querySelector('#tab-memory #projectSel');
+  const expandedList=Array.from(picker().options).slice(1).map(o=>o.value);
+  picker().value='curated-6';
+  picker().dispatchEvent(new w.Event('change',{bubbles:true}));
+  await new Promise(r=>setTimeout(r,120));
   console.log(JSON.stringify({
-    errs: w.__errs,
-    collapsedList,
-    moreText0,
-    moreExp0,
-    expandedCount: expandedList.length,
-    expandedList,
-    moreText1,
-    moreExp1,
-    collapsedWithActive,
+    errs:w.__errs, expandedList, selected:picker().value, project:w.eval("STATE").project,
+    inSidebar:!!doc.querySelector('#sidebar .sb-proj-item,#sidebar #projectSel'),
   }));
   process.exit(0);
 }
@@ -630,14 +614,11 @@ run().catch((e) => { console.error(e); process.exit(1); });
 """
     out = _run_jsdom_script(tmp_path, "sidebar_top5", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
-    assert len(out["collapsedList"]) == 5
-    assert out["collapsedList"][:2] == ["profiled-alpha", "profiled-beta"], f"Expected profiled/memory projects first, got {out['collapsedList']}"
-    assert out["moreText0"] == "展开全部项目 (8)" and out["moreExp0"] == "false"
-    assert out["expandedCount"] == 8
-    assert not any(p.startswith("ev-only-") for p in out["expandedList"]), "Raw uncurated event slugs must not leak into sidebar"
-    assert out["moreText1"] == "收起项目" and out["moreExp1"] == "true"
-    assert len(out["collapsedWithActive"]) == 5
-    assert "curated-6" in out["collapsedWithActive"]
+    assert not out["inSidebar"]
+    assert len(out["expandedList"]) == 8
+    assert out["expandedList"][:2] == ["profiled-alpha", "profiled-beta"]
+    assert not any(p.startswith("ev-only-") for p in out["expandedList"])
+    assert out["selected"] == out["project"] == "curated-6"
 
 
 def test_rec181_agents_memory_consumption_guide_jsdom(tmp_path: Path) -> None:
@@ -1240,7 +1221,7 @@ const dom = new JSDOM(data.html, {
           turns: [{ id: 't1', role: 'assistant', provider: 'CLI A', body_text: '```bash\nvery_long_command_line\n```', t_start: now - 5000, privacy_tier: 'shareable' }],
         });
       }
-      if (u.startsWith('/api/debug/overview')) {
+      if (u.startsWith('/api/debug/overview') || u.startsWith('/api/memory/project-profiles')) {
         return ok({
           projects: [],
           project_profiles: [
@@ -1608,7 +1589,7 @@ const dom = new JSDOM(data.html, {
           win.__resolveSlowDecide = () => resolve(fail(403, { detail: "DNS resolution failed for 'nonexistent.invalid' (fail-closed)" }));
         });
       }
-      if (u.startsWith('/api/debug/overview')) {
+      if (u.startsWith('/api/debug/overview') || u.startsWith('/api/memory/project-profiles')) {
         return ok({
           projects: [
             { project: 'proj-alpha', event_count: 10 },

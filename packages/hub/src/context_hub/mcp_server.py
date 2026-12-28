@@ -1450,6 +1450,7 @@ def execute_recall(
     pack_budget = max(64, usable_budget - md_reserve - rel_reserve - br_reserve)
 
     resolved: list[Overview] = []
+    eligible_ids: list[str] = []
     pack = store.get_context_pack(
         query=q_str or None,
         project=p_str or None,
@@ -1458,6 +1459,7 @@ def execute_recall(
         agent=True,
         workbench_base_url=wb_url,
         _overview_out=resolved,
+        _eligible_raw_ids=eligible_ids,
     )
     if p_str:
         profiles = pack.get("project_profiles") or []
@@ -1599,7 +1601,7 @@ def execute_recall(
         if (q_str and total_budget >= 400)
         else 0
     )
-    return _finish(
+    result = _finish(
         pack,
         enforce_budget=True,
         protect_md_floor=bool(md_pack and md_pack.get("cards") and (md_strong or not q_str)),
@@ -1608,6 +1610,35 @@ def execute_recall(
         protect_browser_floor=bool(br_strong and pack.get("browser_context")),
         protect_relations_floor=bool(rel_strong and pack.get("cross_channel_relations")),
     )
+    if eligible_ids and "raw_evidence" in result:
+        _offer_budget_continuation(result, eligible_ids, total_budget)
+    return _agent_paused_result() if _agent_paused(store.data_dir) else result
+
+
+def _offer_budget_continuation(payload: dict[str, Any], eligible_ids: list[str], budget: int) -> None:
+    """Keep the original ranking and excerpts. Trade optional links for expandable IDs."""
+    included = {row["id"] for row in payload["raw_evidence"]}
+    missing = [rid for rid in eligible_ids if rid not in included]
+    if not missing:
+        return
+    # Never return a masked identifier as a usable citation.
+    safe_ids = redact_agent_payload({"ids": missing})["ids"]
+    ids = [rid for rid, safe in zip(missing, safe_ids, strict=True) if rid == safe]
+    urls = dict(payload.get("workbench_urls") or {})
+    trial = {
+        **payload, "workbench_urls": urls, "budget_truncated": {"expand_ids": ids},
+        "approx_tokens": budget,
+    }
+    for key in ("memory_index", "home", "project"):
+        if _json_tokens(trial) > budget:
+            urls.pop(key, None)
+    while ids and _json_tokens(trial) > budget:
+        ids.pop()
+    if not ids:
+        return
+    for _ in range(2):
+        trial["approx_tokens"] = _json_tokens(trial)
+    payload.update(trial)
 
 
 def execute_find_related(
@@ -1907,7 +1938,7 @@ def build_mcp_server(
 
         @mcp.tool(annotations=read_only)
         def recall(query: str = "", project: str = "", budget: int = 800) -> dict[str, Any]:
-            """Recall relevant personal memories and decisions."""
+            """Recall relevant personal memories and decisions. Use expand on budget_truncated.expand_ids to read omitted evidence."""
             return execute_recall(
                 store,
                 query=query or None,
@@ -2450,7 +2481,7 @@ def build_mcp_server(
             minutes: int = 240,
             max_tokens: int = 1000,
         ) -> dict[str, Any]:
-            """ALWAYS call BEFORE answering when the user refers to past work, personal preferences, ongoing projects, prior decisions, recent activity, or uses cues like '之前/上次/刚才/继续/按我习惯/what was I doing'. Returns a compact (~1000-token) privacy-filtered Memory Context Pack (active decisions, durable memories, user profile, recent episodes, bound Knowledge Vault notes, Workbench deep links). Use scope='brief' for the next 24h agenda, blockers and decisions with evidence ID + stamp. Use scope='recent' for recent timeline, scope='project' for full project profile & state, or pass `query` for hybrid CJK/EN search."""
+            """ALWAYS call BEFORE answering when the user refers to past work, personal preferences, ongoing projects, prior decisions, recent activity, or uses cues like '之前/上次/刚才/继续/按我习惯/what was I doing'. Returns a compact (~1000-token) privacy-filtered Memory Context Pack (active decisions, durable memories, user profile, recent episodes, bound Knowledge Vault notes, Workbench deep links). Use scope='brief' for the next 24h agenda, blockers and decisions with evidence ID + stamp. Use scope='recent' for recent timeline, scope='project' for full project profile & state, or pass `query` for hybrid CJK/EN search. Use expand_evidence on budget_truncated.expand_ids to read omitted evidence."""
             result = execute_recall(
                 store,
                 query=query,

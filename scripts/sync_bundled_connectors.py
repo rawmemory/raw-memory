@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +25,27 @@ RECOVERY_DRIVERS = frozenset({"mail", "github", "lark-docs"})
 # package never enters the approved catalog, input driver set or wheel.
 BASE_INVENTORY = "1fa2f76548c617d2e1869731a0f47093d87164289088efd2b982299d9229a6b8"
 RECOVERY_INVENTORY = "f0c16781af527f6db7be68e081e1327a81dccb83a9516cc4b81dbd7ca4a6b832"
+
+
+# REC-327. Keep the exact reviewed calendar backport local until the pinned
+# upstream set includes it. Nothing under scripts/ is executed by the client.
+CALENDAR_PATCH = "lark-calendar-floating-dates.patch"
+CALENDAR_PATCH_SHA256 = "39e11a0c1a5a9417f403e1647f9a3b11ac7338e4e396cd566f580ed0c6bc5857"
+
+
+def _calendar_driver(data: bytes) -> str:
+    patch = ROOT / "scripts" / "connector_backports" / CALENDAR_PATCH
+    if patch.resolve() != patch or not patch.is_file() or patch.stat().st_size > 65536:
+        raise ValueError("Unexpected calendar backport")
+    delta = patch.read_bytes()
+    if _sha(delta) != CALENDAR_PATCH_SHA256:
+        raise ValueError("Unreviewed calendar backport")
+    # Strip the upstream a/plugins/<id>/scripts/ prefix in an isolated directory.
+    with tempfile.TemporaryDirectory() as work:
+        driver = Path(work) / "sync.py"
+        driver.write_bytes(data)
+        subprocess.run(["git", "apply", "--no-index", "-p4", "-"], input=delta, cwd=work, check=True)
+        return driver.read_text(encoding="utf-8")
 
 
 def _trim(text: str, start: str, end: str, replacement: str = "") -> str:
@@ -141,6 +164,7 @@ def _driver(slug: str, data: bytes, recovery: dict[str, bytes]) -> bytes:
         text = _replace(text, 'ics_roots = [rt.data_dir / "inbox" / "calendar"]', "ics_roots = []")
         text = _replace(text, "if i and (root.is_symlink()", "if (root.is_symlink()")
     if slug == "lark-calendar":
+        text = _calendar_driver(data)
         # A user-selected list replaces the implicit primary calendar.
         text = _trim(
             text,
@@ -324,6 +348,7 @@ def import_sources(source: Path, recovery_source: Path) -> dict[str, bytes]:
         "source": "https://github.com/BENZEMA216/rawmemory-connectors",
         "version": VERSION,
         "upstream_sha256": {k: _sha(v) for k, v in base.items()},
+        "backports": {CALENDAR_PATCH: CALENDAR_PATCH_SHA256},
         "recovery_version": RECOVERY_VERSION,
         "recovery_sha256": {k: _sha(v) for k, v in recovery.items()},
         "files": {k: _sha(v) for k, v in files.items()},

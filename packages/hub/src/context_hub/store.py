@@ -2996,6 +2996,10 @@ class HubStore:
                 ]
                 if self._batch.conn is not None:
                     self._batch.privacy_rules = rules
+            # Old archives may predate the lock bit. Current source defaults
+            # cannot widen their audience. Per-record owner grants replay later.
+            if not write_l0 and model.privacy.device_bound and model.privacy.tier == "local_only":
+                event["privacy"]["locked"] = True
             tier, pii_tags = resolve_privacy_tier(event, rules)
             privacy = {**(event.get("privacy") or {}), "tier": tier, "pii_tags": pii_tags}
             event["privacy"] = {"tier": tier, "pii_tags": pii_tags}
@@ -3127,8 +3131,11 @@ class HubStore:
                 old_privacy = old_payload.get("privacy") or {}
                 if old_privacy.get("device_bound"):
                     event["privacy"]["device_bound"] = True
-                # A retry from a newer collector cannot reopen a historical record.
-                if existing["privacy_tier"] == "local_only" and event["privacy"].get("device_bound"):
+                # Preserve historical restrictions and lock a newly tightened
+                # grant on this delivery, even if the retry omitted its audience.
+                if event["privacy"].get("device_bound") and (
+                    existing["privacy_tier"] == "local_only" or (write_l0 and tier == "local_only")
+                ):
                     tier = "local_only"
                     event["privacy"].update(tier=tier, locked=True)
                 old_ctx = old_payload.get("context") or {}
@@ -3582,6 +3589,10 @@ class HubStore:
                     "episode_id": episode_id or None,
                     "links_created": 0,
                 }
+
+            # Persist the same ceiling the next sync would otherwise add.
+            if write_l0 and tier == "local_only" and event["privacy"].get("device_bound"):
+                event["privacy"]["locked"] = True
 
             body_char_len = len(full_body)
             body_blob_sha256: str | None = None
@@ -19068,6 +19079,7 @@ class HubStore:
         _search_limit: int = 10,
         _overview_out: list[Overview] | None = None,
         _agenda_out: list[dict[str, Any]] | None = None,
+        _eligible_raw_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         """Build a token-budgeted, progressive-disclosure Memory Context Pack for an Agent.
 
@@ -19090,6 +19102,7 @@ class HubStore:
                 _debug_out=_debug_out,
                 _search_limit=_search_limit,
                 _agenda_out=_agenda_out,
+                _eligible_raw_ids=_eligible_raw_ids,
                 _overview_out=_overview_out,
             )
         if agent and record_usage and pack.get("memories") and not self.read_only:
@@ -19109,6 +19122,7 @@ class HubStore:
         _search_limit: int = 10,
         _overview_out: list[Overview] | None = None,
         _agenda_out: list[dict[str, Any]] | None = None,
+        _eligible_raw_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         from .agent_catalog import is_vault_lookup, receipt_catalog
         from .md_memory_bridge import conflicts_with_overview, names_other_project
@@ -20013,6 +20027,11 @@ class HubStore:
                     "followup_suffix": followup_sfx,
                 }
             )
+
+        # Only IDs that survived the same visibility, relevance and project
+        # filters as the rendered evidence can be offered for continuation.
+        if _eligible_raw_ids is not None and agent and has_q:
+            _eligible_raw_ids.extend(entry["item"]["id"] for entry in prepared_raw)
 
         # Plan `target_raw_slots` from actual token density so dense CJK hits emit 2-3 readable
         # excerpts instead of 4 over-clipped 100-char stubs, while short/EN hits still fill 4.

@@ -41,12 +41,20 @@ _QUESTION = re.compile(
     r"为什么|怎么还|还有哪些|是否已经|怎么样了|进[度展].{0,8}[?？吗]|没解决|[?？]\s*$|\b(?:why|any updates?)\b",
     re.I,
 )
+# Match the speaker's action, not a word prefix in "来自", "来过这里",
+# "会计专业" or a relative clause ("我负责的…"). Exclude only that match:
+# the same sentence may still contain a real request or promise.
+_VOLUNTEER = r"来(?!自|过(?:这里|那里|这儿|那儿|此地))"
+_COMMIT = rf"(?:{_VOLUNTEER}|会(?!计(?:师|学|专业|资格)|见了)|负责(?!的))"
 _PERSONAL = re.compile(
-    r"(?:我(?:来|会|负责|承诺|答应|一定|亲自)|交给我(?:来做)?|我这边(?:来|负责|会)|我(?:(?:下下|下|这|本)?(?:周|星期)[一二三四五六日天]|明天|后天|今天|今晚).{0,12}(?:发|交|整理|提交|去|做|联系|安排|开会)|\bI(?:'ll| will| promise to| am responsible for)\b)",
+    rf"(?:我(?:{_COMMIT}|承诺|答应|一定|亲自)|交给我(?:来做)?|我这边{_COMMIT}|"
+    r"我(?:(?:下下|下|这|本)?(?:周|星期)[一二三四五六日天]|明天|后天|今天|今晚).{0,12}(?:发|交|整理|提交|去|做|联系|安排|开会)|\bI(?:'ll| will| promise to| am responsible for)\b)",
     re.I,
 )
 _REQUEST = re.compile(
-    r"请(?:你|帮我|帮忙|给我|先|把|将|做|提供|整理|确认|安排|修改|实现|开发|修复|继续|检查|提交|补|更新|写|只|在|为|发)|帮我(?:把|做|整理|检查|实现|开发|修复|确认|安排|写|继续|提交|补|改|找|生成)|麻烦(?:你|帮我)|你(?:来|负责|去做|先做|先把)|\b(?:please|could you|can you)\s",
+    r"请(?:你|帮我|帮忙|给我|先|把|将|做|提供|整理|确认|安排|修改|实现|开发|修复|继续|检查|提交|补|更新|写|只|在|为|发)|帮我(?:把|做|整理|检查|实现|开发|修复|确认|安排|写|继续|提交|补|改|找|生成)|麻烦(?:你|帮我)|"
+    rf"你(?:{_VOLUNTEER}|负责(?!的)|去做|先做|先把)|"
+    r"\b(?:please|could you|can you)\s",
     re.I,
 )
 _MEET = re.compile(

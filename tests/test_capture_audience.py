@@ -182,3 +182,73 @@ def test_wal_pool_keeps_external_reads_out_of_device_workers(tmp_path, read_only
                 assert not search(restricted)
             with reader.read_snapshot() as fresh:
                 assert search(fresh) == {bound}
+
+
+def _poll_event(source="notes.fixture", *, tier="local_only", bound=True):
+    return RawEventIn(
+        source=source, kind="message", actor="user", t_start=now_ms() - 9000,
+        content={"text": "Synthetic reminder"}, privacy={"tier": tier, "device_bound": bound},
+        provenance={"connector": "capture", "source_id": "entry"},
+    )
+
+
+@pytest.mark.parametrize("source", ["email", "notes.fixture"])
+def test_local_only_device_capture_is_idempotent_from_first_delivery(tmp_path, source):
+    """REC-339: both a source default and an explicit audience must survive retries."""
+    event = _poll_event(source, bound=True if source == "notes.fixture" else None)
+    with closing(HubStore(tmp_path)) as store:
+        assert store.ingest_batch([event])["created"] == 1
+        first, = store.list_raw(agent=False)
+        key = first["id"]
+        for _ in range(2):
+            poll = store.ingest_batch([event])
+            assert (poll["created"], poll["updated"], poll["existing"]) == (0, 0, 1)
+        assert first["privacy"]["locked"] and first["privacy"]["device_bound"]
+        archived, = store.raw_log.iter_events()
+        assert archived["privacy"] == first["privacy"]
+        assert not store.raw_log.privacy_overrides()
+        assert store.get_raw(key)["revision"] == first["revision"]
+        event.content["text"] = "Revised reminder"
+        event.privacy.tier = "shareable"
+        assert store.ingest_batch([event])["updated"] == 1
+        assert store.ingest_batch([event])["existing"] == 1
+        assert store.get_raw(key)["revision"] == first["revision"] + 1
+        assert store.get_raw(key)["privacy"]["tier"] == "local_only"
+        assert not store.list_raw(agent=True)
+        store.delete_raw(key)
+        assert store.ingest_batch([event])["deleted_skipped"] == 1
+
+
+def test_restriction_is_applied_once_even_if_retry_omits_device_flag(tmp_path):
+    event = _poll_event(tier="shareable")
+    with closing(HubStore(tmp_path)) as store:
+        original = store.ingest_event(event)["event"]
+        assert not original["privacy"].get("locked")
+        assert store.list_raw(agent=True)
+        event.privacy.device_bound = None
+        event.privacy.tier = "local_only"
+        assert store.ingest_event(event)["status"] == "updated"
+        assert store.ingest_event(event)["status"] == "existing"
+        current = store.get_raw(original["id"])
+        assert current["privacy"]["locked"] and current["privacy"]["device_bound"]
+        assert not store.list_raw(agent=True)
+
+
+@pytest.mark.parametrize("explicit_grant", [False, True])
+def test_rebuild_preserves_legacy_device_limit_unless_owner_granted_access(tmp_path, explicit_grant):
+    event = _poll_event()
+    event.id = "ev_01K00000000000000000000000"
+    event.t_observed = now_ms() - 1000
+    with closing(HubStore(tmp_path)) as store:
+        store.raw_log.append(event.model_dump(mode="json", exclude_none=True))
+        if explicit_grant:
+            store.raw_log.record_privacy_override(event.id, "shareable", now_ms(), lock=False)
+        store.upsert_privacy_rule(PrivacyRuleIn(
+            scope="source", match_value=event.source, default_tier="shareable", priority=10,
+        ))
+        assert store.rebuild_from_l0()["restored_raw_events"] == 1
+        archived, = store.raw_log.iter_events()
+        assert not archived["privacy"].get("locked")
+        assert bool(store.list_raw(agent=True)) is explicit_grant
+        assert store.ingest_event(event)["status"] == "existing"
+        assert bool(store.list_raw(agent=True)) is explicit_grant

@@ -7244,7 +7244,7 @@ function renderWarehouse() {
           <div class="wh-sub">${subParts.join(" · ")}</div>
         </div>
         <div class="wh-acts">
-          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-wh-action="capture-health" aria-haspopup="dialog">采集健康</button>
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-wh-action="capture-health" aria-controls="tab-capture-health">采集健康</button>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-action="open-chat-import">导入聊天记录</button>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-action="open-plugins">连接数据源</button>
           <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-action="sync-all">全部同步</button>

@@ -159,12 +159,12 @@ def test_owner_endpoint_and_failure(tmp_path, monkeypatch):
             assert response.status_code == 503 and "private" not in response.text
 
 
-def test_health_dialog_on_demand_and_abort():
+def test_health_page_on_demand_and_abort():
     code = r"""
 const {JSDOM} = require("jsdom");
 const fs = require("node:fs");
 const assert = require("node:assert/strict");
-const dom = new JSDOM('<main id="tab-todos"></main>', {runScripts:"outside-only"});
+const dom = new JSDOM('<main id="tab-todos"></main><section id="tab-capture-health"></section>', {runScripts:"outside-only"});
 const w = dom.window;
 w.esc = (value)=>String(value).replaceAll("<","&lt;").replaceAll(">","&gt;");
 w.STATE={warehouse:{sources:[{source:"window",product_name:"<img>"}]}};
@@ -189,8 +189,14 @@ for(const file of ["todos","capture_health"]) w.eval(fs.readFileSync(process.arg
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 (async()=>{
   assert.equal(calls,0);
+  w.switchTab = name => {
+    if (name==="capture-health") w.mountCaptureHealth();
+    else {assert.equal(name,"warehouse");w.unmountCaptureHealth()}
+  };
   w.openCaptureHealth();
   w.openCaptureHealth();
+  assert.equal(w.document.querySelector("dialog"),null);
+  assert.ok(w.document.querySelector("#tab-capture-health .ch-body"));
   await tick();
   const q=s=>w.document.querySelector(s);
   assert.equal(calls,1);
@@ -228,6 +234,7 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
   assert.equal(calls,3);
   q("[data-ch=close]").click();await tick();
   assert.equal(cancelled,true);
+  assert.equal(q(".ch-health"),null);
   assert.equal(q("dialog"),null);
   dom.window.close();
 })().catch(e=>{console.error(e);process.exit(1)});

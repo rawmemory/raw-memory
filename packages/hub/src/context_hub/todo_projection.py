@@ -55,6 +55,8 @@ def verified(task: Task, records: dict[str, dict[str, Any]]) -> bool:
 def unlisted(task: Task) -> str:
     if task.manual or task.attempts or any(s.mode != "rule" for s in task.signals):
         return ""
+    if not task.signals and task.history and task.history[-1].op == "reclassified":
+        return "reclassified"
     # An already listed item stays visible for repair even if the remaining
     # evidence looks like an isolated question. A lead stays out of the list.
     if task.withheld and (not task.withheld_lead or not task.signals):

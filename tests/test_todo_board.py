@@ -1221,3 +1221,25 @@ def test_explicit_case_variant_reschedule_updates_its_own_ticket(board):
     put(board, 2, "fern-32 改成周五交付。", session="other")
     (task,) = sync(board)
     assert task["status"] not in ("done", "cancelled")
+
+
+def test_reclassify_only_untouched_false_promises_on_inventory_upgrade(board, monkeypatch):
+    import re
+
+    from context_hub import todo_inventory, todo_signals
+
+    put(board, 1, "我来自杭州。")
+    put(board, 2, "我来自上海。")
+    with monkeypatch.context() as old:
+        old.setattr(todo_inventory, "SIGNAL_VIEW", "legacy-signal")
+        old.setattr(todo_signals, "_PERSONAL", re.compile("我来"))
+        before = {item["title"]: item for item in sync(board)}
+        assert len(before) == 2
+        ignored = before["我来自上海。"]
+        act(board, ignored, "ignore")
+    assert board.scan()["reset"]
+    sync(board, limit=1)
+    assert not board.listing()["items"]
+    assert board.detail(ignored["id"])["status"] == "ignored"
+    assert board.detail(before["我来自杭州。"]["id"])["status"] == "signal"
+    assert not board.detail(before["我来自杭州。"]["id"])["can_dispatch"]

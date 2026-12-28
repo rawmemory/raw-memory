@@ -38,6 +38,23 @@ archive contains exactly one manifest, its license, the scope module, the
 driver and the delivery SDK. The asset lock covers both source inventories,
 the generated files, scope module and 13 final archives.
 
+## Floating all-day calendar dates (REC-327)
+
+The offline importer applies the hash-pinned
+`scripts/connector_backports/lark-calendar-floating-dates.patch` to the
+calendar driver before adding the existing local scope guard. The patch
+contains the driver-only change from the local community connector candidate
+`14d5358eac13d1325219f500d5928e3d55628e56` relative to `d2c0055`.
+It is included here so the two inventories above plus Git suffice to rebuild
+the bundle without fetching a candidate revision. The SDK, scopes, other
+drivers and existing installations stay unchanged.
+
+Floating date-only entries use local midnight at each endpoint, including
+23- and 25-hour days. Explicit zones, instants and task defaults retain their
+original semantics. Run `uv run pytest tests/test_bundled_connector_delivery.py -k floating`
+to exercise the installed archive with a synthetic provider and loopback Hub.
+Remove this backport when the approved upstream inventory includes it.
+
 ## Mail permissions
 
 The Gmail API switch is off by default. Existing approvals keep their prior

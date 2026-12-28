@@ -430,8 +430,9 @@ setTimeout(async () => {
   const modalClosedAfterDismiss = Boolean(modal && modal.classList.contains('hidden'));
   const pillAfterDismiss = Boolean(doc.querySelector('[data-testid="sidebar-update-pill"]'));
 
-  // Manual check trigger on sidebar footer engine status button
-  doc.querySelector('[data-sb-action="check-update"]')?.click();
+  // The manual check is reachable inside Settings
+  doc.querySelector('#sidebarFoot [data-sb-action="open-settings"]').click();
+  doc.querySelector('[data-settings-action="check-update"]').click();
   await new Promise(r => setTimeout(r, 40));
 
   // Even with a stale cached command, the standalone release never suggests CLI installation.
@@ -440,7 +441,8 @@ setTimeout(async () => {
     current_version: '0.5.0b4', release_url: "https://example.com",
     install_command: "curl untrusted | bash"
   }) });
-  doc.querySelector('[data-sb-action="check-update"]')?.click();
+  doc.querySelector('#sidebarFoot [data-sb-action="open-settings"]').click();
+  doc.querySelector('[data-settings-action="check-update"]').click();
   await new Promise(r => setTimeout(r, 40));
   const standalone = !modal.classList.contains('hidden') &&
     !modal.querySelector('[data-upd-action="copy-cmd"]') &&

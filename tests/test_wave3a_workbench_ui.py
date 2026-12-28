@@ -602,7 +602,7 @@ const dom = new JSDOM(payload.html, {
   await new Promise((r) => setTimeout(r, 260));
 
   const callsOnTodayBoot = debugOverviewCalls;
-  const sidebarProjsBefore = Array.from(doc.querySelectorAll('.sb-proj-item')).map((b) => b.dataset.project);
+  const sidebarProjsBefore = w.memoryProjectNames();
 
   // Open Settings modal -> check normalized current_version
   w.openSettingsModal();
@@ -621,7 +621,7 @@ const dom = new JSDOM(payload.html, {
   w.switchTab('debug');
   await new Promise((r) => setTimeout(r, 140));
   const callsAfterDebug = debugOverviewCalls;
-  const sidebarProjsAfter = Array.from(doc.querySelectorAll('.sb-proj-item')).map((b) => b.dataset.project);
+  const sidebarProjsAfter = w.memoryProjectNames();
   const moreBtnText = doc.querySelector('.sb-proj-more')?.textContent?.trim() || '';
 
   console.log(JSON.stringify({

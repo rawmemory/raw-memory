@@ -27,6 +27,7 @@
           <span>raw memory</span>
         </div>
         <div class="top-actions">
+          <button type="button" class="sb-mobile-settings" data-sb-action="open-settings">设置</button>
           <button type="button" class="md-icon-btn" id="cmdkBtn" data-sb-action="open-cmdk" title="搜索记忆 (⌘K)" aria-label="搜索记忆 (⌘K)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="20.5" y1="20.5" x2="16.35" y2="16.35"/></svg>
           </button>
@@ -52,8 +53,18 @@
   <main class="app-main">
     <div id="obReturnBar" class="ob-return-bar hidden" role="region" aria-label="返回新手引导"></div>
     <section id="tab-today" class="view"></section>
+    <section id="tab-organize" class="view hidden" aria-labelledby="dream-title">
+      <div class="hb-shell">
+        <header class="hb-topbar">
+          <h1 class="hb-page-title" id="dream-title" tabindex="-1">设置 · 自动整理</h1>
+          <button type="button" id="dream-back" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="back">返回今天</button>
+        </header>
+        <div id="dream-status-host"></div>
+      </div>
+    </section>
     <section id="tab-todos" class="view flush hidden" aria-label="事项"></section>
     <section id="tab-knowledge" class="view flush hidden"></section>
+    <section id="tab-capture-health" class="view flush hidden" aria-label="采集健康"></section>
     <section id="tab-warehouse" class="view hidden"></section>
     <section id="tab-channels" class="view flush hidden"></section>
     <section id="tab-agents" class="view hidden"></section>

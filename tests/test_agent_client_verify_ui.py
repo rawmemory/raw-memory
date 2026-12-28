@@ -101,6 +101,7 @@ def test_agent_cards_separate_handshake_and_out_of_order_samples(tmp_path: Path)
 
   const cli = start(), desktop = start('desktop');
   await desktop(ready('desktop', 'brief'));
+  assert.match(tab.querySelector('.ag-scope-explainer').textContent, /按本机客户端配置.*无需逐个项目或会话接入.*信任/);
   assert.match(result('desktop'), /MCP · brief.*当前资料库.*隔离样例.*Desktop 新会话/);
   assert(button('codex').disabled);
   assert.doesNotMatch(result('codex'), /已读到|Desktop/);

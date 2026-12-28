@@ -16,13 +16,14 @@ from .todo_projection import unlisted
 from .todo_signals import extract, refers_back, with_response
 
 REPLY_VIEW = "reply-reasons-v4"
+SIGNAL_VIEW = "action-boundaries-v1"
 
 
 class InventoryScope(Scope):
     """Change the derived inventory independently of all raw reader cursors."""
 
     def signature(self) -> str:
-        return digest(super().signature(), REPLY_VIEW, context_stream.AUTHORSHIP_VIEW)
+        return digest(super().signature(), REPLY_VIEW, SIGNAL_VIEW, context_stream.AUTHORSHIP_VIEW)
 
 
 def _increment(counts: dict[str, int], key: str) -> None:
@@ -152,7 +153,19 @@ class Inventory:
             if ref not in task.withheld:
                 task.withheld.append(ref)
             task.needs_review = True
-            task.touch("withdrawn" if stamp is None else "revised", ref)
+            # A classifier upgrade can disqualify an unchanged, untouched
+            # single-rule candidate. Keep its audit trail without turning it
+            # into an empty review card. Never hide real evidence loss.
+            reclassified = (
+                task.version == 1 and not task.signals and not signals
+                and not task.unresolved and not self.board.gaps.get(ref)
+                and len(removed) == 1 and removed[0].mode == "rule"
+                and removed[0].event in {"promise", "request"}
+                and removed[0].ref == ref and removed[0].stamp == stamp
+                and not removed[0].related
+            )
+            change = "withdrawn" if stamp is None else "revised"
+            task.touch("reclassified" if reclassified else change, ref)
         for s in signals:
             self.add(s)
 

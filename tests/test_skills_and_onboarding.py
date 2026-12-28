@@ -261,11 +261,21 @@ setTimeout(async () => {
   const obStep4HasExtract = Boolean(obEl.querySelector('[data-ob-action="run-first-extract"]'));
   w.closeOnboardingOverlay(false);
   const obBodyClassClosed = !w.document.body.classList.contains('has-ob-open');
+  // A second window dismissed setup between the boot check and the opening request.
+  const savedFetch = w.fetch;
+  w.fetch = async (u, opts) => String(u).includes('/api/v1/onboarding/state')
+    ? {ok:true,status:200,json:async()=>({dismissed:true,completed:false,should_auto_show:false})}
+    : savedFetch(u,opts);
+  await w.openOnboardingOverlay(1, {automatic:true});
+  const skipped = !w.document.body.classList.contains('has-ob-open');
+  await w.openOnboardingOverlay(1);
+  const manual = w.document.body.classList.contains('has-ob-open');
+  w.closeOnboardingOverlay(false);
 
   console.log(JSON.stringify({
     errs, hasArchMap, hasCopyBtn, hasCreateBtn, hasLocalizedFmKey, hasInlineCodeInFm,
     hasXssImg, hasCorruptAnchor, hasRenderedCode,
-    obBodyClassOpen, obBodyClassClosed, obHasBrandSvg,
+    skipped, manual, obBodyClassOpen, obBodyClassClosed, obHasBrandSvg,
     obStep1HasSkill, obStep3HasCopySkill, obStep4HasExtract,
   }));
   process.exit(0);
@@ -284,6 +294,7 @@ setTimeout(async () => {
     assert out["hasXssImg"] is False
     assert out["hasCorruptAnchor"] is False
     assert out["hasRenderedCode"] is True
+    assert out["skipped"] and out["manual"]
     assert out["obBodyClassOpen"] is True
     assert out["obBodyClassClosed"] is True
     assert out["obHasBrandSvg"] is True

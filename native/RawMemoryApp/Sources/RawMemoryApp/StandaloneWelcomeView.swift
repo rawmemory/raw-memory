@@ -437,6 +437,8 @@ struct StandaloneLaunchView: View {
     let missingRuntime: Bool
     let restarting: Bool
     let onRetry: () -> Void
+    var externalStatus: String? = nil
+    var onDiagnostics: (() -> Void)? = nil
     var chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
     @Environment(\.colorScheme) private var scheme
     @State private var delayed = false
@@ -464,6 +466,7 @@ struct StandaloneLaunchView: View {
             return localized("请退出，再从原下载渠道重新安装完整应用。无需另装 Python。",
                              "Quit and install the complete app again from the original source. No separate Python installation is needed.")
         }
+        if let externalStatus { return externalStatus }
         return localized("正在尝试恢复本地连接。你也可以重试启动，或退出后重新打开应用。",
                          "Trying to restore the local connection. You can retry now or quit and reopen the app.")
     }
@@ -483,6 +486,10 @@ struct StandaloneLaunchView: View {
                 HStack(spacing: 12) {
                     Button(localized("退出", "Quit")) { NSApp.terminate(nil) }
                         .buttonStyle(WelcomeButtonStyle()).keyboardShortcut(.cancelAction)
+                    if let onDiagnostics {
+                        Button(localized("提交离线诊断反馈", "Offline Feedback"), action: onDiagnostics)
+                            .buttonStyle(WelcomeButtonStyle())
+                    }
                     if !missingRuntime {
                         Button(localized("重试启动", "Retry Startup"), action: onRetry)
                             .buttonStyle(WelcomeButtonStyle(primary: true)).keyboardShortcut(.defaultAction)

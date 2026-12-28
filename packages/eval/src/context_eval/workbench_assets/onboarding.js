@@ -460,14 +460,14 @@ async function _obImportSelectedAgentMemories() {
 
 async function initOnboardingOnBoot() {
   const st = await loadOnboardingState(true);
-  if (st.shouldAutoShow) {
-    openOnboardingOverlay(st.step || 1);
+  if (st.shouldAutoShow && !st.dismissed && !st.completed && !st.open) {
+    openOnboardingOverlay(st.step || 1, { automatic: true });
   }
 }
 
 let onboardingReturnFocus=null;
 let _obDialogId = 0;
-async function openOnboardingOverlay(startStep) {
+async function openOnboardingOverlay(startStep, { automatic = false } = {}) {
   if (!ONBOARDING_STATE.open) {
     onboardingReturnFocus=document.activeElement;
     ++_obDialogId;
@@ -480,8 +480,10 @@ async function openOnboardingOverlay(startStep) {
     });
   }
   const dialog = _obDialogId;
-  await loadOnboardingState(true);
+  const latest = await loadOnboardingState(true);
   if (dialog !== _obDialogId) return;
+  // Another window may have dismissed or completed setup since the boot check.
+  if (automatic && (!latest.shouldAutoShow || latest.dismissed || latest.completed)) return;
   if (typeof loadSkillsLibrary === "function" && (!SKILLS_CENTER_STATE || !SKILLS_CENTER_STATE.loaded)) {
     loadSkillsLibrary(false);
   }

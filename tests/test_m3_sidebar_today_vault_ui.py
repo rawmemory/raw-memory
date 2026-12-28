@@ -69,6 +69,41 @@ def _run_jsdom_script(tmp_path: Path, name: str, script: str) -> dict:
     return json.loads(lines[-1])
 
 
+def test_workbench_restores_plugin_deeplinks_and_ignores_unknown_views(tmp_path: Path) -> None:
+    manifest = Path(__file__).resolve().parents[1] / "plugins/context-hub/plugin.json"
+    routes = list(json.loads(manifest.read_text(encoding="utf-8"))["deeplinks"].values())
+    routes.extend(["/#/organize", "/#/capture-health"])
+    script = r"""
+const { JSDOM } = require("jsdom");
+const { html } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+const dom = new JSDOM(html, {
+  url: "http://127.0.0.1:8765/#memory",
+  runScripts: "dangerously",
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.fetch = () => new Promise(() => {});
+    win.matchMedia = () => ({ matches: false, addEventListener() {} });
+  }
+});
+const w = dom.window;
+const visible = {};
+for (const route of ROUTES) {
+  w.history.replaceState(null, "", route);
+  w.restoreRouteFromHash();
+  visible[route] = Array.from(w.document.querySelectorAll("section.view:not(.hidden)"), el => el.id);
+}
+dom.window.close();
+console.log(JSON.stringify(visible));
+"""
+    unknown = "/#/unknown-view"
+    script = script.replace("ROUTES", json.dumps([*routes, unknown]))
+    views = _run_jsdom_script(tmp_path, "plugin_deeplinks", script)
+    for route in routes:
+        tab = route.removeprefix("/#/").split("/")[0].split("?")[0]
+        assert views[route] == [f"tab-{tab}"], route
+    assert views[unknown] == views[routes[-1]]
+
+
 def test_rec146_static_hygiene_and_zero_inline_handlers() -> None:
     node_bin = shutil.which("node")
     assert node_bin, "node binary required for JS syntax checks"
@@ -183,7 +218,7 @@ const dom = new JSDOM(data.html, {
   },
 });
 
-setTimeout(() => {
+setTimeout(async () => {
   const w = dom.window;
   const doc = w.document;
   w.renderSidebar();
@@ -202,27 +237,36 @@ setTimeout(() => {
 
   // No redundant "More" disclosure: 数据源 is primary nav and 项目档案 lives on the 项目 section header
   const hasMoreBtn = Boolean(doc.querySelector('.sb-more-btn'));
-  const projArchiveBtn = doc.querySelector('.sb-proj-head [data-tab="profiles"]');
+  const noSidebarProjects = !doc.querySelector('#sidebar #projectSel, #sidebar .sb-proj-section');
+  w.switchTab("memory");
+  await new Promise(r => setTimeout(r, 100));
+  const projArchiveBtn = doc.querySelector('#tab-memory [data-ma-action="project-profiles"]');
   const projArchiveLabel = projArchiveBtn?.textContent?.trim() || '';
   projArchiveBtn?.click();
   const tabAfterArchive = w.eval('STATE').tab;
   w.switchTab('warehouse');
   const warehousePrimaryActive = Boolean(doc.querySelector('.sb-primary > .sb-item[data-tab="warehouse"]')?.classList.contains('on'));
 
-  // Calm project list: clicking a project selects it & jumps to Memory Atlas
-  const projItems = Array.from(doc.querySelectorAll('.sb-proj-item')).map((b) => b.dataset.project);
-  doc.querySelector('.sb-proj-item[data-project="alpha-core"]')?.click();
+  w.switchTab("memory");
+  await new Promise(r => setTimeout(r, 100));
+  const picker = () => doc.querySelector('#tab-memory #projectSel');
+  const projItems = Array.from(picker().options).slice(1).map(o => o.value);
+  function pick(name) {
+    picker().value=name;
+    picker().dispatchEvent(new w.Event('change', {bubbles:true}));
+  }
+  pick('alpha-core');
+  await new Promise(r => setTimeout(r, 80));
   const stateObj = w.eval('STATE');
   const projSelected = stateObj.project;
   const tabAfterProj = stateObj.tab;
-  const hiddenSelVal = doc.getElementById('projectSel')?.value;
-  const hiddenSelIsHidden = doc.getElementById('projectSel')?.classList.contains('hidden');
-  const hasClearBtn = Boolean(doc.querySelector('.sb-proj-clear'));
-
-  // Clicking active project again clears project filter
-  doc.querySelector('.sb-proj-item[data-project="alpha-core"]')?.click();
+  const selectedValue = picker().value;
+  const scopeVisible = doc.querySelector('.sb-primary [data-tab="memory"]').textContent.includes('alpha-core');
+  pick('');
   const projCleared = stateObj.project;
-
+  doc.querySelector('#sidebarFoot [data-sb-action="open-settings"]').click();
+  const controlsInSettings = !!doc.querySelector('[data-settings-action="check-update"]')
+    && !!doc.querySelector('[data-settings-action="open-feedback"]');
   const footText = doc.getElementById('sidebarFoot')?.textContent || '';
 
   console.log(JSON.stringify({
@@ -240,9 +284,7 @@ setTimeout(() => {
     projItems,
     projSelected,
     tabAfterProj,
-    hiddenSelVal,
-    hiddenSelIsHidden,
-    hasClearBtn,
+    noSidebarProjects, selectedValue, scopeVisible, controlsInSettings,
     projCleared,
     footHasEngineReady: footText.includes('本地引擎就绪'),
     footHasFeedback: footText.includes('反馈'),
@@ -267,11 +309,11 @@ setTimeout(() => {
     assert out["projItems"] == ["alpha-core", "beta-docs"]
     assert out["projSelected"] == "alpha-core"
     assert out["tabAfterProj"] == "memory"
-    assert out["hiddenSelVal"] == "alpha-core" and out["hiddenSelIsHidden"] is True
-    assert out["hasClearBtn"] is True
+    assert out["selectedValue"] == "alpha-core" and out["scopeVisible"]
+    assert out["noSidebarProjects"] and out["controlsInSettings"]
     assert out["projCleared"] == ""
-    assert out["footHasEngineReady"] is True
-    assert out["footHasFeedback"] is True
+    assert out["footHasEngineReady"] is False
+    assert out["footHasFeedback"] is False
     assert out["footHasSettings"] is True
     assert out["footHasDebug"] is False, "Debug entry belongs inside Settings modal, not the sidebar footer"
     assert out["atlasFilteredCall"] is True
@@ -524,16 +566,19 @@ async function run() {
   const inlineHandlerCount = tab.querySelectorAll('[onclick],[onchange],[oninput],[onkeydown]').length;
   const filledAtRest = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
 
-  // 2. Schedule pill -> opens .dc-drawer with lifecycle toggle and tonal run-now
+  // 2. Schedule shortcut -> a separate settings page with the existing commands
   const drawerInitiallyClosed = !tab.querySelector('.dc-drawer');
   tab.querySelector('.hb-sched-pill')?.click();
-  const drawerOpened = Boolean(tab.querySelector('.dc-drawer'));
-  const drawerHasLifecycleToggle = Boolean(tab.querySelector('.dc-drawer .dc-lc-toggle'));
-  const runNowBtn = tab.querySelector('[data-dc-action="run-now"]');
+  const detail = doc.getElementById('tab-organize');
+  const drawerOpened = w.location.hash === '#organize' && !detail.classList.contains('hidden')
+    && Boolean(detail.querySelector('.dc-drawer')) && !tab.querySelector('.dc-drawer');
+  const drawerHasLifecycleToggle = Boolean(detail.querySelector('.dc-drawer .dc-lc-toggle'));
+  const runNowBtn = detail.querySelector('[data-dc-action="run-now"]');
   const runNowIsTonal = Boolean(runNowBtn?.classList.contains('md-btn--tonal'));
   const runNowIsFilled = Boolean(runNowBtn?.classList.contains('md-btn--filled'));
-  tab.querySelector('.hb-sched-pill')?.click();
-  const drawerClosedAgain = !tab.querySelector('.dc-drawer');
+  detail.querySelector('#dream-back').click();
+  const drawerClosedAgain = w.location.hash === '#today' && !tab.querySelector('.dc-drawer')
+    && detail.classList.contains('hidden') && doc.activeElement === tab.querySelector('.hb-sched-pill');
 
   // 3. Independent .hb-fcard feed cards & Right Sticky Rail (strictly 2 single-layer cards)
   const pendingCardCount = tab.querySelectorAll('.hb-fcard').length;
@@ -1492,12 +1537,12 @@ async function run() {
   const doc = w.document;
   await new Promise((r) => setTimeout(r, 260));
 
-  // 1. Today drawer polish: no redundant 收起 button, no raw Runner / agy leak
+  // 1. Organize settings: no redundant 收起 button, no raw Runner / agy leak
   const todayTab = doc.getElementById('tab-today');
   todayTab.querySelector('.hb-sched-pill')?.click();
   await new Promise((r) => setTimeout(r, 40));
-  const dcDrawer = todayTab.querySelector('.dc-drawer');
-  const dcText = todayTab.querySelector('.hb-settings-card')?.textContent || '';
+  const dcDrawer = doc.querySelector('#tab-organize .dc-drawer');
+  const dcText = doc.querySelector('#tab-organize .hb-settings-card')?.textContent || '';
   const hasRedundantCollapse = Array.from(dcDrawer.querySelectorAll('.dc-drawer-foot button')).some((b) => b.textContent.trim() === '收起');
   const hasRawRunnerLeak = /\bRunner\b|\bagy\b/i.test(dcText);
 

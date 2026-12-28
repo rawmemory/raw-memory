@@ -1,4 +1,7 @@
 {
+  "backports": {
+    "lark-calendar-floating-dates.patch": "39e11a0c1a5a9417f403e1647f9a3b11ac7338e4e396cd566f580ed0c6bc5857"
+  },
   "files": {
     "LICENSE": "ff443ec7d6a04c88d77c5f5d624ec76bfab20e5098359a2ae33844d55b2823bc",
     "apple-calendar.json": "2ccfd1456b11851ee55bf031bdd9d98fddbc9d6fdd8e9d739546cc3c3109c286",
@@ -10,7 +13,7 @@
     "github.json": "f64e02e6ad9de3ddcb4ec7a61cd89553c7db99b4a0f270fb9f9dae13232b9a84",
     "github.py.txt": "051346aea2bde8be02a8dc0f6d1fd6f4ad42896ce5f4a2ac22df381d3e4e05e3",
     "lark-calendar.json": "e2bdb7a6884bd4677fa81caf6a006687526d3f11e9dd441bdb9239648c46249f",
-    "lark-calendar.py.txt": "f704bdddf2c25bb67c6f4014b99db91b044ac513fa7c368b100ec80cd020502a",
+    "lark-calendar.py.txt": "e3991aaa64c4eb9fde1e75483db4ea17c0f20e09b585c597d539636abd333e7e",
     "lark-docs.json": "14ef1b10b3de8ada72f8623efd59b6e1afc64c7ee6d874bbd2863a73652dc706",
     "lark-docs.py.txt": "81a55ea273e867ac3fe87555398e43b2d60b887c1f36149dd99a9c23080a218e",
     "lark-im.json": "5f52beef9c2f6631061b00b53116bf76ca381e7592f8031a2988e423e66c1587",
@@ -34,7 +37,7 @@
     "filesystem": "421512c0ff90f21d6cdb6f34cccb021d7603c349509bfdedb0133b0fa9a0547a",
     "git-local": "8842e8492cc51d8382405d44e63c3d044a385b83aadadc7c91cfddc7fe06848b",
     "github": "0fc4d9f5d7522dfc033552628c432a1b837699268e4a8a6ecd0ca225f3ce2b9b",
-    "lark-calendar": "e1becd86b9b197646d9c22bf95a40cc1b1648ef3de02ab9678bdb36db7577410",
+    "lark-calendar": "aa2d9f22222b7d31db27586876f6ff349790751ce5e5f164a2c329c9c75db25d",
     "lark-docs": "18bd639a314cb636bad4f489beb32db59cf2051d3141fc2a7bd0f5fc7b6fd1b0",
     "lark-im": "7e311c7fcf5f2471c092733dcbe29b588170cfea8efe1094373f371dc11a03f7",
     "lark-meetings": "78a321f5de1521d774a763d087afb3e93bb337e24fc98728d87834b80c7b9a42",

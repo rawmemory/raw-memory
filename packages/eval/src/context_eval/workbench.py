@@ -500,6 +500,14 @@ def create_workbench_app(
             headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
         )
 
+    @app.get("/api/memory/project-profiles")
+    def project_profiles(project: str | None = None) -> dict[str, Any]:
+        # The owner view only needs its project files, never the full fidelity audit.
+        profiles = store.list_project_profiles()
+        if project:
+            profiles = [p for p in profiles if p["project"] == project]
+        return {"project_profiles": profiles}
+
     @app.get("/api/debug/overview")
     def debug_overview(project: str | None = None) -> dict[str, Any]:
         fidelity = inspect_compression_fidelity(root, include_quotes=True, project=project)
