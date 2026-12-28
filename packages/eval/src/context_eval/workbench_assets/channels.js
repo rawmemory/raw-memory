@@ -7744,7 +7744,7 @@ function _browserWarehousePanel(prefix = "whBr") {
         <div class="setup-steps">
           <div class="setup-step">
             <span class="setup-step-num">1</span>
-            <div class="setup-step-body">找到扩展目录<div id="${prefix}Dist"></div></div>
+            <div class="setup-step-body">准备桌面配套版<div id="${prefix}Dist"></div></div>
           </div>
           <div class="setup-step">
             <span class="setup-step-num">2</span>
@@ -7823,6 +7823,19 @@ function _applyBrowserPolicy(panel, data) {
   });
 }
 
+function _browserDesktopDownload(version) {
+  const releases = "https://github.com/rawmemory/raw-memory/releases";
+  // Derive the matching desktop companion only. A local store review ZIP is not a store listing.
+  const build = /^(\d+\.\d+\.\d+)(?:b(\d+))?$/.exec(String(version || ""));
+  const link = (url, label) => `<a target="_blank" rel="noopener noreferrer" href="${url}">${label} ↗</a>`;
+  const fallback = link(releases, "查看发布记录");
+  if (!build) return `未找到本机扩展目录。请从发布记录下载配套的 Read for Agent ZIP 并解压。 ${fallback}`;
+  const tag = "v" + build[1] + (build[2] ? "-beta." + build[2] : "");
+  const url = `${releases}/download/${tag}/read-for-agent-mv3-v${build[1]}.zip`;
+  return `<p>${link(url, "下载桌面配套版 " + tag)}，解压后将文件夹放在固定位置。</p>
+    <div class="settings-row-s">如果下载失败，请核对版本。 ${fallback}</div>`;
+}
+
 async function _checkBrowserConnection(panel = document.getElementById("whBrowser"), reload = false) {
   if (!panel || panel.getAttribute("aria-busy") === "true") return;
   const prefix = panel.dataset.prefix;
@@ -7842,7 +7855,7 @@ async function _checkBrowserConnection(panel = document.getElementById("whBrowse
       <p class="mono">${esc(path)}</p>
       <button type="button" class="md-btn md-btn--tonal md-btn--compact" ${action}="reveal-path" data-target="browser_ext">在访达中打开</button>
       <button type="button" class="md-btn md-btn--outlined md-btn--compact" ${action}="browser-copy-path" data-value="${esc(path)}">复制路径</button>` :
-      "未找到本机扩展目录。请先解压 Read for Agent 安装包。";
+      _browserDesktopDownload(data?.desktop_version);
     if (!_validBrowserPolicy(data)) {
       const message = data?.config?.config_error ? "隐私配置不可读，采集已暂停。请修复后重新检测。" : "未能读取完整隐私配置，请重新检测。";
       panel.dataset.blocked = "invalid";

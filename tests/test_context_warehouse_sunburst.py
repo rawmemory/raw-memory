@@ -1513,7 +1513,7 @@ const dom = new JSDOM(html, {
         }
         if (mode === "html") return {ok:true,json:async()=>{throw new SyntaxError("PRIVATE_MARKER")}};
         data = {config: {...config, config_error:corrupt}, revision, breakdown:{mv3_seen:true},
-          recent_contact:recent, last_contact_ms:recent ? Date.now() : 0, ext_dist_path:'/demo/<img src=x>'};
+          recent_contact:recent, last_contact_ms:recent ? Date.now() : 0, desktop_version:"0.5.0b11", ext_dist_path:recent ? null : '/demo/<img src=x>'};
         if (mode === "malformed") data.config.blocked_domains = "not an array";
       }
       return {ok:true, json:async()=>data, text:async()=>""};
@@ -1589,6 +1589,11 @@ w.confirm = () => { prompts++; return discard; };
   w._renderWarehouseConfigModal();
   await wait();
   assert.match(el("Status").textContent, /已连入/);
+  const link = el("Dist").querySelector("a");
+  assert.equal(link.href,"https://github.com/rawmemory/raw-memory/releases/download/v0.5.0-beta.11/read-for-agent-mv3-v0.5.0.zip");
+  assert(link.rel.includes("noopener"));
+  assert(!w._browserDesktopDownload('"><img src=x>').includes("<img"));
+  assert(!w._browserDesktopDownload("0.5.0dev").includes("/download/"));
   assert.equal(el("Blocked").value, "a.example，b.example，c.example");
   const sync = () => doc.querySelector('#whConfigModalBody [data-wh-cfg-action="sync-one"]');
   assert(sync().disabled);

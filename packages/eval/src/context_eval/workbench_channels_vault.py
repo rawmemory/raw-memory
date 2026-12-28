@@ -8016,6 +8016,7 @@ def build_channels_and_vault_router(
             "config": config,
             "revision": _browser_revision(config),
             "ext_dist_path": _discover_extension_dist_path(root),
+            "desktop_version": _resolve_package_version(),
             "breakdown": _browser_breakdown(root / "hub.sqlite3"),
             "recent_contact": bool(last and 0 <= now_ms() - last <= 180_000),
             "last_contact_ms": last,

@@ -121,7 +121,7 @@ def toolbar_popup(page, worker):
         session.detach()
 
 
-def toolbar_size(context) -> list[int]:
+def toolbar_size(context, *, store: bool) -> list[int]:
     worker = next(iter(context.service_workers), None) or context.wait_for_event(
         "serviceworker", timeout=10000
     )
@@ -133,7 +133,12 @@ def toolbar_size(context) -> list[int]:
             return [innerWidth, innerHeight, document.body.scrollWidth, document.body.scrollHeight, flush];
         })()""")
         result = values.pop()
-        assert result.get("sent") == result.get("remaining") == 0, result
+        if store:
+            # The store edition must stay dormant until the two consent steps.
+            assert result == {"ok": False, "reason": "disabled"}, result
+            assert worker.evaluate("chrome.scripting.getRegisteredContentScripts()") == []
+        else:
+            assert result.get("sent") == result.get("remaining") == 0, result
         return values
 
 
@@ -145,13 +150,16 @@ def verify(browser, build: Path) -> None:
         env.update(HOME=str(root), CFFIXED_USER_HOME=str(root), TMPDIR=str(root))
         context = browser.launch_persistent_context(
             str(root / "profile"), channel="chromium", headless=True, env=env,
+            executable_path=os.environ.get("RAW_MEMORY_TEST_CHROMIUM"),
             args=[f"--load-extension={ext}", f"--disable-extensions-except={ext}",
                   "--disable-background-networking", "--disable-quic",
                   "--host-resolver-rules=MAP * ~NOTFOUND", "--proxy-server=http://127.0.0.1:1",
                   "--proxy-bypass-list=<-loopback>"],
         )
         try:
-            width, height, content, scroll = toolbar_size(context)
+            manifest = json.loads((ext / "manifest.json").read_text())
+            store = bool(manifest.get("optional_host_permissions")) and not manifest.get("content_scripts")
+            width, height, content, scroll = toolbar_size(context, store=store)
             print(build.name, width, height, content, scroll, flush=True)
             assert 320 <= width <= 400 and content <= width and 100 <= height <= 600
         finally:
