@@ -291,6 +291,7 @@ struct MenuBarView: View {
             .padding(.bottom, 1)
 
             // 1.25 Release Update Banner (appears quietly only when a newer release exists and is not dismissed)
+            StandaloneUpdateCard(updates: state.standaloneUpdates)
             if state.pulse.update.updateAvailable
                 && !state.pulse.update.dismissed
                 && !state.pulse.update.latestVersion.isEmpty

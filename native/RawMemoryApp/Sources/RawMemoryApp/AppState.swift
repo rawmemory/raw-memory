@@ -86,6 +86,7 @@ final class AppState: ObservableObject {
     @Published var lowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
     @Published var busyPluginIds: Set<String> = []
     @Published var openWorkbenchRequestCount: Int = 0
+    let standaloneUpdates = StandaloneUpdates()
     @Published var isCheckingUpdate: Bool = false
     @Published var updateCheckNotice: String? = nil
 
@@ -500,6 +501,7 @@ final class AppState: ObservableObject {
         activeCalendarSyncTask?.cancel()
         activeCalendarSyncTask = nil
         activeCalendarSyncInteractive = false
+        standaloneUpdates.shutdown()
         updateNoticeClearTask?.cancel()
         updateNoticeClearTask = nil
         activeRefreshTask?.cancel()
@@ -673,6 +675,7 @@ final class AppState: ObservableObject {
             self.startVaultApprovalsIfAllowed()
             self.applyPulsePayload(p, mode: mode, epoch: epoch)
             self.maybeRunPeriodicCalendarSync()
+            standaloneUpdates.check(manually: false)
             await self.refreshCaptureCheck()
         } else {
             self.resetCaptureCheck()
@@ -822,6 +825,10 @@ final class AppState: ObservableObject {
 
     func checkForUpdatesNow() {
         guard !showWelcome else { return }
+        if standaloneUpdates.supported {
+            standaloneUpdates.check(manually: true)
+            return
+        }
         if EngineManager.isStandalone {
             openUpdateGuide()
             return

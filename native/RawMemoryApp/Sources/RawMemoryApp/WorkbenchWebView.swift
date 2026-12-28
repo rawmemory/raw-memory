@@ -554,6 +554,11 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                 onOpenPermissions()
                 deliverNativeResult(["requestId": requestId, "ok": true])
 
+            case "checkStandaloneUpdate":
+                let supported = state.standaloneUpdates.supported
+                if supported { state.standaloneUpdates.check(manually: true) }
+                deliverNativeResult(["requestId": requestId, "ok": supported])
+
             case "runAppUpdate": // Legacy clients can only open the review page.
                 let ok = state.openUpdateGuide()
                 deliverNativeResult(["requestId": requestId, "ok": ok])
@@ -878,6 +883,11 @@ struct WorkbenchWindowView: View {
             }
             .frame(height: 24)
             .ignoresSafeArea(edges: .top)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if canDisplayWorkbench {
+                StandaloneUpdateCard(updates: state.standaloneUpdates).padding(20)
+            }
         }
         .frame(minWidth: 960, minHeight: 640)
         .onReceive(NotificationCenter.default.publisher(for: .rawMemoryReloadWorkbench)) { _ in

@@ -33,7 +33,7 @@ final class Wave3ZHardeningTests: XCTestCase {
 
     // The desktop updater no longer generates or runs shell commands.
     // Its only input is local build type, never remote release metadata.
-    func testStandaloneUpdaterOnlyOpensSignedAppGuide() {
+    func testStandaloneFallbackOnlyOpensSignedAppGuide() {
         XCTAssertEqual(
             AppState.updateGuideURL(standalone: true)?.absoluteString,
             "https://rawmemory.app/zh/beta#standalone"

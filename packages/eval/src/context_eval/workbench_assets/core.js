@@ -4431,6 +4431,13 @@ async function checkAppUpdateNow(opts = {}) {
     if (!res || !res.ok) throw new Error("检查更新失败");
     const u = await res.json();
     STATE.appUpdate = u;
+    if (u?.install_channel === "standalone" && hasNativeActionBridge()) {
+      const native = await callNativeAction("checkStandaloneUpdate", {}, 3000);
+      if (native?.ok) {
+        if (STATE.updateModalOpen) closeUpdateModal();
+        return;
+      }
+    }
     if (u && (u.install_channel === "standalone" || u.check_disabled)) {
       openUpdateModal();
     } else if (u && u.offline) {

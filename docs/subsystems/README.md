@@ -206,6 +206,30 @@ and the relocated DMG check documented above. The native installation check
 requires a fresh private HOME and a kernel-assigned loopback port. It never
 launches the normal GUI or accesses the user's Keychain.
 
+### Signed standalone updates (REC-303, REC-323, REC-348)
+
+`AppState` shares one `StandaloneUpdates` coordinator between the menu and
+the Workbench card. A healthy pulse schedules a quiet check at most once
+every six hours per run. Manual checks reveal an ignored release. Respect
+`RAWMEMORY_UPDATE_CHECK_DISABLED=1`. The main-frame bridge only requests
+a check. Download and restart each require a native action.
+
+`StandaloneUpdate.swift` reads only the tag from the first-party manifest.
+It derives the standalone DMG and checksum paths from a strict release tag.
+The external-engine DMG, CLI cache and manifest commands cannot select an
+artifact. Stable installations skip betas. Downloads have a 256 MiB cap.
+`StandaloneUpdateInstaller.swift` checks SHA-256, the running Developer ID
+team, notarization, Gatekeeper, the bundle ID, increasing release and build,
+and the embedded package version. It stages on the same volume, rechecks
+both bundles, then exchanges the two directories atomically. Failure to
+reserve a restart swaps back. Keep the previous copy after a successful
+exchange. The helper waits for normal shutdown. Helper startup does not
+prove successful relaunch or permission continuity.
+
+Run `swift test --package-path native/RawMemoryApp --filter StandaloneUpdateTests`
+and `uv run pytest tests/test_app_update.py`. Confirm restart, fresh MCP
+sessions, privacy grants and old data on two signed releases separately.
+
 ### Local session host (REC-310)
 
 The neutral `context_hub/session_host.py` protocol accepts only server-resolved
