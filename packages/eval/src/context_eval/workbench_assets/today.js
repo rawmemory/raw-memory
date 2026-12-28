@@ -3088,6 +3088,12 @@ async function loadContextHealth(force) {
   return CONTEXT_HEALTH_STATE.data;
 }
 
+function _isTodaySyncAlert(alert) {
+  return alert && (alert.dimension === "ingestion"
+    || String(alert.id || "").startsWith("stale")
+    || String(alert.id || "").startsWith("failing"));
+}
+
 function _computeTodaySourceHealthSummary(topoModel) {
   const chList = (STATE.channels && Array.isArray(STATE.channels.channels)) ? STATE.channels.channels : [];
   const realChannels = chList.filter((c) => c && c.category !== "reserved" && c.category !== "planned" && c.source !== "vault");
@@ -3238,12 +3244,7 @@ function _computeTodaySourceHealthSummary(topoModel) {
     ? ingDim.stale_sources
     : (Array.isArray(healthData.stale_sources) ? healthData.stale_sources : []);
   const healthAlerts = Array.isArray(healthData.alerts) ? healthData.alerts : [];
-  const ingestionAlerts = healthAlerts.filter((al) => al && (
-    al.dimension === "ingestion"
-    || al.severity === "error"
-    || String(al.id || "").startsWith("stale")
-    || String(al.id || "").startsWith("failing")
-  ));
+  const ingestionAlerts = healthAlerts.filter(_isTodaySyncAlert);
   const hasErrorAlert = ingestionAlerts.some((al) => al.severity === "error");
   const failingCount = Math.max(failingSourceSet.size, healthFailing);
   const permMissingCount = permMissingSourceSet.size;
@@ -3252,7 +3253,9 @@ function _computeTodaySourceHealthSummary(topoModel) {
 
   let statusTagCls = "is-ok";
   let statusDotCls = "ok";
-  let statusLabel = "正常运转";
+  // A separate privacy error remains actionable in the rail. Only claim
+  // success for sync in that case, not the whole application.
+  let statusLabel = healthAlerts.some((al) => al?.severity === "error") ? "同步正常" : "正常运转";
   if (topoModel && topoModel.localPaused) {
     statusTagCls = "is-paused";
     statusDotCls = "amber";
@@ -3292,7 +3295,7 @@ function _computeTodaySourceHealthSummary(topoModel) {
   };
 }
 
-function _buildRailActionItems(topoModel) {
+function _buildRailActionItems(srcHealth) {
   const items = [];
 
   // 1. Pending Knowledge Vault materials
@@ -3340,7 +3343,6 @@ function _buildRailActionItems(topoModel) {
   }
 
   // 3. Failing connectors, missing-permission sources, stale sources & truthful healthy sources summary
-  const srcHealth = _computeTodaySourceHealthSummary(topoModel);
   if (srcHealth.failingCount > 0) {
     items.push({
       dotCls: "error",
@@ -3382,6 +3384,7 @@ function _buildRailActionItems(topoModel) {
       tab: isDream ? "today" : "plugins",
       homeAction: isDream ? "open-dream-settings" : "open-tab",
       key: `health-${String(al.id || "alert")}`,
+      sourceDetail: _isTodaySyncAlert(al),
     });
   }
 
@@ -3462,9 +3465,10 @@ function renderTodayRailHtml() {
   }
 
   const srcHealth = _computeTodaySourceHealthSummary(topo);
-  const actionRows = _buildRailActionItems(topo);
-  const actionRowsHtml = actionRows.map((a) => `
+  const actionRows = _buildRailActionItems(srcHealth);
+  const renderRow = (a) => `
     <button type="button" class="hb-action-row" data-home-action="${esc(a.homeAction || "open-tab")}" data-tab="${esc(a.tab)}" data-rail-item="${esc(a.key)}">
+      ${a.key === "sources-healthy" && a.dotCls === "ok" ? '<span class="hb-source-link">查看数据源与连接器</span>' : ""}
       <span class="hb-action-row-l">
         <span class="hb-dot ${esc(a.dotCls)}"></span>
         <span class="hb-action-row-copy">
@@ -3474,7 +3478,19 @@ function renderTodayRailHtml() {
       </span>
       <span class="hb-action-row-go" aria-hidden="true">→</span>
     </button>
-  `).join("");
+  `;
+  // The sidebar polls a separate bounded sample. Keep source-specific actions
+  // available on demand without counting those signals twice or moving private
+  // details into the global badge. Other requests (e.g. Vault) stay visible.
+  const isDetail = (a) => a.sourceDetail || (srcHealth.hasDegraded && a.key.startsWith("sources-"));
+  const details = actionRows.filter(isDetail);
+  const expanded = document.querySelector("#hb-rail-host .hb-sync-details[open]");
+  const actionRowsHtml = actionRows.filter((a) => !isDetail(a)).map(renderRow).join("")
+    + (details.length ? `
+      <details class="hb-sync-details" ${expanded ? "open" : ""}>
+        <summary>同步与权限详情</summary>
+        <div class="hb-action-list">${details.map(renderRow).join("")}</div>
+      </details>` : "");
 
   // ---- Card 2: AI Recall Dashboard + Recent Agent Recalls ----
   const totalRecalls = Number(rec.total_recalls || 0);

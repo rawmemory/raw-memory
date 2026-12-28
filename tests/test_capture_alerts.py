@@ -249,6 +249,81 @@ const data={blocked:2,setup:1,review:0,paused:false,as_of_ms:Date.now()};
     _run_ui_script(code)
 
 
+def test_today_uses_one_capture_headline_and_keeps_independent_actions():
+    code = r"""
+const {JSDOM}=require("jsdom"), assert=require("node:assert/strict"), fs=require("node:fs");
+const read=name=>fs.readFileSync(process.argv[1]+"/"+name,"utf8");
+const dom=new JSDOM(`<style>${read("workbench.css")}</style>
+  <aside class="sidebar"><button id="captureAlert" hidden></button></aside>
+  <main class="app-main"><div id="hb-rail-host"></div></main>`,
+  {url:"http://127.0.0.1:19543/",runScripts:"outside-only",pretendToBeVisual:true});
+const w=dom.window,d=w.document,get=sel=>d.querySelector(sel);
+w.esc=String;
+w.fmtNum=String;
+w.STATE={vault:{pending_requests_count:1},channels:{doctors:{window:{accessibility_trusted:false}}}};
+w.eval(read("today.js")+`
+  window.draw=(failures,paused=false)=>{
+    _resolveConnectTopologyModel=()=>({sourcePills:[],connectedNames:[],activeSourceCount:3,localPaused:paused});
+    CONTEXT_HEALTH_STATE.data={failing_plugins:failures,alerts:[
+      {id:"privacy:integrity",dimension:"privacy_integrity",severity:"error",title:"检查可见范围"},
+    ]};
+    renderTodayRailSlot();
+  };`);
+const tag=()=>w.getComputedStyle(get(".hb-status-tag")).display!=="none";
+const button=get("#captureAlert");
+const next=()=>new Promise(resolve=>setImmediate(resolve));
+d.hasFocus=()=>true;
+let result;
+w.fetchJsonChecked=async()=>result;
+w.eval(read("capture_alerts.js"));
+async function update(fields){
+  result={as_of_ms:Date.now(),paused:false,blocked:0,review:0,setup:0,...fields};
+  d.dispatchEvent(new w.Event("capture-health-refreshed"));
+  await next();
+}
+(async()=>{
+  w.draw(2);
+  assert.ok(tag());
+  const details=get(".hb-sync-details");
+  assert.ok(!details.open);
+  assert.ok(details.querySelector('[data-rail-item="sources-error"][data-tab="plugins"]'));
+  assert.ok(details.querySelector('[data-rail-item="sources-permission"][data-tab="warehouse"]'));
+  await update({blocked:2});
+  assert.match(button.textContent,/2 项受阻/);
+  assert.ok(!tag());
+  assert.ok(!get('[data-rail-item="vault-pending"]').closest("details"));
+  assert.ok(!get('[data-rail-item="health-privacy:integrity"]').closest("details"));
+  details.querySelector("summary").click();
+  w.draw(1);
+  assert.ok(get(".hb-sync-details").open);
+  get(".hb-sync-details summary").click();
+  assert.ok(!tag());
+  get(".sidebar").hidden=true;
+  assert.ok(tag());
+  get(".sidebar").hidden=false;
+  await update({setup:1});
+  assert.ok(tag());
+  await update({review:1});
+  assert.ok(!tag());
+  w.draw(1,true);
+  assert.ok(tag() && get(".hb-status-tag.is-paused"));
+  w.STATE.channels.doctors={};
+  w.draw(0);
+  assert.ok(!tag());
+  await update({as_of_ms:0});
+  assert.ok(!tag());
+  w.draw(2);
+  assert.ok(tag());
+  await update({});
+  w.draw(0);
+  assert.ok(button.hidden && tag() && !get(".hb-sync-details"));
+  assert.equal(get(".hb-status-tag").textContent.trim(),"同步正常");
+  assert.ok(!get('[data-rail-item="health-privacy:integrity"]').closest("details"));
+})().catch(e=>{console.error(e);process.exitCode=1}).finally(()=>w.close());
+"""
+    _run_ui_script(code)
+
+
 def test_history_rendering_protects_source_labels_and_distinguishes_first_denial():
     code = r"""
 const fs=require("node:fs"), assert=require("node:assert/strict"), {JSDOM}=require("jsdom");
