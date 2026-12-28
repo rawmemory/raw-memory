@@ -130,7 +130,7 @@ function locked(){
   assert.equal(find(".mdm-file-flag").textContent,"依据未关联");
   await swap(variant({binding_missing:true,status:"needs_review"}));
   locked();
-  assert.doesNotMatch(tab.textContent,/待核对/);
+  assert.doesNotMatch(tab.textContent,/待核对|等你确认/);
   const restricted=variant({evidence_withheld:true,agent_visible:false});
   await swap(restricted);
   assert.match(find(".mdm-action-note").textContent,/已撤回或受限/);

@@ -169,9 +169,11 @@ def _build_model_download_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(_ModelDownloadRedirectHandler())
 
 
-def default_models_dir() -> Path:
+def default_models_dir(data_dir: Path | None = None) -> Path:
     if env := os.environ.get("CONTEXT_HUB_MODELS_DIR"):
         return Path(env).expanduser()
+    if data_dir is not None:
+        return data_dir / "models"
     return Path.home() / ".local" / "share" / "context-hub-v2" / "models"
 
 
@@ -224,6 +226,13 @@ class AudioTranscriber(Protocol):
     def transcribe_file(self, audio_path: Path) -> ASRResult: ...
 
 
+def _model_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def sensevoice_model_status(models_dir: Path | None = None) -> dict[str, Any]:
     root = Path(models_dir) if models_dir else default_models_dir()
     chosen_model: Path | None = None
@@ -233,17 +242,18 @@ def sensevoice_model_status(models_dir: Path | None = None) -> dict[str, Any]:
         cand_tokens = sv_dir / "tokens.txt"
         cand_int8 = sv_dir / "model.int8.onnx"
         cand_fp32 = sv_dir / "model.onnx"
-        cand_model = cand_int8 if cand_int8.is_file() else (cand_fp32 if cand_fp32.is_file() else None)
-        if cand_model and cand_tokens.is_file():
+        cand_model = cand_int8 if _model_file(cand_int8) else (cand_fp32 if _model_file(cand_fp32) else None)
+        if cand_model and _model_file(cand_tokens):
             chosen_model = cand_model
             tokens = cand_tokens
             break
     vad = root / "silero_vad.onnx"
     try:
+        import numpy  # noqa: F401
         import sherpa_onnx  # noqa: F401
 
         runtime_ok = True
-    except ImportError:
+    except (ImportError, OSError):
         runtime_ok = False
     return {
         "models_dir": str(root),
@@ -251,9 +261,9 @@ def sensevoice_model_status(models_dir: Path | None = None) -> dict[str, Any]:
         "sensevoice_ready": bool(chosen_model and tokens),
         "model_path": str(chosen_model) if chosen_model else None,
         "tokens_path": str(tokens) if tokens else None,
-        "silero_vad_ready": vad.is_file(),
-        "speaker_model_present": (root / speaker_turns.MODEL_NAME).is_file(),
-        "vad_path": str(vad) if vad.is_file() else None,
+        "silero_vad_ready": _model_file(vad),
+        "speaker_model_present": _model_file(root / speaker_turns.MODEL_NAME),
+        "vad_path": str(vad) if _model_file(vad) else None,
     }
 
 
@@ -263,6 +273,7 @@ def _download_file(
     *,
     sha256: str,
     max_bytes: int = DEFAULT_MODEL_DOWNLOAD_MAX_BYTES,
+    progress: Callable[[int], None] | None = None,
 ) -> None:
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
@@ -273,9 +284,9 @@ def _download_file(
     try:
         req = urllib.request.Request(validated_url, headers={"User-Agent": "context-hub-v2/0.2"})
         if urllib.request.urlopen is _ORIG_URLOPEN:
-            ctx_resp = _build_model_download_opener().open(req, timeout=180)
+            ctx_resp = _build_model_download_opener().open(req, timeout=20 if progress else 180)
         else:
-            ctx_resp = urllib.request.urlopen(req, timeout=180)
+            ctx_resp = urllib.request.urlopen(req, timeout=20 if progress else 180)
         hasher = hashlib.sha256()
         total = 0
         with ctx_resp as resp, tmp_path.open("wb") as out:
@@ -297,6 +308,8 @@ def _download_file(
                         if "exceeds maximum allowed size" in str(exc):
                             raise
             while True:
+                if progress:
+                    progress(total)
                 to_read = min(_DOWNLOAD_CHUNK_BYTES, max_bytes - total + 1)
                 chunk = resp.read(to_read)
                 if not chunk:
@@ -318,53 +331,107 @@ def _download_file(
         raise
 
 
-def ensure_sensevoice_models(models_dir: Path | None = None, *, speaker_model: bool = False) -> dict[str, Any]:
-    """Download official SenseVoice-Small (int8) + Silero-VAD ONNX models if missing."""
+# Exact byte counts for the three pinned release assets. Never accept URLs or
+# digests from a Workbench client.
+SENSEVOICE_BYTES = 163_002_883
+SENSEVOICE_INSTALLED_BYTES = 239_233_841 + 315_894
+VAD_BYTES = 643_854
+SPEAKER_BYTES = 39_593_762
+SENSEVOICE_SHA256 = "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e"
+VAD_SHA256 = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+
+
+def ensure_sensevoice_models(
+    models_dir: Path | None = None,
+    *,
+    speaker_model: bool = False,
+    progress: Callable[[str, int], None] | None = None,
+) -> dict[str, Any]:
+    """Stage all missing assets together. Never extract over a working installation."""
     root = Path(models_dir) if models_dir else default_models_dir()
+    if root.is_symlink():
+        raise ValueError("Model directory must not be a symlink")
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     status = sensevoice_model_status(root)
+    done = 0
 
-    if not status["sensevoice_ready"]:
-        archive_path = root / f"{SENSEVOICE_DIR_NAME}.tar.bz2"
-        _download_file(
-            SENSEVOICE_ARCHIVE_URL,
-            archive_path,
-            sha256="7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e",
-            max_bytes=_SENSEVOICE_ARCHIVE_MAX_BYTES,
-        )
-        try:
-            with tarfile.open(archive_path, "r:bz2") as tar:
-                # Safe extraction confined strictly under `root`
-                resolved_root = root.resolve()
-                members = []
-                for m in tar.getmembers():
-                    target = (root / m.name).resolve()
-                    if not (m.isdir() or m.isfile()) or not target.is_relative_to(resolved_root):
-                        raise ValueError(f"Unsafe archive path: {m.name}")
-                    members.append(m)
-                tar.extractall(root, members=members)
-        finally:
-            archive_path.unlink(missing_ok=True)
+    def report(stage: str, count: int = 0) -> None:
+        if progress:
+            progress(stage, done + count)
 
-    vad_path = root / "silero_vad.onnx"
-    if not vad_path.is_file():
-        _download_file(
-            SILERO_VAD_URL,
-            vad_path,
-            sha256="9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
-            max_bytes=_SILERO_VAD_MAX_BYTES,
-        )
-    if speaker_model and not speaker_turns.model_verified(root):
-        dest = root / speaker_turns.MODEL_NAME
-        if dest.exists() or dest.is_symlink():
-            raise ValueError("Existing speaker model does not match its pinned SHA-256")
-        _download_file(
-            speaker_turns.MODEL_URL,
-            dest,
-            sha256=speaker_turns.MODEL_SHA256,
-            max_bytes=_SPEAKER_MODEL_MAX_BYTES,
-        )
+    with tempfile.TemporaryDirectory(dir=root, prefix=".asr-") as staging:
+        stage = Path(staging)
 
+        def fetch(name: str, url: str, target: Path, digest: str, limit: int) -> None:
+            nonlocal done
+            report(name)
+            _download_file(
+                url, target, sha256=digest, max_bytes=limit,
+                progress=lambda n: report(name, n),
+            )
+            done += target.stat().st_size
+
+        if not status["sensevoice_ready"]:
+            archive = stage / "model.tar.bz2"
+            fetch("sensevoice", SENSEVOICE_ARCHIVE_URL, archive, SENSEVOICE_SHA256,
+                  _SENSEVOICE_ARCHIVE_MAX_BYTES)
+            report("extract")
+            # Extract only the two runtime files, no archive-owned paths, links or scripts.
+            model = stage / SENSEVOICE_DIR_NAME
+            model.mkdir(mode=0o700)
+            with tarfile.open(archive, "r|bz2") as tar:
+                for member in tar:
+                    report("extract")
+                    path = Path(member.name)
+                    if path.parent != Path(SENSEVOICE_DIR_NAME) or path.name not in {
+                        "model.int8.onnx", "model.onnx", "tokens.txt",
+                    }:
+                        continue
+                    if not member.isfile() or not (0 < member.size <= _SENSEVOICE_ARCHIVE_MAX_BYTES):
+                        raise ValueError("Invalid speech model entry")
+                    stream = tar.extractfile(member)
+                    if stream is None:
+                        raise ValueError("Missing speech model entry")
+                    with stream, (model / path.name).open("xb") as out:
+                        while chunk := stream.read(_DOWNLOAD_CHUNK_BYTES):
+                            report("extract")
+                            out.write(chunk)
+                        out.flush()
+                        os.fsync(out.fileno())
+            if not sensevoice_model_status(stage)["sensevoice_ready"]:
+                raise ValueError("Incomplete speech model archive")
+        if not status["silero_vad_ready"]:
+            fetch("silero", SILERO_VAD_URL, stage / "silero_vad.onnx", VAD_SHA256,
+                  _SILERO_VAD_MAX_BYTES)
+        if speaker_model and not speaker_turns.model_verified(root):
+            if status["speaker_model_present"]:
+                raise ValueError("Existing speaker model does not match its pinned SHA-256")
+            fetch("speaker", speaker_turns.MODEL_URL, stage / speaker_turns.MODEL_NAME,
+                  speaker_turns.MODEL_SHA256, _SPEAKER_MODEL_MAX_BYTES)
+        report("install")
+        for name in ("silero_vad.onnx", speaker_turns.MODEL_NAME, SENSEVOICE_DIR_NAME):
+            src = stage / name
+            if not src.exists():
+                continue
+            dest = root / name
+            if dest.is_symlink():
+                raise ValueError("Model destination must not be a symlink")
+            if src.is_dir() and dest.is_dir():
+                # A previous CLI installation may have left a partial directory.
+                # Keep it intact on failure, and never discard a newly working model.
+                if sensevoice_model_status(root)["sensevoice_ready"]:
+                    continue
+                old = root / (stage.name + "-previous")
+                dest.rename(old)
+                try:
+                    src.rename(dest)
+                except BaseException:
+                    old.rename(dest)
+                    raise
+            elif not dest.exists() or (dest.is_file() and not dest.stat().st_size):
+                src.replace(dest)
+            elif not dest.is_file() or src.is_dir():
+                raise ValueError("Model destination has an unexpected type")
     return sensevoice_model_status(root)
 
 

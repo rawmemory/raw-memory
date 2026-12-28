@@ -336,6 +336,10 @@ _BLOCKED_ENV_SUBSTRINGS: tuple[str, ...] = (
 )
 
 
+class PendingChatMigration(ValueError):
+    """Only the owning connector can validate the former shared chat policy."""
+
+
 class RegistryUpstreamError(ValueError):
     """Upstream network/HTTP failure while fetching a remote community registry catalog.
 
@@ -2131,9 +2135,42 @@ class PluginManager:
             return {**defaults, **raw}
         return defaults
 
+    def _pending_chat_migration(self, manifest: ConnectorManifest) -> bool:
+        # Never copy the shared file into an arbitrary connector based on a claimed
+        # icon, ID or namespace. The helper validates and migrates it on first use.
+        if not (
+            manifest.schema_version == 2 and manifest.icon == "chat"
+            and "im_threads" in manifest.ui_views
+            and ("live_daemon" in manifest.capabilities or "social_feed" in manifest.ui_views)
+            and manifest.config_file == f"plugin_configs/{manifest.id}.json"
+        ):
+            return False
+        canonical = self.resolve_config_path(manifest)
+        try:
+            return not stat.S_ISREG(canonical.lstat().st_mode)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return True
+        for legacy in _LEGACY_SAFE_CONFIG_FILES:
+            candidate = self.root
+            try:
+                for part in Path(legacy).parts:
+                    candidate /= part
+                    if stat.S_ISLNK(candidate.lstat().st_mode):
+                        return True
+                return True
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+        return False
+
     def public_config(self, plugin_id: str) -> dict[str, Any]:
-        manifest = self._load_manifest(self._plugin_dir(plugin_id)).model_dump()
-        return _public_config(manifest, self.get_config(plugin_id))
+        manifest = self._load_manifest(self._plugin_dir(plugin_id))
+        if self._pending_chat_migration(manifest):
+            raise PendingChatMigration
+        return _public_config(manifest.model_dump(), self.get_config(plugin_id))
 
     def save_config(
         self, plugin_id: str, updates: dict[str, Any], *, clear_secrets: list[str] | None = None
@@ -2147,6 +2184,8 @@ class PluginManager:
     ) -> dict[str, Any]:
         pdir = self._plugin_dir(plugin_id)
         manifest = self._load_manifest(pdir)
+        if self._pending_chat_migration(manifest):
+            raise PendingChatMigration
         private = _sensitive_keys(manifest.model_dump())
         clear = set(clear_secrets)
         if clear - private:
@@ -3176,8 +3215,9 @@ class PluginManager:
             daemon_status=dstat,
         )
         raw = manifest.model_dump()
-        config = self.get_config(manifest.id)
-        sensitive = bool(_sensitive_keys(raw)) or _sensitive_config(config)
+        migration_pending = self._pending_chat_migration(manifest)
+        config = {} if migration_pending else self.get_config(manifest.id)
+        sensitive = migration_pending or bool(_sensitive_keys(raw)) or _sensitive_config(config)
         lpath = self._log_file(manifest.id)
         log_tail = self._read_log_tail(lpath, max_lines=25) if not sensitive and lpath.is_file() else ""
         privacy_override = self.get_plugin_privacy_override(manifest.id, state=state)
@@ -3195,7 +3235,8 @@ class PluginManager:
             "install_dir": str(pdir),
             "config_path": str(self.resolve_config_path(manifest)),
             "state_dir": str(self.resolve_state_dir(manifest.id, create=False)),
-            "config": _public_config(raw, config),
+            "config_migration_pending": migration_pending,
+            "config": {} if migration_pending else _public_config(raw, config),
             "daemon_status": dstat,
             "last_run": _public_run_summary(last_run) if sensitive else last_run,
             "log_tail": log_tail,

@@ -456,8 +456,23 @@ setTimeout(async () => {
   doc.dispatchEvent(new w.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   const escapeClosed = modal.classList.contains("hidden");
 
+  // A real standalone host accepts a check only. Web content cannot select an
+  // installation URL or trigger a download, even with a stale engine payload.
+  const nativeMessages = [];
+  w.webkit = { messageHandlers: { nativeAction: { postMessage(message) {
+    nativeMessages.push(message);
+    w.__onNativeActionResult({ requestId: message.requestId, ok: true });
+  } } } };
+  doc.querySelector('#sidebarFoot [data-sb-action="open-settings"]').click();
+  doc.querySelector('[data-settings-action="check-update"]').click();
+  await new Promise(r => setTimeout(r, 40));
+  const checks = nativeMessages.filter(m => m.action === "checkStandaloneUpdate");
+  const nativeCheck = modal.classList.contains("hidden") && checks.length === 1 &&
+    Object.keys(checks[0]).sort().join(",") === "action,requestId" &&
+    nativeMessages.every(m => m.action !== "runAppUpdate");
+
   console.log(JSON.stringify({
-    errs: w.__errs, standalone, wrapped, escapeClosed, agentAsksFirst, commandNotRunnable, fallbackSelected,
+    errs: w.__errs, standalone, nativeCheck, wrapped, escapeClosed, agentAsksFirst, commandNotRunnable, fallbackSelected,
     pillVisible,
     pillText,
     modalOpen,
@@ -490,7 +505,7 @@ setTimeout(async () => {
     assert res["modalOpen"] is True
     assert res["modalHasNotes"] is True
     assert res["modalHasCmd"] is True
-    for field in ("standalone", "wrapped", "escapeClosed", "agentAsksFirst", "commandNotRunnable", "fallbackSelected"):
+    for field in ("standalone", "nativeCheck", "wrapped", "escapeClosed", "agentAsksFirst", "commandNotRunnable", "fallbackSelected"):
         assert res[field], field
     assert res["copiedCount"] == 2
     assert res["copiedCmd"] == "raw-memory upgrade --check"
@@ -537,7 +552,7 @@ def test_bundled_runtime_ignores_cli_cache_and_never_changes_a_shared_install(
     assert response["release_url"] == app_update.DEFAULT_RELEASE_PAGE_URL
 
 
-def test_native_update_entry_points_only_open_review_pages():
+def test_legacy_update_entry_points_only_open_review_pages():
     native = Path(__file__).resolve().parents[1] / "native/RawMemoryApp/Sources/RawMemoryApp"
     state = (native / "AppState.swift").read_text()
     guide = state.split("func openUpdateGuide()", 1)[1].split("private func", 1)[0]

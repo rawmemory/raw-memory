@@ -19041,7 +19041,53 @@ class HubStore:
                 intra_crowd_threshold=3,
                 max_promotions=3,
             )
+            if not overview and not targets_tool:
+                # The full bodies can score well even when their visible
+                # excerpts contain little of the query. Compare only the
+                # already-approved short list. Preserve the leading three
+                # and any newly represented channel in the fourth slot.
+                held = protected | voice_ids | mmr_promoted
+                diversified = cls._prefer_readable_excerpt(
+                    diversified, units, held | {
+                        str(row.get("id")) for row in diversified[:6] if _is_pack_ineligible(row)
+                    },
+                )
         return diversified
+
+    @staticmethod
+    def _prefer_readable_excerpt(
+        rows: list[dict[str, Any]],
+        units: list[tuple[str, str, str | tuple[str, ...]]],
+        protected_ids: set[str],
+    ) -> list[dict[str, Any]]:
+        """Keep one informative excerpt at the four-slot display boundary."""
+        if len(rows) <= 4:
+            return rows
+        first_sources = {row.get("source") for row in rows[:3]}
+        if len(first_sources) < 2 or rows[3].get("source") not in first_sources:
+            return rows
+        if rows[3]["id"] in protected_ids:
+            return rows
+
+        def visible(row):
+            return score_query_salience(units, body=str(row.get("snippet") or ""))[0]
+
+        current = visible(rows[3])
+        if current >= 2:
+            return rows
+        # Require multiple query units and at least twice as much visible
+        # overlap. Ties, protected results and absent snippets keep their order.
+        best = 3
+        strength = current
+        for index in range(4, min(len(rows), 6)):
+            if rows[index]["id"] in protected_ids:
+                break
+            score = visible(rows[index])
+            if score >= max(3, 2 * current) and score > strength:
+                best, strength = index, score
+        if best == 3:
+            return rows
+        return [*rows[:3], rows[best], *rows[3:best], *rows[best + 1:]]
 
     @staticmethod
     def _adjacent_chat_followup_sql(*, at_ms: int, has_project: bool = False) -> str:

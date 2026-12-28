@@ -205,7 +205,7 @@ function _channelReadinessInfo(ch) {
       };
     }
     const asr = aDoc.asr || {};
-    const asrReady = Boolean(asr.sherpa_onnx_installed && asr.sensevoice_ready);
+    const asrReady = Boolean(asr.sherpa_onnx_installed && asr.sensevoice_ready && asr.silero_vad_ready);
     const hasInbox = Number(inbox.pending_sidecars || inbox.file_count || 0) > 0;
     const ready = Boolean(aDoc.available || lib.available || asrReady || hasInbox || localMeta);
     return {
@@ -749,7 +749,12 @@ function _channelSettingsSchema(ch) {
     ? { ...f, type: "text", default: Array.isArray(f.default) ? f.default : [] } : f);
 }
 
+function _chatMigrationNotice() {
+  return `<div class="wh-warn-bar" role="status">旧会话规则尚未迁移，已保留原配置。请先在原连接器完成迁移，再刷新并核对排除项。</div>`;
+}
+
 function renderPluginSettingsDrawer(pluginCh) {
+  if (pluginCh?.config_migration_pending) return _chatMigrationNotice();
   const schema = _channelSettingsSchema(pluginCh);
   const cfg = pluginCh.config || {};
   const ds = pluginCh.daemon_status || {};
@@ -934,6 +939,8 @@ function _bindChannelsEvents(host) {
     if (act === "open-memory-focus") return; // handled by document listener
     if (act.startsWith("browser-object") || act === "browser-raw") {
       browserObjectClick(btn, act);
+    } else if (act === "voice-models") {
+      openWarehouseConfig("voice");
     } else if (act === "sync-first-party") {
       triggerFirstPartyChannelSync(btn.dataset.collector || "", btn.dataset.source || "", btn);
     } else if (act === "open-config") {
@@ -2250,7 +2257,7 @@ async function _saveConnectorFields(form, pluginId) {
       maxRetries: 0, method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify(clearSecrets.length ? { config, clear_secrets: clearSecrets } : { config }),
     }).catch(error => {
-      if (error?.body?.detail?.code === "invalid_scope") return {detail: error.body.detail};
+      if (["invalid_scope", "pending_chat_migration"].includes(error?.body?.detail?.code)) return {detail: error.body.detail};
       throw error;
     });
     if (data?.ok === true && (!data.plugin_id || data.plugin_id === pluginId)) {
@@ -2263,6 +2270,10 @@ async function _saveConnectorFields(form, pluginId) {
         }
       }
       return true;
+    }
+    if (data?.detail?.code === "pending_chat_migration") {
+      showToast("旧会话规则尚未迁移。请先在原连接器完成迁移，再刷新核对。");
+      return false;
     }
     const field = fields.get(data?.detail?.field);
     if (data?.detail?.code === "invalid_scope" && field) {
@@ -3652,7 +3663,7 @@ function renderFirstPartySettingsDrawer(ch) {
     const pendingMeta = clouds.reduce((n, c) => n + Number(c.metadata_pending_download || 0), 0);
     const resident = clouds.reduce((n, c) => n + Number(c.audio_local || 0), 0);
     const asr = aDoc.asr || {};
-    const asrReady = Boolean(asr.sherpa_onnx_installed && asr.sensevoice_ready);
+    const asrReady = Boolean(asr.sherpa_onnx_installed && asr.sensevoice_ready && asr.silero_vad_ready);
     return `
       <div class="detail-head">
         <div>
@@ -3706,7 +3717,7 @@ function renderFirstPartySettingsDrawer(ch) {
                 <div style="font-size:12px;color:var(--fg-2);margin-top:6px;">
                   选择本地 <code>.txt / .md</code> 转写稿立即入库，或选择 <code>.m4a / .wav / .mp3 / .caf</code> 音频投放到收件箱（收件箱共 <strong>${fmtNum(inbox.pending_sidecars || 0)}</strong> 份清单）。
                 </div>
-                ${!asrReady ? `<details style="margin-top:8px;"><summary style="cursor:pointer;font-size:11.5px;color:var(--muted);">进阶：命令行安装离线语音模型</summary><pre class="code-pre" style="margin-top:6px;font-size:11px;">uv run context-collectors download-asr-models</pre></details>` : ""}
+                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="voice-models">管理离线转写模型</button>
               </div>
               <div style="display:flex;gap:6px;padding-top:8px;border-top:1px solid var(--line-2);flex-wrap:wrap;">
                 <input id="voiceFileUpload" type="file" accept=".txt,.md,.m4a,.wav,.mp3,.caf,.ogg,.opus" style="display:none;" />
@@ -6868,6 +6879,7 @@ function _warehouseResolveChannel(src) {
       capture_paused: Boolean(pl.capture_paused),
       ui_views: Array.isArray(pl.ui_views) ? pl.ui_views : ["raw_stream"],
       settings_schema: Array.isArray(pl.settings_schema) ? pl.settings_schema : [],
+      config_migration_pending: Boolean(pl.config_migration_pending),
       actions: Array.isArray(pl.actions) ? pl.actions : [],
       config: pl.config || {},
       last_run: pl.last_run || null,
@@ -7424,6 +7436,9 @@ function _bindWarehouseConfigEvents() {
       } finally {
         if (btn.isConnected) btn.disabled = false;
       }
+    } else if (act.startsWith("asr-")) {
+      btn.disabled = true;
+      await _voiceModelRequest(act.slice(4));
     } else if (act === "voice-import") {
       const inp = modal.querySelector("#whVoiceUploadInput");
       if (inp) inp.click();
@@ -7739,7 +7754,7 @@ function _browserWarehousePanel(prefix = "whBr") {
         <div class="setup-steps">
           <div class="setup-step">
             <span class="setup-step-num">1</span>
-            <div class="setup-step-body">找到扩展目录<div id="${prefix}Dist"></div></div>
+            <div class="setup-step-body">准备桌面配套版<div id="${prefix}Dist"></div></div>
           </div>
           <div class="setup-step">
             <span class="setup-step-num">2</span>
@@ -7818,6 +7833,19 @@ function _applyBrowserPolicy(panel, data) {
   });
 }
 
+function _browserDesktopDownload(version) {
+  const releases = "https://github.com/rawmemory/raw-memory/releases";
+  // Derive the matching desktop companion only. A local store review ZIP is not a store listing.
+  const build = /^(\d+\.\d+\.\d+)(?:b(\d+))?$/.exec(String(version || ""));
+  const link = (url, label) => `<a target="_blank" rel="noopener noreferrer" href="${url}">${label} ↗</a>`;
+  const fallback = link(releases, "查看发布记录");
+  if (!build) return `未找到本机扩展目录。请从发布记录下载配套的 Read for Agent ZIP 并解压。 ${fallback}`;
+  const tag = "v" + build[1] + (build[2] ? "-beta." + build[2] : "");
+  const url = `${releases}/download/${tag}/read-for-agent-mv3-v${build[1]}.zip`;
+  return `<p>${link(url, "下载桌面配套版 " + tag)}，解压后将文件夹放在固定位置。</p>
+    <div class="settings-row-s">如果下载失败，请核对版本。 ${fallback}</div>`;
+}
+
 async function _checkBrowserConnection(panel = document.getElementById("whBrowser"), reload = false) {
   if (!panel || panel.getAttribute("aria-busy") === "true") return;
   const prefix = panel.dataset.prefix;
@@ -7837,7 +7865,7 @@ async function _checkBrowserConnection(panel = document.getElementById("whBrowse
       <p class="mono">${esc(path)}</p>
       <button type="button" class="md-btn md-btn--tonal md-btn--compact" ${action}="reveal-path" data-target="browser_ext">在访达中打开</button>
       <button type="button" class="md-btn md-btn--outlined md-btn--compact" ${action}="browser-copy-path" data-value="${esc(path)}">复制路径</button>` :
-      "未找到本机扩展目录。请先解压 Read for Agent 安装包。";
+      _browserDesktopDownload(data?.desktop_version);
     if (!_validBrowserPolicy(data)) {
       const message = data?.config?.config_error ? "隐私配置不可读，采集已暂停。请修复后重新检测。" : "未能读取完整隐私配置，请重新检测。";
       panel.dataset.blocked = "invalid";
@@ -7861,6 +7889,74 @@ async function _checkBrowserConnection(panel = document.getElementById("whBrowse
   }
 }
 
+let _asrSeq = 0, _asrTimer = null, _asrStatus = null;
+
+function _stopAsrPoll() {
+  ++_asrSeq;
+  clearTimeout(_asrTimer);
+  _asrTimer = null;
+  _asrStatus = null;
+}
+
+function _voiceModelContent() {
+  const status = _asrStatus;
+  const button = (action, label, disabled = false) =>
+    `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="asr-${action}" ${disabled ? "disabled" : ""}>${label}</button>`;
+  const size = bytes => `${Math.ceil(bytes / 1000000)} MB`;
+  if (!status) return "正在检查离线转写…";
+  if (status.unavailable) return `暂时无法检查下载状态。 ${button("check", "重新检查")}`;
+  const speaker = status.model === "speaker";
+  const title = status.ready ? "离线转写已就绪 · SenseVoice + Silero-VAD" :
+    (status.estimated_bytes ? "尚未下载离线转写模型" : "已下载模型，缺少转写组件");
+  if (status.running) {
+    const stage = ({
+      starting: "准备下载", sensevoice: "下载 SenseVoice", silero: "下载 Silero-VAD",
+      speaker: "下载 3D-Speaker", extract: "解压模型", install: "安装模型", cancelling: "正在取消",
+    })[status.stage] || "下载模型";
+    const pct = Math.max(0, Math.min(100, Number(status.percent) || 0));
+    const busy = ["install", "cancelling"].includes(status.stage);
+    return `<div class="wh-cfg-sec-hd"><span>${stage} · ${pct}%</span>${button("cancel", "取消", busy)}</div>
+      <progress aria-label="模型下载" style="width:100%;accent-color:var(--accent)" value="${pct}" max="100"></progress>
+      <div class="settings-row-s">${size(status.bytes_downloaded)} / ${size(status.total_bytes)} · 关闭此面板后仍会继续。</div>`;
+  }
+  const failed = status.stage === "failed", cancelled = status.stage === "cancelled";
+  const retry = failed || cancelled;
+  const msg = failed ? esc(status.error) : cancelled ? "已取消下载。" : "";
+  return `<div class="wh-cfg-sec-hd"><span>${title}</span>
+      ${status.estimated_bytes ? button("download", retry ? "重新下载" : "一键下载离线模型") : ""}</div>
+    ${msg ? `<div role="status">${msg}</div>` : ""}
+    <div class="settings-row-s">${status.estimated_bytes ? `从 GitHub 下载约 ${size(status.estimated_bytes)}，请预留 ${size(status.temporary_bytes || status.estimated_bytes)} 空间。` : ""}录音在本机转写，不会随下载上传。</div>
+    ${status.sherpa_onnx_installed ? "" : '<div class="settings-row-s">当前版本缺少离线转写组件，请安装含语音组件的桌面版。已有转写稿仍可导入。</div>'}
+    ${status.ready ? `<details ${speaker && retry ? "open" : ""}>
+      <summary>区分说话人（可选）${status.speaker_model_present ? " · 已下载" : ""}</summary>
+      <div class="settings-row-s">只在同一段录音内区分说话人，不识别身份。</div>
+      ${status.speaker_model_present ? "" : button("speaker", speaker && retry ? "重新下载 3D-Speaker" : `下载 3D-Speaker · ${size(status.speaker_bytes)}`)}
+    </details>` : ""}`;
+}
+
+async function _voiceModelRequest(action = "check") {
+  if (STATE.warehouseConfigSource !== "voice") return;
+  const seq = ++_asrSeq;
+  clearTimeout(_asrTimer);
+  const post = action !== "check";
+  const suffix = !post ? "" : action === "cancel" ? "/cancel" : "/download";
+  try {
+    const data = await _chFetchJson("/api/channels/voice/asr-models" + suffix, post ? {
+      method: "POST", maxRetries: 0, headers: { "content-type": "application/json" },
+      body: JSON.stringify(action === "speaker" ? { model: "speaker" } : {}),
+    } : {cache: "no-store"});
+    if (seq !== _asrSeq || STATE.warehouseConfigSource !== "voice") return;
+    if (typeof data?.running !== "boolean" || typeof data.ready !== "boolean") throw new Error();
+    _asrStatus = data;
+    if (data.running) _asrTimer = setTimeout(() => _voiceModelRequest(), 700);
+  } catch {
+    if (seq !== _asrSeq || STATE.warehouseConfigSource !== "voice") return;
+    _asrStatus = {unavailable: true};
+  }
+  const panel = document.getElementById("whVoiceModels");
+  if (panel) patchInnerHtmlPreservingState(panel, _voiceModelContent());
+}
+
 let _warehouseConfigOpener = null;
 
 function openWarehouseConfig(source) {
@@ -7870,12 +7966,14 @@ function openWarehouseConfig(source) {
   if (modal.classList.contains("hidden")) _warehouseConfigOpener = document.activeElement;
   _bindWarehouseConfigEvents();
   _stopVoiceBackfillPoll();
+  _stopAsrPoll();
   STATE.warehouseConfigSource = source;
   STATE.warehouseImSearch = "";
   _renderWarehouseConfigModal();
   modal.classList.remove("hidden");
   if (!modal.contains(document.activeElement)) modal.querySelector('[data-wh-cfg-action="close"]')?.focus();
   if (source === "voice") {
+    _voiceModelRequest();
     _refreshVoiceICloudModalData();
   }
 }
@@ -7892,6 +7990,7 @@ function closeWarehouseConfig() {
   if (!_canLeaveBrowserPolicy(browser)) return false;
   const source = STATE.warehouseConfigSource;
   _stopVoiceBackfillPoll();
+  _stopAsrPoll();
   STATE.warehouseConfigSource = null;
   browser?.remove();
   const modal = document.getElementById("whConfigModal");
@@ -7942,7 +8041,9 @@ function _renderWarehouseConfigModal() {
   const cfgObj = (ch && ch.config) || {};
 
   let bodySection = "";
-  if (isIm) {
+  if (ch?.config_migration_pending) {
+    bodySection = _chatMigrationNotice();
+  } else if (isIm) {
     const alCfg = (STATE.channels && STATE.channels.chat_allowlist) || {};
     const exclusions = new Set([...(alCfg.exclude_sessions || []),
       ...Object.keys(alCfg.session_tiers || {}).filter(k => alCfg.session_tiers[k] === "local_only")]);
@@ -8017,6 +8118,7 @@ function _renderWarehouseConfigModal() {
     ].map(o => `<option value="${o.v}" ${keepDays === o.v ? "selected" : ""}>${o.l}</option>`).join("");
     const modeLabel = bf.mode === "historical_batch" ? "历史分批回填" : (bf.mode === "recent" ? `近期 ${winDays} 天同步` : "回填任务");
     bodySection = `
+      <section class="wh-cfg-sec" id="whVoiceModels" aria-label="离线转写">${_voiceModelContent()}</section>
       <div class="wh-cfg-sec">
         <div class="wh-cfg-sec-hd">
           <span>iCloud Drive 录音同步</span>

@@ -540,17 +540,39 @@ def test_followup_does_not_cross_private_gap_or_ambiguous_request(board):
     assert len(locked) == 2 and all(x["status"] == "verify" for x in locked)
 
 
-def test_inventory_matrix_replay_order_and_page_size(tmp_path):
+def test_inventory_matrix_replay_order_and_page_size(tmp_path, monkeypatch):
+    import re
     import runpy
+    from contextlib import contextmanager
     from pathlib import Path
 
     run = runpy.run_path(
         str(Path(__file__).resolve().parents[1] / "scripts/evaluate_work_inventory.py")
     )["run"]
+    # Observe real reads without altering the privacy projection or replacing
+    # SQLite's authorizer. Fail if the inventory reaches for L2/L3 derivatives.
+    seen = set()
+    snapshot = HubStore.read_snapshot
+
+    @contextmanager
+    def traced(hub):
+        with snapshot(hub) as conn:
+            conn.set_trace_callback(
+                lambda sql: seen.update(re.findall(r'(?i)\b(?:from|join)\s+["\`]?([a-z_]+)', sql.lower()))
+            )
+            yield conn
+
+    monkeypatch.setattr(HubStore, "read_snapshot", traced)
     report = run(tmp_path / "normal")
     assert report["issues"] == {}
-    assert sum(x["truth"] for x in report["counts"].values()) >= 25
+    assert report["errors_by_signal"] == {
+        key: {"missed": [], "extra": []}
+        for key in ("project", "commitment", "change", "recurring")
+    }
+    assert sum(x["truth"] for x in report["counts"].values()) >= 35
     assert report == run(tmp_path / "reversed", reverse=True, page_size=1)
+    assert "raw_events" in seen
+    assert not seen.intersection({"episode_events", "episodes", "memories", "decisions"})
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -1243,3 +1265,38 @@ def test_reclassify_only_untouched_false_promises_on_inventory_upgrade(board, mo
     assert board.detail(ignored["id"])["status"] == "ignored"
     assert board.detail(before["我来自杭州。"]["id"])["status"] == "signal"
     assert not board.detail(before["我来自杭州。"]["id"])["can_dispatch"]
+
+
+def test_today_tasks_are_scoped_read_only_and_revalidated(board, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from context_eval import workbench_todos
+
+    put(board, 1, "我会提交分组名单。")
+    put(board, 2, "我会去现场安排。", session="b", project="demo-two")
+    put(board, 3, "请你整理原始材料。", session="c")
+    items = sync(board)
+    task = next(v for v in items if v["owner"] == "self" and v["project"] == "ginkgo")
+    handoff = workbench_todos.service(board.hub)
+    monkeypatch.setattr(handoff, "recover", lambda: pytest.fail("unexpected recovery"))
+    app = FastAPI()
+    app.include_router(workbench_todos.build_todo_router(handoff))
+    path = "/api/todos/day"
+    original = board.file.path.read_bytes()
+    with TestClient(app, base_url="http://localhost") as client:
+        assert client.get(path).status_code == 403
+        client.headers.update({"Origin": "http://localhost", "X-Raw-Memory-Workbench": "todos"})
+        result = client.get(path)
+        assert result.headers["cache-control"] == "no-store"
+        assert len(result.json()["items"]) == 2
+        assert client.get(path + "?project=ginkgo").status_code == 422
+        scoped = client.post(path, json={"project": "ginkgo"}).json()
+        (only,) = scoped["items"]
+        assert only["id"] == task["id"]
+        assert not {"evidence", "acceptance", "targets", "deliverable"} & only.keys()
+        assert board.file.path.read_bytes() == original
+        act(board, task, "done")
+        assert not client.post(path, json={"project": "ginkgo"}).json()["items"]
+        monkeypatch.setattr(workbench_todos, "paused", lambda root: True)
+        assert client.get(path).json() == {"paused": True, "items": []}

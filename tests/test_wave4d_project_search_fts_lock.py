@@ -657,6 +657,38 @@ def test_headers_table_allowlist_empty_table_plain_connection_and_pre_blob_schem
 # ---------------------------------------------------------------------------
 
 
+def _untracked_sample(conn: sqlite3.Connection, *, blob: bool) -> list[str]:
+    # refresh_headers(chunks=True) touches either table. A chunk-only
+    # receipt must never be passed to the no-writes timing probe.
+    return [str(row[0]) for row in conn.execute(
+        """SELECT r.id FROM raw_events r
+           WHERE r.deleted=0 AND r.curation_tier='tool_trace'
+             AND (r.body_blob_sha256 IS NOT NULL)=?
+             AND (?=0 OR r.privacy_tier!='local_only')
+             AND NOT EXISTS (
+                 SELECT 1 FROM raw_fts_rowids m WHERE m.raw_id=r.id
+                 AND m.tbl IN ('raw_fts','raw_chunks_fts')
+             )
+           LIMIT 10""", (blob, blob)
+    )]
+
+
+def test_read_only_sample_excludes_chunk_only_rows():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.executescript("""
+            CREATE TABLE raw_events(id, deleted, curation_tier, body_blob_sha256, privacy_tier);
+            CREATE TABLE raw_fts_rowids(raw_id, tbl);
+            INSERT INTO raw_events VALUES ('long',0,'tool_trace','blob','shareable'),
+                ('short',0,'tool_trace',NULL,'shareable'), ('chunk',0,'tool_trace','blob','shareable'),
+                ('both',0,'tool_trace',NULL,'shareable'), ('primary',0,'tool_trace','blob','shareable');
+            INSERT INTO raw_fts_rowids VALUES ('chunk','raw_chunks_fts'),('both','raw_fts'),
+                ('both','raw_chunks_fts'),('primary','raw_fts');
+            PRAGMA query_only=ON;
+        """)
+        assert _untracked_sample(conn, blob=True) == ["long"]
+        assert _untracked_sample(conn, blob=False) == ["short"]
+
+
 def test_live_ro_db_untracked_refresh_headers_sub_5ms_and_zero_fts_scan() -> None:
     """Strictly read-only proof on the local 9.2 GB live hub DB (skipped if absent).
 
@@ -677,35 +709,8 @@ def test_live_ro_db_untracked_refresh_headers_sub_5ms_and_zero_fts_scan() -> Non
         conn.execute("PRAGMA query_only = ON")
         conn.execute("PRAGMA busy_timeout = 5000")
 
-        long_untracked = [
-            str(r[0])
-            for r in conn.execute(
-                """SELECT r.id FROM raw_events r
-                   WHERE r.deleted = 0
-                     AND r.curation_tier = 'tool_trace'
-                     AND r.body_blob_sha256 IS NOT NULL
-                     AND r.privacy_tier != 'local_only'
-                     AND NOT EXISTS (
-                         SELECT 1 FROM raw_fts_rowids m
-                         WHERE m.raw_id = r.id AND m.tbl = 'raw_fts'
-                     )
-                   LIMIT 10"""
-            ).fetchall()
-        ]
-        short_untracked = [
-            str(r[0])
-            for r in conn.execute(
-                """SELECT r.id FROM raw_events r
-                   WHERE r.deleted = 0
-                     AND r.curation_tier = 'tool_trace'
-                     AND r.body_blob_sha256 IS NULL
-                     AND NOT EXISTS (
-                         SELECT 1 FROM raw_fts_rowids m
-                         WHERE m.raw_id = r.id AND m.tbl = 'raw_fts'
-                     )
-                   LIMIT 10"""
-            ).fetchall()
-        ]
+        long_untracked = _untracked_sample(conn, blob=True)
+        short_untracked = _untracked_sample(conn, blob=False)
         tracked_raw = [
             str(r[0])
             for r in conn.execute(

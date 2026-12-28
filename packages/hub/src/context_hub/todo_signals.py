@@ -45,7 +45,15 @@ _QUESTION = re.compile(
 # "会计专业" or a relative clause ("我负责的…"). Exclude only that match:
 # the same sentence may still contain a real request or promise.
 _VOLUNTEER = r"来(?!自|过(?:这里|那里|这儿|那儿|此地))"
-_COMMIT = rf"(?:{_VOLUNTEER}|会(?!计(?:师|学|专业|资格)|见了)|负责(?!的))"
+# An unqualified skill or a description of a habit is not a future plan.
+# Match a complete ability phrase so that an object or time qualifier
+# ("我会画一张海报", "我会说几句开场白") can still express an undertaking.
+_ABILITY = (
+    r"(?:游泳|跑步|骑车|开车|画画|摄影|拍照|唱歌|跳舞|打球|编程|做饭|"
+    r"弹(?:钢琴|吉他|琴)|(?:说|讲)?(?:[一二两三四五六七八九十多几]+种语言|[中英法德日俄西韩][语文]))"
+    r"(?=[、，,。.!！；;\s]|$)"
+)
+_COMMIT = rf"(?:{_VOLUNTEER}|会(?!计(?:师|学|专业|资格)|见了|经常|时常|偶尔|习惯性|{_ABILITY})|负责(?!的))"
 _PERSONAL = re.compile(
     rf"(?:我(?:{_COMMIT}|承诺|答应|一定|亲自)|交给我(?:来做)?|我这边{_COMMIT}|"
     r"我(?:(?:下下|下|这|本)?(?:周|星期)[一二三四五六日天]|明天|后天|今天|今晚).{0,12}(?:发|交|整理|提交|去|做|联系|安排|开会)|\bI(?:'ll| will| promise to| am responsible for)\b)",

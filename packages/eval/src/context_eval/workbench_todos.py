@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import Field, field_validator
 
 from context_collectors.capture_audit import stop_comparison_on
+from context_hub.agent_pause import paused
 from context_hub.context_audit import report
 from context_hub.context_brief import build_brief, read_citation
 from context_hub.context_exchange import around, exchange
@@ -160,6 +161,45 @@ def build_todo_router(
     def listing(request: Request, history: bool = False) -> dict[str, Any]:
         check_query(request, "history")
         return handoff.listing(history=history)
+
+    def day_tasks(project: str | None = None) -> dict[str, Any]:
+        # Entering Today must not run Handoffs.listing's interrupted-job
+        # recovery or expose target sessions, private quotes or other projects.
+        root = todos.hub.data_dir
+
+        def blocked() -> bool:
+            return paused(root) or is_capture_privacy_paused(root, read_only=True)
+
+        if blocked():
+            return {"paused": True, "items": []}
+        board = todos.listing()
+        visible = [
+            item for item in board["items"]
+            if item["owner"] == "self" and item["status"] == "self"
+            and (project is None or item["project"] == project)
+            and not any(item.get(k) for k in ("needs_review", "unavailable", "busy", "conflicts"))
+            and item["evidence_count"] > 0
+        ]
+        visible.sort(key=lambda item: (item.get("due_ms") or float("inf"), -item["last_ms"]))
+        columns = (
+            "id", "version", "title", "owner", "status", "project", "due_ms", "due", "trigger",
+            "evidence_count", "show_revision", "next_step", "last_ms",
+        )
+        if blocked():
+            return {"paused": True, "items": []}
+        return {
+            "as_of_ms": board["as_of_ms"], "more": board["more"], "gaps": bool(board["gaps"]),
+            "items": [{k: item[k] for k in columns} for item in visible[:5]],
+        }
+
+    @api.get("/day")
+    def day(request: Request) -> dict[str, Any]:
+        check_query(request)
+        return day_tasks()
+
+    @api.post("/day")
+    def project_day(body: BriefScope) -> dict[str, Any]:
+        return day_tasks(body.project)
 
     @api.post("/reviews")
     def reviews(body: ReviewScope) -> dict[str, Any]:

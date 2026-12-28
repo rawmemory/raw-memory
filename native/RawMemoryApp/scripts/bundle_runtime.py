@@ -66,6 +66,8 @@ def install_packages(runtime: Path) -> None:
                 "export",
                 "--locked",
                 "--no-dev",
+                "--extra",
+                "audio",
                 "--no-emit-project",
                 "--no-header",
                 "--no-annotate",
@@ -167,6 +169,7 @@ def main() -> None:
     audit_paths(app)
     with tempfile.TemporaryDirectory() as test_home:
         env = {"HOME": test_home, "PATH": "/nonexistent", "TMPDIR": test_home}
+        run(runtime / "bin/python3.12", "-IB", "-c", "import numpy, sherpa_onnx", env=env)
         run(runtime / "bin/raw-memory", "--version", env=env)
         run(runtime / "bin/raw-memory-eval", "--help", env=env, stdout=subprocess.DEVNULL)
 

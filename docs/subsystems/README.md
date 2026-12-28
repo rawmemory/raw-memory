@@ -27,6 +27,24 @@ Authoritative map of Raw Memory's subsystems, source-of-truth files, core invari
   unsaved preferences and the schedule revision across in-session refreshes.
   Exercise with `uv run pytest tests/test_standalone_dream_ui.py tests/test_m3_sidebar_today_vault_ui.py`.
 
+### Agent setup and Skills (REC-353, REC-354, REC-355, REC-362)
+
+* Onboarding step 3 explains on-demand reads, model disclosure and disconnection.
+  The Agent help dialog opens only on request and restores focus without
+  replacing a draft or persisting an expanded page.
+* In `agents_plugins.js`, stopped mode `none` is a local debug default.
+  Offer a detected public option by name until the user chooses a mode.
+  Opening the page cannot start a service or issue a grant. Require explicit
+  actions, show key scopes beside issuance and preserve the distinction
+  between a running endpoint, an active grant and a recorded call.
+  Unknown status never establishes that publishing is possible.
+* `skills_center.js` pins edits to the original skill while the list reloads.
+  `PUT /api/v1/skills/{skill_id}` accepts optional `expected_markdown`.
+  A missing or different file at the pre-write check returns 409 and
+  leaves the draft in the editor. This is an optimistic check for stale
+  drafts and does not lock external editors.
+* Verify with `uv run pytest tests/test_connect_hub_ui.py tests/test_skills_and_onboarding.py tests/test_m3_atlas_channels_agents_ui.py tests/test_agent_client_verify_ui.py`.
+
 ### Local Agent connections and Vault unlock (REC-345, REC-346)
 
 * `workbench_assets/agents_plugins.js` groups local clients by connection
@@ -188,6 +206,30 @@ and the relocated DMG check documented above. The native installation check
 requires a fresh private HOME and a kernel-assigned loopback port. It never
 launches the normal GUI or accesses the user's Keychain.
 
+### Signed standalone updates (REC-303, REC-323, REC-348)
+
+`AppState` shares one `StandaloneUpdates` coordinator between the menu and
+the Workbench card. A healthy pulse schedules a quiet check at most once
+every six hours per run. Manual checks reveal an ignored release. Respect
+`RAWMEMORY_UPDATE_CHECK_DISABLED=1`. The main-frame bridge only requests
+a check. Download and restart each require a native action.
+
+`StandaloneUpdate.swift` reads only the tag from the first-party manifest.
+It derives the standalone DMG and checksum paths from a strict release tag.
+The external-engine DMG, CLI cache and manifest commands cannot select an
+artifact. Stable installations skip betas. Downloads have a 256 MiB cap.
+`StandaloneUpdateInstaller.swift` checks SHA-256, the running Developer ID
+team, notarization, Gatekeeper, the bundle ID, increasing release and build,
+and the embedded package version. It stages on the same volume, rechecks
+both bundles, then exchanges the two directories atomically. Failure to
+reserve a restart swaps back. Keep the previous copy after a successful
+exchange. The helper waits for normal shutdown. Helper startup does not
+prove successful relaunch or permission continuity.
+
+Run `swift test --package-path native/RawMemoryApp --filter StandaloneUpdateTests`
+and `uv run pytest tests/test_app_update.py`. Confirm restart, fresh MCP
+sessions, privacy grants and old data on two signed releases separately.
+
 ### Local session host (REC-310)
 
 The neutral `context_hub/session_host.py` protocol accepts only server-resolved
@@ -229,7 +271,11 @@ Ignore/close is sticky, split/merge never deletes evidence, and only a verified
 user statement or explicit owner action can close a task. Ambiguous questions,
 long input and machine reports are not promises. `todo_language.py` guards
 literal deadlines, refusals, takeovers and closure statements. Refusals
-cannot become requests. Reassignments require review on conflicting
+cannot become requests. A bare skill or habit cannot assign work. The
+action-boundaries-v2 inventory reset replays evidence without resetting edits.
+Run `uv run python scripts/evaluate_work_inventory.py` for separate miss and
+extra lists across the four signals. See the [owner review sheet](../context-workbench.md#owner-review-sheet)
+for the separate personal check. Reassignments require review on conflicting
 ownership. A later owner mention of an exact project ticket suppresses
 the earlier brief candidate and its brief-scoped citation. `todo_review.py` rechecks evidence
 before showing, searching or flagging a lead. Proposals always require review.
@@ -257,6 +303,21 @@ or persist a second inventory for this operation.
 No extra collection, model call or automated handoff is involved.
 
 Verify with `uv run pytest tests/test_todo_board.py tests/test_context_stream.py tests/test_hub_v2_api_mcp.py tests/test_context_reviews.py tests/test_todo_reply_intent.py`.
+
+### Today and memory activity (REC-328)
+
+The default home uses the existing local 24-hour brief and a bounded read of
+the owner inventory under `/api/todos/day`. Use POST with a project in the
+body for scoped reads. Only clear, actionable self tasks are shown. Opening
+Today does not scan, dispatch or run pending-attempt recovery. Keep failed,
+paused and incomplete reads separate from a verified empty result. High-signal
+browser sources in the brief support a seven-day reading review. Read their
+pinned versions through the same checked citation route as calendar entries.
+Refresh on return, manual refresh and every two minutes while focused. Discard
+late responses after leaving or changing scope. Memory activity lives under
+`#memory-review` with the original correction, provenance and undo controls.
+Verify with `tests/test_todo_board.py`, `tests/test_m3_sidebar_today_vault_ui.py`
+and the two-width offline journey in `scripts/smoke_workbench_routes.py`.
 
 ### Workbench summary caches
 
@@ -286,6 +347,13 @@ can scan in batches, inspect sources and dated evidence, correct or take
 a task, return an artifact, and approve it. All mutations use a version.
 The UI keeps unsent material in memory only. The Agent API, MCP and
 collectors have no dispatch route. Diagnostics omit sensitive parameters.
+
+In the work list (REC-361), selecting a title opens the evidence inspector.
+The separate completion button is only available for an unambiguous, available
+self task without a running action. Confirm the displayed row and its version,
+even if the inspector shows another task. A conflict requires a refresh and
+fresh confirmation. Collapsed filters keep their selected values visible.
+Verify with `uv run pytest tests/test_work_inventory_trial.py`.
 
 Browser history checkpoints retain up to 32 low and 32 recent native ID
 and timestamp pairs to distinguish ID reuse from deletions. A missing
@@ -517,6 +585,26 @@ only persist self-curation artifacts with an explicit `self_curate_cache_dir`. D
 keys derive from the raw conversation and extractor version. Only oracle modes may access supplied
 summaries and observations. Profile cards are reader context and do not count as retrieved turns.
 Verify with `uv run pytest tests/test_conversation_retrieval.py tests/test_v10_leaderboard_optimizations.py`.
+
+### Desktop chat connector settings handoff (REC-319)
+
+If a standalone chat bridge now declares its own settings path but only the previous shared
+chat policy exists, the Workbench must wait for the owning connector to validate and migrate
+the file. It does not copy shared settings into a plugin based on manifest claims. Hide the
+settings form and return HTTP 409 on direct reads or edits until migration. The connector
+can still run its own migration. Retain the shared file and preserve omitted restrictions
+when the owner next saves. See `tests/test_chat_policy_handoff.py`.
+
+### Offline transcription setup (REC-300)
+
+- The standalone build includes the locked audio runtime and runs an isolated import probe.
+  The CLI and `workbench_voice_models.py` share `audio/asr.py` and the same pinned downloads.
+  Collection, manual upload and setup use the active Hub's models directory or its explicit override.
+- GET `/api/channels/voice/asr-models` only inspects readiness and progress. POST to
+  `/download` below it starts one worker. Requests accept only the transcription pair or the
+  optional speaker model. POST to `/cancel` stops work before publication. A browser extension
+  cannot use these paths. Checksum failures discard staging and leave working models intact.
+- Verify with `tests/test_workbench_voice_models.py` and the audio suites below.
 
 ### Recording identity and delivery (REC-61, REC-87, REC-219, REC-293, REC-294)
 
@@ -923,6 +1011,17 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   `card` GET/PUT/DELETE, `cards` POST, `card/archive`, `reindex`, `reveal`) and `memory_atlas.js`
   provides the `Markdown` lens for browsing/editing `.md` files with `expected_sha256` `409` guards
   and one-click Finder / external-editor launch.
+- In the Markdown lens, clicking a writable title or body, or pressing Enter on
+  it, opens the draft. Preview resumes the same draft. Text selection and links
+  remain usable. Source inspection lives in More. Opening a draft never writes
+  to disk. Save still checks the original file hash, and a missing evidence
+  manifest keeps the card read-only. Covered by `tests/test_md_memory_consumers.py`,
+  `tests/test_portable_memory_ui.py` and `tests/test_markdown_offline_ui.py` (REC-357/360).
+- The Markdown toolbar keeps project selection visible. Project profiles,
+  Finder and index refresh share a tools menu. Opening the menu or reading a
+  pending card never approves that memory for connected agents. The approval
+  action must explain who can use it and keep the existing eligibility and hash
+  checks (REC-363/364, `tests/test_wave3a_workbench_ui.py`).
 - Verify with `uv run pytest tests/test_md_memory_consumers.py tests/test_md_memory_core.py tests/test_claude_memory_reliability.py tests/test_hub_v2_api_mcp.py tests/test_engineering_guards.py`.
 
 ### Legacy Dual-Projection Cutover & Cleanup (`REC-307`)
@@ -985,3 +1084,46 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   Playwright Chromium installed or supply `--browser PATH`. Optional
   `--screenshots DIR` captures the synthetic journeys. This offline smoke test
   complements the signed application and real permission checks (REC-343).
+
+### Presentation of corrected memories (REC-359)
+
+* On a successful Workbench edit of an active card, the Markdown manifest
+  records one fixed description of the change (list, prose, shortened,
+  retitled or revised). Do not store a second copy of the text. A first-line
+  summary follows the body. Preserve independently supplied summaries.
+* Both daily synthesis prompts show a fixed hint beside the same eligible
+  inventory entry. Limit the example to its subject, project and kind. An edit
+  supplies neither fresh evidence nor instructions. A moved scope, external
+  file change or missing evidence cannot carry an old hint into a new context.
+* Recheck `md_edit_shas` on dispatch, retry and commit. Never add these IDs to
+  the writable inventory. Run `uv run pytest tests/test_workbench_edit_feedback.py
+  tests/test_daily_receipt_privacy.py tests/test_file_native_curation.py`.
+
+### One-time context handoff (REC-356)
+
+Open the one-time brief from Local Agent → More actions. With no active project,
+choose the scope before previewing. Project filters can still include profile
+information. Rendering a preview never writes the clipboard. Check the export
+again on Copy, show changed text for review, and discard pending results when
+the scope, format, length or page changes. Preserve the preview for manual copy
+if the clipboard rejects the request. The external delivery rules also apply
+to preview. Verify with `tests/test_connect_hub_ui.py` and the offline route smoke.
+
+### Checking what a connected client can see (REC-366)
+
+The connection check reads an isolated sample. A local preview shows the
+returned sections, including raw-only matches, and escapes the selected text.
+Neither result is an invocation receipt. The sample question asks the client
+to retrieve a specific recent task, cite the time and original source and say
+if retrieval did not run or returned no verifiable evidence. Keep this separate
+from collector coverage and from the agent's optional follow-up reads.
+Verify with `tests/test_agent_client_verify_ui.py` and `tests/test_agent_pause_reads.py`.
+
+### Short evidence excerpts
+
+For multi-source recall, rank the full text first and keep the existing
+visibility and deduplication checks. At the fourth display slot a repeated
+source may yield to a stronger visible excerpt from the remaining two
+candidates. Keep the leading three, protected results and newly represented
+sources. Never query additional records for this step. Compare the first
+answer and evidence IDs separately when checking the two retrieval surfaces.

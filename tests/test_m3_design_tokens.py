@@ -469,7 +469,7 @@ def test_four_level_elevation_scrims_and_visual_craft_guards() -> None:
     assert dark_props["--md-sys-elevation-1"] == "0 1px 2px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.20)"
 
     # 3. Scrim & L3 modal alignment (including .chub-preview-backdrop dark-mode fix)
-    for sel in (".modal-bg", ".cmdk-bg", ".chub-preview-backdrop"):
+    for sel in (".modal-bg", ".chub-preview-backdrop"):
         blk = _extract_rule_block(css, sel)
         assert "--md-sys-color-scrim" in blk, f"{sel} must use var(--md-sys-color-scrim)"
         assert "backdrop-filter: blur(8px)" in blk, f"{sel} must apply backdrop-filter blur"

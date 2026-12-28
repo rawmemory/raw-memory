@@ -772,7 +772,7 @@ const cardDetails = {
       status: 'active',
       as_of: '2026-12-23',
       sha256: 'aaa111',
-      body: '# Raw Memory\n\n## Active Decisions\n\n- **markdown_first**: Use `plan-d-shallow` files.\n\n```python\nprint("ok")\n```\n\nSee [Review Card](user/review-card.md).\n',
+      body: '# Raw Memory\n\n## Active Decisions\n\n- **markdown_first**: Use `plan-d-shallow` files.\n- [Reference](user/markdown_first.md)\n- **markdown_first**: Check again.\n\n```python\nprint("ok")\n```\n\nSee [Review Card](user/review-card.md).\n',
     },
     markdown_raw: '---\nid: proj_raw-memory\n---\n\n# Raw Memory\n\n## Active Decisions\n',
     evidence: [],
@@ -873,16 +873,40 @@ async function run() {
   const cardHasCodeBlock = Boolean(tab.querySelector('article.mdm-prose .md-code-block'));
   const cardHasStrong = Boolean(tab.querySelector('article.mdm-prose strong'));
 
-  // 4. Switch to 源码 mode -> shows <pre class="mdm-pre">; back to 阅读 -> shows article.mdm-prose
-  tab.querySelector('[data-ma-action="md-set-read-mode"][data-value="source"]').click();
+  // 4. Read by default. Source is secondary and includes the unmodified frontmatter.
+  const assert = require("node:assert/strict");
+  assert.equal(tab.querySelector(".mdm-sheet .mdm-view-seg, button[data-ma-action=md-start-edit]"), null);
+  const source = tab.querySelector('.mdm-extra [data-ma-action="md-set-read-mode"][data-value="source"]');
+  source.closest("details").open = true;
+  source.click();
+  assert.match(tab.querySelector(".mdm-pre").textContent, /id: proj_raw-memory/);
   const sourceHasPre = Boolean(tab.querySelector('.mdm-pre'));
   tab.querySelector('[data-ma-action="md-set-read-mode"][data-value="rendered"]').click();
   const backToProse = Boolean(tab.querySelector('article.mdm-prose'));
 
-  // 5. Enter 编辑 mode & toggle 预览 -> preserves draft, disables clickable internal links in preview, handles 409 conflict
-  tab.querySelector('[data-ma-action="md-start-edit"]').click();
+  // Title and body are individual entry points, and cancelling an untouched edit is safe.
+  tab.querySelector(".mdm-doc-title").click();
+  assert.equal(doc.activeElement.id, "ma_md_ed_title");
+  assert.equal(doc.activeElement.value, "Raw Memory");
+  tab.querySelector('[data-ma-action="md-cancel-edit"]').click();
+  // 5. Select, copy and follow links without taking over the user's click.
+  const article = tab.querySelector("article.mdm-prose");
+  const repeated = article.querySelectorAll("strong")[1];
+  const click = el => el.dispatchEvent(new w.MouseEvent("click", { bubbles:true, detail:1 }));
+  w.getSelection().selectAllChildren(repeated);
+  click(repeated);
+  assert.equal(doc.getElementById("ma_md_ed_body"), null);
+  w.getSelection().removeAllRanges();
+  const codeCopy = article.querySelector(".md-code-copy");
+  codeCopy.addEventListener("click", e => e.preventDefault());
+  click(codeCopy);
+  assert.equal(doc.getElementById("ma_md_ed_body"), null);
+  doc.caretPositionFromPoint = () => ({offsetNode: repeated.firstChild, offset: 3});
+  click(repeated);
   const titleInp = doc.getElementById('ma_md_ed_title');
   const bodyArea = doc.getElementById('ma_md_ed_body');
+  assert.equal(doc.activeElement, bodyArea);
+  assert.equal(bodyArea.selectionStart, bodyArea.value.lastIndexOf("markdown_first") + 3);
   titleInp.value = 'Trigger 409';
   titleInp.dispatchEvent(new w.Event('input', { bubbles: true }));
   bodyArea.value = '## Preview Heading\n\nLive **bold** text with [Review Card](user/review-card.md).';
@@ -890,6 +914,13 @@ async function run() {
   tab.querySelector('[data-ma-action="md-set-edit-tab"][data-value="preview"]').click();
   const editPreviewH2 = tab.querySelector('article.mdm-prose h2')?.textContent.trim() || '';
   const editPreviewLinkCount = tab.querySelectorAll('article.mdm-prose a.md-internal-link').length;
+  // Keyboard entry from preview must resume this draft, even after composing text.
+  const preview = tab.querySelector("article.mdm-prose");
+  preview.dispatchEvent(new w.KeyboardEvent("keydown",{key:"Enter",bubbles:true,isComposing:true}));
+  assert.equal(doc.getElementById("ma_md_ed_body"), null);
+  preview.dispatchEvent(new w.KeyboardEvent("keydown",{key:"Enter",bubbles:true}));
+  assert.equal(doc.getElementById("ma_md_ed_body").value, bodyArea.value);
+  assert.equal(doc.getElementById("ma_md_ed_title").value, "Trigger 409");
   // Save while server returns 409 -> shows conflict banner and preserves edited draft!
   tab.querySelector('[data-ma-action="md-save-edit"]').click();
   await new Promise((r) => setTimeout(r, 120));
@@ -906,6 +937,8 @@ async function run() {
   tab.querySelector('[data-ma-action="md-toggle-pending-filter"]').click();
   await new Promise((r) => setTimeout(r, 120));
   const pendingSelectedTitle = tab.querySelector('.mdm-doc-title')?.textContent.trim() || '';
+  assert.match(tab.querySelector('.mdm-action-note').textContent, /你确认后，已连接的 Agent 才能用/);
+  assert.equal(tab.querySelector('[data-ma-action="md-approve-card"]').textContent, '没错，记住它');
   const approveBtn = tab.querySelector('[data-ma-action="md-approve-card"]');
   if (approveBtn) approveBtn.click();
   await new Promise((r) => setTimeout(r, 160));

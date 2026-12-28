@@ -350,9 +350,10 @@ const dom = new JSDOM(data.html, {
         return ok({ ok: true, revoked_id: gid });
       }
       if (u.startsWith('/api/v1/connect/brief/export')) {
+        if (win.__delayBrief) await new Promise(resolve => {win.__finishBrief = resolve;});
         return ok({
-          ok: true,
-          markdown: '# Portable Context Brief\n- Prefer concise summaries',
+          ok: true, project: body.project,
+          markdown: win.__overrideBrief || '# Portable Context Brief\n- Prefer concise summaries',
           approx_tokens: 1420,
           stats: { memories: 12, decisions: 3, knowledge: 4 },
           scrubbed: true,
@@ -449,6 +450,38 @@ async function run() {
   const existingGrantChips = Array.from(tab.querySelectorAll('.chub-grant-row[data-grant-id="gr_existing"] .chip')).map((el) => el.textContent.trim());
   const formattedObjErr = w._formatInstallError({ client_id: 'zed', error: 'config write denied' });
 
+  const assert = require('node:assert/strict');
+  const chub = w._getChubState();
+  chub.overview.remote.tunnel_mode = "none";
+  w.renderAgents();
+  const mode = () => doc.getElementById('chubTunnelMode');
+  const start = () => tab.querySelector('[data-chub-action="remote-start"]');
+  assert.equal(mode().value, "cloudflared");
+  assert.match(start().textContent, /Cloudflare.*公网/);
+  assert.ok(!mode().closest("details").open);
+  assert.equal(tab.querySelectorAll(".chub-cloud-card[open]").length, 0);
+  assert.ok(tab.querySelector('[data-preset-id="grok"]').disabled);
+  chub.overview.remote.cloudflared_available = false;
+  w.renderAgents();
+  assert.equal(start(), null);
+  assert.ok(mode().closest("details").open);
+  chub.overview.remote.tailscale_available = true;
+  w.renderAgents();
+  assert.equal(mode().value, 'tailscale');
+  mode().value = 'none';
+  mode().dispatchEvent(new w.Event('change', { bubbles: true }));
+  assert.match(start().textContent, /本机调试/);
+  chub.overview.remote.cloudflared_available = true;
+  w.renderAgents();
+  assert.equal(mode().value, 'none');
+  assert.equal(w.__calls.filter(c=>c.method==='POST' && c.url.includes('/remote/')).length, 0);
+  chub.overviewError = true;
+  w.renderAgents();
+  assert.equal(start(), null);
+  assert.match(tab.textContent, /无法读取云端状态/);
+  chub.overviewError = false;
+  w.renderAgents();
+  mode().closest('details').open = true;
   // Switch tunnel mode to custom -> custom URL input appears, then back to cloudflared
   const selTunnel = doc.getElementById('chubTunnelMode');
   selTunnel.value = 'custom';
@@ -461,6 +494,13 @@ async function run() {
   // Start Remote MCP
   tab.querySelector('[data-chub-action="remote-start"]')?.click();
   await new Promise((r) => setTimeout(r, 80));
+  assert.equal(w.__calls.find(c=>c.url.endsWith('/remote/start')).body.tunnel_mode, 'cloudflared');
+  assert.equal(w.__calls.filter(c=>c.url.endsWith('/remote/token')).length, 0);
+  assert.ok(mode().closest('details').open);
+  assert.ok(tab.querySelector('[data-cloud-preset="claude_ai"]').textContent.includes('记忆写入'));
+  tab.querySelectorAll('[data-chub-change="custom-scope"]:checked').forEach(el=>el.click());
+  tab.querySelector('[data-chub-action="mint-custom-token"]').click();
+  assert.equal(w.__calls.filter(c=>c.url.endsWith('/remote/token')).length, 0);
   const endpointUrlShown = tab.querySelector('.chub-endpoint-url')?.textContent?.trim() || '';
 
   // Mint token on Grok card -> shows one-time token banner, copies token, and preserves read-only preset scopes
@@ -483,10 +523,19 @@ async function run() {
   await new Promise((r) => setTimeout(r, 80));
   const stopCalled = w.__calls.some((c) => c.method === 'POST' && c.url === '/api/v1/connect/remote/stop');
 
-  // 3. Tab 3 (Portable Brief): target switch, budget switch, project select, export & preview
-  tab.querySelector('[data-chub-action="set-tab"][data-chub-tab="portable"]')?.click();
-  await new Promise((r) => setTimeout(r, 40));
-  tab.querySelector('[data-chub-action="set-brief-preset"][data-brief-preset="full"]')?.click();
+  // Temporary handoff is a secondary local action. Never write during preview.
+  const action = a => tab.querySelector('[data-chub-action="' + a + '"]');
+  const choose = (k, v) => {
+    const control = tab.querySelector('[data-chub-change="brief-' + k + '"]');
+    control.value = v;
+    control.dispatchEvent(new w.Event('change', { bubbles:true }));
+  };
+  const tick = () => new Promise(resolve => setTimeout(resolve, 40));
+  tab.querySelector('[data-chub-tab="local"]').click();
+  tab.querySelector('[data-ag-action="more-local"]').click();
+  tab.querySelector('#agLocalActions [data-chub-tab="portable"]').click();
+  const disabledWithoutScope = action('export-brief').disabled;
+  choose('preset', 'full');
   const projSel = doc.getElementById('chubBriefProject');
   projSel.value = 'alpha-core';
   projSel.dispatchEvent(new w.Event('change', { bubbles: true }));
@@ -496,6 +545,34 @@ async function run() {
   const briefCall = w.__calls.find((c) => c.method === 'POST' && c.url === '/api/v1/connect/brief/export');
   const briefStatsTxt = tab.querySelector('.chub-brief-stats')?.textContent?.trim() || '';
   const briefPreviewTxt = tab.querySelector('.chub-brief-pre')?.textContent?.trim() || '';
+
+  const copiedBefore = w.__copied.length;
+  const notices = [];
+  w.showToast = text => notices.push(text);
+  w.__overrideBrief = 'Changed export';
+  action('copy-brief').click();
+  await tick();
+  const rechecked = w.__copied.length === copiedBefore &&
+    tab.querySelector('.chub-brief-pre').textContent === 'Changed export';
+  action('copy-brief').click();
+  await tick();
+  const copiedOnce = w.__copied.length === copiedBefore + 1 && w.__copied.at(-1) === 'Changed export';
+  w.navigator.clipboard.writeText = async () => { throw Error('denied'); };
+  action('copy-brief').click();
+  await tick();
+  const denied = notices.at(-1)?.includes('请手动复制') && !!tab.querySelector('.chub-brief-pre');
+  choose('target', 'agents_md');
+  const cleared = !action('copy-brief') && !tab.querySelector('.chub-brief-pre');
+  w.__delayBrief = true;
+  action('export-brief').click();
+  await tick();
+  choose('project', '');
+  choose('project', 'alpha-core');
+  w.__finishBrief();
+  await tick();
+  const ignoredLate = !action('copy-brief') && !action('export-brief').disabled;
+  tab.querySelector('[data-chub-tab="local"]').click();
+  const returned = !!tab.querySelector('[role="tab"][data-chub-tab="local"][aria-selected="true"]');
 
   console.log(JSON.stringify({
     errs: w.__errs,
@@ -521,6 +598,7 @@ async function run() {
     grantsCountAfterRevoke,
     revokeCalled,
     stopCalled,
+    disabledWithoutScope, rechecked, copiedOnce, denied, cleared, ignoredLate, returned,
     briefCallBody: briefCall?.body || null,
     briefStatsTxt,
     briefPreviewTxt,
@@ -533,24 +611,25 @@ run().catch((e) => { console.error(e); process.exit(1); });
     out = _run_jsdom_script(tmp_path, "agents_connect_hub", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
     assert out["xssTriggered"] is False
-    assert len(out["segLabels"]) == 4
+    assert len(out["segLabels"]) == 3
     assert "本机 Agent" in out["segLabels"][0]
     assert "云端 Agent" in out["segLabels"][1]
-    assert "一次性简报" in out["segLabels"][2]
-    assert "Skills" in out["segLabels"][3]
+    assert "Skills" in out["segLabels"][2]
     assert out["localFilled"] == ["测试连接"]
     assert len(out["clientIds"]) == 9
     assert {"gemini_cli", "opencode", "zed"}.issubset(set(out["clientIds"]))
     assert out["hasAllBadges"] is True
     assert out["installAllCalled"] is True
-    assert "云端安全隔离：仅开放允许共享的记忆与知识库" in out["privacyBannerTxt"]
+    assert "仅开放允许共享的记忆与知识库" in out["privacyBannerTxt"]
     assert "加密资料库密码/密钥" in out["privacyBannerTxt"]
     assert out["cloudCardNames"] == [
         "Grok / Grok Bot",
         "Meta Muse",
         "Claude.ai (Web / iOS)",
         "ChatGPT Connectors",
+        "其他助手 · 自定义权限",
     ]
+    assert len(out["cloudProtocols"]) == 4
     assert all("remote_mcp" not in p for p in out["cloudProtocols"])
     assert "`" not in out["cloudStepsText"]
     assert out["existingGrantChips"] == ["Claude.ai"]
@@ -570,9 +649,12 @@ run().catch((e) => { console.error(e); process.exit(1); });
         "preset": "full",
         "max_tokens": 4000,
         "project": "alpha-core",
-        "target_agent": "instinct",
+        "target_agent": "generic_cloud",
         "format": "markdown",
     }
     assert "12 条记忆 · 3 条决策 · 4 篇知识" in out["briefStatsTxt"]
     assert "已脱敏" in out["briefStatsTxt"]
     assert "# Portable Context Brief" in out["briefPreviewTxt"]
+    assert not any("Portable Context Brief" in s for s in out["copied"])
+    for flag in ("disabledWithoutScope", "rechecked", "copiedOnce", "denied", "cleared", "ignoredLate", "returned"):
+        assert out[flag], flag

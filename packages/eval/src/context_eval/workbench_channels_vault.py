@@ -36,6 +36,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from context_collectors.ai_chat.collector import AIChatCollector
+from context_collectors.audio.asr import default_models_dir
 from context_collectors.audio.collector import AudioCollector, AudioPaths, discover_audio_paths
 from context_collectors.audio.icloud import (
     default_audio_icloud_config_path,
@@ -142,6 +143,7 @@ from .plugin_conformance import verify_plugin_conformance
 from .plugin_manager import (
     BUILTIN_OFFICIAL_NAMESPACES,
     SYNC_ACTION_IDS,
+    PendingChatMigration,
     PluginManager,
     RegistryUpstreamError,
     is_builtin_module_enabled,
@@ -163,6 +165,7 @@ from .workbench_memory_atlas import (
     fetch_derived_artifact_counts,
     read_adjudication_records_safe,
 )
+from .workbench_voice_models import VoiceModels
 
 _UPLOAD_ALLOWED_SUFFIXES = (".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm", ".zip")
 _CHAT_IMPORT_BYTES = 50 * 1024 * 1024
@@ -3868,6 +3871,7 @@ def build_channels_and_vault_router(
         "fresh_ttl_s": 60.0,
         "bg_cooldown_s": 1.5,
     }
+    voice_models = VoiceModels(router, root)
     voice_backfill_state: dict[str, Any] = {
         "lock": threading.Lock(),
         "stop_event": threading.Event(),
@@ -6999,6 +7003,7 @@ def build_channels_and_vault_router(
                     "installed_at_ms": int(pl.get("installed_at_ms") or 0),
                     "sync_interval_seconds": pl.get("sync_interval_seconds"),
                     "config": pl.get("config", {}),
+                    "config_migration_pending": bool(pl.get("config_migration_pending")),
                     "counts": counts,
                 }
             )
@@ -7587,6 +7592,8 @@ def build_channels_and_vault_router(
             bf_t = voice_backfill_state.get("thread")
             if isinstance(bf_t, threading.Thread) and bf_t.is_alive():
                 threads.append(bf_t)
+        if model_thread := voice_models.shutdown():
+            threads.append(model_thread)
         deadline = time.monotonic() + max(0.1, float(timeout))
         for t in threads:
             rem = deadline - time.monotonic()
@@ -7888,7 +7895,7 @@ def build_channels_and_vault_router(
             mode=0o600,
         )
         rep = run_collector(
-            AudioCollector(paths=AudioPaths(inbox_dir=audio_inbox)),
+            AudioCollector(paths=AudioPaths(inbox_dir=audio_inbox, models_dir=default_models_dir(root))),
             DirectHubSink(store), HubCheckpointStore(store),
         )
         _invalidate_event_caches()
@@ -8011,6 +8018,7 @@ def build_channels_and_vault_router(
             "config": config,
             "revision": _browser_revision(config),
             "ext_dist_path": _discover_extension_dist_path(root),
+            "desktop_version": _resolve_package_version(),
             "breakdown": _browser_breakdown(root / "hub.sqlite3"),
             "recent_contact": bool(last and 0 <= now_ms() - last <= 180_000),
             "last_contact_ms": last,
@@ -13923,11 +13931,19 @@ def build_channels_and_vault_router(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def pending_config_error() -> HTTPException:
+        return HTTPException(409, {
+            "code": "pending_chat_migration",
+            "message": "旧会话规则尚未迁移。请在原连接器完成迁移，刷新后再核对排除项。旧配置未更改。",
+        })
+
     @router.get("/api/plugins/{plugin_id}/config")
     def plugins_get_config(plugin_id: str) -> dict[str, Any]:
         try:
             cfg = plugin_mgr.public_config(plugin_id)
             return {"ok": True, "plugin_id": plugin_id, "config": cfg}
+        except PendingChatMigration:
+            raise pending_config_error() from None
         except FileNotFoundError:
             raise HTTPException(404, "未找到此连接器。") from None
         except Exception:
@@ -13948,6 +13964,8 @@ def build_channels_and_vault_router(
             return {"ok": True, "plugin_id": plugin_id, "config": saved}
         except sqlite3.OperationalError:
             raise
+        except PendingChatMigration:
+            raise pending_config_error() from None
         except FileNotFoundError:
             raise HTTPException(404, "未找到此连接器。") from None
         except ScopeError as exc:

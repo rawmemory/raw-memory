@@ -682,6 +682,17 @@ const dom = new JSDOM(payload.html, {
     counts: { total: 0, shareable: 0, local_only: 0 },
   };
   const calHtml = w.renderCalendarWorkspace(calCh);
+  const pending = {source:"demo.chat", plugin_id:"demo-chat", is_plugin:true,
+    config_migration_pending:true, ui_views:["im_threads"], enabled:true};
+  const notice = w.renderPluginSettingsDrawer(pending);
+  if (!notice.includes("旧会话规则尚未迁移") || notice.includes("<input")) throw Error("unsafe settings");
+  w.eval("STATE.channels").channels.push(pending);
+  w.openWarehouseConfig(pending.source);
+  const panel = doc.getElementById("whConfigModalBody");
+  if (!panel.textContent.includes("旧会话规则尚未迁移") || panel.querySelector("#whImExcludeName")) {
+    throw Error("unsafe warehouse settings");
+  }
+  w.closeWarehouseConfig();
 
   // 2. Open Warehouse Browser config modal & verify label + `local_only_domains` round-trip
   w.openWarehouseConfig('browser');

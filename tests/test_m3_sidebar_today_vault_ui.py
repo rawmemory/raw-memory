@@ -120,12 +120,13 @@ def test_rec146_static_hygiene_and_zero_inline_handlers() -> None:
     assert not inline_re.search(today_src), "today.js must not contain inline onclick/onchange/oninput/onkeydown"
     assert not inline_re.search(vault_src), "vault.js must not contain inline onclick/onchange/oninput/onkeydown"
 
-    # Sidebar markup in index.html: compact icon button #cmdkBtn, no clunky .sb-cmdk bar, zero inline handlers
+    # REC-365 retires the global palette, including dormant entry points.
     html_src = _HTML_PATH.read_text(encoding="utf-8")
     aside_match = re.search(r"<aside\b[^>]*>[\s\S]*?</aside>", html_src)
     assert aside_match is not None, "Missing <aside class='sidebar'> in index.html"
     aside_html = aside_match.group(0)
-    assert 'id="cmdkBtn"' in aside_html
+    assert "cmdkBtn" not in html_src and "cmdkModal" not in html_src
+    assert "open-cmdk" not in today_src + _CORE_JS.read_text(encoding="utf-8")
     assert 'class="sb-cmdk"' not in aside_html
     assert not inline_re.search(aside_html), "Sidebar header in index.html must use delegated events, not inline onclick"
 
@@ -161,6 +162,7 @@ const dom = new JSDOM(data.html, {
   beforeParse(win) {
     win.__errs = [];
     win.__atlasCalls = [];
+    win.__commandCalls = 0;
     win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
     win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
     win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
@@ -168,6 +170,7 @@ const dom = new JSDOM(data.html, {
     win.cancelAnimationFrame = (id) => clearTimeout(id);
     win.navigator.clipboard = { writeText: async () => {} };
     win.fetch = async (url) => {
+      if (String(url).startsWith('/api/command/search')) win.__commandCalls++;
       const u = String(url);
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
       if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: { returned: 42, memories_active: 18 } });
@@ -229,12 +232,11 @@ setTimeout(async () => {
   const cntBadges = doc.querySelectorAll('#sidebarNav .sb-cnt').length;
   const greenDots = doc.querySelectorAll('#sidebarNav .sb-dot').length;
 
-  // CmdK icon button opens #cmdkModal
-  const cmdkBefore = doc.getElementById('cmdkModal')?.classList.contains('hidden');
-  doc.getElementById('cmdkBtn')?.click();
-  const cmdkAfter = doc.getElementById('cmdkModal')?.classList.contains('hidden');
-  if (typeof w.closeCmdK === 'function') w.closeCmdK();
-
+  // Neither desktop shortcut may consume the key or request global results.
+  const shortcutsFree = [{metaKey:true}, {ctrlKey:true}].every(mod =>
+    doc.dispatchEvent(new w.KeyboardEvent("keydown", {key:"k", bubbles:true, cancelable:true, ...mod})));
+  const globalSearchGone = !doc.querySelector('#cmdkBtn,#cmdkModal,#cmdkInput,[data-sb-action="open-cmdk"]')
+    && typeof w.openCmdK === 'undefined';
   // No redundant "More" disclosure: 数据源 is primary nav and 项目档案 lives on the 项目 section header
   const hasMoreBtn = Boolean(doc.querySelector('.sb-more-btn'));
   const noSidebarProjects = !doc.querySelector('#sidebar #projectSel, #sidebar .sb-proj-section');
@@ -275,8 +277,7 @@ setTimeout(async () => {
     primaryLabels,
     cntBadges,
     greenDots,
-    cmdkBefore,
-    cmdkAfter,
+    shortcutsFree, globalSearchGone, commandCalls:w.__commandCalls,
     hasMoreBtn,
     projArchiveLabel,
     tabAfterArchive,
@@ -301,7 +302,8 @@ setTimeout(async () => {
     assert out["primaryLabels"] == ["今天", "事项", "知识", "记忆全景", "数据源", "接入 Agent", "加密资料库"]
     assert out["cntBadges"] == 0, "Sidebar must not display noisy numeric counter badges"
     assert out["greenDots"] == 0, "Sidebar must not display noisy green indicator dots"
-    assert out["cmdkBefore"] is True and out["cmdkAfter"] is False
+    assert out["shortcutsFree"] is True and out["globalSearchGone"] is True
+    assert out["commandCalls"] == 0
     assert out["hasMoreBtn"] is False
     assert "档案" in out["projArchiveLabel"]
     assert out["tabAfterArchive"] == "profiles"
@@ -552,45 +554,48 @@ async function run() {
   const w = dom.window;
   const doc = w.document;
   await new Promise((r) => setTimeout(r, 320));
-  const tab = doc.getElementById('tab-today');
+  const home = doc.getElementById('tab-today');
+  if (home.querySelector('.hb-fcard') || !home.querySelector('#hb-day-plan')) throw Error('Today should show the agenda');
 
   // 1. Unified single-line Topbar + removed legacy chrome (ZERO .hb-omni, ZERO #hb-pillars-host, ZERO .hb-card--echo)
-  const pageTitle = tab.querySelector('.hb-page-title')?.textContent?.trim() || '';
-  const dateTxt = tab.querySelector('.hb-page-date')?.textContent?.trim() || '';
-  const segLabels = Array.from(tab.querySelectorAll('.hb-filter-seg .md-seg-btn')).map((b) => b.textContent.replace(/\s+/g, ' ').trim());
-  const schedPillTxt = tab.querySelector('.hb-sched-pill')?.textContent?.trim() || '';
-  const ackBtnTxt = tab.querySelector('[data-home-action="ack-all-diffs"]')?.textContent?.trim() || '';
-  const hasOmni = Boolean(tab.querySelector('.hb-omni') || doc.getElementById('hbOmniInput'));
+  const pageTitle = home.querySelector('.hb-page-title')?.textContent?.trim() || '';
+  const dateTxt = home.querySelector('.hb-page-date')?.textContent?.trim() || '';
+  const schedPillTxt = home.querySelector('.hb-sched-pill')?.textContent?.trim() || '';
+  const hasOmni = Boolean(home.querySelector('.hb-omni') || doc.getElementById('hbOmniInput'));
   const hasPillarsHost = Boolean(doc.getElementById('hb-pillars-host'));
-  const hasEchoCard = Boolean(tab.querySelector('.hb-card--echo') || tab.textContent.includes('记忆回响'));
-  const inlineHandlerCount = tab.querySelectorAll('[onclick],[onchange],[oninput],[onkeydown]').length;
-  const filledAtRest = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
+  const hasEchoCard = Boolean(home.querySelector('.hb-card--echo') || home.textContent.includes('记忆回响'));
+  const inlineHandlerCount = home.querySelectorAll('[onclick],[onchange],[oninput],[onkeydown]').length;
+  const filledAtRest = Array.from(home.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
 
   // 2. Schedule shortcut -> a separate settings page with the existing commands
-  const drawerInitiallyClosed = !tab.querySelector('.dc-drawer');
-  tab.querySelector('.hb-sched-pill')?.click();
+  const drawerInitiallyClosed = !home.querySelector('.dc-drawer');
+  home.querySelector('.hb-sched-pill')?.click();
   const detail = doc.getElementById('tab-organize');
   const drawerOpened = w.location.hash === '#organize' && !detail.classList.contains('hidden')
-    && Boolean(detail.querySelector('.dc-drawer')) && !tab.querySelector('.dc-drawer');
+    && Boolean(detail.querySelector('.dc-drawer')) && !home.querySelector('.dc-drawer');
   const drawerHasLifecycleToggle = Boolean(detail.querySelector('.dc-drawer .dc-lc-toggle'));
   const runNowBtn = detail.querySelector('[data-dc-action="run-now"]');
   const runNowIsTonal = Boolean(runNowBtn?.classList.contains('md-btn--tonal'));
   const runNowIsFilled = Boolean(runNowBtn?.classList.contains('md-btn--filled'));
   detail.querySelector('#dream-back').click();
-  const drawerClosedAgain = w.location.hash === '#today' && !tab.querySelector('.dc-drawer')
-    && detail.classList.contains('hidden') && doc.activeElement === tab.querySelector('.hb-sched-pill');
+  const drawerClosedAgain = w.location.hash === '#today' && !home.querySelector('.dc-drawer')
+    && detail.classList.contains('hidden') && doc.activeElement === home.querySelector('.hb-sched-pill');
 
   // 3. Independent .hb-fcard feed cards & Right Sticky Rail (strictly 2 single-layer cards)
+  const railCardCount = home.querySelectorAll('.hb-rail-col .hb-rail-card').length;
+  const recallHero = home.querySelector('.hb-kpi-num')?.textContent?.trim() || '';
+  const recallSub = home.querySelector('.hb-kpi-sub')?.textContent?.trim() || '';
+  const rhythmColCount = home.querySelectorAll('.hb-rhythm-col').length;
+  const lastRhythmLabel = Array.from(home.querySelectorAll('.hb-rhythm-lbl')).pop()?.textContent?.trim() || '';
+  const railHasVaultAction = home.querySelector('#hb-rail-host')?.textContent?.includes('1 条资料库授权待确认') || false;
+  const recallLogCount = home.querySelectorAll('.hb-log-row').length;
+
+  w.switchTab('memory-review');
+  const tab = doc.getElementById('tab-memory-review');
+  const segLabels = Array.from(tab.querySelectorAll('.hb-filter-seg .md-seg-btn')).map((b) => b.textContent.replace(/\s+/g, ' ').trim());
+  const ackBtnTxt = tab.querySelector('[data-home-action="ack-all-diffs"]')?.textContent?.trim() || '';
   const pendingCardCount = tab.querySelectorAll('.hb-fcard').length;
   const firstCardBody = tab.querySelector('.hb-fcard .hb-fcard-body')?.textContent?.trim() || '';
-  const railCardCount = tab.querySelectorAll('.hb-rail-col .hb-rail-card').length;
-  const recallHero = tab.querySelector('.hb-kpi-num')?.textContent?.trim() || '';
-  const recallSub = tab.querySelector('.hb-kpi-sub')?.textContent?.trim() || '';
-  const rhythmColCount = tab.querySelectorAll('.hb-rhythm-col').length;
-  const lastRhythmLabel = Array.from(tab.querySelectorAll('.hb-rhythm-lbl')).pop()?.textContent?.trim() || '';
-  const railHasVaultAction = tab.querySelector('#hb-rail-host')?.textContent?.includes('1 条资料库授权待确认') || false;
-  const recallLogCount = tab.querySelectorAll('.hb-log-row').length;
-
   // 4. Filter switching: 近期全部 -> verifies snake_case title humanization & local_only privacy label
   tab.querySelector('[data-home-action="set-filter"][data-filter="all"]')?.click();
   const allCardsCount = tab.querySelectorAll('.hb-fcard').length;
@@ -910,8 +915,9 @@ async function run() {
   await new Promise((r) => setTimeout(r, 260));
 
   // 1. REC-259 & REC-260 on Today tab
-  const todayTab = doc.getElementById('tab-today');
-  const railStatusText = todayTab.querySelector('[data-rail-card="status"]')?.textContent || '';
+  w.switchTab('memory-review');
+  const todayTab = doc.getElementById('tab-memory-review');
+  const railStatusText = doc.getElementById('tab-today').querySelector('[data-rail-card="status"]')?.textContent || '';
   const rec259NoRedundantCopy = !railStatusText.includes('私密记录仅留本机');
   const outerForget = todayTab.querySelector('.hb-fcard .hb-fcard-acts [data-home-action="forget-row"]');
   const rec260OuterForgetVisible = Boolean(outerForget && outerForget.textContent.trim().length > 0);
@@ -1028,7 +1034,7 @@ async function run() {
   agTab.querySelector('[data-ag-action="dismiss-slim-tip"]')?.click();
   const rec258SlimTipDismissed = !agTab.querySelector('.chub-slim-tip');
   agTab.querySelector('[data-ag-action="toggle-how"]')?.click();
-  const rec258HowOpensOnDemand = Boolean(agTab.querySelector('.ag-how-card') && agTab.querySelector('.chub-arch-map'));
+  const rec258HowOpensOnDemand = Boolean(doc.querySelector('dialog.ag-how-card[open] nav') && !agTab.querySelector('.ag-how-card'));
 
   console.log(JSON.stringify({
     errs: w.__errs,
@@ -1858,7 +1864,8 @@ const dom = new JSDOM(data.html, {
   const tick = (ms = 80) => new Promise((r) => setTimeout(r, ms));
   await tick(260);
 
-  const tab = doc.getElementById('tab-today');
+  w.switchTab('memory-review');
+  const tab = doc.getElementById('tab-memory-review');
   tab.querySelector('[data-home-action="set-filter"][data-filter="all"]')?.click();
   await tick(40);
 
@@ -1871,7 +1878,7 @@ const dom = new JSDOM(data.html, {
   const manualClosedLabel = manualToggle?.textContent?.trim() || '';
   const knClosedLabel = knToggle?.textContent?.trim() || '';
 
-  // Click 查看来源原话 -> MUST stay on #today, fetch provenance once, render humanized quotes + explicit drill-downs
+  // Click 查看来源原话 -> MUST stay on #memory-review, fetch provenance once, render humanized quotes + explicit drill-downs
   const atlasCallsBeforeOpen = winFetchesCount('/api/memory/atlas');
   chatToggle.click();
   await tick(100);
@@ -1946,7 +1953,7 @@ const dom = new JSDOM(data.html, {
     assert out["chatClosedLabel"] == "查看来源原话"
     assert out["manualClosedLabel"] == "查看详情"
     assert out["knClosedLabel"] == "来源知识页"
-    assert out["tabAfterOpen"] == "today"
+    assert out["tabAfterOpen"] == "memory-review"
     assert out["atlasCallsDelta"] == 0
     assert out["provCalls1"] == 1 and out["provCalls2"] == 1
     assert out["chatOpenLabel"] == "收起原话"

@@ -25,9 +25,9 @@ function _getChubState() {
       lastMintedToken: null,
       testProfile: "",
       testRequest: null,
-      briefTarget: "instinct",
+      briefTarget: "generic_cloud",
       briefPreset: "compact",
-      briefProject: "",
+      briefProject: null,
       briefLoading: false,
       briefResult: null,
       hygieneBusy: false,
@@ -724,16 +724,31 @@ function _renderAgentMemoryImportModalHtml(chub) {
   `;
 }
 
+// A stopped service reports "none" even on a Mac with a tunnel installed.
+// Offer a named public option, never substitute it for a manual choice.
+function _remoteSetupMode(chub, remote) {
+  if (remote.running) return remote.tunnel_mode || "none";
+  if (chub.tunnelModeDirty) return chub.tunnelMode;
+  if (remote.tunnel_mode && remote.tunnel_mode !== "none") return remote.tunnel_mode;
+  if (remote.cloudflared_available) return "cloudflared";
+  if (remote.tailscale_available) return "tailscale";
+  return "";
+}
+
 async function startRemoteMcpServer() {
   const chub = _getChubState();
   if (chub.remoteBusy) return;
-  const tunnelMode = chub.tunnelMode || "cloudflared";
+  const remote = chub.overview?.remote;
+  if (!remote || remote.running !== false || chub.overviewError) return;
+  const tunnelMode = _remoteSetupMode(chub, remote);
+  if (!tunnelMode) return;
   const customUrl = String(chub.customPublicUrl || "").trim();
   if (tunnelMode === "custom" && !/^https:\/\//i.test(customUrl)) {
     showToast("请输入以 https:// 开头的自定义公网域名");
     return;
   }
   chub.remoteBusy = true;
+  chub.remoteError = "";
   renderAgents();
   try {
     const data = await _apFetchJson("/api/v1/connect/remote/start", {
@@ -744,8 +759,8 @@ async function startRemoteMcpServer() {
         custom_public_url: tunnelMode === "custom" ? customUrl : "",
       }),
     });
-    if (data && data.ok === false) {
-      throw new Error(data.detail || data.error || (data.status && data.status.last_error) || "启动云端入口失败");
+    if (data?.ok === false || data?.status?.running !== true) {
+      throw new Error(data?.detail || data?.error || data?.status?.last_error || "未能确认启动状态，请刷新");
     }
     if (data.status && chub.overview) {
       chub.overview.remote = { ...(chub.overview.remote || {}), ...data.status };
@@ -753,9 +768,9 @@ async function startRemoteMcpServer() {
     if (typeof loadConnectOverview === "function") {
       await loadConnectOverview(true);
     }
-    showToast("云端 MCP 入口已启动（仅开放允许共享的记忆与知识库）");
+    showToast(data.status.tunnel_mode === "none" ? "已启动本机调试" : "入口已启动，请在助手中完成连接");
   } catch (err) {
-    showToast("启动失败：" + String(err.message || err));
+    chub.remoteError = "启动失败：" + String(err.message || err);
   } finally {
     chub.remoteBusy = false;
     renderAgents();
@@ -766,6 +781,7 @@ async function stopRemoteMcpServer() {
   const chub = _getChubState();
   if (chub.remoteBusy) return;
   chub.remoteBusy = true;
+  chub.remoteError = "";
   renderAgents();
   try {
     const data = await _apFetchJson("/api/v1/connect/remote/stop", {
@@ -773,6 +789,7 @@ async function stopRemoteMcpServer() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
     });
+    if (data?.ok === false || data?.status?.running !== false) throw new Error("未能确认停止状态，请刷新");
     if (data.status && chub.overview) {
       chub.overview.remote = { ...(chub.overview.remote || {}), ...data.status };
     }
@@ -781,7 +798,7 @@ async function stopRemoteMcpServer() {
     }
     showToast("已停止云端 MCP 入口");
   } catch (err) {
-    showToast("停止失败：" + String(err.message || err));
+    chub.remoteError = "停止失败：" + String(err.message || err);
   } finally {
     chub.remoteBusy = false;
     renderAgents();
@@ -820,26 +837,26 @@ async function mintRemoteMcpToken(presetId, presetName, scopesOverride) {
     if (!data || !data.token) {
       throw new Error((data && data.detail) || "生成访问密钥失败");
     }
-    const rem = (chub.overview && chub.overview.remote) || {};
     chub.lastMintedToken = {
       id: (data.grant && data.grant.id) || "",
       token: String(data.token),
       label: (data.grant && data.grant.label) || label,
       client_preset: (data.grant && data.grant.client_preset) || pid,
-      mcp_endpoint_url: data.mcp_endpoint_url || rem.mcp_endpoint_url || (rem.public_url ? `${rem.public_url.replace(/\/$/, "")}/mcp` : ""),
     };
     if (pid === "custom") {
       chub.customTokenLabel = "";
     }
+    let copied = false;
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
         await navigator.clipboard.writeText(String(data.token));
+        copied = true;
       }
     } catch (_) {}
     if (typeof loadConnectOverview === "function") {
       await loadConnectOverview(true);
     }
-    showToast(`已为 ${chub.lastMintedToken.label} 生成专属访问密钥并复制（仅展示一次）`);
+    showToast(copied ? "已生成并复制密钥，仅显示一次" : "密钥已生成，复制失败，请手动复制");
   } catch (err) {
     showToast("生成访问密钥失败：" + String(err.message || err));
   } finally {
@@ -872,44 +889,71 @@ async function revokeRemoteMcpGrant(grantId, label) {
   }
 }
 
-async function exportPortableContextBrief() {
-  const chub = _getChubState();
-  if (chub.briefLoading) return;
-  const target = chub.briefTarget || "instinct";
-  const preset = chub.briefPreset || "compact";
-  const maxTokens = preset === "full" ? 4000 : 1500;
-  const format = target === "agents_md" ? "agents_md" : "markdown";
-  const project = String(chub.briefProject || "").trim() || null;
+function _resetBriefPreview(chub) {
+  chub.briefRequest = null;
+  chub.briefManualCopy = false;
+  chub.briefLoading = false;
+  chub.briefResult = null;
+}
 
+async function exportPortableContextBrief(copy = false) {
+  const chub = _getChubState();
+  if (chub.tab !== "portable" || chub.briefLoading || chub.briefProject == null) return;
+  const preview = chub.briefResult;
+  if (copy && !preview) return;
+  const target = chub.briefTarget || "generic_cloud";
+  const preset = chub.briefPreset || "compact";
+  const project = chub.briefProject || null;
+  if (project && !_collectBriefProjects().includes(project)) {
+    _resetBriefPreview(chub);
+    renderAgents();
+    showToast("请重新选择项目");
+    return;
+  }
+  // A different choice, including changing away and back, invalidates late responses.
+  const request = {
+    preset, max_tokens: preset === "full" ? 4000 : 1500, project,
+    target_agent: target, format: target === "agents_md" ? "agents_md" : "markdown",
+  };
+  chub.briefManualCopy = false;
+  chub.briefRequest = request;
   chub.briefLoading = true;
+  chub.briefResult = null;
   renderAgents();
   try {
     const data = await _apFetchJson("/api/v1/connect/brief/export", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        preset,
-        max_tokens: maxTokens,
-        project,
-        target_agent: target,
-        format,
-      }),
+      body: JSON.stringify(request),
     });
-    chub.briefResult = data;
-    const md = String(data.markdown || "");
-    if (md) {
-      try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-          await navigator.clipboard.writeText(md);
-        }
-      } catch (_) {}
+    if (chub.briefRequest !== request || chub.tab !== "portable") return;
+    if (!data?.ok || data.scrubbed !== true || typeof data.markdown !== "string" || !data.markdown.trim()
+        || (project && !data.project)) {
+      throw new Error("未能核实导出范围，请重新生成。");
     }
-    showToast("已生成并复制脱敏上下文包，可直接粘贴给目标 AI");
+    chub.briefResult = data;
+    if (copy) {
+      if (preview.markdown !== data.markdown || preview.project !== data.project) {
+        showToast("内容有变化，请核对新预览后再复制");
+      } else {
+        chub.briefManualCopy = !(await _chubCopyText(data.markdown, "已复制简报"));
+      }
+    }
   } catch (err) {
-    showToast("生成失败：" + String(err.message || err));
+    if (chub.briefRequest === request) showToast("未生成简报：" + String(err.message || err));
   } finally {
-    chub.briefLoading = false;
-    renderAgents();
+    if (chub.briefRequest === request) {
+      chub.briefLoading = false;
+      chub.briefRequest = null;
+      renderAgents();
+      const pre = document.querySelector("#tab-agents .chub-brief-pre");
+      if (pre && chub.briefManualCopy) {
+        pre.focus();
+        window.getSelection()?.selectAllChildren(pre);
+      } else {
+        document.querySelector('#tab-agents [data-chub-action="copy-brief"]')?.focus();
+      }
+    }
   }
 }
 
@@ -990,7 +1034,7 @@ function _clientCheckMessage(client, result, check) {
     if (expected && expected !== mode) return "配置已变化，请刷新状态后重新验证。";
     check.passed = true;
     const label = mode === "cli" ? "CLI" : `MCP · ${mode}`;
-    return `${label} 配置与当前资料库匹配，已读到隔离样例。请在 ${client.name} 新会话中问「${_agentTrialQuestion}」，确认实际调用。`;
+    return `${label} 配置与当前资料库匹配，已读到隔离样例。请在 ${client.name} 新会话中试问，查看实际调用和原文依据。`;
   }
   switch (result.status) {
     case "disconnected": return "连接已断开。请刷新状态，按需手动接入。";
@@ -1481,29 +1525,47 @@ function _needsClientUpgrade(c) {
   return false;
 }
 
-const _AG_HOW_STORAGE_KEY = "rm_agents_how_collapsed";
-
-function _isAgentsHowCollapsed(connectedCount) {
-  if (typeof STATE.agentsHowCollapsed === "boolean") return STATE.agentsHowCollapsed;
-  try {
-    const stored = localStorage.getItem(_AG_HOW_STORAGE_KEY);
-    if (stored === "1") {
-      STATE.agentsHowCollapsed = true;
-      return true;
+// A transient dialog lives outside the tab so an overview refresh cannot close it.
+function _openAgentsHow(host) {
+  if (document.getElementById("agHowDialog")) return;
+  const dialog = document.createElement("dialog");
+  dialog.id = "agHowDialog";
+  dialog.className = "ag-how-card";
+  dialog.setAttribute("aria-labelledby", "agHowTitle");
+  dialog.innerHTML = `
+    <div class="ag-how-head">
+      <h2 id="agHowTitle">助手如何使用记忆</h2>
+      <button type="button" class="md-icon-btn" aria-label="关闭工作原理" autofocus>×</button>
+    </div>
+    <p>手动接入后，助手可按需查阅获准的记忆和原文。每次只选取与问题相关的片段，你可以要求它列出依据。</p>
+    <p>助手可能将片段发送给模型服务。你可以暂停或断开本机接入，云端授权需单独撤销。</p>
+    <nav aria-label="接入相关设置">
+      <button type="button" class="md-btn md-btn--text md-btn--compact" data-jump="sources">数据源</button>
+      <button type="button" class="md-btn md-btn--text md-btn--compact" data-jump="skills">Skills</button>
+      <button type="button" class="md-btn md-btn--text md-btn--compact" data-jump="local">本机 Agent</button>
+    </nav>`;
+  const close = () => {
+    if (typeof dialog.close === "function") dialog.close();
+    dialog.remove();
+    host.querySelector('[data-ag-action="toggle-how"]')?.focus({ preventScroll: true });
+  };
+  dialog.addEventListener("click", ev => {
+    const button = ev.target.closest("button");
+    if (!button) {
+      if (ev.target !== dialog) return;
+      const r = dialog.getBoundingClientRect();
+      if (ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom) return;
     }
-    if (stored === "0") {
-      STATE.agentsHowCollapsed = false;
-      return false;
-    }
-  } catch (_) {}
-  return true;
-}
-
-function _setAgentsHowCollapsed(collapsed) {
-  STATE.agentsHowCollapsed = Boolean(collapsed);
-  try {
-    localStorage.setItem(_AG_HOW_STORAGE_KEY, STATE.agentsHowCollapsed ? "1" : "0");
-  } catch (_) {}
+    const jump = button?.dataset.jump;
+    close();
+    if (jump === "sources") _openRegularSourceDirectory();
+    if (jump === "local" || jump === "skills") host.querySelector(`[role=tab][data-chub-tab="${jump}"]`)?.click();
+  });
+  dialog.addEventListener("cancel", ev => { ev.preventDefault(); close(); });
+  document.body.appendChild(dialog);
+  if (typeof dialog.showModal === "function") dialog.showModal();
+  else dialog.setAttribute("open", "");
+  dialog.querySelector("button").focus();
 }
 
 function _bindAgentsEvents(host) {
@@ -1517,6 +1579,10 @@ function _bindAgentsEvents(host) {
       if (cAct === "set-tab") {
         const nextTab = chubBtn.dataset.chubTab || "local";
         if (["local", "remote", "portable", "skills"].includes(nextTab)) {
+          if (chub.tab === "portable" || nextTab === "portable") {
+            _resetBriefPreview(chub);
+            chub.briefProject = STATE.project || null;
+          }
           chub.tab = nextTab;
           if (!chub.loaded && typeof loadConnectOverview === "function") {
             loadConnectOverview(false);
@@ -1525,16 +1591,20 @@ function _bindAgentsEvents(host) {
             loadSkillsLibrary(false);
           }
           renderAgents();
+          if (nextTab === "portable") host.querySelector("#chubBriefProject")?.focus();
         }
       } else if (cAct === "jump-sources") {
         _openRegularSourceDirectory();
       } else if (cAct === "refresh-overview") {
-        if (chub.tab === "skills" && typeof loadSkillsLibrary === "function") loadSkillsLibrary(true);
         if (chubBtn.getAttribute("aria-busy") === "true") return;
         const label = chubBtn.textContent;
         chubBtn.setAttribute("aria-busy", "true");
         chubBtn.textContent = "检测中…";
-        loadAgents(true).finally(() => {
+        const update = chub.tab === "skills" && typeof loadSkillsLibrary === "function"
+          ? loadSkillsLibrary(true)
+          : chub.tab === "remote" && typeof loadConnectOverview === "function"
+            ? loadConnectOverview(true) : loadAgents(true);
+        update.finally(() => {
           chubBtn.removeAttribute("aria-busy");
           chubBtn.textContent = label;
         });
@@ -1558,7 +1628,8 @@ function _bindAgentsEvents(host) {
         const scopes = Object.entries(chub.customTokenScopes || {})
           .filter(([, enabled]) => Boolean(enabled))
           .map(([k]) => k);
-        mintRemoteMcpToken("custom", chub.customTokenLabel || "自定义云端 Agent", scopes.length ? scopes : ["memories:read"]);
+        if (!scopes.length) return showToast("请至少选择一项权限");
+        mintRemoteMcpToken("custom", chub.customTokenLabel || "自定义云端 Agent", scopes);
       } else if (cAct === "dismiss-minted-token") {
         chub.lastMintedToken = null;
         renderAgents();
@@ -1566,23 +1637,10 @@ function _bindAgentsEvents(host) {
         revokeRemoteMcpGrant(chubBtn.dataset.grantId || "", chubBtn.dataset.grantLabel || "");
       } else if (cAct === "copy-text") {
         _chubCopyText(chubBtn.dataset.copyValue || "", chubBtn.dataset.copyLabel || "已复制");
-      } else if (cAct === "set-brief-target") {
-        const nextTarget = chubBtn.dataset.briefTarget || "instinct";
-        if (["instinct", "generic_cloud", "agents_md"].includes(nextTarget)) {
-          chub.briefTarget = nextTarget;
-          renderAgents();
-        }
-      } else if (cAct === "set-brief-preset") {
-        const nextPreset = chubBtn.dataset.briefPreset || "compact";
-        if (["compact", "full"].includes(nextPreset)) {
-          chub.briefPreset = nextPreset;
-          renderAgents();
-        }
       } else if (cAct === "export-brief") {
         exportPortableContextBrief();
       } else if (cAct === "copy-brief") {
-        const md = (chub.briefResult && chub.briefResult.markdown) || "";
-        _chubCopyText(md, "已复制脱敏上下文包");
+        exportPortableContextBrief(true);
       }
       return;
     }
@@ -1644,9 +1702,7 @@ function _bindAgentsEvents(host) {
       return;
     }
     if (act === "toggle-how") {
-      const connCnt = Number((STATE.agents && STATE.agents.connected_count) || 0);
-      _setAgentsHowCollapsed(!_isAgentsHowCollapsed(connCnt));
-      renderAgents();
+      _openAgentsHow(host);
     } else if (act === "dismiss-slim-tip") {
       STATE.agentsSlimTipDismissed = true;
       renderAgents();
@@ -1726,10 +1782,16 @@ function _bindAgentsEvents(host) {
     } else if (kind === "tunnel-mode") {
       chub.tunnelMode = t.value || "cloudflared";
       chub.tunnelModeDirty = true;
+      chub.remoteError = "";
       renderAgents();
-    } else if (kind === "brief-project") {
-      chub.briefProject = t.value || "";
+      document.getElementById("chubTunnelMode")?.focus({preventScroll: true});
+    } else if (["brief-project", "brief-preset", "brief-target"].includes(kind)) {
+      _resetBriefPreview(chub);
+      if (kind === "brief-project") chub.briefProject = t.value;
+      if (kind === "brief-preset") chub.briefPreset = t.value;
+      if (kind === "brief-target") chub.briefTarget = t.value;
       renderAgents();
+      host.querySelector(`[data-chub-change="${kind}"]`)?.focus();
     } else if (kind === "custom-scope") {
       const sc = t.getAttribute("data-scope") || "";
       if (sc) {
@@ -1759,11 +1821,7 @@ function _bindAgentsEvents(host) {
       runAgentHandshakeTest();
     } else if (t instanceof Element && t.getAttribute("data-chub-input") === "custom-token-label" && ev.key === "Enter") {
       ev.preventDefault();
-      const chub = _getChubState();
-      const scopes = Object.entries(chub.customTokenScopes || {})
-        .filter(([, enabled]) => Boolean(enabled))
-        .map(([k]) => k);
-      mintRemoteMcpToken("custom", chub.customTokenLabel || "自定义云端 Agent", scopes.length ? scopes : ["memories:read"]);
+      host.querySelector('[data-chub-action="mint-custom-token"]')?.click();
     }
   });
   document.addEventListener("keydown", (ev) => {
@@ -1778,17 +1836,22 @@ function _bindAgentsEvents(host) {
   });
 }
 
-function _renderRemoteAgentsTabHtml(chub) {
+function _renderRemoteAgentsTabHtml(chub, folds) {
   const ov = chub.overview || {};
   const remote = (ov && ov.remote && typeof ov.remote === "object") ? ov.remote : {};
-  const running = Boolean(remote.running);
+  const running = remote.running;
   const port = Number(remote.port || 8766);
-  const tunnelMode = chub.tunnelMode || remote.tunnel_mode || "cloudflared";
+  const tunnelMode = _remoteSetupMode(chub, remote);
+  const modeName = { cloudflared: "Cloudflare", tailscale: "Tailscale", custom: "自有域名", none: "本机调试" }[tunnelMode];
+  const missingTool = !modeName || (tunnelMode === "cloudflared" && remote.cloudflared_available === false)
+    || (tunnelMode === "tailscale" && remote.tailscale_available === false);
   const endpointUrl = String(
     remote.mcp_endpoint_url
     || (remote.public_url ? `${String(remote.public_url).replace(/\/$/, "")}/mcp` : "")
     || (running ? `http://127.0.0.1:${port}/mcp` : ""),
   );
+  const localOnly = tunnelMode === "none";
+  const hasPublicAddress = running && !localOnly && /^https:\/\//i.test(endpointUrl);
   const grants = (Array.isArray(remote.grants) ? remote.grants : []).filter((g) => g && !g.revoked);
   const auditRows = Array.isArray(remote.recent_audit) ? remote.recent_audit : [];
   const cloudPresets = _resolveCloudPresets(ov);
@@ -1800,7 +1863,7 @@ function _renderRemoteAgentsTabHtml(chub) {
       <div class="chub-token-banner-head">
         <div>
           <strong class="chub-token-title">✓ 已生成「${esc(minted.label)}」专属访问密钥</strong>
-          <div class="chub-token-warn">此访问密钥仅展示一次，本机仅保存不可逆校验指纹；如遗失请直接吊销后重新生成。</div>
+          <div class="chub-token-warn">密钥仅显示一次。遗失后请吊销并重新生成。</div>
         </div>
         <button type="button" class="md-btn md-btn--text md-btn--compact" data-chub-action="dismiss-minted-token">收起</button>
       </div>
@@ -1814,21 +1877,14 @@ function _renderRemoteAgentsTabHtml(chub) {
           data-copy-label="已复制专属访问密钥"
         >复制访问密钥</button>
       </div>
-      ${minted.mcp_endpoint_url ? `
-        <div class="chub-token-ep">
-          <span>入口地址：</span>
-          <code class="mono">${esc(minted.mcp_endpoint_url)}</code>
-          <button
-            type="button"
-            class="md-btn md-btn--outlined md-btn--compact"
-            data-chub-action="copy-text"
-            data-copy-value="${esc(minted.mcp_endpoint_url)}"
-            data-copy-label="已复制云端 MCP 入口地址"
-          >复制地址</button>
-        </div>
-      ` : ""}
     </section>
   ` : "";
+
+  if (chub.overviewError || typeof remote.running !== "boolean") {
+    return mintedBannerHtml + (chub.loading && !chub.overviewError
+      ? '<div class="ag-empty" role="status">正在检查云端入口…</div>'
+      : '<div class="ag-empty" role="alert">无法读取云端状态，请刷新重试。</div>');
+  }
 
   const grantsHtml = grants.length
     ? `<div class="chub-grant-list">
@@ -1863,14 +1919,14 @@ function _renderRemoteAgentsTabHtml(chub) {
           `;
         }).join("")}
       </div>`
-    : `<div class="chub-empty-note">尚未签发云端连接授权。点击上方任一云端 Agent 卡片即可生成专属访问密钥。</div>`;
+    : `<div class="chub-empty-note">暂无授权。</div>`;
 
   const auditHtml = auditRows.length
     ? `<div class="chub-audit-list">
         ${auditRows.slice(0, 12).map((a) => {
-          const stKey = String(a.status || "ok").toLowerCase();
+          const stKey = String(a.status || "unknown").toLowerCase();
           const isOk = stKey === "ok" || stKey === "success";
-          const stLabel = _CHUB_REMOTE_STATUS_LABELS[stKey] || a.status || "成功";
+          const stLabel = _CHUB_REMOTE_STATUS_LABELS[stKey] || a.status || "状态未知";
           const rawTool = String(a.tool || "");
           const toolLabel = _CHUB_REMOTE_TOOL_LABELS[rawTool] || rawTool || "未知调用";
           return `
@@ -1884,64 +1940,65 @@ function _renderRemoteAgentsTabHtml(chub) {
           `;
         }).join("")}
       </div>`
-    : `<div class="chub-empty-note">暂无云端 Agent 召回审计记录。</div>`;
+    : `<div class="chub-empty-note">暂无调用记录。</div>`;
 
   return `
-    <div class="chub-privacy-banner" role="note" aria-label="云端安全隔离声明">
-      <svg class="chub-privacy-ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-      </svg>
-      <span>云端安全隔离：仅开放允许共享的记忆与知识库，严禁读取排除列表内容与加密资料库密码/密钥，每个云端助手独立访问密钥可随时吊销</span>
-    </div>
-
     <section class="md-surface-card ap-card chub-remote-card">
       <div class="chub-remote-head">
         <div class="chub-remote-title-wrap">
-          <strong class="chub-card-title">Remote MCP 独立服务与隧道</strong>
-          <span class="chip ${running ? "ok" : ""}">${running ? `运行中 · :${port}` : "未启动"}</span>
-          <span class="chub-scope-pill">OAuth 2.1 · 4 个安全工具</span>
+          <strong class="chub-card-title">${localOnly ? "本机调试" : "公网入口"}</strong>
+          <span class="chip">${running ? `${modeName || "服务"} 运行中` : "未启动"}</span>
         </div>
-        <div class="chub-remote-head-acts">
-          ${running
-            ? `<button type="button" class="md-btn md-btn--danger md-btn--compact" data-chub-action="remote-stop" ${chub.remoteBusy ? "disabled" : ""}>${chub.remoteBusy ? "停止中…" : "停止"}</button>`
-            : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-chub-action="remote-start" ${chub.remoteBusy ? "disabled" : ""}>${chub.remoteBusy ? "启动中…" : "启动云端入口"}</button>`}
-        </div>
+        ${running
+          ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="remote-stop" ${chub.remoteBusy ? "disabled" : ""}>${chub.remoteBusy ? "停止中…" : "停止入口"}</button>`
+          : missingTool ? "" : `<button type="button" class="md-btn md-btn--filled" data-chub-action="remote-start" ${chub.remoteBusy ? "disabled" : ""}>${chub.remoteBusy ? "启动中…" : localOnly ? "启动本机调试" : `通过 ${modeName} 开启公网入口`}</button>`}
       </div>
-
-      <div class="chub-remote-controls">
-        <div class="chub-field">
-          <label class="chub-field-lbl" for="chubTunnelMode">公网隧道模式</label>
-          <select id="chubTunnelMode" class="chub-select" data-chub-change="tunnel-mode" ${running || chub.remoteBusy ? "disabled" : ""}>
-            <option value="cloudflared" ${tunnelMode === "cloudflared" ? "selected" : ""}>Cloudflare Tunnel${remote.cloudflared_available === false ? "（未安装）" : ""}</option>
-            <option value="tailscale" ${tunnelMode === "tailscale" ? "selected" : ""}>Tailscale Funnel${remote.tailscale_available === false ? "（未安装）" : ""}</option>
-            <option value="custom" ${tunnelMode === "custom" ? "selected" : ""}>自定义 HTTPS 域名</option>
-            <option value="none" ${tunnelMode === "none" ? "selected" : ""}>在这台 Mac 调试 :${port}</option>
-          </select>
-        </div>
-        ${tunnelMode === "custom" ? `
+      <div class="chub-privacy-banner" role="note">
+        ${localOnly ? "仅限这台 Mac，云端助手无法访问。" :
+          hasPublicAddress ? "把地址粘贴到助手的连接器设置中，再按提示授权。地址变化后请更新设置。" :
+          running ? "还没有可用的公网地址，请刷新或检查连接方式。" :
+          missingTool ? "未检测到所需工具。请安装后刷新，或选择自有域名。" :
+          "开启后，将地址粘贴到助手的连接器设置中。"}
+        ${!localOnly ? "仅开放允许共享的记忆与知识库，排除内容和加密资料库密码/密钥不可读。授权可单独撤销。" : ""}
+      </div>
+      ${!running && grants.length ? '<div class="chub-cloud-hint">停止入口不会撤销已有授权。</div>' : ""}
+      <details class="chub-setup" data-ag-fold="network" ${folds.has("network") || (!running && (missingTool || tunnelMode === "custom")) ? "open" : ""}>
+        <summary>连接方式与高级设置</summary>
+        <div class="chub-remote-controls">
           <div class="chub-field">
-            <label class="chub-field-lbl" for="chubCustomPublicUrl">自定义 HTTPS 公网地址</label>
-            <input
-              id="chubCustomPublicUrl"
-              class="chub-input"
-              type="url"
-              data-chub-input="custom-url"
-              value="${esc(chub.customPublicUrl || "")}"
-              placeholder="https://mcp.example.com"
-              ${running || chub.remoteBusy ? "disabled" : ""}
-            />
+            <label class="chub-field-lbl" for="chubTunnelMode">连接方式</label>
+            <select id="chubTunnelMode" class="chub-select" data-chub-change="tunnel-mode" ${running || chub.remoteBusy ? "disabled" : ""}>
+              ${!tunnelMode ? '<option value="" selected disabled>选择连接方式</option>' : ""}
+              <option value="cloudflared" ${tunnelMode === "cloudflared" ? "selected" : ""}>Cloudflare Tunnel${remote.cloudflared_available === false ? "（未安装）" : ""}</option>
+              <option value="tailscale" ${tunnelMode === "tailscale" ? "selected" : ""}>Tailscale Funnel${remote.tailscale_available === false ? "（未安装）" : ""}</option>
+              <option value="custom" ${tunnelMode === "custom" ? "selected" : ""}>自定义 HTTPS 域名</option>
+              <option value="none" ${tunnelMode === "none" ? "selected" : ""}>在这台 Mac 调试 :${port}</option>
+            </select>
           </div>
-        ` : ""}
-      </div>
+          ${tunnelMode === "custom" ? `
+            <div class="chub-field">
+              <label class="chub-field-lbl" for="chubCustomPublicUrl">自定义 HTTPS 公网地址</label>
+              <input
+                id="chubCustomPublicUrl"
+                class="chub-input"
+                type="url"
+                data-chub-input="custom-url"
+                value="${esc(chub.customPublicUrl || "")}"
+                placeholder="https://mcp.example.com"
+                ${running || chub.remoteBusy ? "disabled" : ""}
+              />
+            </div>
+          ` : ""}
+        </div>
 
-      <div class="chub-env-hints">
-        <span>Cloudflare Tunnel：${remote.cloudflared_available ? "✓ 已就绪" : "未检测到（可通过 brew install cloudflared 安装）"}</span>
-        <span>Tailscale：${remote.tailscale_available ? "✓ 已就绪" : "未检测到"}</span>
-      </div>
+        <div class="chub-env-hints">
+          ${missingTool && remote.cloudflared_available === false ? "<span>安装 Cloudflare Tunnel 后刷新。使用 Homebrew 可运行 <code>brew install cloudflared</code></span>" : ""}
+          ${tunnelMode === "custom" ? `<span>请先把域名转发到 127.0.0.1:${port}。</span>` : ""}
+        </div>
+      </details>
+      ${chub.remoteError || remote.last_error ? `<div role="alert" class="chub-err-note">${esc(chub.remoteError || remote.last_error)}</div>` : ""}
 
-      ${remote.last_error ? `<div class="chub-err-note">${esc(remote.last_error)}</div>` : ""}
-
-      ${running && endpointUrl ? `
+      ${hasPublicAddress || (running && localOnly) ? `
         <div class="chub-endpoint-bar">
           <div class="chub-endpoint-main">
             <span class="chub-endpoint-lbl">${((remote.tunnel_mode || tunnelMode) === "none") ? "本机 /mcp 入口地址（仅调试）" : "HTTPS /mcp 入口地址"}</span>
@@ -1952,7 +2009,7 @@ function _renderRemoteAgentsTabHtml(chub) {
             class="md-btn md-btn--tonal md-btn--compact"
             data-chub-action="copy-text"
             data-copy-value="${esc(endpointUrl)}"
-            data-copy-label="已复制云端 MCP 入口地址"
+            data-copy-label="已复制入口地址"
           >复制地址</button>
         </div>
       ` : ""}
@@ -1960,27 +2017,23 @@ function _renderRemoteAgentsTabHtml(chub) {
 
     ${mintedBannerHtml}
 
-    <div class="tl-group-lbl">主流云端 Agent 引导接入</div>
-    <div class="chub-cloud-grid">
+    <div class="tl-group-lbl">选择助手查看接入步骤</div>
+    <div class="chub-cloud-grid md-surface-card">
       ${cloudPresets.map((p) => {
         const safeUrl = typeof safeExternalUrl === "function" ? safeExternalUrl(p.setup_url) : "";
         const busy = chub.mintingPresetId === p.id;
         return `
-          <article class="chub-cloud-card" data-cloud-preset="${esc(p.id)}">
-            <div class="chub-cloud-head">
-              <div class="chub-cloud-title-row">
-                <strong class="chub-cloud-name">${esc(p.name)}</strong>
-                <span class="chub-cloud-vendor">${esc(p.vendor)}</span>
-              </div>
-              <span class="chub-scope-pill">${esc(p.protocol || "Remote MCP")}</span>
-            </div>
+          <details class="chub-cloud-card" data-cloud-preset="${esc(p.id)}" data-ag-fold="cloud-${esc(p.id)}" ${folds.has("cloud-" + p.id) ? "open" : ""}>
+            <summary><span class="chub-cloud-name">${esc(p.name)}</span></summary>
             <ol class="chub-step-list">
               ${(p.steps || []).slice(0, 2).map((step) => `<li>${esc(step)}</li>`).join("")}
             </ol>
             <div class="chub-cloud-foot">
+              <span class="chub-scope-pill">${esc(p.protocol || "Remote MCP")}</span>
               ${safeUrl
                 ? `<a class="chub-ext-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">打开连接器设置 ↗</a>`
-                : `<span class="chub-cloud-hint">支持 OAuth 2.1 / Bearer</span>`}
+                : ""}
+              <span class="chub-cloud-hint">密钥权限 · ${(p.default_scopes || []).map(k => esc(_CHUB_SCOPE_LABELS[k] || k)).join("、")}</span>
               <button
                 type="button"
                 class="md-btn md-btn--tonal md-btn--compact"
@@ -1988,143 +2041,114 @@ function _renderRemoteAgentsTabHtml(chub) {
                 data-preset-id="${esc(p.id)}"
                 data-preset-name="${esc(p.name)}"
                 data-preset-scopes="${esc((p.default_scopes || []).join(","))}"
-                ${busy ? "disabled" : ""}
-              >${busy ? "生成中…" : "生成并复制专属访问密钥"}</button>
+                ${chub.mintingPresetId || !hasPublicAddress ? "disabled" : ""}
+              >${busy ? "生成中…" : hasPublicAddress ? "生成并复制密钥" : "请先开启公网入口"}</button>
             </div>
-          </article>
+          </details>
         `;
       }).join("")}
+      <details class="chub-cloud-card" data-ag-fold="custom" ${folds.has("custom") ? "open" : ""}>
+        <summary><span class="chub-cloud-name">其他助手 · 自定义权限</span></summary>
+        <div class="chub-custom-token-row">
+          <input
+            id="chubCustomTokenLabel"
+            class="chub-input"
+            type="text"
+            data-chub-input="custom-token-label"
+            value="${esc(chub.customTokenLabel || "")}"
+            aria-label="助手名称" placeholder="助手名称"
+          />
+          <div class="chub-scope-checks">
+            ${Object.entries(_CHUB_SCOPE_LABELS).map(([k, lbl]) => `
+              <label class="chub-chk-pill">
+                <input type="checkbox" data-chub-change="custom-scope" data-scope="${esc(k)}" ${scopesMap[k] ? "checked" : ""} />
+                <span>${esc(lbl)}</span>
+              </label>
+            `).join("")}
+          </div>
+          <button
+            type="button"
+            class="md-btn md-btn--outlined"
+            data-chub-action="mint-custom-token"
+            ${chub.mintingPresetId || !running ? "disabled" : ""}
+          >${chub.mintingPresetId === "custom" ? "生成中…" : running ? "生成并复制密钥" : "请先开启入口"}</button>
+        </div>
+      </details>
     </div>
 
-    <section class="md-surface-card ap-card chub-custom-token-card">
-      <div class="chub-custom-token-row">
-        <input
-          id="chubCustomTokenLabel"
-          class="chub-input"
-          type="text"
-          data-chub-input="custom-token-label"
-          value="${esc(chub.customTokenLabel || "")}"
-          placeholder="自定义云端 Agent 名称（如：手机助手 / 私有工作流）…"
-        />
-        <div class="chub-scope-checks">
-          ${Object.entries(_CHUB_SCOPE_LABELS).map(([k, lbl]) => `
-            <label class="chub-chk-pill">
-              <input type="checkbox" data-chub-change="custom-scope" data-scope="${esc(k)}" ${scopesMap[k] ? "checked" : ""} />
-              <span>${esc(lbl)}</span>
-            </label>
-          `).join("")}
-        </div>
-        <button
-          type="button"
-          class="md-btn md-btn--outlined"
-          data-chub-action="mint-custom-token"
-          ${chub.mintingPresetId === "custom" ? "disabled" : ""}
-        >${chub.mintingPresetId === "custom" ? "生成中…" : "生成自定义访问密钥"}</button>
-      </div>
-    </section>
-
-    <div class="tl-group-lbl">已授权云端连接（${fmtNum(grants.length)}）</div>
-    <section class="md-surface-card ap-card">
-      ${grantsHtml}
-    </section>
-
-    <div class="tl-group-lbl">云端召回审计日志</div>
-    <section class="md-surface-card ap-card">
-      ${auditHtml}
+    <div class="tl-group-lbl">访问管理</div>
+    <section class="md-surface-card ap-card chub-access">
+      ${Array.isArray(remote.grants) ? grantsHtml : "暂时无法读取授权"}
+      <details class="chub-setup" data-ag-fold="audit" ${folds.has("audit") ? "open" : ""}>
+        <summary>最近调用</summary>
+        ${Array.isArray(remote.recent_audit) ? auditHtml : "暂时无法读取调用记录"}
+      </details>
     </section>
   `;
 }
 
 function _renderPortableBriefTabHtml(chub) {
-  const target = chub.briefTarget || "instinct";
-  const preset = chub.briefPreset || "compact";
   const projects = _collectBriefProjects();
-  const res = chub.briefResult;
-  const stats = (res && res.stats && typeof res.stats === "object") ? res.stats : {};
-  const memCnt = Number(stats.memories ?? stats.memories_count ?? 0);
-  const decCnt = Number(stats.decisions ?? stats.decisions_count ?? 0);
-  const knCnt = Number(stats.knowledge ?? stats.knowledge_pages ?? stats.knowledge_count ?? 0);
-  const approxTokens = Number((res && res.approx_tokens) || 0);
-  const scrubbed = res ? (res.scrubbed !== false) : true;
-  const mdText = (res && res.markdown) || "";
-
-  const targets = [
-    { id: "instinct", title: "Instinct", desc: "极简自然语言个人上下文投喂包" },
-    { id: "generic_cloud", title: "通用云端 Bot", desc: "适配任意不支持 MCP 的网页 / 移动端 AI" },
-    { id: "agents_md", title: "跨工具通用上下文（AGENTS.md）", desc: "跨工具标准项目与偏好说明文档" },
-  ];
-
+  const scope = chub.briefProject;
+  const selected = scope === "" || projects.includes(scope);
+  const target = chub.briefTarget;
+  const res = selected && chub.briefResult;
+  const stats = res?.stats || {};
+  const counts = [
+    [stats.memories ?? stats.memories_count, "条记忆"],
+    [stats.decisions ?? stats.decisions_count, "条决策"],
+    [stats.knowledge ?? stats.knowledge_count, "篇知识"],
+  ].filter(([n]) => Number.isFinite(n)).map(([n, label]) => fmtNum(n) + " " + label);
   return `
-    <div class="chub-privacy-banner" role="note" aria-label="便携投喂脱敏说明">
-      <svg class="chub-privacy-ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-      </svg>
-      <span>脱敏导出：仅包含已开启来源沉淀的记忆、决策与知识库摘要，自动移除排除内容与加密资料库中的敏感信息。</span>
-    </div>
-
     <section class="md-surface-card ap-card chub-brief-card">
-      <div class="chub-field-lbl">1. 选择目标 AI / 格式</div>
-      <div class="chub-target-grid">
-        ${targets.map((t) => `
-          <button
-            type="button"
-            class="chub-target-btn ${target === t.id ? "is-selected" : ""}"
-            data-chub-action="set-brief-target"
-            data-brief-target="${esc(t.id)}"
-            aria-pressed="${target === t.id ? "true" : "false"}"
-          >
-            <strong class="chub-target-title">${esc(t.title)}</strong>
-            <span class="chub-target-desc">${esc(t.desc)}</span>
-          </button>
-        `).join("")}
-      </div>
-
+      <strong>一次性简报</strong>
+      <div class="chub-field-lbl">临时在未连接的对话中使用。可能包含个人偏好，复制前请核对全文。</div>
       <div class="chub-brief-controls">
-        <div class="chub-brief-ctrl-group">
-          <span class="chub-field-lbl">2. 篇幅预算</span>
-          <div class="md-seg" role="tablist" aria-label="上下文篇幅预算">
-            <button type="button" class="md-seg-btn ${preset === "compact" ? "on" : ""}" data-chub-action="set-brief-preset" data-brief-preset="compact">精简 1.5k tokens</button>
-            <button type="button" class="md-seg-btn ${preset === "full" ? "on" : ""}" data-chub-action="set-brief-preset" data-brief-preset="full">完整 4k tokens</button>
-          </div>
-        </div>
-
-        <div class="chub-brief-ctrl-group chub-brief-proj-group">
-          <label class="chub-field-lbl" for="chubBriefProject">3. 项目筛选（可选）</label>
+        <label class="chub-brief-ctrl-group chub-brief-proj-group">
+          <span class="chub-field-lbl">范围</span>
           <select id="chubBriefProject" class="chub-select" data-chub-change="brief-project">
-            <option value="" ${!chub.briefProject ? "selected" : ""}>全部项目（全局画像 + 活跃项目）</option>
-            ${projects.map((p) => `<option value="${esc(p)}" ${chub.briefProject === p ? "selected" : ""}>${esc(p)}</option>`).join("")}
+            <option disabled ${!selected ? "selected" : ""}>选择项目</option>
+            ${projects.map(p => `<option value="${esc(p)}" ${scope === p ? "selected" : ""}>${esc(p)}</option>`).join("")}
+            <option value="" ${scope === "" ? "selected" : ""}>全部项目与个人画像</option>
           </select>
-        </div>
-
-        <button
-          type="button"
-          class="md-btn md-btn--filled chub-brief-export-btn"
-          data-chub-action="export-brief"
-          ${chub.briefLoading ? "disabled" : ""}
-        >${chub.briefLoading ? "生成中…" : "生成并复制上下文包"}</button>
+        </label>
+        <label class="chub-brief-ctrl-group">
+          <span class="chub-field-lbl">格式</span>
+          <select class="chub-select" data-chub-change="brief-target">
+            <option value="generic_cloud" ${target === "generic_cloud" ? "selected" : ""}>通用文本</option>
+            <option value="agents_md" ${target === "agents_md" ? "selected" : ""}>AGENTS.md</option>
+            <option value="instinct" ${target === "instinct" ? "selected" : ""}>Instinct</option>
+          </select>
+        </label>
+        <label class="chub-brief-ctrl-group">
+          <span class="chub-field-lbl">篇幅</span>
+          <select class="chub-select" data-chub-change="brief-preset">
+            <option value="compact" ${chub.briefPreset === "compact" ? "selected" : ""}>精简</option>
+            <option value="full" ${chub.briefPreset === "full" ? "selected" : ""}>详细</option>
+          </select>
+        </label>
+        <button type="button" class="md-btn ${res ? "md-btn--outlined" : "md-btn--filled"} chub-brief-export-btn"
+          data-chub-action="export-brief" ${chub.briefLoading || !selected ? "disabled" : ""}>
+          ${chub.briefLoading ? "正在核对…" : res ? "刷新预览" : "生成预览"}
+        </button>
       </div>
     </section>
-
-    <div class="tl-group-lbl">实时脱敏预览</div>
-    <section class="md-surface-card ap-card chub-brief-preview">
-      ${res ? `
+    ${res ? `
+      <section class="md-surface-card ap-card chub-brief-preview">
         <div class="chub-brief-stats-bar">
           <div class="chub-brief-stats tnum">
-            <span>${fmtNum(memCnt)} 条记忆 · ${fmtNum(decCnt)} 条决策 · ${fmtNum(knCnt)} 篇知识${approxTokens ? ` · ~${fmtNum(approxTokens)} tokens` : ""}</span>
-            <span class="chip ok">${scrubbed ? "已脱敏" : "仅允许共享"}</span>
+            <span>${esc(counts.join(" · "))}</span><span class="chip ok">已脱敏</span>
           </div>
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="copy-brief">复制全文</button>
+          <button type="button" class="md-btn md-btn--filled md-btn--compact" data-chub-action="copy-brief">复制全文</button>
         </div>
-        <pre class="code-pre chub-brief-pre">${esc(mdText)}</pre>
-      ` : `
-        <div class="chub-empty-note">点击上方「生成并复制上下文包」，即可预览脱敏后的 Markdown 上下文并一键复制到剪贴板。</div>
-      `}
-    </section>
+        ${chub.briefManualCopy ? '<p role="status">未能自动复制。请选中下方文字，按 ⌘C 或用系统菜单复制。</p>' : ""}
+        <pre class="code-pre chub-brief-pre" tabindex="0">${esc(res.markdown)}</pre>
+      </section>` : ""}
   `;
 }
 
 // Keep setup, local verification and use inside a client distinct.
-const _agentTrialQuestion = "用 Raw Memory 回顾近期工作并列出依据";
+const _agentTrialQuestion = "请调用 Raw Memory，找出我最近在做的一件事，列出时间、来源和可核对的原文出处。没调用、查不到或无法核实时，请直接说明。";
 
 function _localClientRow(c, chub, paused, recovery) {
   const id = esc(c.id);
@@ -2289,8 +2313,11 @@ function renderAgents() {
       ${pack ? `
         <div class="ap-sub-block">
           <div style="font-size:12px;font-weight:650;margin-bottom:6px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-            <span>本机模拟预览（≤1000 tokens · 仅含已开启来源）</span>
-            <span class="mono" style="font-size:11px;color:var(--muted);">决策 ${(pack.active_decisions || []).length} · 记忆 ${(pack.memories || []).length} · 情景 ${(pack.episodes || []).length}</span>
+            <span>本机模拟结果</span>
+            <span class="mono" style="font-size:11px;color:var(--muted);">${[
+              ["决策", pack.active_decisions], ["记忆", pack.memories],
+              ["情景", pack.episodes], ["原文", pack.raw_evidence]
+            ].filter(([, rows]) => Array.isArray(rows)).map(([name, rows]) => name + " " + fmtNum(rows.length)).join(" · ")}</span>
           </div>
           ${(pack.active_decisions || []).slice(0, 3).map(d => {
             const rawTopic = String(d.topic || "");
@@ -2318,7 +2345,13 @@ function renderAgents() {
             </div>
           `;
           }).join("")}
-          ${!(pack.active_decisions || []).length && !(pack.memories || []).length ? `<div style="font-size:12px;color:var(--muted);">这个时段还没有可用的决策或记忆。可以切换时间范围，或到「今天」录入。</div>` : ""}
+          ${pack.rendered_markdown ? `
+            <details data-ag-fold="preview" ${folds.has("preview") ? "open" : ""}>
+              <summary>查看本次选取的内容${Number.isFinite(pack.approx_tokens) ? "（约 " + fmtNum(pack.approx_tokens) + " tokens）" : ""}</summary>
+              <pre class="code-pre" style="max-height:260px;overflow:auto;">${esc(pack.rendered_markdown)}</pre>
+            </details>` : ""}
+          ${[pack.active_decisions, pack.memories, pack.episodes, pack.raw_evidence].every(rows => Array.isArray(rows) && !rows.length)
+            ? '<p class="chub-test-note">这次没找到相关记录。换个问法，或到数据源查看收录情况。</p>' : ""}
         </div>
       ` : ""}
       ${hotPreview ? `
@@ -2334,7 +2367,6 @@ function renderAgents() {
   ` : "";
 
   const connectedCount = Number(ag.connected_count || 0);
-  const howCollapsed = _isAgentsHowCollapsed(connectedCount);
   const detectedCount = Number(
     ag.installed_count
     ?? (ovLocal && ovLocal.detected_count)
@@ -2359,72 +2391,13 @@ function renderAgents() {
   const legacyBeforeSum = legacyClients.reduce((acc, c) => acc + Number((c.token_bill && c.token_bill.startup_tokens) || 0), 0);
   const targetSlimSum = legacyClients.reduce((acc, c) => acc + Number((c.token_bill && c.token_bill.target_slim_tokens) || 50), 0);
   const afterSlimTotal = Math.max(0, totalStartupTokens - legacyBeforeSum + targetSlimSum);
-  const remoteRunning = Boolean(ovRemote && ovRemote.running);
+  const remoteRunning = !chub.overviewError && ovRemote?.running && ovRemote.tunnel_mode !== "none" && Number.isFinite(ovRemote.active_grants_count);
   const remoteGrantsCnt = Number((ovRemote && ovRemote.active_grants_count) || 0);
   const connectedClientsCount = effectiveClients.filter(c => c && c.connected).length;
 
   const skillsCount = (typeof SKILLS_CENTER_STATE !== "undefined" && SKILLS_CENTER_STATE && SKILLS_CENTER_STATE.loaded)
     ? (SKILLS_CENTER_STATE.items || []).length
-    : 4;
-  const activeChannelsCount = ((STATE.channels && Array.isArray(STATE.channels.channels)) ? STATE.channels.channels : [])
-    .filter((c) => c && Number((c.counts && c.counts.total) || 0) > 0)
-    .length;
-
-  // On-demand help panel (closed by default; triggered from header `? 工作原理` · REC-258)
-  const howDrawerHtml = howCollapsed ? "" : `
-    <section class="md-surface-card ap-card ag-how-card" aria-label="AI 如何按需使用你的记忆">
-      <div class="ag-how-head">
-        <div class="ag-how-title-wrap">
-          <span class="ag-how-title">AI 如何按需使用你的记忆</span>
-          <span class="ag-how-sub">不塞爆上下文，仅按需读取并严守私密边界</span>
-        </div>
-        <button type="button" class="ag-how-toggle" data-ag-action="toggle-how" aria-expanded="true">收起 ▴</button>
-      </div>
-      <div class="ag-how-grid">
-        <div class="ag-how-step">
-          <div class="ag-how-step-head">
-            <span class="ag-how-num" aria-hidden="true">1</span>
-            <span class="ag-how-step-title">开场先带轻量目录</span>
-          </div>
-          <div class="ag-how-step-desc">默认仅装 1 个极简本地技能（约 50 tokens，不写常驻规则、不挂重型工具清单）；无终端桌面端仅开 3 个极简按需能力，也可按项目自选轻量开场摘要。</div>
-        </div>
-        <div class="ag-how-step">
-          <div class="ag-how-step-head">
-            <span class="ag-how-num" aria-hidden="true">2</span>
-            <span class="ag-how-step-title">聊到相关再按需深查</span>
-          </div>
-          <div class="ag-how-step-desc">提到过去的项目、偏好或原话时，AI 会自动检索对应记忆，需要精确措辞时再调出原始出处。</div>
-        </div>
-        <div class="ag-how-step">
-          <div class="ag-how-step-head">
-            <span class="ag-how-num" aria-hidden="true">3</span>
-            <span class="ag-how-step-title">边聊边记，严守私密边界</span>
-          </div>
-          <div class="ag-how-step-desc">对话里说一句「记住这个」即可即时沉淀；未开启或已排除的来源绝不入库，敏感凭据自动隔离至 Vault 仅盲用。</div>
-        </div>
-      </div>
-      <div class="chub-arch-map chub-arch-map--compact" aria-label="系统结构与 Skill 位置">
-        <button type="button" class="chub-arch-node" data-chub-action="jump-sources">
-          <span class="chub-arch-step">01 · 数据来源</span>
-          <strong class="chub-arch-title">你的本地上下文</strong>
-          <span class="chub-arch-meta">${activeChannelsCount > 0 ? `${fmtNum(activeChannelsCount)} 个活跃来源` : "对话 / 网页 / 笔记 / 插件"}</span>
-        </button>
-        <span class="chub-arch-arrow" aria-hidden="true">→</span>
-        <button type="button" class="chub-arch-node is-center ${activeSubTab === "skills" ? "is-active" : ""}" data-chub-action="set-tab" data-chub-tab="skills">
-          <span class="chub-arch-step">02 · 开放规则层</span>
-          <strong class="chub-arch-title">Raw Memory · Skills (${fmtNum(skillsCount)})</strong>
-          <span class="chub-arch-meta">标准 SKILL.md · 可看可改</span>
-        </button>
-        <span class="chub-arch-arrow" aria-hidden="true">→</span>
-        <button type="button" class="chub-arch-node ${activeSubTab !== "skills" ? "is-active" : ""}" data-chub-action="set-tab" data-chub-tab="local">
-          <span class="chub-arch-step">03 · 消费端</span>
-          <strong class="chub-arch-title">本机与云端 AI 助手</strong>
-          <span class="chub-arch-meta">已接入 ${fmtNum(connectedClientsCount)} 本机${remoteGrantsCnt > 0 ? ` · ${fmtNum(remoteGrantsCnt)} 云端` : ""}</span>
-        </button>
-      </div>
-    </section>
-  `;
-
+    : null;
   const slimTipTitle = `有 ${fmtNum(legacy4LayerCount)} 款客户端使用旧版多文件配置（合计约 ~${_fmtTokShort(totalStartupTokens)} tokens${totalStartupTokens > afterSlimTotal && legacyBeforeSum > targetSlimSum ? `，可降至 ~${_fmtTokShort(afterSlimTotal)} tokens` : ""}），点击一键切换轻量模式`;
   const slimTipHtml = (!isLocalPaused && legacy4LayerCount > 0 && !STATE.agentsSlimTipDismissed) ? `
     <div class="chub-slim-tip chub-slim-tip--inline" role="note" aria-label="轻量模式优化建议" title="${esc(slimTipTitle)}">
@@ -2462,9 +2435,9 @@ function renderAgents() {
   const headActionHtml = `
     <button
       type="button"
-      class="md-btn md-btn--text md-btn--compact chub-how-trigger ${howCollapsed ? "" : "is-open"}"
+      class="md-btn md-btn--text md-btn--compact chub-how-trigger"
       data-ag-action="toggle-how"
-      aria-expanded="${howCollapsed ? "false" : "true"}"
+      aria-haspopup="dialog"
       title="查看 AI 如何按需读取你的记忆"
     >? 工作原理</button>
     ${pauseSwitchHtml}
@@ -2490,9 +2463,7 @@ function renderAgents() {
         : pendingDetectedCount ? "一键接入全部" : "没有可接入的客户端"));
 
   const tabPurpose = {
-    remote: "单独授权云端助手，管理可读范围和撤销权限。",
-    portable: "生成一次性简报，预览后手动带到其他会话。",
-    skills: "管理助手可用的技能和说明。安装技能不会自动授权访问资料。"
+    skills: "安装技能不会自动授权访问资料。"
   };
   const tabBarHtml = `
     <div class="chub-tab-bar chub-tab-bar--unified">
@@ -2501,13 +2472,10 @@ function renderAgents() {
           本机 Agent
         </button>
         <button type="button" class="md-seg-btn ${activeSubTab === "remote" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "remote" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="remote">
-          云端 Agent${remoteRunning ? ` · ${fmtNum(remoteGrantsCnt)}` : ""}
-        </button>
-        <button type="button" class="md-seg-btn ${activeSubTab === "portable" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "portable" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="portable">
-          一次性简报
+          云端 Agent${remoteRunning ? ` · 授权 ${fmtNum(remoteGrantsCnt)}` : ""}
         </button>
         <button type="button" class="md-seg-btn ${activeSubTab === "skills" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "skills" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="skills">
-          Skills (${fmtNum(skillsCount)})
+          Skills${skillsCount === null ? "" : ` (${fmtNum(skillsCount)})`}
         </button>
       </div>
       ${activeSubTab === "local" && !chub.localLoadError ? `
@@ -2516,6 +2484,7 @@ function renderAgents() {
         <div class="chub-local-acts" id="agLocalActions" ${chub.moreLocal ? "" : "hidden"}>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="refresh-overview">重新检测</button>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="open-memory-import">导入已有记忆</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="set-tab" data-chub-tab="portable">复制一次性简报</button>
           ${slimTipHtml}
           ${!hasNoClients ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="install-all-local"
             ${bulkBtnDisabled ? "disabled" : ""}>${bulkBtnLabel}</button>` : ""}
@@ -2531,13 +2500,13 @@ function renderAgents() {
     <div class="agent-grid ag-local">
     ${pausedNoticeHtml}
     <div class="chub-local-scope-note">
-      <div class="ag-scope-explainer" role="note">按本机客户端配置，同一配置下的新会话可按需使用。无需逐个项目或会话接入，项目的信任设置仍可能限制调用。</div>
-      <strong>手动连接本机助手后，它可以按需读取授权内容，也可能将内容发送给模型服务。</strong>
+      <div class="ag-scope-explainer" role="note">按本机客户端配置，无需逐个项目或会话接入。项目的信任设置仍可能限制调用。</div>
+      <strong>手动连接本机助手后，它会按提问选取授权片段，可能发送给模型服务。</strong>
       <details data-ag-fold="scope" ${folds.has("scope") ? "open" : ""}>
         <summary>访问范围与验证</summary>
-        <p>先点「验证连接」，按客户端提示重启或新开会话，再问「${esc(_agentTrialQuestion)}」。在会话里查看工具调用和返回的依据。</p>
+        <p>在新会话中试问一件你记得的事。先看有没有调用 Raw Memory，再核对时间和原文。</p>
         <p>默认范围为记忆 · 知识库 · Vault T1。已接入的客户端可在「详情」中管理，云端需要单独授权。</p>
-        <p>「测试连接」仅检查本机 MCP 服务。「验证连接」会核对单个客户端的配置并读取隔离样例。请在客户端新会话中确认实际调用。</p>
+        <p>「测试连接」仅检查本机 MCP 服务。「验证连接」会核对客户端配置并读取隔离样例。</p>
       </details>
     </div>
     ${hasNoClients ? `<div class="ag-empty" role="status">尚未检测到本机助手。请先安装并打开客户端，然后重新检测。
@@ -2561,7 +2530,7 @@ function renderAgents() {
         ${briefTest ? "" : `<input id="agentPreviewQuery" type="text" aria-label="模拟提问" value="${esc(STATE.agentsPreviewQuery || "")}" placeholder="输入模拟提问，或留空预览近期上下文" ${testBlocked ? "disabled" : ""} />`}
         <button type="button" class="md-btn md-btn--tonal" ${testBlocked ? "disabled" : ""} data-ag-action="run-handshake">${STATE.agentsTesting ? "测试中…" : briefTest ? "检查只读工具" : "预览上下文"}</button>
       </div>
-      <div class="chub-test-note">${briefTest ? "仅检查本机服务的工具与资源，不读取简报。更改配置后，请重启客户端。" : "预览仅在本机生成。测试成功后，还需在客户端验证实际调用。"}</div>
+      <div class="chub-test-note">${briefTest ? "仅检查本机服务的工具与资源，不读取简报。更改配置后，请重启客户端。" : "本机按问题选取片段，不会一次读完整个资料库。实际调用请在客户端确认。"}</div>
       ${testResultHtml}
     </section>
 
@@ -2599,7 +2568,7 @@ function renderAgents() {
   const tabBodyHtml = activeSubTab === "skills"
     ? (typeof renderSkillsCenterTabHtml === "function" ? renderSkillsCenterTabHtml() : "")
     : (activeSubTab === "remote"
-      ? _renderRemoteAgentsTabHtml(chub)
+      ? _renderRemoteAgentsTabHtml(chub, folds)
       : (activeSubTab === "portable" ? _renderPortableBriefTabHtml(chub) : localTabBodyHtml));
 
   el.innerHTML = `
@@ -2613,9 +2582,9 @@ function renderAgents() {
       </div>
     </div>
 
-    ${howDrawerHtml}
-
-    ${tabBarHtml}
+    ${activeSubTab === "portable"
+      ? '<button type="button" class="md-btn md-btn--text" data-chub-action="set-tab" data-chub-tab="local">返回本机 Agent</button>'
+      : tabBarHtml}
 
     ${tabBodyHtml}
 
@@ -4470,31 +4439,8 @@ function promoteSelectedConnectorFeed(targetId, surface) {
   return promoteConnectorFeedToMemory(title, body, kind, refs);
 }
 
-// ==================== Global ⌘K Floating Command & Memory Palette ====================
-let _cmdkTimer = null;
+// Command search helpers. The Workbench no longer mounts the global palette (REC-365).
 let _cmdkReqSeq = 0;
-function openCmdK() {
-  if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE && ONBOARDING_STATE.open) return;
-  STATE.cmdkOpen = true;
-  const modal = document.getElementById("cmdkModal");
-  if (modal) modal.classList.remove("hidden");
-  const inp = document.getElementById("cmdkInput");
-  if (inp) { inp.value = STATE.cmdkQuery; setTimeout(() => inp.focus(), 10); }
-  fetchCmdK(STATE.cmdkQuery);
-}
-
-function closeCmdK() {
-  STATE.cmdkOpen = false;
-  const modal = document.getElementById("cmdkModal");
-  if (modal) modal.classList.add("hidden");
-}
-
-function onCmdKInput(val) {
-  STATE.cmdkQuery = val;
-  clearTimeout(_cmdkTimer);
-  _cmdkTimer = setTimeout(() => fetchCmdK(val), 120);
-}
-
 async function fetchCmdK(q) {
   const seq = ++_cmdkReqSeq;
   if (_cmdkAbortCtrl) {
@@ -4531,7 +4477,6 @@ function selectCmdK(idx, scrollRow) {
 function jumpCmdK(idx) {
   const it = STATE.cmdkItems[idx];
   if (!it) return;
-  closeCmdK();
   const topTabs = new Set(["today", "memory", "vault", "profiles", "agents", "plugins", "debug"]);
   if (it.nav === "memory" && it.id && typeof navigateToMemoryItem === "function") {
     const artKind = it.artifact_type
@@ -4636,41 +4581,3 @@ function renderCmdK() {
     </div>
   `;
 }
-
-document.addEventListener("keydown", (ev) => {
-  const obOpen = typeof ONBOARDING_STATE !== "undefined" && Boolean(ONBOARDING_STATE && ONBOARDING_STATE.open);
-  if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
-    ev.preventDefault();
-    if (obOpen) return;
-    if (STATE.cmdkOpen) closeCmdK(); else openCmdK();
-  } else if (!STATE.cmdkOpen) {
-    return;
-  } else if (ev.key === "Escape") {
-    ev.preventDefault();
-    ev.stopImmediatePropagation();
-    closeCmdK();
-  } else if (ev.key === "ArrowDown") {
-    ev.preventDefault();
-    selectCmdK((STATE.cmdkSelectedIdx || 0) + 1, true);
-  } else if (ev.key === "ArrowUp") {
-    ev.preventDefault();
-    selectCmdK((STATE.cmdkSelectedIdx || 0) - 1, true);
-  } else if (ev.key === "Enter" && !ev.isComposing) {
-    ev.preventDefault();
-    if (ev.metaKey || ev.ctrlKey || ev.shiftKey) {
-      copyCmdKForAgent(STATE.cmdkSelectedIdx || 0);
-    } else {
-      jumpCmdK(STATE.cmdkSelectedIdx || 0);
-    }
-  } else if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "c") {
-    const selText = typeof window !== "undefined" && window.getSelection ? String(window.getSelection() || "") : "";
-    const activeEl = document.activeElement;
-    const isInputSelection = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA")
-      && activeEl.selectionStart !== activeEl.selectionEnd;
-    if (!selText && !isInputSelection) {
-      ev.preventDefault();
-      copyCmdKForAgent(STATE.cmdkSelectedIdx || 0);
-    }
-  }
-});
-

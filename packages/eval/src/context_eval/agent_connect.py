@@ -4426,7 +4426,7 @@ def preview_agent_context_pack(
     project: str | None = None,
     workbench_url: str = "http://127.0.0.1:8765",
 ) -> dict[str, Any]:
-    """Return the exact privacy-filtered Context Pack (~1000 tokens) and hot index preview an Agent receives."""
+    """Simulate a scoped local pack and index. A client may use a different query, tool or budget."""
     pack = store.get_context_pack(
         query=(query or "").strip() or None,
         project=(project or "").strip() or None,

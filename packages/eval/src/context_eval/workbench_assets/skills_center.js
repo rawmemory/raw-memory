@@ -9,6 +9,9 @@ const SKILLS_CENTER_STATE = {
   query: "",
   mode: "preview", // "preview" | "edit" | "create"
   draftMarkdown: "",
+  editingItem: null,
+  loadError: false,
+  editError: "",
   saving: false,
   syncing: false,
   createSlug: "",
@@ -97,6 +100,7 @@ async function _skcCopyText(text, successMsg) {
 }
 
 let _skcLoadSeq = 0;
+let _skcImportSeq = 0;
 let _skcLoadAbortCtrl = null;
 
 async function _skcFetchJson(url, opts) {
@@ -146,18 +150,21 @@ async function loadSkillsLibrary(force = false) {
   try {
     const data = await _skcFetchJson("/api/v1/skills", ctrl ? { signal: ctrl.signal } : {});
     if (seq !== _skcLoadSeq) return SKILLS_CENTER_STATE.items;
-    SKILLS_CENTER_STATE.items = Array.isArray(data.items) ? data.items : [];
+    if (data?.ok === false || !Array.isArray(data?.items)) throw new Error("无法读取技能列表");
+    SKILLS_CENTER_STATE.loadError = false;
+    SKILLS_CENTER_STATE.items = data.items;
     SKILLS_CENTER_STATE.skillsDir = String(data.skills_dir || "");
     SKILLS_CENTER_STATE.connectedClients = Array.isArray(data.connected_clients) ? data.connected_clients : [];
     SKILLS_CENTER_STATE.loaded = true;
     if (
-      SKILLS_CENTER_STATE.items.length
+      SKILLS_CENTER_STATE.mode !== "edit" && SKILLS_CENTER_STATE.items.length
       && !SKILLS_CENTER_STATE.items.some((x) => x && x.id === SKILLS_CENTER_STATE.selectedId)
     ) {
       SKILLS_CENTER_STATE.selectedId = SKILLS_CENTER_STATE.items[0].id;
     }
   } catch (err) {
     if ((err && err.name === "AbortError") || seq !== _skcLoadSeq) return SKILLS_CENTER_STATE.items;
+    SKILLS_CENTER_STATE.loadError = true;
     if (force) showToast("加载 Skills 列表失败：" + _skcErrDetail(err, "加载失败"));
   } finally {
     if (seq === _skcLoadSeq) {
@@ -177,7 +184,7 @@ async function loadSkillsLibrary(force = false) {
 function openSkillsCenter(skillId) {
   const chub = typeof _getChubState === "function" ? _getChubState() : null;
   if (chub) chub.tab = "skills";
-  if (skillId) {
+  if (skillId && SKILLS_CENTER_STATE.mode === "preview") {
     SKILLS_CENTER_STATE.selectedId = String(skillId);
     SKILLS_CENTER_STATE.mode = "preview";
   }
@@ -193,6 +200,7 @@ function openSkillsCenter(skillId) {
 }
 
 function _getSelectedSkillItem() {
+  if (SKILLS_CENTER_STATE.mode === "edit") return SKILLS_CENTER_STATE.editingItem;
   const list = SKILLS_CENTER_STATE.items || [];
   return list.find((x) => x && x.id === SKILLS_CENTER_STATE.selectedId) || list[0] || null;
 }
@@ -403,7 +411,7 @@ function renderSkillMarkdownSafe(markdownBody) {
 }
 
 async function _saveEditedSkill() {
-  if (SKILLS_CENTER_STATE.saving) return;
+  if (SKILLS_CENTER_STATE.saving || SKILLS_CENTER_STATE.mode !== "edit") return;
   const item = _getSelectedSkillItem();
   if (!item) return;
   const ta = document.getElementById("skc_edit_ta");
@@ -412,17 +420,19 @@ async function _saveEditedSkill() {
     showToast("Skill 内容过短（至少 10 个字符）");
     return;
   }
-  SKILLS_CENTER_STATE.draftMarkdown = md;
+  SKILLS_CENTER_STATE.editError = "";
   SKILLS_CENTER_STATE.saving = true;
   if (typeof renderAgents === "function") renderAgents();
   try {
     const data = await _skcFetchJson(`/api/v1/skills/${encodeURIComponent(item.id)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ markdown: md }),
+      body: JSON.stringify({ markdown: md, expected_markdown: item.raw_markdown }),
     });
     SKILLS_CENTER_STATE.mode = "preview";
-    showToast(`已保存 ${item.id}/SKILL.md，新规则立即生效`);
+    SKILLS_CENTER_STATE.editingItem = null;
+    SKILLS_CENTER_STATE.draftMarkdown = "";
+    showToast(`已保存到本机 · ${item.id}/SKILL.md`);
     if (item.id === "context-curator") {
       const freshMd = String((data && data.skill && data.skill.raw_markdown) || md);
       if (typeof DREAM_CTRL_STATE !== "undefined" && DREAM_CTRL_STATE) {
@@ -439,7 +449,7 @@ async function _saveEditedSkill() {
         : Promise.resolve(),
     ]);
   } catch (err) {
-    showToast("保存失败：" + _skcErrDetail(err, "保存失败"));
+    SKILLS_CENTER_STATE.editError = _skcErrDetail(err, "保存失败");
   } finally {
     SKILLS_CENTER_STATE.saving = false;
     if (typeof renderAgents === "function") renderAgents();
@@ -578,28 +588,37 @@ async function _syncAllSkillsToAgents() {
 
 function handleSkillsCenterClick(actBtn) {
   const act = actBtn.dataset.skcAction || "";
+  if (["select-skill", "start-create"].includes(act) && SKILLS_CENTER_STATE.mode !== "preview") return;
   if (act === "select-skill") {
     const sid = actBtn.dataset.skillId || "";
     if (sid) {
       SKILLS_CENTER_STATE.selectedId = sid;
       SKILLS_CENTER_STATE.mode = "preview";
       if (typeof renderAgents === "function") renderAgents();
+      document.querySelector(".skc-rail-row.on")?.focus({preventScroll: true});
+      if (window.matchMedia?.("(max-width: 900px)").matches) {
+        document.querySelector(".skc-doc-pane")?.scrollIntoView?.({block:"start"});
+      }
     }
   } else if (act === "set-mode") {
     const nextMode = actBtn.dataset.mode || "preview";
     const item = _getSelectedSkillItem();
-    if (nextMode === "edit" && item) {
-      SKILLS_CENTER_STATE.draftMarkdown = String(item.raw_markdown || "");
-    }
+    if (SKILLS_CENTER_STATE.saving) return;
+    SKILLS_CENTER_STATE.editError = "";
+    SKILLS_CENTER_STATE.editingItem = nextMode === "edit" ? item : null;
+    SKILLS_CENTER_STATE.draftMarkdown = String(SKILLS_CENTER_STATE.editingItem?.raw_markdown || "");
     SKILLS_CENTER_STATE.mode = nextMode;
     if (typeof renderAgents === "function") renderAgents();
+    document.querySelector(nextMode === "edit" ? "#skc_edit_ta" : '.skc-doc-bar [data-mode="edit"]')?.focus();
   } else if (act === "start-create") {
     SKILLS_CENTER_STATE.mode = "create";
     if (!SKILLS_CENTER_STATE.createMarkdown) {
       SKILLS_CENTER_STATE.createMarkdown = _NEW_SKILL_STARTER;
     }
     if (typeof renderAgents === "function") renderAgents();
+    document.getElementById("skc_create_slug")?.focus();
   } else if (act === "cancel-create") {
+    _skcImportSeq++;
     SKILLS_CENTER_STATE.mode = "preview";
     SKILLS_CENTER_STATE.createSlug = "";
     SKILLS_CENTER_STATE.createSlugDirty = false;
@@ -670,8 +689,12 @@ function handleSkillsCenterInput(el) {
 function handleSkillsCenterFileChange(inputEl) {
   const file = inputEl && inputEl.files && inputEl.files[0];
   if (!file) return;
+  const seq = ++_skcImportSeq;
+  const draft = SKILLS_CENTER_STATE.createMarkdown;
   const reader = new FileReader();
   reader.onload = () => {
+    if (seq !== _skcImportSeq || SKILLS_CENTER_STATE.mode !== "create"
+        || SKILLS_CENTER_STATE.saving || draft !== SKILLS_CENTER_STATE.createMarkdown) return;
     const text = String(reader.result || "");
     SKILLS_CENTER_STATE.createMarkdown = text;
     if (!SKILLS_CENTER_STATE.createSlugDirty || !SKILLS_CENTER_STATE.createSlug) {
@@ -691,21 +714,25 @@ function handleSkillsCenterFileChange(inputEl) {
       }
       SKILLS_CENTER_STATE.createSlugDirty = false;
     }
-    SKILLS_CENTER_STATE.mode = "create";
     showToast(`已载入 ${file.name}，确认后点击「保存并添加」即可`);
     if (typeof renderAgents === "function") renderAgents();
+  };
+  reader.onerror = () => {
+    if (seq === _skcImportSeq && SKILLS_CENTER_STATE.mode === "create") showToast("文件读取失败，原草稿已保留");
   };
   reader.readAsText(file, "utf-8");
   try { inputEl.value = ""; } catch (_) {}
 }
 
 function renderSkillsCenterTabHtml() {
-  if (!SKILLS_CENTER_STATE.loaded && !SKILLS_CENTER_STATE.loading) {
+  if (!SKILLS_CENTER_STATE.loaded && !SKILLS_CENTER_STATE.loading && !SKILLS_CENTER_STATE.loadError) {
     loadSkillsLibrary(false);
   }
   const allItems = SKILLS_CENTER_STATE.items || [];
+  const stale = SKILLS_CENTER_STATE.loadError;
+  const retry = '<div class="ag-empty" role="alert">无法更新技能列表，请刷新重试。</div>';
   if (!SKILLS_CENTER_STATE.loaded && !allItems.length) {
-    return `<div class="empty md-surface-card">正在加载本地 Skills 规范库…</div>`;
+    return stale ? retry : '<div class="empty md-surface-card" role="status">正在加载技能…</div>';
   }
 
   const q = String(SKILLS_CENTER_STATE.query || "").trim().toLowerCase();
@@ -722,26 +749,13 @@ function renderSkillsCenterTabHtml() {
 
   const renderRailRow = (sk) => {
     const isSel = mode !== "create" && selected && selected.id === sk.id;
-    const syncedN = Array.isArray(sk.synced_clients) ? sk.synced_clients.length : 0;
-    let badgeHtml = `<span class="skc-row-badge">内置</span>`;
-    if (sk.kind === "custom") {
-      badgeHtml = `<span class="skc-row-badge is-blue">自定义</span>`;
-    } else if (sk.is_user_override) {
-      badgeHtml = `<span class="skc-row-badge is-ok">已自定义</span>`;
-    } else if (syncedN > 0) {
-      badgeHtml = `<span class="skc-row-badge is-ok">已同步 ${syncedN} AI</span>`;
-    } else if (sk.id === "context-curator") {
-      badgeHtml = `<span class="skc-row-badge is-ok">生效中</span>`;
-    }
+    const title = sk.title || sk.name || sk.id;
     return `
-      <button type="button" class="skc-rail-row ${isSel ? "on" : ""}" data-skc-action="select-skill" data-skill-id="${esc(sk.id)}">
-        <div class="skc-rr-top">
-          <span class="skc-rr-name">${esc(sk.id)}</span>
-          ${badgeHtml}
-        </div>
-        <div class="skc-rr-sub">${esc(sk.summary || sk.description || "")}</div>
-      </button>
-    `;
+      <button type="button" class="skc-rail-row ${isSel ? "on" : ""}" data-skc-action="select-skill"
+        data-skill-id="${esc(sk.id)}" aria-pressed="${Boolean(isSel)}" ${mode !== "preview" || SKILLS_CENTER_STATE.saving ? "disabled" : ""}>
+        <span class="skc-rr-name">${esc(title)}</span>
+        <span class="skc-rr-sub" title="${esc(sk.summary || "")}">${esc(title !== sk.id ? sk.id : sk.summary || sk.description || "")}</span>
+      </button>`;
   };
 
   let rightPaneHtml = "";
@@ -750,32 +764,28 @@ function renderSkillsCenterTabHtml() {
       <div class="skc-doc-bar">
         <div class="skc-doc-crumb">
           <strong class="skc-doc-filename is-create-title">新建 / 导入自定义 Skill</strong>
-          <span class="chip">标准 SKILL.md · 不限来源</span>
         </div>
         <div class="skc-doc-actions">
           <input id="skc_import_file" type="file" accept=".md,.markdown,.txt" class="hidden" data-skc-file="import" />
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="pick-import-file">导入本地 .md 文件</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="pick-import-file" ${SKILLS_CENTER_STATE.saving ? "disabled" : ""}>导入本地 .md 文件</button>
         </div>
-      </div>
-      <div class="skc-portable-strip">
-        <span>支持导入 skills.sh、cursor.directory、Claude Skills 或自写任意 <code>SKILL.md</code>。</span>
       </div>
       <div class="skc-create-body">
         <div class="skc-create-slug-row">
-          <label for="skc_create_slug">Skill 英文标识（可选，留空自动读取顶部配置说明里的 <code>name</code>）</label>
-          <input id="skc_create_slug" type="text" data-skc-input="create-slug" value="${esc(SKILLS_CENTER_STATE.createSlug || "")}" placeholder="例如：weekly-product-digest" />
+          <label for="skc_create_slug">英文标识（留空使用 <code>name</code>）</label>
+          <input id="skc_create_slug" type="text" ${SKILLS_CENTER_STATE.saving ? "readonly" : ""} data-skc-input="create-slug" value="${esc(SKILLS_CENTER_STATE.createSlug || "")}" placeholder="例如：weekly-product-digest" />
         </div>
         <div class="skc-editor-box">
           <div class="skc-ed-bar">
-            <span>Markdown 原文（含顶部配置说明（可选），保存前自动校验）</span>
+            <span>Markdown 原文</span>
             <span class="mono">skills/&lt;name&gt;/SKILL.md</span>
           </div>
-          <textarea id="skc_create_ta" class="skc-editor-ta" data-skc-input="create-md" spellcheck="false">${esc(SKILLS_CENTER_STATE.createMarkdown ?? _NEW_SKILL_STARTER)}</textarea>
+          <textarea id="skc_create_ta" aria-label="技能内容" ${SKILLS_CENTER_STATE.saving ? "readonly" : ""} class="skc-editor-ta" data-skc-input="create-md" spellcheck="false">${esc(SKILLS_CENTER_STATE.createMarkdown ?? _NEW_SKILL_STARTER)}</textarea>
         </div>
         <div class="skc-edit-foot">
-          <div class="skc-muted-lbl">保存后立即归档至本机 <code>skills/</code> 目录，可随时复制到任意 AI 工具</div>
+          <div class="skc-muted-lbl">仅保存到本机</div>
           <div style="display:flex;gap:8px;">
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="cancel-create">取消</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="cancel-create" ${SKILLS_CENTER_STATE.saving ? "disabled" : ""}>取消</button>
             <button type="button" class="md-btn md-btn--filled md-btn--compact" data-skc-action="create-save" ${SKILLS_CENTER_STATE.saving ? "disabled" : ""}>${SKILLS_CENTER_STATE.saving ? "保存中…" : "保存并添加"}</button>
           </div>
         </div>
@@ -783,7 +793,8 @@ function renderSkillsCenterTabHtml() {
     `;
   } else if (selected) {
     const syncedList = Array.isArray(selected.synced_clients) ? selected.synced_clients : [];
-    const syncedNames = syncedList.map((c) => c.name).filter(Boolean).join(" · ");
+    const syncedNames = syncedList.filter(c => c?.name)
+      .map(c => c.up_to_date === false ? `${c.name}（待更新）` : c.name).join("、");
     const props = Array.isArray(selected.frontmatter_props) ? selected.frontmatter_props : [];
     const mdHtml = mode === "preview" ? renderSkillMarkdownSafe(selected.body_markdown || selected.raw_markdown || "") : "";
 
@@ -791,80 +802,62 @@ function renderSkillsCenterTabHtml() {
       <div class="skc-doc-bar">
         <div class="skc-doc-crumb">
           <span class="skc-doc-filename" title="${esc(selected.id)}/SKILL.md">${esc(selected.id)}/SKILL.md</span>
-          ${selected.version ? `<span class="chip ok">v${esc(selected.version)}</span>` : ""}
-          <span class="chip">${selected.kind === "custom" ? "自定义" : (selected.is_user_override ? "已自定义" : "内置")}</span>
         </div>
         <div class="skc-doc-actions">
-          <div class="md-seg" role="tablist" aria-label="Skill 视图模式">
-            <button type="button" class="md-seg-btn ${mode === "preview" ? "on" : ""}" data-skc-action="set-mode" data-mode="preview">预览</button>
-            <button type="button" class="md-seg-btn ${mode === "edit" ? "on" : ""}" data-skc-action="set-mode" data-mode="edit">编辑</button>
-          </div>
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="download-md">下载 .md</button>
-          <button type="button" class="md-btn md-btn--filled md-btn--compact" data-skc-action="copy-markdown">复制 Markdown</button>
+          ${mode === "edit" ? `
+            <button type="button" class="md-btn md-btn--text md-btn--compact" data-skc-action="set-mode" data-mode="preview" ${SKILLS_CENTER_STATE.saving ? "disabled" : ""}>取消</button>
+            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-skc-action="save-edit" ${SKILLS_CENTER_STATE.saving ? "disabled" : ""}>${SKILLS_CENTER_STATE.saving ? "保存中…" : "保存修改"}</button>
+          ` : `
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="set-mode" data-mode="edit" ${stale || SKILLS_CENTER_STATE.saving ? "disabled" : ""}>编辑</button>
+            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-skc-action="copy-markdown">复制 Markdown</button>
+          `}
         </div>
       </div>
-
-      <div class="skc-portable-strip">
-        <div class="skc-ps-left">
-          <span>本地文件</span>
-          <code class="skc-ps-path" title="${esc(selected.source_path || selected.rel_path || `skills/${selected.id}/SKILL.md`)}">${esc(selected.rel_path || `skills/${selected.id}/SKILL.md`)}</code>
-          <button type="button" class="skc-text-link" data-skc-action="copy-path">复制路径</button>
-        </div>
-        <div class="skc-ps-right">
-          ${selected.kind === "custom"
-            ? `<span class="skc-muted-lbl">可复制到任意 AI</span>`
-            : `${syncedNames
-              ? `<span class="skc-synced-lbl" title="已同步：${esc(syncedNames)}">已同步 ${esc(syncedNames)}</span>`
-              : `<span class="skc-muted-lbl">可复制到任意 AI</span>`}
-              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="sync-agents" ${SKILLS_CENTER_STATE.syncing ? "disabled" : ""}>${SKILLS_CENTER_STATE.syncing ? "同步中…" : "同步到 AI"}</button>`}
-        </div>
-      </div>
-
       ${mode === "edit" ? `
         <div class="skc-create-body">
+          ${SKILLS_CENTER_STATE.editError ? `<div class="chub-err-note" role="alert">${esc(SKILLS_CENTER_STATE.editError)}</div>` : ""}
           <div class="skc-editor-box">
-            <div class="skc-ed-bar">
-              <span>编辑 Markdown 原文（含顶部配置说明（可选），保存后立即生效）</span>
-              <span class="mono">${esc(selected.rel_path || "")}</span>
-            </div>
-            <textarea id="skc_edit_ta" class="skc-editor-ta" data-skc-input="edit-md" spellcheck="false">${esc(SKILLS_CENTER_STATE.draftMarkdown ?? selected.raw_markdown ?? "")}</textarea>
-          </div>
-          <div class="skc-edit-foot">
-            <div>
-              ${selected.can_reset ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="reset-skill" ${SKILLS_CENTER_STATE.saving ? "disabled" : ""}>恢复系统默认</button>` : ""}
-              ${selected.can_delete ? `<button type="button" class="md-btn md-btn--danger md-btn--compact" data-skc-action="delete-skill" ${SKILLS_CENTER_STATE.saving ? "disabled" : ""}>删除此自定义 Skill</button>` : ""}
-            </div>
-            <div style="display:flex;gap:8px;">
-              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="set-mode" data-mode="preview">取消</button>
-              <button type="button" class="md-btn md-btn--filled md-btn--compact" data-skc-action="save-edit" ${SKILLS_CENTER_STATE.saving ? "disabled" : ""}>${SKILLS_CENTER_STATE.saving ? "保存中…" : "保存修改"}</button>
-            </div>
+            <textarea id="skc_edit_ta" aria-label="编辑技能原文" class="skc-editor-ta" data-skc-input="edit-md"
+              ${SKILLS_CENTER_STATE.saving ? "readonly" : ""} spellcheck="false">${esc(SKILLS_CENTER_STATE.draftMarkdown)}</textarea>
           </div>
         </div>
       ` : `
         <div class="skc-md-scroll">
           <div class="skc-md-inner">
-            ${props.length ? `
-              <div class="skc-fm-table" aria-label="Skill 元信息">
-                ${props.map((p) => {
-                  const isLightDefault = (
-                    (!selected.model_policy || selected.model_policy.default_route !== "strong")
-                    && !String(p.value || "").includes("主力档优先")
-                    && !(
-                      typeof DREAM_CTRL_STATE !== "undefined"
-                      && DREAM_CTRL_STATE
-                      && DREAM_CTRL_STATE.data
-                      && DREAM_CTRL_STATE.data.config
-                      && DREAM_CTRL_STATE.data.config.model_tier === "standard"
-                    )
-                  );
-                  const showLightSuffix = p.key === "model_policy" && Boolean(selected.resolved_lightweight_model) && isLightDefault;
-                  return `
-                  <span class="skc-fm-k">${esc(_skcFrontmatterKeyLabel(p.key))}</span>
-                  <span class="skc-fm-v">${_renderInlineMarkdownSafe(p.value)}${showLightSuffix ? `（当前自动匹配 <code class="skc-inline-code">${esc(selected.resolved_lightweight_model)}</code>）` : ""}</span>
-                `;
-                }).join("")}
+            <details class="skc-file-details">
+              <summary>文件与操作${syncedNames ? ` · 已安装于 ${esc(syncedNames)}` : ""}</summary>
+              <div class="skc-file-ops">
+                <code>${esc(selected.rel_path || `skills/${selected.id}/SKILL.md`)}</code>
+                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="copy-path">复制文件路径</button>
+                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="copy-skills-dir">复制目录</button>
+                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="download-md">下载 .md</button>
+                ${selected.kind !== "custom" ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="sync-agents" ${stale || SKILLS_CENTER_STATE.syncing ? "disabled" : ""}>${SKILLS_CENTER_STATE.syncing ? "同步中…" : "同步内置技能到已接入助手"}</button>` : ""}
+                ${selected.can_reset ? `<button type="button" class="md-btn md-btn--danger md-btn--compact" data-skc-action="reset-skill" ${stale || SKILLS_CENTER_STATE.saving ? "disabled" : ""}>恢复系统默认</button>` : ""}
+                ${selected.can_delete ? `<button type="button" class="md-btn md-btn--danger md-btn--compact" data-skc-action="delete-skill" ${stale || SKILLS_CENTER_STATE.saving ? "disabled" : ""}>删除此技能</button>` : ""}
               </div>
-            ` : ""}
+              ${props.length ? `
+                <div class="skc-fm-table" aria-label="Skill 元信息">
+                  ${props.map((p) => {
+                    const isLightDefault = (
+                      (!selected.model_policy || selected.model_policy.default_route !== "strong")
+                      && !String(p.value || "").includes("主力档优先")
+                      && !(
+                        typeof DREAM_CTRL_STATE !== "undefined"
+                        && DREAM_CTRL_STATE
+                        && DREAM_CTRL_STATE.data
+                        && DREAM_CTRL_STATE.data.config
+                        && DREAM_CTRL_STATE.data.config.model_tier === "standard"
+                      )
+                    );
+                    const showLightSuffix = p.key === "model_policy" && Boolean(selected.resolved_lightweight_model) && isLightDefault;
+                    return `
+                    <span class="skc-fm-k">${esc(_skcFrontmatterKeyLabel(p.key))}</span>
+                    <span class="skc-fm-v">${_renderInlineMarkdownSafe(p.value)}${showLightSuffix ? `（当前自动匹配 <code class="skc-inline-code">${esc(selected.resolved_lightweight_model)}</code>）` : ""}</span>
+                  `;
+                  }).join("")}
+                </div>
+              ` : ""}
+            </details>
             <article class="skc-md-prose">${mdHtml}</article>
           </div>
         </div>
@@ -875,26 +868,19 @@ function renderSkillsCenterTabHtml() {
   }
 
   return `
-    <section class="skc-shell" aria-label="Skills 开放规范库">
+    ${stale ? retry : ""}
+    <section class="skc-shell" aria-label="技能库">
       <aside class="skc-rail">
         <div class="skc-rail-top">
           <div class="skc-rail-head">
-            <strong class="skc-rail-title">Skills (${fmtNum(allItems.length)})</strong>
-            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-skc-action="start-create">+ 新建 / 导入</button>
+            <input type="search" ${mode === "preview" ? "" : "disabled"} aria-label="搜索技能" class="skc-rail-search" data-skc-input="search" value="${esc(SKILLS_CENTER_STATE.query || "")}" placeholder="搜索技能" />
+            <button type="button" class="md-btn md-btn--text md-btn--compact" data-skc-action="start-create" ${mode !== "preview" || stale || SKILLS_CENTER_STATE.saving ? "disabled" : ""}>+ 新建 / 导入</button>
           </div>
-          <input type="search" class="skc-rail-search" data-skc-input="search" value="${esc(SKILLS_CENTER_STATE.query || "")}" placeholder="搜索 Skill 名称或用途…" />
         </div>
         <div class="skc-rail-list">
-          <div class="skc-rail-sec"><span>Raw Memory 内置（可复制 / 可改写）</span><span>${builtins.length}</span></div>
-          ${builtins.length ? builtins.map(renderRailRow).join("") : `<div class="skc-rail-empty">无匹配的内置 Skill</div>`}
-          <div class="skc-rail-sec" style="margin-top:10px;"><span>我的自定义 Skill（不限来源）</span><span>${customs.length}</span></div>
-          ${customs.length
-            ? customs.map(renderRailRow).join("")
-            : `<button type="button" class="skc-rail-add-empty" data-skc-action="start-create">+ 粘贴或导入外部 SKILL.md</button>`}
-        </div>
-        <div class="skc-rail-foot">
-          <span>开放标准 · SKILL.md</span>
-          <button type="button" class="skc-text-link" data-skc-action="copy-skills-dir">复制目录</button>
+          ${builtins.length ? `<div class="skc-rail-sec">内置</div>${builtins.map(renderRailRow).join("")}` : ""}
+          ${customs.length ? `<div class="skc-rail-sec">我的技能</div>${customs.map(renderRailRow).join("")}` : ""}
+          ${!filtered.length ? `<div class="skc-rail-empty">${q ? "没有匹配的技能" : "暂无技能"}</div>` : ""}
         </div>
       </aside>
       <div class="skc-doc-pane">${rightPaneHtml}</div>

@@ -2862,6 +2862,10 @@ def build_mcp_server(
         confirmed/acknowledged/decision). Optional owner (self/agent/other/unknown),
         exact substrings of quote for title, deliverable, next_step, due, trigger,
         acceptance. supporting and contradicting are arrays of other evidence pins.
+        Separate ability, routine, quotes, suggestions and questions from commitments.
+        Do not infer appointments from invitations or deadlines from link expiry.
+        Match project, deliverable and owner across sessions. Check later cancellations
+        and contrary evidence. Never treat a delivery report as owner acceptance.
         No invented deadlines or ownership. Always requires human review."""
         from .todo_board import agent_proposals
 

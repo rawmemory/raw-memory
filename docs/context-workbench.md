@@ -294,8 +294,8 @@ uv run pytest tests/test_todo_board.py tests/test_todo_dispatch.py tests/test_co
 make check-all
 ```
 
-The synthetic matrix covers 49 cases with 29 expected outcomes in four
-categories. Its 70 readable rows and one withheld row exercise negative
+The synthetic matrix covers 63 cases with 35 expected outcomes in four
+categories. Its 89 readable rows and one withheld row exercise negative
 examples as well as merges, changes and cancellation. The local scan uses
 rules. Full MCP proposals are a separate, opt-in review mechanism. A rule
 upgrade invalidates only the inventory cursor. An untouched proposal with
@@ -308,6 +308,24 @@ run initially stopped before acceptance on a disabled-capability diagnostic.
 After recognizing that exact diagnostic, a fresh isolated run reached owner
 review in the original thread. Keep that failure in the denominator.
 
+### Owner review sheet
+
+Freeze one cutoff and the projects in scope before comparing. Keep the sheet
+outside the repository on this device. Start from a time sample independent of
+the proposed tasks. Include quiet days and at least one negative per group.
+
+| Local sample | Signal | Expected owner and next step | Exact date or condition | Evidence and later changes | Predicted item | Error |
+| --- | --- | --- | --- | --- | --- | --- |
+| A | Commitment | None, swimming ability only | — | A1 | — | — |
+| B | Project | Agent, prepare handout | Wait for revised copy | B1, B2 | | |
+| C | Repeated unresolved question | Unknown, check first | — | C1, C2 | | |
+| D | Change | Cancelled by owner | Remove previous Friday | D1, D2 | | |
+
+Fill the first five columns before viewing the list. Compare the same frozen
+sample after each change. Count a wrong owner, phantom deadline, cross-project
+merge or invalid closure separately from a miss or an extra. Report inaccessible
+or ambiguous evidence separately. Keep real examples out of prompts and CI.
+
 For an experience test, record important items and their state independently
 before showing the list. Compare the existing workflow and Raw Context with
 task state on equivalent tasks. Keep the same model and cutoff. Record misses,
@@ -316,3 +334,13 @@ acceptance, manual lookups, restatements and elapsed time including corrections.
 Separate withheld and unverifiable cases. Historical Agent lists, matching IDs
 and fixture pass rates cannot establish personal recall or time saved. Do not
 commit private records, search terms, identifiers, URLs or screenshots.
+
+### Offline desktop candidate check
+
+Run `uv run --extra dev --with playwright python scripts/verify_desktop_candidate.py --browser "/path/to/Chromium"`
+from the checkout after preparing the browser extension's Node dependencies and the Codex CLI.
+The command uses a temporary home, a synthetic Hub and a scripted loopback provider.
+The first output line names a private results directory. Inspect `result.json` for the
+commit, working tree state and four checks. Logs and desktop/narrow screenshots
+are saved beside it. Any failed check produces a nonzero exit. Run full tests and
+verify signed installation, source permissions and real task handoff separately.

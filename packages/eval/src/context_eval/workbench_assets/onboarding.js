@@ -313,7 +313,7 @@ async function _obToggleLaunchAtLogin(enabled) {
       ONBOARDING_STATE.nativeLaunchAtLoginNote = String(res.statusNote);
       if (typeof showToast === "function") showToast(res.statusNote);
     } else if (res && res.ok) {
-      const msg = res.launchAtLogin ? "已开启开机自动启动，重启后自动后台守护" : "已关闭开机自动启动";
+      const msg = res.launchAtLogin ? "已开启登录时自动启动" : "已关闭开机自动启动";
       ONBOARDING_STATE.nativeLaunchAtLoginNote = msg;
       if (typeof showToast === "function") showToast(msg);
     } else if (res && !res.ok) {
@@ -496,9 +496,6 @@ async function openOnboardingOverlay(startStep, { automatic = false } = {}) {
     ONBOARDING_STATE.step = startStep;
   } else if (ONBOARDING_STATE.completed) {
     ONBOARDING_STATE.step = 1;
-  }
-  if (typeof STATE !== "undefined" && STATE && STATE.cmdkOpen && typeof closeCmdK === "function") {
-    closeCmdK();
   }
   ONBOARDING_STATE.returnStep = null;
   ONBOARDING_STATE.open = true;
@@ -952,7 +949,7 @@ function _bindOnboardingEvents(host) {
       if (!ONBOARDING_STATE.open) return;
       if (ev.isComposing || ev.keyCode === 229) return;
       if (
-        (typeof STATE !== "undefined" && (STATE.cmdkOpen || STATE.updateModalOpen))
+        (typeof STATE !== "undefined" && STATE.updateModalOpen)
         || (typeof FEEDBACK_UI !== "undefined" && FEEDBACK_UI && FEEDBACK_UI.open)
         || (typeof PERM_PRIMER_STATE !== "undefined" && PERM_PRIMER_STATE && PERM_PRIMER_STATE.open)
       ) {
@@ -1191,7 +1188,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
               <strong>暂未能扫描其他 AI 的已有记忆</strong>
               <span class="chip">可稍后重试</span>
             </div>
-            <p class="ob-cold-desc">这不影响正常使用 Raw Memory。你可以点击重试扫描，或直接进入工作台，之后随时可在「接入 AI → 导入已有记忆」中再次扫描。</p>
+            <p class="ob-cold-desc">可以重试，也可以先跳过。以后从「接入 Agent → 本机 Agent → 更多操作」导入。</p>
           </div>
         </div>
         <div class="ob-err-inline" data-testid="onboarding-discover-error">${esc(ai.error)}</div>
@@ -1266,7 +1263,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
       <div class="ob-tel-compact-row">
         <div class="ob-tel-copy">
           <strong>开机自动启动 Raw Memory（推荐）</strong>
-          <span class="ob-tel-inline-sub">电脑重启后自动在后台静默守护工作台与采集服务，无需再打开终端手动运行命令。</span>
+          <span class="ob-tel-inline-sub">登录后，工作台和采集服务会在后台运行。</span>
         </div>
         ${loginEnabled ? `<span class="chip ok">✓ 已开启</span>` : ""}
       </div>
@@ -1494,7 +1491,7 @@ function renderOnboardingOverlay() {
   } else if (step === 3) {
     bodyHtml = `
       <h1 class="ob-h1">选择要接入的助手</h1>
-      <p class="ob-lead">接入后，助手可以按需读取原文和 Markdown 记忆，也可能按自身设置将片段发送给模型服务。你可以随时断开连接。</p>
+      <p class="ob-lead">手动接入后，问起过去的事，助手可按需查阅获准的记忆和原文。它可能将片段发送给模型服务。你可以随时断开。</p>
 
       <div class="ob-ag-grid" data-testid="onboarding-clients-grid">
         ${showClients.length ? showClients.map((c) => {

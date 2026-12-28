@@ -317,7 +317,7 @@ function _knHandleOrganizingStalled(cur) {
   const startedAt = Number((cur && cur.startedAt) || Date.now());
   KN_STATE.vaultStalledRunStartedAt = startedAt;
   KN_STATE.vaultOrganizing = null;
-  const msg = "整理任务已运行超过 10 分钟仍未返回，已暂停自动轮询，可点击「重新加载目录」查看最新状态。";
+  const msg = "整理已超过 10 分钟。已暂停自动刷新，点「重新加载目录」查看进度。";
   KN_STATE.vaultLastResult = { ok: false, message: msg, canCopyPrompt: false, at: Date.now() };
   if (typeof showToast === "function") showToast(msg);
   if (STATE.tab === "knowledge") renderKnowledge();
@@ -886,7 +886,7 @@ async function unbindVault() {
       };
     }
     _knResetAtlasState();
-    showToast("已解除本地知识库目录绑定（本地文件未受影响）");
+    showToast("已断开知识库，本地文件仍保留");
     await loadKnowledgeVaultOverview();
     loadKnowledgeStatusBadge();
   } catch (err) {
@@ -1341,7 +1341,7 @@ async function saveVaultTriggerAndContextSettings() {
       }
       _knResetAtlasState();
     }
-    showToast(isUnbinding ? "已解除本地知识库目录绑定（本地文件未受影响）" : "已保存本地知识库、定时整理与采集来源设置");
+    showToast(isUnbinding ? "已断开知识库，本地文件仍保留" : "已保存本地知识库、定时整理与采集来源设置");
     await loadKnowledgeVaultOverview();
     loadKnowledgeStatusBadge();
   } catch (err) {
@@ -3236,22 +3236,22 @@ function renderKnowledgeVaultView(el) {
               <div class="pop-menu kn-settings-pop" role="dialog" aria-label="知识库与定时整理设置" tabindex="-1">
                 <div class="kn-pop-title">知识库与定时整理设置</div>
                 <label class="kn-pop-field">
-                  <span>主知识库目录（支持 Obsidian Vault / GitHub / iCloud 本地目录）</span>
+                  <span>主知识库文件夹</span>
                   <input id="knVaultCfgPath" type="text" value="${esc(pathValDraft)}" title="${esc(pathValDraft)}" placeholder="/Users/.../MyKnowledge" />
                 </label>
                 <label class="kn-pop-field">
-                  <span>附加只读本地笔记目录（可选 · 双库挂载，每行一个路径；同路径自动去重）</span>
+                  <span>其他笔记文件夹（只读，可选，每行一个路径）</span>
                   <textarea id="knVaultCfgExtraPaths" class="kn-pop-textarea" rows="2" placeholder="/Users/.../MyObsidianVault">${esc(extraPathsDraft)}</textarea>
                 </label>
                 <label class="kn-pop-check">
                   <input id="knVaultCfgMcp" type="checkbox" ${mcpDraft ? "checked" : ""} />
-                  <span><strong>允许本地 Agent 想起此知识库</strong>（自动按需检索此知识库内容）</span>
+                  <span><strong>允许本机助手检索</strong>（自动按需检索此知识库内容）</span>
                 </label>
                 <div class="kn-pop-row2">
                   <label class="kn-pop-field">
-                    <span>整理触发方式</span>
+                    <span>何时整理</span>
                     <select id="knVaultCfgMode">
-                      <option value="manual" ${trigModeDraft === "manual" ? "selected" : ""}>仅手动触发</option>
+                      <option value="manual" ${trigModeDraft === "manual" ? "selected" : ""}>手动整理</option>
                       <option value="daily" ${trigModeDraft === "daily" ? "selected" : ""}>每日定时整理</option>
                       <option value="weekly" ${trigModeDraft === "weekly" ? "selected" : ""}>每周定时整理</option>
                       <option value="idle" ${trigModeDraft === "idle" ? "selected" : ""}>累计素材自动整理</option>
@@ -3392,7 +3392,7 @@ function renderKnowledgeVaultView(el) {
       <div class="kn-main-scroll">
         <div class="kn-v-onboard">
           <h2 class="kn-atlas-serif">绑定你的本地知识库</h2>
-          <p>存储完全归你（GitHub 仓库、iCloud 或任意本地文件夹）。Raw Memory 帮你持续采集高价值记录、按手动或定时节奏触发本机 Agent 整理，并让你的本地 Agent 自动想起这些沉淀。</p>
+          <p>选一个本地文件夹存放笔记。你可以自己整理，也可以让本机助手定时整理。</p>
           <div class="kn-v-path-row">
             <input id="knVaultPathOnboard" class="kn-v-path-input" type="text" value="${esc(KN_STATE.vaultPathDraft || "")}" placeholder="输入本地目录路径，例如 ~/Documents/MyKnowledge" />
           </div>
@@ -3737,7 +3737,7 @@ function renderKnowledge() {
                 <div class="kn-pop-title">自动收口、省流合批与输入范围</div>
                 <label class="kn-pop-check">
                   <input id="knCfgEnabled" type="checkbox" ${cfg.enabled !== false ? "checked" : ""} />
-                  <span><strong>开启自动后台提炼</strong>（关闭后仅手动触发）</span>
+                  <span><strong>开启自动后台提炼</strong>（关闭后手动整理）</span>
                 </label>
                 <div class="kn-budget-pill tnum">
                   <span>今日 AI 合批：<strong>${fmtNum(budget.used_today || 0)} / ${fmtNum(budget.daily_limit || cfg.daily_llm_budget || 4)}</strong> 次</span>

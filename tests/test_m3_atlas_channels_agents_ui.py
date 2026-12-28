@@ -622,7 +622,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
 
 
 def test_rec181_agents_memory_consumption_guide_jsdom(tmp_path: Path) -> None:
-    """REC-181: Verify collapsible single-layer 3-step memory consumption guide in Agents Studio."""
+    """REC-181: REC-353: Show a transient help dialog without replacing the ongoing task."""
     script = r"""
 const fs = require('fs');
 const { JSDOM } = require('jsdom');
@@ -665,59 +665,45 @@ async function run() {
   await new Promise((r) => setTimeout(r, 220));
 
   const tab = doc.getElementById('tab-agents');
-  // REC-258: out-of-scope memory KPIs removed & help drawer collapsed behind header `? 工作原理` by default
-  const noOutOfScopeKpis = !tab.querySelector('.agent-stat-grid');
-  const toggleBtn0 = tab.querySelector('[data-ag-action="toggle-how"]');
-  const exp0 = toggleBtn0?.getAttribute('aria-expanded');
-  const initialHasGrid = Boolean(tab.querySelector('.ag-how-grid'));
-
-  // 1 click on header `? 工作原理` expands `.ag-how-card` and persists '0' in localStorage
-  toggleBtn0?.click();
-  const expandedHasGrid = Boolean(tab.querySelector('.ag-how-grid'));
-  const exp1 = tab.querySelector('[data-ag-action="toggle-how"]')?.getAttribute('aria-expanded');
-  const lsExpanded = w.localStorage.getItem('rm_agents_how_collapsed');
-  const stepTitles = Array.from(tab.querySelectorAll('.ag-how-step-title')).map((el) => el.textContent.trim());
-  const howCardNow = tab.querySelector('.ag-how-card');
-  const howText = howCardNow ? howCardNow.textContent : '';
-  const howHtml = howCardNow ? howCardNow.innerHTML : '';
-
-  // Collapse again via delegated action and verify localStorage persistence ('1')
-  tab.querySelector('[data-ag-action="toggle-how"]')?.click();
-  const reCollapsedHasGrid = Boolean(tab.querySelector('.ag-how-grid'));
-  const lsCollapsed = w.localStorage.getItem('rm_agents_how_collapsed');
-
-  console.log(JSON.stringify({
-    errs: w.__errs,
-    noOutOfScopeKpis,
-    stepTitles,
-    howText,
-    hasInlineHandlers: /\bon(?:click|change|input|keydown)\s*=/i.test(howHtml),
-    hasNestedCards: Boolean(howCardNow && howCardNow.querySelector('.md-surface-card, .ap-sub-block')),
-    exp0,
-    initialHasGrid,
-    expandedHasGrid,
-    exp1,
-    lsExpanded,
-    reCollapsedHasGrid,
-    lsCollapsed,
-  }));
+  const assert = require('node:assert/strict');
+  const trigger = () => tab.querySelector('[data-ag-action="toggle-how"]');
+  const modal = () => doc.querySelector('dialog.ag-how-card[open]');
+  assert.equal(tab.querySelector('.agent-stat-grid'), null);
+  assert.equal(trigger().getAttribute('aria-haspopup'), 'dialog');
+  assert.equal(modal(), null);
+  w.localStorage.setItem('rm_agents_how_collapsed', '0');
+  w.renderAgents();
+  assert.equal(modal(), null, 'old drawer state must not open a dialog');
+  const original = tab.querySelector('.agent-grid');
+  trigger().click();
+  const dlg = modal();
+  assert.ok(dlg && dlg.contains(doc.activeElement));
+  assert.equal(tab.querySelector('.agent-grid'), original);
+  assert.equal(tab.querySelector('.ag-how-card'), null);
+  assert.equal(dlg.querySelectorAll('nav button').length, 3);
+  assert.match(dlg.textContent, /按需查阅.*记忆和原文/);
+  assert.match(dlg.textContent, /发送给模型服务/);
+  assert.match(dlg.textContent, /云端授权需单独撤销/);
+  assert.doesNotMatch(dlg.textContent, /tokens|LaunchAgent|AutoDream|Runner/);
+  assert.doesNotMatch(dlg.innerHTML, /\bon(?:click|change|input|keydown)\s*=/i);
+  assert.equal(dlg.querySelector('.md-surface-card, .ap-sub-block'), null);
+  w.renderAgents();
+  assert.equal(modal(), dlg, 'refresh should keep the dialog open');
+  dlg.dispatchEvent(new w.Event('cancel', {cancelable:true}));
+  assert.equal(modal(), null);
+  assert.equal(doc.activeElement, trigger());
+  trigger().click();
+  modal().querySelector('[aria-label="关闭工作原理"]').click();
+  assert.equal(modal(), null);
+  assert.equal(doc.activeElement, trigger());
+  assert.equal(w.localStorage.getItem('rm_agents_how_collapsed'), '0');
+  console.log(JSON.stringify({errs:w.__errs}));
   process.exit(0);
 }
 run().catch((e) => { console.error(e); process.exit(1); });
 """
     out = _run_jsdom_script(tmp_path, "agents_how_guide", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
-    assert out["noOutOfScopeKpis"] is True
-    assert out["stepTitles"] == ["开场先带轻量目录", "聊到相关再按需深查", "边聊边记，严守私密边界"]
-    assert "AI 如何按需使用你的记忆" in out["howText"]
-    assert "不塞爆上下文，仅按需读取并严守私密边界" in out["howText"]
-    for jargon in ("JIT", "L0", "L1", "L2", "L3", "MCP", "SessionStart", "Hook", "MEMORY.md", "LaunchAgent", "AutoDream", "Runner"):
-        assert jargon not in out["howText"], f"Forbidden jargon {jargon!r} in .ag-how-card"
-    assert out["hasInlineHandlers"] is False
-    assert out["hasNestedCards"] is False
-    assert out["exp0"] == "false" and out["initialHasGrid"] is False
-    assert out["expandedHasGrid"] is True and out["exp1"] == "true" and out["lsExpanded"] == "0"
-    assert out["reCollapsedHasGrid"] is False and out["lsCollapsed"] == "1"
 
 
 def test_rec190_plugin_workbench_sha256_telemetry_alerts_and_settings_jsdom(tmp_path: Path) -> None:
@@ -1348,7 +1334,8 @@ async function run() {
   profTab.querySelector('[data-prof-action="toggle-list"][data-prof-key="alpha-proj:ptrs"]')?.click();
   const ptrsExpanded = profTab.querySelectorAll('.prof-sec')[0]?.querySelectorAll('li').length || 0;
 
-  // 7. CmdK calls formatReadableTitle when present
+  // Test the result renderer independently of the retired global palette.
+  doc.body.appendChild(doc.createElement('div')).id = "cmdkBody";
   w.formatReadableTitle = (raw, body) => raw === 'raw_snake_title' ? '人性化标题' : raw;
   w.eval("STATE.cmdkItems = [{ title: 'raw_snake_title', body: '正文', kind: '决策', group: '记忆', subtitle: 'alpha', privacy_tier: 'shareable', t_ms: Date.now() }]; STATE.cmdkSelectedIdx = 0; renderCmdK();");
   const cmdkText = doc.getElementById('cmdkBody')?.textContent || '';
@@ -1672,12 +1659,13 @@ async function run() {
   plTab.querySelector('[data-pl-action="select-detail"][data-plugin-id="cal.fail"]')?.click();
   const detailHasSwitch = Boolean(plTab.querySelector('.md-switch[data-pl-action="toggle-enabled"]'));
 
-  // 3. CmdK: Enter jumps, duplicate body hidden
-  w.eval("STATE.cmdkOpen = true; STATE.cmdkItems = [{ title: 'local_first_rule', body: '所有数据留在本机。', kind: '决策', group: '记忆', subtitle: 'alpha', privacy_tier: 'shareable', nav: 'memory', t_ms: Date.now() }]; STATE.cmdkSelectedIdx = 0; renderCmdK();");
+  // The result helpers still resolve exact targets without a global shortcut.
+  doc.body.appendChild(doc.createElement('div')).id = "cmdkBody";
+  w.eval("STATE.cmdkItems = [{ title: 'local_first_rule', body: '所有数据留在本机。', kind: '决策', group: '记忆', subtitle: 'alpha', privacy_tier: 'shareable', nav: 'memory', t_ms: Date.now() }]; STATE.cmdkSelectedIdx = 0; renderCmdK();");
   const cmdkPreviewText = doc.querySelector('.cmdk-preview')?.textContent || '';
   const cmdkBodyOccurrences = (cmdkPreviewText.match(/所有数据留在本机/g) || []).length;
-  doc.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-  const tabAfterCmdkEnter = w.eval('STATE.tab');
+  w.jumpCmdK(0);
+  const tabAfterCmdkJump = w.eval('STATE.tab');
 
   // 4. Vault: unlock card ABOVE pending requests, localized wrong-pw error, birth_date masking, T3 legend, Edit flow, busy decideVaultRequest, localized audit + preview toggle, preview link split
   w.switchTab('vault');
@@ -1779,7 +1767,7 @@ async function run() {
     failCardSubtitleHasRawNs,
     detailHasSwitch,
     cmdkBodyOccurrences,
-    tabAfterCmdkEnter,
+    tabAfterCmdkJump,
     unlockBeforePending,
     wrongPwErr,
     unlockedSub,
@@ -1822,7 +1810,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["failCardSubtitleHasRawNs"] is False
     assert out["detailHasSwitch"] is True
     assert out["cmdkBodyOccurrences"] == 1
-    assert out["tabAfterCmdkEnter"] == "memory"
+    assert out["tabAfterCmdkJump"] == "memory"
     assert out["unlockBeforePending"] is True
     assert out["wrongPwErr"] == "主口令不正确，请重试"
     assert "本地加密存储" in out["unlockedSub"]

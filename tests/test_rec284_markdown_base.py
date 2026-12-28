@@ -637,8 +637,9 @@ async function run() {
 
   const hasRawMd = (txt) => /\*\*|~~|```|\[\!NOTE\]|\]\(https?:|\[\[/.test(txt) || /(?:^|\s)#{1,6}\s/.test(txt);
 
-  // ===== 1. Today =====
-  const todayTab = doc.getElementById('tab-today');
+  // ===== 1. Memory activity =====
+  w.switchTab('memory-review');
+  const todayTab = doc.getElementById('tab-memory-review');
   const todayBody = todayTab.querySelector('.hb-fcard .hb-fcard-body');
   const todayHasCompactClass = Boolean(todayBody && todayBody.classList.contains('md-prose') && todayBody.classList.contains('md-prose--compact'));
   const todayHasTable = Boolean(todayBody && todayBody.querySelector('.md-table-wrap table'));
@@ -732,9 +733,9 @@ async function run() {
   profTab.querySelector('[data-md-action="copy-profile-md"]')?.click();
   const profCopiedMd = copiedLog[0] || '';
 
-  // ===== 5. Global Cmd+K Search =====
+  // Test result rendering independently of the retired global search UI.
+  doc.body.appendChild(doc.createElement('div')).id = "cmdkBody";
   w.eval(`
-    STATE.cmdkOpen = true;
     STATE.cmdkItems = [{
       title: '## **Markdown 搜索结果**',
       subtitle: '> [!NOTE] **副标题** [文档](https://rawmemory.app) \`code\`',

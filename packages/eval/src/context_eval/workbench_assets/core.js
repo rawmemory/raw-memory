@@ -339,8 +339,6 @@ const STATE = {
   timelineFeedbackChoice: {},
   showQuickMemoryForm: false,
   quickMemoryType: "preference",
-  cmdkOpen: false,
-  cmdkQuery: "",
   cmdkItems: [],
   cmdkSelectedIdx: 0,
   overview: null,
@@ -2584,7 +2582,7 @@ function scheduleSidebarRender() {
   });
 }
 
-const WORKBENCH_TABS = ["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug", "organize", "capture-health"];
+const WORKBENCH_TABS = ["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "memory-review", "profiles", "debug", "organize", "capture-health"];
 
 function _syncRouteHash() {
   try {
@@ -2729,8 +2727,17 @@ function switchTab(name, channelSource, returnRoute) {
     openFeedbackModal();
     return;
   }
+  if (STATE.tab === "agents" && name !== "agents" && typeof _resetBriefPreview === "function") {
+    const hub = _getChubState();
+    if (hub.tab === "portable") {
+      _resetBriefPreview(hub);
+      hub.tab = "local";
+      document.querySelector("#tab-agents .chub-brief-preview")?.remove();
+    }
+  }
   if (STATE.tab === "capture-health") unmountCaptureHealth();
   if (STATE.tab === "profiles") cancelProfileLoad();
+  if (STATE.tab === "today" && name !== "today") stopDayPlan();
   if (name === "capture-health" && returnRoute === undefined) {
     returnRoute = { ...workbenchOrigin(), focus: document.activeElement };
   }
@@ -2777,7 +2784,8 @@ function switchTab(name, channelSource, returnRoute) {
   });
   _forceScrollNextNav = true;
   renderSidebar();
-  if (STATE.tab === "today") loadTimeline();
+  if (STATE.tab === "today") { loadDayPlan(); loadTimeline(); }
+  if (STATE.tab === "memory-review") renderMemoryReview();
   if (STATE.tab === "organize") showDreamSettings();
   if (STATE.tab === "capture-health") window.mountCaptureHealth();
   if (STATE.tab === "todos") window.openWorkInventory?.();
@@ -2866,6 +2874,8 @@ function selectSidebarProject(proj) {
   } else if (STATE.tab === "knowledge" && typeof loadKnowledge === "function") {
     loadKnowledge({ silent: true });
   } else if (STATE.tab === "today") {
+    stopDayPlan();
+    loadDayPlan();
     loadTimeline();
   } else {
     reloadAll(false);
@@ -2928,6 +2938,8 @@ async function reloadAll(announce) {
   safeRender(renderSidebar);
   if (STATE.tab === "todos") window.openWorkInventory?.();
   if (!STATE.timeline) safeRender(renderToday, "tab-today");
+  if (STATE.tab === "memory-review") safeRender(renderMemoryReview, "tab-memory-review");
+  if (STATE.tab === "today" && (announce || !dayRead)) loadDayPlan();
   if (STATE.tab === "capture-health") safeRender(window.mountCaptureHealth, "tab-capture-health");
   if (STATE.tab === "organize") safeRender(renderDreamStatusSlot, "tab-organize");
   try {
@@ -3113,10 +3125,7 @@ function _bindSidebarEvents() {
     const btn = ev.target instanceof Element ? ev.target.closest("[data-sb-action]") : null;
     if (!btn || !aside.contains(btn)) return;
     const act = btn.dataset.sbAction;
-    if (act === "open-cmdk") {
-      _installMarkdownSurfaceEnhancers();
-      if (typeof openCmdK === "function") openCmdK();
-    } else if (act === "cycle-theme") {
+    if (act === "cycle-theme") {
       cycleTheme();
     } else if (act === "reload-all") {
       reloadAll(true);
@@ -3142,7 +3151,7 @@ function _bindSidebarEvents() {
     } else if (act === "enable-autostart") {
       setNativeLaunchAtLogin(true).then((res) => {
         if (!res || res.status === "busy") return;
-        const msg = res.statusNote || (!res.ok ? (res.note || "开启开机自启失败，请稍后重试") : (res.launchAtLogin ? "已开启登录时自动启动，重启后自动后台守护" : ""));
+        const msg = res.statusNote || (!res.ok ? (res.note || "开启开机自启失败，请稍后重试") : (res.launchAtLogin ? "已开启登录时自动启动" : ""));
         if (msg) showToast(msg);
       });
     } else if (act === "dismiss-autostart-pill") {
@@ -3314,7 +3323,7 @@ function renderSidebar() {
     {
       tab: "memory",
       label: "记忆全景",
-      activeTabs: ["memory", "profiles"],
+      activeTabs: ["memory", "profiles", "memory-review"],
       ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 0-7 7c0 2.5 1.3 4.7 3.3 6L9 19h6l.7-4c2-1.3 3.3-3.5 3.3-6a7 7 0 0 0-7-7z"/><line x1="9" y1="22" x2="15" y2="22"/></svg>`,
     },
     {
@@ -3923,14 +3932,14 @@ function renderSettingsModal() {
       <div class="settings-row">
         <div>
           <div class="settings-row-t">自动整理</div>
-          <div class="settings-row-s">每日运行时间、整理方式与近期运行记录</div>
+          <div class="settings-row-s">设置时间，查看最近的整理记录</div>
         </div>
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-settings-action="open-organize" aria-label="打开自动整理设置">管理</button>
       </div>
       <div class="settings-row">
         <div>
-          <div class="settings-row-t">新手引导与权限体检</div>
-          <div class="settings-row-s">复查本地采集权限、客户端接入与默认配置</div>
+          <div class="settings-row-t">新手引导</div>
+          <div class="settings-row-s">查看采集权限和助手连接</div>
         </div>
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-settings-action="open-onboarding">打开引导</button>
       </div>
@@ -3939,10 +3948,10 @@ function renderSettingsModal() {
         const loginOn = Boolean(ns.launchAtLogin);
         const loginSt = String(ns.launchAtLoginStatus || "");
         const loginSub = loginOn
-          ? "已开启 · 电脑重启后自动在后台守护工作台与采集服务"
+          ? "已开启，登录后自动在后台运行"
           : (loginSt === "requiresApproval"
             ? "待系统允许 · 请在「系统设置 → 通用 → 登录项」中允许 Raw Memory"
-            : "未开启 · 开启后重启电脑自动恢复后台运行，无需手动开终端");
+            : "未开启，登录后需手动打开");
         return `
       <div class="settings-row" data-testid="settings-autostart-row">
         <div>
@@ -4102,7 +4111,7 @@ async function updateTelemetryConfig(patch, opts) {
       else if (patch && typeof patch.usage_stats === "boolean") {
         showToast(patch.usage_stats ? "已开启匿名使用量统计" : "已关闭匿名使用量统计");
       } else if (patch && typeof patch.auto_error_reports === "boolean") {
-        showToast(patch.auto_error_reports ? "已开启脱敏 Bug 与崩溃堆栈自动上报" : "已关闭自动报错堆栈上报");
+        showToast(patch.auto_error_reports ? "已开启自动发送脱敏错误报告" : "已关闭自动报错堆栈上报");
       }
     }
   } catch (_) {
@@ -4170,7 +4179,7 @@ function _renderTelemetryPreviewDrawer(tel) {
           </div>
           ${activeTab === "usage"
             ? `<pre class="fb-diag-pre" data-testid="telemetry-preview-json">${esc(usageJson)}</pre>`
-            : `<div class="tel-preview-hint">${isSample ? "当前本机暂无近期报错，以下为脱敏后的上报格式示例：" : "以下为本机近期报错经全量脱敏后的上报内容："}</div><pre class="fb-diag-pre" data-testid="telemetry-error-preview-json">${esc(errorJson)}</pre>`}
+            : `<div class="tel-preview-hint">${isSample ? "最近没有报错。下方是脱敏示例。" : "最近的错误报告已脱敏。"}</div><pre class="fb-diag-pre" data-testid="telemetry-error-preview-json">${esc(errorJson)}</pre>`}
         </div>
       ` : ""}
     </div>
@@ -4192,15 +4201,15 @@ function renderTelemetryModal() {
   if (!configuredEnabled) {
     body.innerHTML = `
       <div class="fb-form tel-modal-body" data-testid="telemetry-modal-disabled">
-        <p class="tel-lead">帮我们第一时间发现并修掉 Bug、持续优化常用功能。默认完全关闭，仅在你点击同意后才会发送数据。</p>
+        <p class="tel-lead">默认关闭。只有你同意后才发送以下数据。</p>
         <div class="tel-cap-list">
           <div class="tel-cap-item">
             <div class="tel-cap-title">1. 匿名使用量统计</div>
-            <div class="tel-cap-desc">了解哪些功能真正好用，每天最多发送 1 次版本、系统与功能计数统计。</div>
+            <div class="tel-cap-desc">每天最多发送一次版本、系统和功能使用次数。</div>
           </div>
           <div class="tel-cap-item">
-            <div class="tel-cap-title">2. 自动上报脱敏 Bug 与崩溃堆栈</div>
-            <div class="tel-cap-desc">程序崩溃、接口异常或采集报错时自动带出脱敏调用栈，免去手动填表，帮我们更快定位修复。</div>
+            <div class="tel-cap-title">2. 自动发送脱敏错误报告</div>
+            <div class="tel-cap-desc">出现错误或崩溃时，自动发送脱敏后的调用栈。</div>
           </div>
         </div>
         ${envDisabled ? `<div class="tel-env-banner"><span class="chip">环境变量已关闭使用统计和错误报告</span></div>` : ""}
@@ -4236,7 +4245,7 @@ function renderTelemetryModal() {
         <div class="tel-toggle-row">
           <div class="tel-toggle-copy">
             <div class="tel-cap-title">匿名使用量统计</div>
-            <div class="tel-cap-desc">每天最多发送 1 次纯计数与版本统计，帮我们了解常用功能表现。</div>
+            <div class="tel-cap-desc">每天最多发送一次版本、系统和功能使用次数。</div>
           </div>
           <button
             type="button"
@@ -4251,15 +4260,15 @@ function renderTelemetryModal() {
         </div>
         <div class="tel-toggle-row">
           <div class="tel-toggle-copy">
-            <div class="tel-cap-title">脱敏 Bug 与崩溃堆栈自动上报</div>
-            <div class="tel-cap-desc">发生报错或崩溃时自动去重限流上报全量脱敏调用栈，帮我们快速修 Bug。</div>
+            <div class="tel-cap-title">自动发送脱敏错误报告</div>
+            <div class="tel-cap-desc">只发送脱敏后的调用栈。相同错误会合并，并限制发送次数。</div>
           </div>
           <button
             type="button"
             class="md-switch ${errorReportsOn ? "on" : ""}"
             role="switch"
             aria-checked="${errorReportsOn ? "true" : "false"}"
-            aria-label="脱敏 Bug 与崩溃堆栈自动上报"
+            aria-label="自动发送脱敏错误报告"
             data-tel-action="toggle-error-reports"
             data-testid="telemetry-toggle-error-reports"
             ${envDisabled || TELEMETRY_UI.saving ? "disabled" : ""}
@@ -4428,6 +4437,13 @@ async function checkAppUpdateNow(opts = {}) {
     if (!res || !res.ok) throw new Error("检查更新失败");
     const u = await res.json();
     STATE.appUpdate = u;
+    if (u?.install_channel === "standalone" && hasNativeActionBridge()) {
+      const native = await callNativeAction("checkStandaloneUpdate", {}, 3000);
+      if (native?.ok) {
+        if (STATE.updateModalOpen) closeUpdateModal();
+        return;
+      }
+    }
     if (u && (u.install_channel === "standalone" || u.check_disabled)) {
       openUpdateModal();
     } else if (u && u.offline) {

@@ -69,6 +69,10 @@ def test_open_skills_library_crud_security_and_download(tmp_path: Path) -> None:
     assert r_put.status_code == 200
     assert r_put.json()["skill"]["is_user_override"] is True
 
+    stale = client.put("/api/v1/skills/raw-memory", json={"markdown": "# My edited draft", "expected_markdown": "older"})
+    assert stale.status_code == 409
+    fresh = client.put("/api/v1/skills/raw-memory", json={"markdown": edited_md, "expected_markdown": edited_md})
+    assert fresh.status_code == 200
     r_dl = client.get("/api/v1/skills/raw-memory/download")
     assert r_dl.status_code == 200
     assert "text/markdown" in r_dl.headers["content-type"]
@@ -86,6 +90,8 @@ def test_open_skills_library_crud_security_and_download(tmp_path: Path) -> None:
     r_del = client.delete("/api/v1/skills/weekly-digest")
     assert r_del.status_code == 200
     assert r_del.json()["deleted"] == "weekly-digest"
+    absent = client.put("/api/v1/skills/weekly-digest", json={"markdown": "# Old draft text", "expected_markdown": "old"})
+    assert absent.status_code == 409
     assert client.get("/api/v1/skills").json()["custom_count"] == 0
 
 
@@ -185,9 +191,14 @@ const dom = new JSDOM(html, {
   },
 });
 const w = dom.window;
-async function mockFetch(url) {
+const skillWrites = [];
+async function mockFetch(url, init = {}) {
   const u = String(url);
   if (u.includes('/api/v1/skills')) {
+    if (init.method === 'PUT') {
+      skillWrites.push([u, JSON.parse(init.body)]);
+      return {ok:false,status:409,json:async()=>({detail:"文件已更改"})};
+    }
     return {
       ok: true, status: 200,
       json: async () => ({
@@ -232,15 +243,17 @@ async function mockFetch(url) {
 }
 
 setTimeout(async () => {
-  // 1. Verify Connect Agents hides 3-node structure diagram by default (REC-258), reveals it inside `? 工作原理`, and renders Skills tab cleanly
+  // REC-353/362: opening help must not replace the editor.
   w.eval('STATE').agents = { connected_count: 1, installed_count: 1, clients: [{ id: 'antigravity', name: 'Antigravity', installed: true, connected: true }], tools: [], visibility: {}, dream_status: {} };
   await w.loadSkillsLibrary(true);
   w._getChubState().tab = 'skills';
   w.renderAgents();
   const agEl = w.document.getElementById('tab-agents');
-  const archHiddenAtRest = !agEl.querySelector('.chub-arch-map');
-  agEl.querySelector('[data-ag-action="toggle-how"]')?.click();
-  const hasArchMap = archHiddenAtRest && Boolean(agEl.querySelector('.chub-arch-map'));
+  const assert = require('node:assert/strict');
+  assert.ok(!agEl.querySelector('.skc-file-details').open);
+  assert.equal(agEl.querySelector('.skc-doc-actions').querySelectorAll('button').length, 2);
+  assert.ok(agEl.querySelector('.skc-file-details [data-skc-action="sync-agents"]'));
+  assert.ok(agEl.querySelector('.skc-file-details [data-skc-action="download-md"]'));
   const hasCopyBtn = agEl.textContent.includes('复制 Markdown');
   const hasCreateBtn = agEl.textContent.includes('+ 新建 / 导入');
   const hasLocalizedFmKey = agEl.textContent.includes('标识') && agEl.textContent.includes('用途说明');
@@ -249,6 +262,40 @@ setTimeout(async () => {
   const hasCorruptAnchor = Boolean(agEl.querySelector('a[href*="<code"]'));
   const hasRenderedCode = Boolean(agEl.querySelector('.skc-code-pre'));
 
+  agEl.querySelector('[data-mode="edit"]').click();
+  const editor = agEl.querySelector('#skc_edit_ta');
+  editor.value = '# Retain draft';
+  editor.dispatchEvent(new w.Event('input', {bubbles:true}));
+  agEl.querySelector('[data-ag-action="toggle-how"]').click();
+  const dialog = w.document.querySelector('dialog.ag-how-card[open]');
+  assert.ok(dialog && !agEl.contains(dialog));
+  dialog.querySelector('button').click();
+  assert.equal(agEl.querySelector('#skc_edit_ta'), editor);
+  assert.ok(agEl.querySelector('[data-skill-id="raw-memory"]').disabled);
+  assert.equal(agEl.querySelector('[data-skc-action="copy-markdown"]'), null);
+  assert.equal(skillWrites.length, 0);
+  await w.loadSkillsLibrary(true);
+  assert.equal(agEl.querySelector('#skc_edit_ta').value, '# Retain draft');
+  agEl.querySelector('[data-skc-action="save-edit"]').click();
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(skillWrites[0][0], '/api/v1/skills/context-curator');
+  assert.ok(skillWrites[0][1].expected_markdown.includes('# Title'));
+  assert.match(agEl.querySelector('[role=alert]').textContent, /文件已更改/);
+  assert.equal(agEl.querySelector('#skc_edit_ta').value, '# Retain draft');
+  agEl.querySelector('[data-mode="preview"]').click();
+  agEl.querySelector('[data-skill-id="raw-memory"]').click();
+  assert.equal(agEl.querySelector('.skc-doc-filename').textContent, 'raw-memory/SKILL.md');
+  assert.equal(skillWrites.length, 1);
+  agEl.querySelector('[data-skc-action="start-create"]').click();
+  let pending;
+  w.FileReader = class { readAsText() { pending = this; } };
+  w.handleSkillsCenterFileChange({files:[{name:"sample.md"}]});
+  agEl.querySelector('[data-skc-action="cancel-create"]').click();
+  pending.result = "# late result";
+  pending.onload();
+  assert.equal(agEl.querySelector("#skc_create_ta"), null);
+  assert.equal(agEl.querySelector('.skc-doc-filename').textContent, 'raw-memory/SKILL.md');
+
   // 2. Verify Onboarding 4-step overlay opens cleanly, toggles body.has-ob-open, & exposes Skills in Step 1, Step 3, Step 4
   await w.openOnboardingOverlay(1);
   const obEl = w.document.getElementById('onboardingOverlay');
@@ -256,6 +303,7 @@ setTimeout(async () => {
   const obHasBrandSvg = Boolean(obEl.querySelector('.ob-brand-pill svg'));
   const obStep1HasSkill = obEl.textContent.includes('SKILL.md');
   w.setOnboardingStep(3);
+  assert.match(obEl.textContent, /手动接入.*按需查阅.*模型服务.*随时断开/);
   const obStep3HasCopySkill = Boolean(obEl.querySelector('[data-ob-action="copy-skill"]'));
   w.setOnboardingStep(4);
   const obStep4HasExtract = Boolean(obEl.querySelector('[data-ob-action="run-first-extract"]'));
@@ -273,7 +321,7 @@ setTimeout(async () => {
   w.closeOnboardingOverlay(false);
 
   console.log(JSON.stringify({
-    errs, hasArchMap, hasCopyBtn, hasCreateBtn, hasLocalizedFmKey, hasInlineCodeInFm,
+    errs, hasCopyBtn, hasCreateBtn, hasLocalizedFmKey, hasInlineCodeInFm,
     hasXssImg, hasCorruptAnchor, hasRenderedCode,
     skipped, manual, obBodyClassOpen, obBodyClassClosed, obHasBrandSvg,
     obStep1HasSkill, obStep3HasCopySkill, obStep4HasExtract,
@@ -286,7 +334,6 @@ setTimeout(async () => {
     assert proc.returncode == 0, f"JSDOM failed:\n{proc.stdout}\n{proc.stderr}"
     out = json.loads(proc.stdout.strip().splitlines()[-1])
     assert out["errs"] == []
-    assert out["hasArchMap"] is True
     assert out["hasCopyBtn"] is True
     assert out["hasCreateBtn"] is True
     assert out["hasLocalizedFmKey"] is True
