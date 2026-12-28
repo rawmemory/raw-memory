@@ -1793,7 +1793,7 @@ def _probe_host_installed_cached(spec: AgentClientSpec) -> bool:
     """Cached check of host binaries (`shutil.which`) and `/Applications/*.app` paths."""
     if shutil.which is not _ORIG_SHUTIL_WHICH:
         return any(shutil.which(bin_name) for bin_name in spec.detect_bins) or any(
-            Path(app_path).exists() for app_path in spec.detect_app_paths
+            _dir_exists_sig(Path(app_path)) for app_path in spec.detect_app_paths
         )
 
     now_t = time.monotonic()
@@ -1821,7 +1821,7 @@ def _probe_host_installed_cached(spec: AgentClientSpec) -> bool:
         with _HOST_PROBE_CACHE_LOCK:
             hit = apps_cache.get(app_path)
         if hit is None:
-            hit = Path(app_path).exists()
+            hit = _dir_exists_sig(Path(app_path))
             with _HOST_PROBE_CACHE_LOCK:
                 if apps_cache is _HOST_PROBE_CACHE["apps"]:
                     apps_cache[app_path] = hit

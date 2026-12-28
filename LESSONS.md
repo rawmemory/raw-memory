@@ -61,3 +61,7 @@
 - **Why**: Launching `RawMemoryApp` or `service install` from a temporary shell leaked an ephemeral `TMPDIR` that vanished after the shell exited, silently breaking both `browser` history snapshots and `SenseVoice` `.m4a -> .wav` decoding on every tick. Simultaneously, all 68 new iPhone recordings in `iCloud Drive/Documents/Recordings/` stayed `compressed,dataless` on macOS, stalling voice ingestion at 0 rows while flipping to false-green `audio:ok` once any single `.json` sidecar materialized.
 - **Evidence**: Diagnosed on a real full-day iPhone capture (`2026-12-17`/`2026-12-18`); guarded by `tests/test_audio_icloud_integrity.py` and `tests/test_audio_watch_and_collector_health.py`.
 
+## L12. Separate Vault Unlock From Keychain Storage and Legacy Access
+- **Rule** Unlock with the master password without saving by default. Require an explicit action before reading a previous Keychain secret when the build receipt is missing or stale. Offer a password fallback after cancellation.
+- **Why** An existing item can require a separate macOS login password prompt even after owner authentication. Item presence alone cannot establish access for the current build.
+- **Evidence** REC-346 covers legacy items, changed signing identity, declined access and separate opt-ins in `VaultUnlockTests.swift` and `tests/test_m3_sidebar_today_vault_ui.py`. Native tests use a simulated Keychain.

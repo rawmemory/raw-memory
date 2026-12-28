@@ -345,6 +345,43 @@ enum VaultKeychainHelper {
         EngineManager.sha256Prefix(dataDir.standardizedFileURL.path, length: 24)
     }
 
+    // A login-keychain item can keep an ACL for a previous ad-hoc build. Attribute
+    // queries alone don't tell us if reading its data would open a system dialog.
+    // Receipts contain no secrets and can only suppress an attempted read. The
+    // Keychain ACL, owner authentication and Vault verification remain mandatory.
+    struct ReadReceipts {
+        let defaults: UserDefaults
+        let buildID: String?
+
+        private func key(_ account: String, blind: Bool) -> String {
+            "rawmemory.vault.keychainBuild.\(blind ? "delegate" : "master").\(account)"
+        }
+
+        func matches(_ account: String, blind: Bool = false) -> Bool {
+            guard let buildID, !buildID.isEmpty else { return false }
+            return defaults.string(forKey: key(account, blind: blind)) == buildID
+        }
+
+        func permitsRead(_ account: String, blind: Bool, allowPrevious: Bool) -> Bool {
+            matches(account, blind: blind) || (!blind && allowPrevious)
+        }
+
+        func confirmShortcut(_ account: String, recovery: Bool, remember: Bool, ownerToken: String) {
+            guard recovery, remember, !ownerToken.isEmpty else { return }
+            record(account)
+        }
+
+        func record(_ account: String, blind: Bool = false) {
+            defaults.set(buildID, forKey: key(account, blind: blind))
+        }
+
+        func clear(_ account: String, blind: Bool = false) {
+            defaults.removeObject(forKey: key(account, blind: blind))
+        }
+
+        static let current = ReadReceipts(defaults: .standard, buildID: PermissionsManager.keychainBuildID)
+    }
+
     private static func blindDelegateFlagKey(for account: String) -> String {
         "rawmemory.vault.blindDelegateEnabled.\(account)"
     }
@@ -364,6 +401,7 @@ enum VaultKeychainHelper {
     static func isBlindDelegateEnabled(account: String) -> Bool {
         !isBlindDelegateOptedOut(account: account)
             && UserDefaults.standard.bool(forKey: blindDelegateFlagKey(for: account))
+            && ReadReceipts.current.matches(account, blind: true)
             && hasBlindDelegatePassphrase(account: account)
     }
 
@@ -423,7 +461,8 @@ enum VaultKeychainHelper {
         service itemService: String,
         account: String,
         data: Data,
-        accessFlags: SecAccessControlCreateFlags
+        accessFlags: SecAccessControlCreateFlags,
+        add: ([String: Any]) -> OSStatus = KeychainACLUpgradeOps.live.add
     ) -> Bool {
         var accessErr: Unmanaged<CFError>?
         defer { _ = accessErr?.takeRetainedValue() }
@@ -442,16 +481,18 @@ enum VaultKeychainHelper {
                 kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
                 kSecValueData as String: data,
             ]
-            aclStatus = SecItemAdd(hardenedAttrs as CFDictionary, nil)
+            aclStatus = add(hardenedAttrs)
             if aclStatus == errSecSuccess {
                 if itemService == service {
                     recordProtectionMode(.accessControl, fallbackStatus: nil)
                 }
                 return true
             }
-            if aclStatus == errSecDuplicateItem {
-                return updateExistingKeychainItem(service: itemService, account: account, data: data) == errSecSuccess
-            }
+            if aclStatus == errSecDuplicateItem { return false }
+        }
+        // Never turn a refusal or an unexpected error into a second, less protected save.
+        guard [errSecMissingEntitlement, errSecUnimplemented, errSecParam].contains(aclStatus) else {
+            return false
         }
         // Clean fallback for ad-hoc / unsigned or file-based login Keychain builds without Data Protection Keychain entitlements
         if !accessFlags.isEmpty {
@@ -467,16 +508,14 @@ enum VaultKeychainHelper {
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
             kSecValueData as String: data,
         ]
-        let fallbackStatus = SecItemAdd(fallbackAttrs as CFDictionary, nil)
+        let fallbackStatus = add(fallbackAttrs)
         if fallbackStatus == errSecSuccess {
             if itemService == service {
                 recordProtectionMode(.loginKeychainFallback, fallbackStatus: aclStatus)
             }
             return true
         }
-        if fallbackStatus == errSecDuplicateItem {
-            return updateExistingKeychainItem(service: itemService, account: account, data: data) == errSecSuccess
-        }
+        if fallbackStatus == errSecDuplicateItem { return false }
         logger.error(
             "Keychain item add failed (service=\(itemService, privacy: .public), status=\(fallbackStatus, privacy: .public))"
         )
@@ -734,14 +773,22 @@ enum VaultKeychainHelper {
     }
 
     @discardableResult
-    static func savePassphrase(_ passphrase: String, account: String) -> Bool {
+    static func savePassphrase(
+        _ passphrase: String, account: String, receipts: ReadReceipts = .current,
+        add: ([String: Any]) -> OSStatus = KeychainACLUpgradeOps.live.add
+    ) -> Bool {
         guard let data = passphrase.data(using: .utf8), !data.isEmpty else { return false }
-        return upsertKeychainItem(
+        // Only create a new shortcut. A stale UI or a concurrent save must never
+        // replace a previous password, even if attribute lookup reported no item.
+        let saved = addKeychainItem(
             service: service,
             account: account,
             data: data,
-            accessFlags: .userPresence
+            accessFlags: .userPresence,
+            add: add
         )
+        if saved { receipts.record(account) }
+        return saved
     }
 
     static func deletePassphrase(account: String) {
@@ -751,6 +798,7 @@ enum VaultKeychainHelper {
             kSecAttrAccount as String: account,
         ]
         SecItemDelete(query as CFDictionary)
+        ReadReceipts.current.clear(account)
         recordProtectionMode(.unknown, fallbackStatus: nil)
     }
 
@@ -764,6 +812,7 @@ enum VaultKeychainHelper {
             accessFlags: []
         )
         if ok {
+            ReadReceipts.current.record(account, blind: true)
             setBlindDelegateEnabled(true, account: account)
         }
         return ok
@@ -776,6 +825,7 @@ enum VaultKeychainHelper {
             kSecAttrAccount as String: account,
         ]
         SecItemDelete(query as CFDictionary)
+        ReadReceipts.current.clear(account, blind: true)
         setBlindDelegateEnabled(false, account: account)
     }
 
@@ -786,31 +836,13 @@ enum VaultKeychainHelper {
         guard !isBlindDelegateOptedOut(account: account),
               UserDefaults.standard.bool(forKey: blindDelegateFlagKey(for: account))
         else { return nil }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: blindDelegateService,
-            kSecAttrAccount as String: account,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-            kSecReturnData as String: true,
-        ]
-        var item: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess,
-              let data = item as? Data,
-              let pw = String(data: data, encoding: .utf8),
-              !pw.isEmpty
-        else {
-            return nil
-        }
-        return pw
+        return readSavedCredential(account: account, blind: true, context: LAContext())
     }
 
-    static func retrieveWithBiometrics(account: String, reason: String) async -> (passphrase: String?, error: String?) {
-        let ctx = LAContext()
-        ctx.touchIDAuthenticationAllowableReuseDuration = 0
+    private static func authenticateOwner(_ ctx: LAContext, reason: String) async -> String? {
         var authErr: NSError?
         guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authErr) else {
-            return (nil, authErr?.localizedDescription ?? "本机未启用 Touch ID 或系统密码验证")
+            return authErr?.localizedDescription ?? "本机未启用 Touch ID 或系统密码验证"
         }
         let evalResult: (Bool, String?) = await withCheckedContinuation { cont in
             ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, err in
@@ -834,25 +866,56 @@ enum VaultKeychainHelper {
                 }
             }
         }
-        guard evalResult.0 else {
-            return (nil, evalResult.1 ?? "已取消生物识别验证")
-        }
+        return evalResult.0 ? nil : (evalResult.1 ?? "已取消生物识别验证")
+    }
+
+    // File-based login keychains do not offer the same UI guarantees as the
+    // Data Protection keychain. Check the build *before* requesting secret data.
+    private static func readSavedCredential(
+        account: String, blind: Bool, context: LAContext, allowPrevious: Bool = false,
+        receipts: ReadReceipts = .current,
+        copyMatching: ([String: Any]) -> (OSStatus, AnyObject?) = KeychainACLUpgradeOps.live.copyMatching
+    ) -> String? {
+        guard receipts.permitsRead(account, blind: blind, allowPrevious: allowPrevious) else { return nil }
+        // Only the explicit "use previously saved password" action may prompt.
+        context.interactionNotAllowed = blind || !allowPrevious
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
+            kSecAttrService as String: blind ? blindDelegateService : service,
             kSecAttrAccount as String: account,
             kSecMatchLimit as String: kSecMatchLimitOne,
             kSecReturnData as String: true,
-            kSecUseAuthenticationContext as String: ctx,
+            kSecUseAuthenticationContext as String: context,
         ]
-        var item: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess,
-              let data = item as? Data,
-              let pw = String(data: data, encoding: .utf8),
-              !pw.isEmpty
-        else {
-            return (nil, "未能从钥匙串读取主口令，请手动输入")
+        let (status, item) = copyMatching(query)
+        if status == errSecInteractionNotAllowed || status == errSecAuthFailed || status == errSecUserCanceled {
+            // A receipt does not prove the OS still trusts this application.
+            receipts.clear(account, blind: blind)
+        }
+        guard status == errSecSuccess, let data = item as? Data,
+              let pw = String(data: data, encoding: .utf8), !pw.isEmpty else { return nil }
+        return pw
+    }
+
+    static func retrieveWithBiometrics(
+        account: String, reason: String, allowPrevious: Bool = false,
+        receipts: ReadReceipts = .current,
+        authenticate: (LAContext, String) async -> String? = authenticateOwner,
+        copyMatching: ([String: Any]) -> (OSStatus, AnyObject?) = KeychainACLUpgradeOps.live.copyMatching
+    ) async -> (passphrase: String?, error: String?) {
+        guard receipts.permitsRead(account, blind: false, allowPrevious: allowPrevious) else {
+            return (nil, "请使用资料库主口令，或在「加密资料库」中选择已保存的口令。")
+        }
+        let ctx = LAContext()
+        ctx.touchIDAuthenticationAllowableReuseDuration = 0
+        if let error = await authenticate(ctx, reason) {
+            return (nil, "\(error)。也可以改用资料库主口令。")
+        }
+        guard let pw = readSavedCredential(
+            account: account, blind: false, context: ctx, allowPrevious: allowPrevious,
+            receipts: receipts, copyMatching: copyMatching
+        ) else {
+            return (nil, "无法读取已存口令。请改用资料库主口令，原有钥匙串记录已保留。")
         }
         return (pw, nil)
     }
@@ -895,6 +958,9 @@ final class VaultApprovalCoordinator: ObservableObject {
     @Published var copiedFieldKeys: Set<String> = []
     @Published var copyAutoDismissPending: Bool = false
     @Published var hasKeychainPassphrase: Bool = false
+    var canUseTouchID: Bool {
+        hasKeychainPassphrase && VaultKeychainHelper.ReadReceipts.current.matches(keychainAccount)
+    }
     @Published private(set) var isWatching: Bool = false
     @Published private(set) var watcherStatus: String = "stopped"
 
@@ -1065,7 +1131,7 @@ final class VaultApprovalCoordinator: ObservableObject {
     }
 
     @discardableResult
-    func saveMasterPassphraseToKeychain(_ passphrase: String, alsoEnableBlindDelegate: Bool = true) -> Bool {
+    func saveMasterPassphraseToKeychain(_ passphrase: String, alsoEnableBlindDelegate: Bool? = nil) -> Bool {
         let ok = VaultKeychainHelper.savePassphrase(passphrase, account: keychainAccount)
         if ok {
             hasKeychainPassphrase = true
@@ -1080,6 +1146,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         } else {
             hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
         }
+        guard let alsoEnableBlindDelegate else { return ok }
         if !alsoEnableBlindDelegate {
             VaultKeychainHelper.setBlindDelegateOptedOut(true, account: keychainAccount)
             return ok
@@ -1159,22 +1226,31 @@ final class VaultApprovalCoordinator: ObservableObject {
     }
 
     func unlockWithTouchID(
-        reason: String = "使用 Touch ID 解锁本地 Raw Memory 加密资料库"
+        reason: String = "使用 Touch ID 解锁本地 Raw Memory 加密资料库",
+        allowPrevious: Bool = false,
+        rememberShortcut: Bool = false
     ) async -> (ok: Bool, ownerToken: String, error: String) {
         guard !isUnlockingVault else { return (false, "", "正在验证中…") }
-        hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
+        let account = keychainAccount
+        let endpoint = engine.baseURL
+        hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: account)
         guard hasKeychainPassphrase else {
-            return (false, "", "尚未在 macOS 钥匙串保存主口令，请先输入一次主口令并勾选保存")
+            return (false, "", "未找到已保存的口令。请使用资料库主口令。")
         }
         isUnlockingVault = true
         defer { isUnlockingVault = false }
 
-        let bio = await VaultKeychainHelper.retrieveWithBiometrics(account: keychainAccount, reason: reason)
+        let bio = await VaultKeychainHelper.retrieveWithBiometrics(
+            account: account, reason: reason, allowPrevious: allowPrevious
+        )
         guard let pw = bio.passphrase, !pw.isEmpty else {
             return (false, "", bio.error ?? "Touch ID 验证失败")
         }
 
-        let url = engine.baseURL.appendingPathComponent("api/vault/unlock")
+        guard account == keychainAccount, endpoint == engine.baseURL, engine.canContactWorkbench else {
+            return (false, "", "资料库连接已变更，请重新解锁。")
+        }
+        let url = endpoint.appendingPathComponent("api/vault/unlock")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1184,6 +1260,10 @@ final class VaultApprovalCoordinator: ObservableObject {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
             let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
             if code == 200 {
+                guard account == keychainAccount, endpoint == engine.baseURL,
+                      engine.canContactWorkbench, obj["unlocked"] as? Bool == true,
+                      let token = obj["owner_token"] as? String, !token.isEmpty
+                else { return (false, "", "未能确认本次解锁，请使用资料库主口令。") }
                 vaultUnlocked = true
                 userFullLocked = false
                 serverDisarmedByOwner = false
@@ -1196,7 +1276,9 @@ final class VaultApprovalCoordinator: ObservableObject {
                 // opt-out (`disableBlindDelegate()`). Persisting blind-delegate requires explicit opt-in
                 // via `enableBlindDelegate()` or `saveMasterPassphraseToKeychain(..., alsoEnableBlindDelegate: true)`.
                 blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
-                let token = obj["owner_token"] as? String ?? ""
+                VaultKeychainHelper.ReadReceipts.current.confirmShortcut(
+                    account, recovery: allowPrevious, remember: rememberShortcut, ownerToken: token
+                )
                 return (true, token, "")
             }
             return (false, "", obj["detail"] as? String ?? "解锁失败（HTTP \(code)）")
@@ -1231,7 +1313,6 @@ final class VaultApprovalCoordinator: ObservableObject {
             return (false, res.error.isEmpty ? "启用安全托管失败" : res.error)
         }
         VaultKeychainHelper.setBlindDelegateOptedOut(false, account: keychainAccount)
-        _ = VaultKeychainHelper.savePassphrase(pw, account: keychainAccount)
         _ = VaultKeychainHelper.saveBlindDelegatePassphrase(pw, account: keychainAccount)
         hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
         blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
@@ -1652,7 +1733,7 @@ final class VaultApprovalCoordinator: ObservableObject {
             return
         }
 
-        if saveToKeychain && !manualPassphrase.isEmpty {
+        if saveToKeychain && !useTouchID && !hasKeychainPassphrase && !manualPassphrase.isEmpty {
             if VaultKeychainHelper.savePassphrase(pw, account: keychainAccount) {
                 hasKeychainPassphrase = true
             }
@@ -2259,7 +2340,7 @@ private struct VaultApprovalPanelView: View {
     @State private var checkedAttachments: Set<String> = []
     @State private var currentReqId: String = ""
     @State private var passphrase: String = ""
-    @State private var saveToKeychain: Bool = true
+    @State private var saveToKeychain: Bool = false
     @State private var trustOrigin: Bool = false
     @State private var showManualPassphrase: Bool = false
     @FocusState private var passphraseFocused: Bool
@@ -2308,8 +2389,9 @@ private struct VaultApprovalPanelView: View {
             checkedAttachments = Set(req.attachmentSummaries.map(\.attachmentId))
             passphrase = ""
             trustOrigin = false
-            showManualPassphrase = !coordinator.hasKeychainPassphrase
-            passphraseFocused = !coordinator.hasKeychainPassphrase
+            saveToKeychain = false
+            showManualPassphrase = !coordinator.canUseTouchID
+            passphraseFocused = !coordinator.canUseTouchID
         }
     }
 
@@ -2371,7 +2453,7 @@ private struct VaultApprovalPanelView: View {
 
     @ViewBuilder
     private func pendingRequestView(_ req: VaultPendingRequest) -> some View {
-        let usingManualMode = !coordinator.hasKeychainPassphrase || showManualPassphrase
+        let usingManualMode = !coordinator.canUseTouchID || showManualPassphrase
         let queueCount = coordinator.pendingRequests.count
 
         // 1. Quiet macOS Header: Who + Action + Eye icon (blind) + Circular Close
@@ -2529,7 +2611,7 @@ private struct VaultApprovalPanelView: View {
                 if !coordinator.hasKeychainPassphrase {
                     quietCheckToggleRow(
                         isOn: $saveToKeychain,
-                        title: "存入本机钥匙串，下次直接 Touch ID 一键审批",
+                        title: "存入本机钥匙串以使用 Touch ID，可能需系统授权",
                         trailingText: nil,
                         subtitle: nil,
                         compact: true
@@ -2550,7 +2632,7 @@ private struct VaultApprovalPanelView: View {
 
                     Spacer()
 
-                    if coordinator.hasKeychainPassphrase {
+                    if coordinator.canUseTouchID {
                         Button("改用 Touch ID") {
                             showManualPassphrase = false
                             passphrase = ""

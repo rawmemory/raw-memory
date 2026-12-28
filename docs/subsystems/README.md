@@ -19,6 +19,28 @@ Authoritative map of Raw Memory's subsystems, source-of-truth files, core invari
 | **Native macOS Desktop Shell (`Raw Memory.app`)** | `native/RawMemoryApp/Sources/RawMemoryApp/`<br>`native/RawMemoryApp/scripts/build_app.sh` | Neutral menu-bar shell (`LSUIElement`), 0ms event-driven focus sensor, dual-layer AppKit drag (`TitlebarDragNSView` + `windowDrag` JS bridge), explicit Edit menu & `⌘R` reload, clean ad-hoc signing (`SIGN_IDENTITY="-"`) for public releases. | `make app` |
 | **Meta Eval & Benchmarks** | `packages/eval/src/context_eval/fidelity.py`<br>`packages/eval/src/context_eval/frozen_bench.py`<br>`packages/eval/src/context_eval/standard_benchmarks.py` | Reproducible LoCoMo / LongMemEval / RFC-0003 benchmarks and Claim-to-Evidence fidelity checks. (Legacy `/daily-review` and `shadow_compare.py` retired in `REC-307`.) | `uv run pytest tests/test_standard_benchmarks_and_workbench.py` |
 
+### Local Agent connections and Vault unlock (REC-345, REC-346)
+
+* `workbench_assets/agents_plugins.js` groups local clients by connection
+  state. Keep unrecognized clients collapsed and restore keyboard focus
+  when a client changes groups. Discovery leaves configuration untouched.
+  A denied application metadata probe in `agent_connect.py` is inconclusive.
+  Keep scanning other paths and use “未检测到” for undetected clients.
+  Explicit setup, verification and disconnection are separate actions.
+  A local configuration check and an isolated read do not establish that
+  the host has loaded the tools. Pausing access preserves configuration.
+  Explicitly disconnected clients stay disconnected on resume.
+  See `tests/test_agent_client_verify_ui.py`.
+* `VaultApprovalManager.swift`, `WorkbenchWebView.swift` and
+  `workbench_assets/vault.js` must ship together. Password unlock defaults
+  to no storage. A missing or mismatched build receipt requires an explicit
+  owner action to read a previous item. Keep one-time access separate from
+  opting into future shortcuts. Store only an account-scoped build identity
+  after successful verification. Each shortcut still requires authentication.
+  Background use has separate consent. Preserve Keychain access controls.
+  See `tests/test_m3_sidebar_today_vault_ui.py` and
+  `native/RawMemoryApp/Tests/RawMemoryAppTests/VaultUnlockTests.swift`.
+
 ### Raw Context (REC-311, REC-312)
 
 `context_hub/context_stream.py` reads the current L0 projection, including authorized
@@ -337,6 +359,11 @@ cycle and discard late responses after sleep or privacy changes.
   512 page visits) offers optional setup. This never counts as a fault.
   Both indexed samples are limited to 48 hours. The menu icon changes only
   on blocked signals. Absence of these signals cannot prove completeness.
+* REC-344 keeps the capture warning in Today when the global
+  `#captureAlert` warning is absent. While it is visible, suppress the
+  repeated warning in Today and keep recovery actions in the expandable
+  sync and permissions details. Independent privacy and approval notices
+  stay visible. See `workbench_assets/today.js` and `tests/test_capture_alerts.py`.
 
 The detailed snapshot also reports the most recent 24 historical intervals,
 including a truncation flag. Unlike chart totals, exclude expired rows as

@@ -28,7 +28,8 @@ const _vaultThumbQueuedOrActive = new Set();
 let _vaultAutofillAbortCtrl = null;
 const _VAULT_BUSY_REQ = {};
 const _VAULT_BUSY_API_KEY_PROP = {};
-let _VAULT_NATIVE_CAPS = { checked: false, hasKeychainPassphrase: false };
+let _VAULT_NATIVE_CAPS = { checked: false, hasKeychainPassphrase: false, needsKeychainConfirmation: false };
+let _vaultUnlockBusy = false;
 
 const _VAULT_DEFAULT_SLOTS = {
   id_front: { slot: "id_front", label_zh: "身份证人像面", label_en: "ID Front" },
@@ -205,18 +206,28 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 }
 
 async function _refreshVaultNativeCaps() {
+  // Older native builds couple shortcut storage to background consent.
+  // Missing or incomplete capabilities must leave only password unlock.
+  _VAULT_NATIVE_CAPS = { checked: false, hasKeychainPassphrase: false, needsKeychainConfirmation: false };
   if (typeof hasNativeActionBridge !== "function" || !hasNativeActionBridge()) return;
   try {
     const res = await callNativeAction("vaultNativeStatus", {}, 3000);
-    if (res && res.ok) {
+    if (res?.ok === true && typeof res.hasKeychainPassphrase === "boolean"
+        && typeof res.needsKeychainConfirmation === "boolean") {
       _VAULT_NATIVE_CAPS = {
         checked: true,
-        hasKeychainPassphrase: Boolean(res.hasKeychainPassphrase),
+        hasKeychainPassphrase: res.hasKeychainPassphrase && !res.needsKeychainConfirmation,
+        needsKeychainConfirmation: res.hasKeychainPassphrase && res.needsKeychainConfirmation,
       };
     }
   } catch (_) {
-    // Ignore native bridge probe errors
+    // Keep manual unlock available when the bridge cannot confirm support.
   }
+}
+
+function _canSaveVaultShortcut() {
+  return _VAULT_NATIVE_CAPS.checked && !_VAULT_NATIVE_CAPS.hasKeychainPassphrase
+    && !_VAULT_NATIVE_CAPS.needsKeychainConfirmation;
 }
 
 function _stopVaultPoll() {
@@ -362,6 +373,8 @@ function _bindVaultEvents(host) {
     const act = btn.dataset.vAction;
     if (act === "touch-id-unlock") {
       vaultTouchIDUnlock();
+    } else if (act === "confirm-keychain") {
+      vaultTouchIDUnlock(true);
     } else if (act === "vault-auth") {
       vaultAuth(btn.dataset.mode || "unlock");
     } else if (act === "toggle-form") {
@@ -1487,6 +1500,7 @@ function renderVault() {
     const mode = v.initialized ? "unlock" : "init";
     const isNative = typeof hasNativeActionBridge === "function" && hasNativeActionBridge();
     const canTouchID = v.initialized && isNative && _VAULT_NATIVE_CAPS.hasKeychainPassphrase;
+    const confirmKeychain = v.initialized && isNative && _VAULT_NATIVE_CAPS.needsKeychainConfirmation;
     const authTitle = !v.initialized
       ? "初始化加密资料库"
       : (needsReauth ? "重新验证本窗口主人身份" : "解锁资料库");
@@ -1526,15 +1540,26 @@ function renderVault() {
           <button type="button" class="md-btn ${canTouchID ? "md-btn--outlined" : "md-btn--filled"}" data-v-action="vault-auth" data-mode="${esc(mode)}">${authBtnLabel}</button>
         </div>
         <div class="vault-auth-foot">
-          ${isNative ? `
+          ${isNative && _canSaveVaultShortcut() ? `
             <label class="vault-auth-kc">
-              <input id="vaultSaveKeychainCb" type="checkbox" ${!_VAULT_NATIVE_CAPS.hasKeychainPassphrase ? "checked" : ""} />
-              <span>存入 macOS 钥匙串（支持 Touch ID 解锁）</span>
+              <input id="vaultSaveKeychainCb" type="checkbox" />
+              <span>为 Touch ID 保存口令（可能需系统授权）</span>
             </label>
           ` : `<span></span>`}
           <span class="vault-auth-enc-badge mono">AES-256-GCM · 仅存本机</span>
         </div>
-        <div id="vaultAuthErr" class="vault-auth-err"></div>
+        ${confirmKeychain ? `
+          <details class="vault-auth-reconnect">
+            <summary>使用钥匙串里已保存的口令</summary>
+            <p class="row-sub">macOS 可能会询问登录密码。你可以取消，改用上方的资料库主口令解锁。</p>
+            <label class="vault-auth-kc">
+              <input id="vaultRememberShortcut" type="checkbox" />
+              <span>以后在此版本中显示 Touch ID 快捷解锁</span>
+            </label>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-v-action="confirm-keychain">验证并解锁</button>
+          </details>
+        ` : ""}
+        <div id="vaultAuthErr" class="vault-auth-err" role="alert"></div>
       </section>
       ${apiKeyProposalsHtml}
       ${pairingBannerHtml}
@@ -3057,26 +3082,63 @@ async function loadAutofillPreview() {
   box.innerHTML = rows.join("") || `<div class="empty">主体 <strong>${esc(_formatVaultSubjectLabel(STATE.vaultSubject))}</strong> 暂无可填表字段，点击右上角「+ 添加」录入。</div>`;
 }
 
-async function vaultTouchIDUnlock() {
+async function vaultTouchIDUnlock(allowPreviousKeychain = false) {
+  if (_vaultUnlockBusy) return;
+  if (!(allowPreviousKeychain ? _VAULT_NATIVE_CAPS.needsKeychainConfirmation : _VAULT_NATIVE_CAPS.hasKeychainPassphrase)) return;
+  const input = document.getElementById("vaultPw");
   const err = document.getElementById("vaultAuthErr");
   if (err) err.textContent = "";
-  const res = await callNativeAction("vaultTouchIDUnlock", {}, 45000);
-  if (!res || !res.ok) {
-    const msg = res?.error || res?.note || "Touch ID 解锁未完成";
-    if (err) err.textContent = msg;
-    else showToast(msg);
-    return;
+  _vaultUnlockBusy = true;
+  let res;
+  try {
+    const shortcut = document.getElementById("vaultRememberShortcut");
+    const rememberShortcut = allowPreviousKeychain && Boolean(shortcut?.checked);
+    if (shortcut) shortcut.checked = false;
+    res = await callNativeAction("vaultTouchIDUnlock", { allowPreviousKeychain, rememberShortcut }, 45000);
+    if (!res?.ok) {
+      // A denied shortcut read can invalidate the native receipt. Refresh only
+      // metadata and preserve the existing password field without copying it.
+      if (!allowPreviousKeychain) await _refreshVaultNativeCaps();
+      if (input && !input.isConnected) return;
+      if (input && !allowPreviousKeychain && !_VAULT_NATIVE_CAPS.hasKeychainPassphrase) {
+        renderVault();
+        const replacement = document.getElementById("vaultPw");
+        if (replacement?.dataset.authMode === input.dataset.authMode) {
+          input.placeholder = replacement.placeholder;
+          replacement.replaceWith(input);
+        }
+      }
+      const msg = res?.error || res?.note || "Touch ID 解锁未完成";
+      const activeError = document.getElementById("vaultAuthErr");
+      if (activeError) activeError.textContent = msg;
+      else showToast(msg);
+      document.getElementById("vaultPw")?.focus();
+      return;
+    }
+  } finally {
+    _vaultUnlockBusy = false;
   }
   _VAULT_OWNER_TOKEN = res.ownerToken || "";
   _VAULT_DISCOVERY_STATE = null;
   _vaultDiscoverySeq += 1;
   await loadVault();
-  showToast("已通过 Touch ID 解锁本地加密资料库");
+  showToast("资料库已解锁");
 }
 
 async function vaultAuth(mode) {
-  const pw = document.getElementById("vaultPw")?.value || "";
-  const saveKeychain = Boolean(document.getElementById("vaultSaveKeychainCb")?.checked);
+  if (_vaultUnlockBusy) return;
+  _vaultUnlockBusy = true;
+  try {
+    await _vaultPassphraseAuth(mode);
+  } finally {
+    _vaultUnlockBusy = false;
+  }
+}
+
+async function _vaultPassphraseAuth(mode) {
+  const pwInput = document.getElementById("vaultPw");
+  const pw = pwInput?.value || "";
+  const saveKeychain = _canSaveVaultShortcut() && Boolean(document.getElementById("vaultSaveKeychainCb")?.checked);
   const err = document.getElementById("vaultAuthErr");
   let j;
   try {
@@ -3093,11 +3155,20 @@ async function vaultAuth(mode) {
   _VAULT_OWNER_TOKEN = (j && j.owner_token) || "";
   _VAULT_DISCOVERY_STATE = null;
   _vaultDiscoverySeq += 1;
+  if (pwInput) pwInput.value = "";
+  let message = mode === "init" ? "加密资料库已初始化并解锁" : "资料库已解锁";
   if (saveKeychain && pw && typeof hasNativeActionBridge === "function" && hasNativeActionBridge()) {
-    await callNativeAction("vaultSaveKeychain", { passphrase: pw }, 5000).catch(() => null);
+    if (!_VAULT_OWNER_TOKEN || j?.unlocked !== true) {
+      if (err) err.textContent = "未能确认本次解锁，未保存口令。请重试。";
+      return;
+    }
+    const saved = await callNativeAction("vaultSaveKeychain", {
+      passphrase: pw, saveForTouchID: true,
+    }, 45000).catch(() => null);
+    if (!saved?.ok) message = "资料库已解锁。未能确认钥匙串保存结果，下次可使用主口令。";
   }
   await loadVault();
-  showToast(mode === "init" ? "加密资料库已初始化并解锁" : "资料库已解锁");
+  showToast(message);
 }
 
 async function openOrRefreshVaultDocDiscovery() {
