@@ -214,3 +214,37 @@ def test_cli_separates_snapshot_from_the_requested_visit_dates(tmp_path):
     assert item["counts"]["eligible"] == 1
     assert item["bookmark_snapshot"]["matched"] == 1
     assert not item["indexed_events"]["active_by_kind"].get("bookmark")
+
+
+@pytest.mark.parametrize("problem", ["none", "stale", "wrong_profile", "restricted", "withdrawn", "unreadable"])
+def test_bookmark_rehearsal_never_updates_the_hub(ledger, problem):
+    from context_collectors.bookmark_rehearsal import rehearse
+
+    path, store, tick, _ = ledger
+    tick()
+    tick()
+    root = store.data_dir
+    with closing(sqlite3.connect(root / "hub.sqlite3")) as db:
+        db.execute("UPDATE raw_events SET device_id='legacy' WHERE kind='bookmark'")
+        if problem == "restricted":
+            db.execute("UPDATE raw_events SET privacy_tier='local_only' WHERE kind='bookmark'")
+        if problem == "wrong_profile":
+            db.execute("""UPDATE raw_events SET event_json=json_set(event_json,'$.context.profile_ref','foreign')
+                          WHERE kind='bookmark'""")
+        if problem == "withdrawn":
+            db.execute("UPDATE raw_events SET deleted=1 WHERE kind='bookmark'")
+        db.commit()
+        if problem == "stale":
+            path.write_text("{}")
+        if problem == "unreadable":
+            for bucket in (root / "raw").rglob("browser.jsonl"):
+                bucket.rename(bucket.with_suffix(".offline"))
+        before = db.execute("PRAGMA data_version").fetchone()
+        result = rehearse(root)
+        assert result["before"] == (0 if problem == "withdrawn" else 3)
+        assert result["changed_in_copy"] == (3 if problem == "none" else 0)
+        assert result["after_reopen"] == result["before"] - result["changed_in_copy"]
+        assert result["repeat_updates"] == 0
+        assert "legacy" not in json.dumps(result)
+        assert db.execute("PRAGMA data_version").fetchone() == before
+        assert db.execute("SELECT count(*) FROM raw_events WHERE device_id='legacy'").fetchone()[0] == 3
