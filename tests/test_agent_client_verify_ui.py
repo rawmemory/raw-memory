@@ -190,3 +190,95 @@ def test_agent_cards_discard_old_results_on_reconnect_pause_and_refresh(tmp_path
   assert.match(result('codex'), /超时/);
 """,
     )
+
+
+def test_local_client_groups_advanced_actions_and_explicit_trial(tmp_path: Path) -> None:
+    _check(
+        tmp_path,
+        r"""
+  const win = dom.window;
+  const group = id => card(id).closest('[data-ag-group]')?.dataset.agGroup;
+  assert.equal(group('codex'), 'configured');
+  assert.equal(group('disabled'), 'attention');
+  assert.equal(button('disabled', 'install-client'), null);
+  assert.equal(card('other').closest('details').open, false);
+  const more = () => tab.querySelector('[data-ag-action=more-local]');
+  assert.equal(more().getAttribute('aria-expanded'), 'false');
+  assert(tab.querySelector('#agLocalActions').hidden);
+  more().click();
+  assert(!tab.querySelector('#agLocalActions').hidden);
+  more().click();
+  assert(tab.querySelector('[data-ag-fold=diagnostics]').open === false);
+  assert(button('codex','uninstall-client').closest('[hidden]'));
+  const details = () => button('codex','toggle-client-detail');
+  details().focus();
+  details().click();
+  assert.equal(win.document.activeElement, details());
+  assert.equal(details().getAttribute('aria-expanded'), 'true');
+  assert(!button('codex','uninstall-client').closest('[hidden]'));
+  assert.equal(probes.length, 0);
+  assert.equal(handshakes.length, 0);
+  const written = [];
+  Object.defineProperty(win.navigator, 'clipboard', {value:{writeText:async text=>written.push(text)}});
+  assert.equal(card('codex').querySelector('[data-chub-action=copy-text]'), null);
+  await start()(ready());
+  assert.deepEqual(written, []);
+  card('codex').querySelector('[data-chub-action=copy-text]').click();
+  await tick();
+  assert.deepEqual(written, ['用 Raw Memory 回顾近期工作并列出依据']);
+  assert.equal(handshakes.length, 0);
+  assert.equal(details().getAttribute('aria-expanded'), 'true');
+  button('codex','uninstall-client').focus();
+  button('codex','uninstall-client').click();
+  await tick();
+  assert.equal(win.document.activeElement, tab.querySelector('[data-ag-fold=others] summary'));
+  assert.equal(result('codex'), '');
+  assert.equal(card('codex').closest('details').open, false);
+  assert.equal(details().getAttribute('aria-expanded'), 'false');
+  card('codex').closest('details').open = true;
+  button('codex','install-client').click();
+  await tick();
+  assert.equal(group('codex'), 'configured');
+  assert.match(card('codex').textContent, /请先验证连接/);
+  assert.equal(probes.length, 1);
+""",
+    )
+
+
+def test_agent_status_unavailable_empty_and_invalid_do_not_offer_stale_actions(tmp_path: Path) -> None:
+    _check(
+        tmp_path,
+        r"""
+  const win = dom.window;
+  const initial = win.fetch;
+  const setStatus = data => {
+    win.fetch = async (url, opts) => url.startsWith('/api/agents/status') ? ok(data) : initial(url, opts);
+    return win.loadAgents(true);
+  };
+  const late = start();
+  const risky = {id:'one',name:'<b>Agent</b>',parse_error:'LOCAL_CONFIG_PATH',detected:true};
+  await setStatus({clients:[risky,{id:'two',name:'Second',detected:true,default_channel_mode:'cli'}]});
+  assert(probes[0].opts.signal.aborted);
+  await late(ready());
+  assert.equal(card('one').closest('[data-ag-group]').dataset.agGroup, 'attention');
+  assert.equal(card('two').closest('[data-ag-group]').dataset.agGroup, 'available');
+  assert.equal(button('one','install-client'), null);
+  assert(tab.querySelector('[data-chub-action=install-all-local]').disabled);
+  assert.equal(card('one').querySelector('b'), null);
+  assert(!tab.textContent.includes('LOCAL_CONFIG_PATH'));
+  assert.equal(card('codex'), null);
+  await setStatus({clients:[],installed_count:0});
+  assert.equal(tab.querySelectorAll('.ag-row').length, 0);
+  assert(tab.querySelector('.ag-empty'));
+  await setStatus({detail:'PRIVATE_DETAIL'});
+  assert(tab.querySelector('[role=alert]'));
+  assert.equal(tab.querySelectorAll('[data-ag-action=install-client],[data-ag-action=toggle-clean-room]').length, 0);
+  assert(!tab.textContent.includes('PRIVATE_DETAIL'));
+  assert.equal(tab.querySelectorAll('[role=tab]').length, 4);
+  win.fetch=initial;
+  tab.querySelector('[data-chub-action=refresh-overview]').click();
+  await tick();
+  assert(button('codex'));
+  assert.equal(result('codex'), '');
+""",
+    )
