@@ -129,6 +129,30 @@ def test_stale_policy_and_foreign_editions_never_prove_a_bookmark(ledger, what):
         assert counts["missing" if what == "missing" else "unverified"] == 3
 
 
+@pytest.mark.parametrize("archived_device", ["fixture-foreign", None, " ", 42])
+def test_matching_device_column_cannot_hide_an_unverified_receipt(ledger, monkeypatch, archived_device):
+    monkeypatch.setenv("CONTEXT_HUB_DEVICE_ID", "fixture-local")
+    _, store, tick, check = ledger
+    tick()
+    tick()
+    with closing(sqlite3.connect(store.data_dir / "hub.sqlite3")) as db:
+        with db:
+            changed = db.execute(
+                """UPDATE raw_events SET event_json=json_set(event_json,'$.device_id',?)
+                   WHERE kind='bookmark' AND device_id='fixture-local'""", (archived_device,),
+            )
+            assert changed.rowcount == 3
+        version = db.execute("PRAGMA data_version").fetchone()
+        for _ in range(2):
+            result = check(bookmark_snapshot=True)
+            counts = result["channels"][0]["bookmark_snapshot"]
+            assert counts["matched"] == 0 and counts["unverified"] == 3
+            assert counts["device_id_only"] == (3 if archived_device == "fixture-foreign" else 0)
+            assert result["status"] == "review" and counts["missing"] == 0
+            assert "fixture-" not in json.dumps(result)
+        assert db.execute("PRAGMA data_version").fetchone() == version
+
+
 def test_no_follow_or_materialization_even_during_first_sync(ledger, monkeypatch):
     path, store, tick, check = ledger
     orig = path.with_suffix(".bak")

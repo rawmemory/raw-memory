@@ -212,7 +212,7 @@ uv run python scripts/audit_capture_coverage.py --source-dir "$HOME/.local/share
 
 访问统计覆盖最近 30 天，默认留出 10 分钟供采集完成。书签统计反映当前快照，两者独立核对。某个配置的访问记录无法打开时，仍能核对该配置已有的书签凭据。
 
-查看 `bookmark_snapshot` 下的 `matched`、`missing` 和 `unverified`。`device_id_only` 是 `unverified` 的一部分，表示页面、文件夹、标题和时间等凭据匹配，设备标识不同。此时应保留原记录，避免仅凭内容相同合并两台设备。报告只包含汇总数。
+查看 `bookmark_snapshot` 下的 `matched`、`missing` 和 `unverified`。核对有效书签时，索引列、事件记录和当前设备的标识必须齐全且一致才能计为匹配。标识缺失或无效时计入 `unverified`。`device_id_only` 是 `unverified` 的一部分，表示页面、文件夹、标题和时间等凭据匹配，设备标识不同。此时应保留原记录，避免仅凭内容相同合并两台设备。报告只包含汇总数。
 
 ## 验证
 
