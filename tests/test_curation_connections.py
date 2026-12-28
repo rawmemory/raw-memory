@@ -16,13 +16,14 @@ from context_hub.store import HubStore
     ("claude", "claude_code"), ("codex", "codex"), ("gemini", "gemini_cli"), ("agy", "antigravity"),
 ])
 @pytest.mark.parametrize("mode", ["cli", "lite"])
-def test_automated_selection_requires_a_live_connection(tmp_path, monkeypatch, kind, client, mode):
+def test_automated_selection_requires_a_live_connection(
+    tmp_path, monkeypatch, use_default_agent_home, kind, client, mode,
+):
     home = tmp_path / "home"
     home.mkdir()
     root = tmp_path / "data"
     root.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.delenv("CONTEXT_HUB_WORKBENCH_URL", raising=False)
+    use_default_agent_home(home)
     monkeypatch.setattr(dream, "_which_cli", lambda name: f"/synthetic/{name}")
 
     def candidates(library=root):
@@ -47,18 +48,17 @@ def test_automated_selection_requires_a_live_connection(tmp_path, monkeypatch, k
         dream._validate_daily_inputs(store, {"_connected_runner": kind}, False)
 
 
-def test_read_only_brief_is_not_curation_consent(tmp_path, monkeypatch):
+def test_read_only_brief_is_not_curation_consent(tmp_path, use_default_agent_home):
     home, root = tmp_path / "home", tmp_path / "data"
     home.mkdir()
     root.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.delenv("CONTEXT_HUB_WORKBENCH_URL", raising=False)
+    use_default_agent_home(home)
     install_agent_mcp("codex", home_dir=home, data_dir=root, mode="brief", profile="brief")
     assert not dream.cli_connected(root, "codex")
 
 
-def test_detected_but_unconnected_cli_never_receives_background_data(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
+def test_detected_but_unconnected_cli_never_receives_background_data(tmp_path, monkeypatch, use_default_agent_home):
+    use_default_agent_home(tmp_path)
     monkeypatch.setattr(dream, "_which_cli", lambda name: f"/synthetic/{name}")
     monkeypatch.setattr(dream, "_run_cli_with_model_fallback", lambda *a, **kw: pytest.fail("unconnected"))
     with closing(HubStore(tmp_path / "data", initialize_memory=True)) as store:
