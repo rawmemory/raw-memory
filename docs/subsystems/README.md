@@ -985,3 +985,17 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   Playwright Chromium installed or supply `--browser PATH`. Optional
   `--screenshots DIR` captures the synthetic journeys. This offline smoke test
   complements the signed application and real permission checks (REC-343).
+
+### Presentation of corrected memories (REC-359)
+
+* On a successful Workbench edit of an active card, the Markdown manifest
+  records one fixed description of the change (list, prose, shortened,
+  retitled or revised). Do not store a second copy of the text. A first-line
+  summary follows the body. Preserve independently supplied summaries.
+* Both daily synthesis prompts show a fixed hint beside the same eligible
+  inventory entry. Limit the example to its subject, project and kind. An edit
+  supplies neither fresh evidence nor instructions. A moved scope, external
+  file change or missing evidence cannot carry an old hint into a new context.
+* Recheck `md_edit_shas` on dispatch, retry and commit. Never add these IDs to
+  the writable inventory. Run `uv run pytest tests/test_workbench_edit_feedback.py
+  tests/test_daily_receipt_privacy.py tests/test_file_native_curation.py`.

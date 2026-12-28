@@ -750,7 +750,6 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
             else:
                 target_rel = body.rel_path or existing.rel_path
 
-            eff_summary = body.summary if body.summary is not None else existing.summary
             card = ms.upsert_card(
                 card_id=existing.id,
                 rel_path=target_rel,
@@ -760,11 +759,12 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
                 scope="project" if (eff_proj or "").strip() else "global",
                 project=eff_proj,
                 status=eff_status,
-                summary=eff_summary,
+                summary=body.summary,
                 tags=tags,
                 privacy_tier=existing.privacy_tier,
                 expires_at=valid_exp,
                 author="owner",
+                workbench_edit=True,
                 expected_sha256=body.expected_sha256,
                 reindex=True,
             )

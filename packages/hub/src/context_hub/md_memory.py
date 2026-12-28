@@ -1060,6 +1060,20 @@ def _render_card_markdown(card: MarkdownCard) -> str:
     return f"---\n{dumped}\n---\n\n{body_clean}\n"
 
 
+def _owner_edit_shape(before: MarkdownCard, after: MarkdownCard) -> str:
+    """A bounded description of a Workbench edit, never the diff or its text."""
+    old, new = before.body.strip(), after.body.strip()
+    if old == new:
+        return "retitled" if before.title != after.title else ""
+    bullet = r"(?m)^\s*(?:[-*+]|\d+[.)])\s+\S"
+    was_list, is_list = (len(re.findall(bullet, text)) >= 2 for text in (old, new))
+    if was_list != is_list:
+        return "list" if is_list else "prose"
+    if len(old) - len(new) >= 24 and len(new) * 3 <= len(old) * 2:
+        return "shortened"
+    return "revised"
+
+
 def _manifest_entry_for_card(card: MarkdownCard) -> dict[str, Any]:
     return {
         "id": card.id,
@@ -1951,6 +1965,7 @@ class MarkdownMemoryStore:
         supersedes_sha256: str | None = None,
         superseded_by: str | None = None,
         expected_sha256: str | None = None,
+        workbench_edit: bool = False,
         reindex: bool = True,
     ) -> MarkdownCard:
         clean_title = (title or "").strip()
@@ -2024,6 +2039,12 @@ class MarkdownMemoryStore:
             if batch is not None and existing is not None:
                 raise MarkdownConflictError("A staged card would replace another file")
 
+            # The body editor omits summary. Refresh a generated first line
+            # after corrections, but preserve independently written summaries.
+            if workbench_edit and existing and summary is None:
+                first_line = _one_line((existing.body.strip() or " ").splitlines()[0], 110)
+                if existing.summary != first_line:
+                    clean_summary = existing.summary
             if expected_sha256 is not None:
                 if existing is None:
                     raise MarkdownConflictError("Target card no longer exists on disk")
@@ -2174,6 +2195,17 @@ class MarkdownMemoryStore:
                 new_ent["review_bound"] = True
             if card.author.strip().casefold() in {"owner", "manual", "external"}:
                 new_ent["manual_edited"] = True
+            if (
+                workbench_edit and existing and card.author == "owner"
+                and existing.status == card.status == "active"
+                and existing.project == card.project and existing.kind == card.kind
+                and existing.evidence_ids == card.evidence_ids
+            ):
+                shape = _owner_edit_shape(existing, card)
+                if not shape and previous.get("sha256") == existing.sha256:
+                    shape = previous.get("owner_edit_shape")
+                if shape:
+                    new_ent["owner_edit_shape"] = shape
             manifest["entries"][target_rel] = new_ent
             if batch is None:
                 self._save_manifest(manifest)
@@ -2555,6 +2587,8 @@ class MarkdownMemoryStore:
                     new_entry[mirror_key] = prev[mirror_key]
             if prev.get("sha256") and prev.get("sha256") != parsed.sha256:
                 new_entry["manual_edited"] = True
+            elif prev.get("sha256") == parsed.sha256 and prev.get("owner_edit_shape"):
+                new_entry["owner_edit_shape"] = prev["owner_edit_shape"]
             entries[rel] = new_entry
         for stale in list(entries.keys()):
             if stale not in present_rels:
