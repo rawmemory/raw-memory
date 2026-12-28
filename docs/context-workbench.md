@@ -334,3 +334,13 @@ acceptance, manual lookups, restatements and elapsed time including corrections.
 Separate withheld and unverifiable cases. Historical Agent lists, matching IDs
 and fixture pass rates cannot establish personal recall or time saved. Do not
 commit private records, search terms, identifiers, URLs or screenshots.
+
+### Offline desktop candidate check
+
+Run `uv run --extra dev --with playwright python scripts/verify_desktop_candidate.py --browser "/path/to/Chromium"`
+from the checkout after preparing the browser extension's Node dependencies and the Codex CLI.
+The command uses a temporary home, a synthetic Hub and a scripted loopback provider.
+The first output line names a private results directory. Inspect `result.json` for the
+commit, working tree state and four checks. Logs and desktop/narrow screenshots
+are saved beside it. Any failed check produces a nonzero exit. Run full tests and
+verify signed installation, source permissions and real task handoff separately.
