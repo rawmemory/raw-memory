@@ -547,6 +547,17 @@ keys derive from the raw conversation and extractor version. Only oracle modes m
 summaries and observations. Profile cards are reader context and do not count as retrieved turns.
 Verify with `uv run pytest tests/test_conversation_retrieval.py tests/test_v10_leaderboard_optimizations.py`.
 
+### Offline transcription setup (REC-300)
+
+- The standalone build includes the locked audio runtime and runs an isolated import probe.
+  The CLI and `workbench_voice_models.py` share `audio/asr.py` and the same pinned downloads.
+  Collection, manual upload and setup use the active Hub's models directory or its explicit override.
+- GET `/api/channels/voice/asr-models` only inspects readiness and progress. POST to
+  `/download` below it starts one worker. Requests accept only the transcription pair or the
+  optional speaker model. POST to `/cancel` stops work before publication. A browser extension
+  cannot use these paths. Checksum failures discard staging and leave working models intact.
+- Verify with `tests/test_workbench_voice_models.py` and the audio suites below.
+
 ### Recording identity and delivery (REC-61, REC-87, REC-219, REC-293, REC-294)
 
 `context_collectors/audio/icloud.py` inventories native `Documents/Recordings/<day>` using metadata only,

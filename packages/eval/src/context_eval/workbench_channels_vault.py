@@ -36,6 +36,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from context_collectors.ai_chat.collector import AIChatCollector
+from context_collectors.audio.asr import default_models_dir
 from context_collectors.audio.collector import AudioCollector, AudioPaths, discover_audio_paths
 from context_collectors.audio.icloud import (
     default_audio_icloud_config_path,
@@ -163,6 +164,7 @@ from .workbench_memory_atlas import (
     fetch_derived_artifact_counts,
     read_adjudication_records_safe,
 )
+from .workbench_voice_models import VoiceModels
 
 _UPLOAD_ALLOWED_SUFFIXES = (".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm", ".zip")
 _CHAT_IMPORT_BYTES = 50 * 1024 * 1024
@@ -3868,6 +3870,7 @@ def build_channels_and_vault_router(
         "fresh_ttl_s": 60.0,
         "bg_cooldown_s": 1.5,
     }
+    voice_models = VoiceModels(router, root)
     voice_backfill_state: dict[str, Any] = {
         "lock": threading.Lock(),
         "stop_event": threading.Event(),
@@ -7587,6 +7590,8 @@ def build_channels_and_vault_router(
             bf_t = voice_backfill_state.get("thread")
             if isinstance(bf_t, threading.Thread) and bf_t.is_alive():
                 threads.append(bf_t)
+        if model_thread := voice_models.shutdown():
+            threads.append(model_thread)
         deadline = time.monotonic() + max(0.1, float(timeout))
         for t in threads:
             rem = deadline - time.monotonic()
@@ -7888,7 +7893,7 @@ def build_channels_and_vault_router(
             mode=0o600,
         )
         rep = run_collector(
-            AudioCollector(paths=AudioPaths(inbox_dir=audio_inbox)),
+            AudioCollector(paths=AudioPaths(inbox_dir=audio_inbox, models_dir=default_models_dir(root))),
             DirectHubSink(store), HubCheckpointStore(store),
         )
         _invalidate_event_caches()

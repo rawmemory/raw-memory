@@ -652,6 +652,8 @@ class AudioCollector:
         time_fn: Callable[[], float] | None = None,
     ):
         self.paths = paths or discover_audio_paths()
+        if data_dir is not None and paths is None:
+            self.paths.models_dir = default_models_dir(Path(data_dir).expanduser())
         self._transcriber = transcriber
         self.asr_mode = asr_mode
         self.upgrade_apple_transcripts = upgrade_apple_transcripts
