@@ -461,7 +461,8 @@ enum VaultKeychainHelper {
         service itemService: String,
         account: String,
         data: Data,
-        accessFlags: SecAccessControlCreateFlags
+        accessFlags: SecAccessControlCreateFlags,
+        add: ([String: Any]) -> OSStatus = KeychainACLUpgradeOps.live.add
     ) -> Bool {
         var accessErr: Unmanaged<CFError>?
         defer { _ = accessErr?.takeRetainedValue() }
@@ -480,16 +481,18 @@ enum VaultKeychainHelper {
                 kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
                 kSecValueData as String: data,
             ]
-            aclStatus = SecItemAdd(hardenedAttrs as CFDictionary, nil)
+            aclStatus = add(hardenedAttrs)
             if aclStatus == errSecSuccess {
                 if itemService == service {
                     recordProtectionMode(.accessControl, fallbackStatus: nil)
                 }
                 return true
             }
-            if aclStatus == errSecDuplicateItem {
-                return updateExistingKeychainItem(service: itemService, account: account, data: data) == errSecSuccess
-            }
+            if aclStatus == errSecDuplicateItem { return false }
+        }
+        // Never turn a refusal or an unexpected error into a second, less protected save.
+        guard [errSecMissingEntitlement, errSecUnimplemented, errSecParam].contains(aclStatus) else {
+            return false
         }
         // Clean fallback for ad-hoc / unsigned or file-based login Keychain builds without Data Protection Keychain entitlements
         if !accessFlags.isEmpty {
@@ -505,16 +508,14 @@ enum VaultKeychainHelper {
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
             kSecValueData as String: data,
         ]
-        let fallbackStatus = SecItemAdd(fallbackAttrs as CFDictionary, nil)
+        let fallbackStatus = add(fallbackAttrs)
         if fallbackStatus == errSecSuccess {
             if itemService == service {
                 recordProtectionMode(.loginKeychainFallback, fallbackStatus: aclStatus)
             }
             return true
         }
-        if fallbackStatus == errSecDuplicateItem {
-            return updateExistingKeychainItem(service: itemService, account: account, data: data) == errSecSuccess
-        }
+        if fallbackStatus == errSecDuplicateItem { return false }
         logger.error(
             "Keychain item add failed (service=\(itemService, privacy: .public), status=\(fallbackStatus, privacy: .public))"
         )
@@ -772,15 +773,21 @@ enum VaultKeychainHelper {
     }
 
     @discardableResult
-    static func savePassphrase(_ passphrase: String, account: String) -> Bool {
+    static func savePassphrase(
+        _ passphrase: String, account: String, receipts: ReadReceipts = .current,
+        add: ([String: Any]) -> OSStatus = KeychainACLUpgradeOps.live.add
+    ) -> Bool {
         guard let data = passphrase.data(using: .utf8), !data.isEmpty else { return false }
-        let saved = upsertKeychainItem(
+        // Only create a new shortcut. A stale UI or a concurrent save must never
+        // replace a previous password, even if attribute lookup reported no item.
+        let saved = addKeychainItem(
             service: service,
             account: account,
             data: data,
-            accessFlags: .userPresence
+            accessFlags: .userPresence,
+            add: add
         )
-        if saved { ReadReceipts.current.record(account) }
+        if saved { receipts.record(account) }
         return saved
     }
 
