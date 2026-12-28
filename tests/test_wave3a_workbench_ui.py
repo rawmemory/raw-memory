@@ -197,6 +197,17 @@ const dom = new JSDOM(payload.html, {
   const actsWrap = tab.querySelector('.mv2-header-r .mv2-header-acts');
   const createBtn = actsWrap?.querySelector('[data-ma-action="md-open-create"]');
   const pendingChip = tab.querySelector('.mv2-header-l .mdm-pending-chip');
+  const tools = tab.querySelector('.mdm-topbar .mdm-tools');
+  const assert = require("node:assert/strict");
+  assert.equal(tools.open, false);
+  assert.deepEqual(Array.from(tools.querySelectorAll("button"), e => e.dataset.maAction),
+    ["project-profiles", "md-reveal", "md-reindex"]);
+  const toggle = tools.querySelector("summary");
+  toggle.click();
+  assert.equal(tools.open, true);
+  toggle.dispatchEvent(new w.KeyboardEvent("keydown", {key:"Escape", bubbles:true}));
+  assert.equal(tools.open, false);
+  assert.equal(doc.activeElement, toggle);
   const zhProseText = tab.querySelector('.mdm-prose')?.textContent || '';
   const zhChipsText = tab.querySelector('.mdm-meta-chips')?.textContent || '';
 
@@ -234,7 +245,7 @@ const dom = new JSDOM(payload.html, {
     assert out["errs"] == []
     assert out["hasActsWrap"] is True
     assert out["createBtnLabel"] == "+ 记一条"
-    assert out["pendingLabel"] == "待核对 14"
+    assert out["pendingLabel"] == "等你确认 14"
     assert "打开一条记忆，查看原始依据或直接编辑本地文件。" in out["zhProseText"]
     assert "Shared Markdown memory index" not in out["zhProseText"]
     assert "plan-d-shallow" not in out["zhProseText"]

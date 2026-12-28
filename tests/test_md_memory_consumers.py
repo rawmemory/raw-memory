@@ -937,6 +937,8 @@ async function run() {
   tab.querySelector('[data-ma-action="md-toggle-pending-filter"]').click();
   await new Promise((r) => setTimeout(r, 120));
   const pendingSelectedTitle = tab.querySelector('.mdm-doc-title')?.textContent.trim() || '';
+  assert.match(tab.querySelector('.mdm-action-note').textContent, /你确认后，已连接的 Agent 才能用/);
+  assert.equal(tab.querySelector('[data-ma-action="md-approve-card"]').textContent, '没错，记住它');
   const approveBtn = tab.querySelector('[data-ma-action="md-approve-card"]');
   if (approveBtn) approveBtn.click();
   await new Promise((r) => setTimeout(r, 160));

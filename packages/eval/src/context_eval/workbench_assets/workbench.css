@@ -16181,12 +16181,26 @@
   @media (min-width: 961px) {
     body.native-macos .ma-topbar.mv2-topbar.mdm-topbar { padding-top: 41px; }
     .mdm-topbar .mv2-header-l { min-height: 36px; }
+    /* Both panes share the available space below the actual, wrapping header. */
+    .mdm-only-shell .mv2-canvas-scroll { padding-bottom: 18px; }
+    .mdm-only-shell .mdm-stage {
+      height: calc(100% - 8px); min-height: 240px;
+      grid-template-rows: minmax(0, 1fr); align-items: stretch;
+    }
+    .mdm-only-shell .mdm-rail { position: static; }
+    .mdm-only-shell .mdm-list, .mdm-only-shell .mdm-detail > .mv2-sheet.ma-sheet {
+      height: 100%; min-height: 0; max-height: none; overflow-y: auto;
+    }
     .mdm-stage { --mdm-title-top: 20px; --mdm-title-line: 28px; }
     .mdm-stage .mdm-item--toc { padding-top: calc(var(--mdm-title-top) - 9px); padding-bottom: 14px; }
     .mdm-item--toc .mdm-file-labels { gap: 8px; }
     .mdm-item--toc .mdm-item-meta { line-height: 21px; }
     .mdm-item--toc .mdm-item-title { line-height: var(--mdm-title-line); }
     .mdm-stage .mv2-sheet.ma-sheet.mdm-sheet { padding-top: var(--mdm-title-top); }
+  }
+  @media (max-width: 720px) {
+    .mdm-topbar .mv2-header-r .mv2-search-pill { flex: 1 1 120px; min-width: 0; }
+    .mdm-topbar .mv2-header-acts { width: auto; }
   }
   .mdm-sheet [data-ma-action="md-start-edit"] { cursor: text; user-select: text; -webkit-user-select: text; }
   .mdm-sheet [data-ma-action="md-start-edit"]:focus-visible, .mdm-sheet input.mdm-doc-title:focus-visible {
@@ -16209,6 +16223,9 @@
     width: 154px; background: var(--md-sys-color-surface-card); border-radius: 11px;
     box-shadow: var(--md-sys-elevation-2); border: 1px solid var(--md-sys-color-outline-variant);
   }
+  .mdm-tools summary svg { width: 20px; height: 20px; }
+  .mdm-tools summary:focus-visible { outline: 2px solid var(--accent); }
+  .mdm-tools[open] summary { background: var(--md-sys-color-surface-rail-active); }
   .mdm-extra-choices button, .mdm-expand {
     color: var(--fg); background: transparent; border: none; padding: 9px 10px; border-radius: 6px;
     font-size: 13px; cursor: pointer; text-align: left;

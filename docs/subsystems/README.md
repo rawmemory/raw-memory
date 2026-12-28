@@ -929,6 +929,11 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   to disk. Save still checks the original file hash, and a missing evidence
   manifest keeps the card read-only. Covered by `tests/test_md_memory_consumers.py`,
   `tests/test_portable_memory_ui.py` and `tests/test_markdown_offline_ui.py` (REC-357/360).
+- The Markdown toolbar keeps project selection visible. Project profiles,
+  Finder and index refresh share a tools menu. Opening the menu or reading a
+  pending card never approves that memory for connected agents. The approval
+  action must explain who can use it and keep the existing eligibility and hash
+  checks (REC-363/364, `tests/test_wave3a_workbench_ui.py`).
 - Verify with `uv run pytest tests/test_md_memory_consumers.py tests/test_md_memory_core.py tests/test_claude_memory_reliability.py tests/test_hub_v2_api_mcp.py tests/test_engineering_guards.py`.
 
 ### Legacy Dual-Projection Cutover & Cleanup (`REC-307`)

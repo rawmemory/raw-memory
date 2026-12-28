@@ -3592,14 +3592,14 @@ function _maRenderHistoryView(atlas, part, projectProfiles) {
 
 // ==================== Main Entry Renderer ====================
 
-function memoryProjectPicker() {
+function memoryProjectPicker({ showProfiles = true } = {}) {
   const options = memoryProjectNames().map(name =>
     `<option value="${esc(name)}" ${STATE.project === name ? "selected" : ""}>${esc(name)}</option>`).join("");
   return `<div class="ma-project-picker">
     <select id="projectSel" aria-label="按项目筛选" title="切换项目范围">
       <option value="">全部项目</option>${options}
     </select>
-    <button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="project-profiles">项目档案</button>
+    ${showProfiles ? `<button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="project-profiles">项目档案</button>` : ""}
   </div>`;
 }
 
@@ -6312,7 +6312,7 @@ const _MD_KIND_LABELS = {
 
 const _MD_STATUS_LABELS = {
   active: "生效中",
-  needs_review: "待核对",
+  needs_review: "等你确认",
   archived: "已归档",
   superseded: "已取代",
   retracted: "已撤回",
@@ -6394,7 +6394,7 @@ function _maMdDirty() {
     _maCaptureMdEditDraft();
     const d = STATE.maMdEditDraft;
     const c = STATE.maMdCardDetail?.card;
-    return Boolean(d && c && (d.title !== c.title || d.body !== c.body));
+    return Boolean(d && c && (d.title !== c.title || d.body !== String(c.body || "").replace(/\r\n?/g, "\n")));
   }
   if (STATE.maMdShowCreate) {
     _maCaptureMdCreateDraft();
@@ -6654,7 +6654,7 @@ async function _maSetMdCardStatus(relPath, nextStatus) {
       STATE.maMdSelectedPath = data.card.rel_path;
     }
     if (typeof showToast === "function") {
-      showToast(nextStatus === "active" ? "已设为生效中" : "已更新状态");
+      showToast(nextStatus === "active" ? "这条记忆已生效" : "已更新状态");
     }
     await _maLoadMdIndex({ silent: true });
     _maSyncTodayAfterMutation();
@@ -6834,21 +6834,15 @@ function _maRenderMarkdownOnlyPage(el) {
             <h1 class="mv2-title">记忆</h1>
             <span class="mv2-count tnum">${esc(countText)}</span>
           </div>
-          ${memoryProjectPicker()}
+          ${memoryProjectPicker({ showProfiles: false })}
           ${pendingCnt > 0 || STATE.maMdFilterStatus === "needs_review" ? `
             <button
               type="button"
               class="mdm-pending-chip ${STATE.maMdFilterStatus === "needs_review" ? "on" : ""}"
               data-ma-action="md-toggle-pending-filter"
               aria-pressed="${STATE.maMdFilterStatus === "needs_review" ? "true" : "false"}"
-              title="筛选待核对的 Markdown 记忆卡片"
-            >待核对 ${pendingCnt}</button>
-          ` : ""}
-          ${STATE.project ? `
-            <button type="button" class="ma-active-chip" data-ma-action="clear-sidebar-project" title="查看全部记忆文件">
-              <span>项目：${esc(STATE.project)}</span>
-              <span aria-hidden="true">×</span>
-            </button>
+              title="只看等你确认的记忆"
+            >等你确认 ${pendingCnt}</button>
           ` : ""}
         </div>
 
@@ -6868,14 +6862,24 @@ function _maRenderMarkdownOnlyPage(el) {
               : ""}
           </div>
           <div class="mv2-header-acts">
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reveal" data-mode="finder" title="在 Finder 中打开 memory/ 目录">Finder</button>
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reindex" title="扫描外部修改并重新生成 MEMORY.md">刷新目录</button>
             <button
               type="button"
               class="md-btn ${STATE.maMdShowCreate ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact"
               data-ma-action="md-open-create"
               aria-pressed="${STATE.maMdShowCreate ? "true" : "false"}"
             >+ 记一条</button>
+            <details class="mdm-extra mdm-tools">
+              <summary class="md-icon-btn" aria-label="记忆工具" title="记忆工具">
+                <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="currentColor">
+                  <circle cx="4" cy="10" r="1.5"/><circle cx="10" cy="10" r="1.5"/><circle cx="16" cy="10" r="1.5"/>
+                </svg>
+              </summary>
+              <div class="mdm-extra-choices">
+                <button type="button" data-ma-action="project-profiles">项目档案</button>
+                <button type="button" data-ma-action="md-reveal" data-mode="finder">在 Finder 中打开</button>
+                <button type="button" data-ma-action="md-reindex" title="扫描外部修改并重新生成 MEMORY.md">刷新目录</button>
+              </div>
+            </details>
           </div>
         </div>
       </div>
@@ -6977,7 +6981,7 @@ function _maRenderMarkdownView(opts) {
     const scope = c.project || (c.status === "active" || isUnlinked(c) ? "通用" : _MD_STATUS_LABELS[c.status]);
     return [kind, scope, c.evidence_count && !isUnlinked(c) ? `${c.evidence_count} 条依据` : ""].filter(Boolean).join(" · ");
   };
-  const reviewFlag = (c) => isUnlinked(c) ? unlinkedLabel : c.status === "needs_review" ? "待核对"
+  const reviewFlag = (c) => isUnlinked(c) ? unlinkedLabel : c.status === "needs_review" ? _MD_STATUS_LABELS.needs_review
     : c.expired ? "已过期" : c.evidence_withheld ? "依据受限" : "";
   const renderGroup = (label, items) => {
     const filtered = (items || []).filter(matchCard);
@@ -7149,12 +7153,12 @@ function _maRenderMarkdownView(opts) {
               </button>` : ""}
               ${first ? `<button type="button" class="mdm-checkline" data-ma-action="md-select-file" data-path="${esc(first.rel_path)}">
                 <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></svg>
-                <span><b>${pending.length} 条记忆待核对</b><small>${esc(first.title || first.rel_path)} · 确认前 Agent 不会使用</small></span>
-                <strong>去核对 ${_MA_SVG.chevronRight}</strong>
+                <span><b>${pending.length} 条记忆等你确认</b><small>${esc(first.title || first.rel_path)} · 确认前 Agent 不会使用</small></span>
+                <strong>看看 ${_MA_SVG.chevronRight}</strong>
               </button>` : ""}
               ${empty && unlinked.length ? "" : empty ? `<div class="mdm-blank">
                 ${typeIcon({kind:"preference"})}
-                <h3>${pending.length ? "核对后，记忆会出现在这里" : "写下第一条记忆"}</h3>
+                <h3>${pending.length ? "你确认后，记忆会出现在这里" : "写下第一条记忆"}</h3>
                 <p>把常用偏好、项目决定或工作步骤写成 Markdown。文件保存在这台 Mac 上，可随时编辑。</p>
                 <button type="button" class="md-btn md-btn--filled" data-ma-action="md-open-create">记一条</button>
               </div>` : `<article class="md-prose mdm-prose mdm-toc-prose">${_maRenderMdProse(tocBody, { stripFrontmatter: false, emptyText: "目录暂无条目。刷新目录后重试。" })}</article>`}`}
@@ -7189,7 +7193,7 @@ function _maRenderMarkdownView(opts) {
     const actionNote = unlinked ? unlinkedNote : !canActivate
       ? (c.evidence_withheld ? "原始依据已撤回或受限，Agent 无法使用。" : "这条记忆已过期、尚未生效或受限，Agent 无法使用。")
       : inArchive ? "归档后 Agent 不再使用。恢复后会重新加入记忆目录。"
-      : review ? "请对照下方依据核对内容。确认后，已连接的 Agent 才能使用。" : "";
+      : review ? "记得对吗？你确认后，已连接的 Agent 才能用这条记忆。" : "";
     const editable = unlinked || confirmDel ? "" : 'data-ma-action="md-start-edit" tabindex="0" aria-keyshortcuts="Enter"';
     const editBody = editable ? `${editable} aria-label="${isEnUi ? "Click or press Enter to edit the text" : "点击或按回车编辑正文"}"` : "";
     const editTitle = editable ? `${editable} title="${isEnUi ? "Click or press Enter to edit the title" : "点击或按回车编辑标题"}"` : "";
@@ -7266,7 +7270,7 @@ function _maRenderMarkdownView(opts) {
             <div>
               ${unlinked ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reload-index">${isEnUi ? "Check again" : "重新检查"}</button>` : ""}
               ${!unlinked && review && !inArchive ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-archive-card" data-path="${esc(c.rel_path)}">归档</button>` : ""}
-              ${canActivate && (review || inArchive) ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-ma-action="${inArchive ? "md-restore-card" : "md-approve-card"}" data-path="${esc(c.rel_path)}">${inArchive ? "恢复生效" : "核对通过"}</button>` : ""}
+              ${canActivate && (review || inArchive) ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-ma-action="${inArchive ? "md-restore-card" : "md-approve-card"}" data-path="${esc(c.rel_path)}">${inArchive ? "恢复生效" : "没错，记住它"}</button>` : ""}
             </div>
           </div>` : ""}
           ${readMode === "source"
