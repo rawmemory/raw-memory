@@ -738,3 +738,101 @@ def test_cli_resolves_only_its_disposable_os_temp_root(tmp_path, monkeypatch):
     finally:
         os.umask(previous)
     assert checked == ["consistent"] and not list(real.iterdir())
+
+
+def test_rec361_scoped_filters_and_row_completion(tmp_path):
+    """Completing B from the list must not apply to A in the inspector."""
+    app = TOOLS["create_trial"](tmp_path, "fixture")
+    with TestClient(app, base_url=BASE, headers=ACCESS) as client:
+        data = {"html": client.get("/").text, "script": client.get("/trial.js").text}
+    app.state.board.hub.close()
+    root = Path(__file__).resolve().parents[1]
+    common = subprocess.check_output(["git", "rev-parse", "--git-common-dir"], cwd=root, text=True)
+    data["paths"] = [
+        str(p / "extensions/browser") for p in (root, (root / common.strip()).resolve().parent)
+    ]
+    script = r"""
+const assert = require("node:assert/strict");
+const f = JSON.parse(require("node:fs").readFileSync(0,"utf8"));
+const {JSDOM} = require(require.resolve("jsdom",{paths:f.paths}));
+const w = new JSDOM(f.html,{runScripts:"outside-only"}).window;
+const find = s=>w.document.querySelector(s);
+const tick = ()=>new Promise(resolve=>setImmediate(resolve));
+const click = async s=>{assert.ok(find(s),s);find(s).click();await tick();};
+const task = {status:"self",owner:"self",project:"Paper",version:2,evidence_count:1,kinds:["project"],
+    history:[],attempts:[],evidence:[],can_dispatch:false,targets:{items:[]}};
+const cards = [
+    {...task,id:"a",title:"Author list"},
+    {...task,id:"b",title:'Cover <img src=x> " B',version:7},
+    {...task,id:"c",title:"Candidate",status:"verify",proposed_ms:1700000000000},
+    {...task,id:"d",title:"Busy",busy:true},
+    {...task,id:"e",title:"Unconfirmed",needs_review:true},
+    {...task,id:"f",title:"Conflict",conflicts:["c"]},
+    {...task,id:"g",title:"Withdrawn",unavailable:true},
+    {...task,id:"h",title:"Delivery",status:"reported",project:"Book"},
+    {...task,id:"i",title:"No evidence",evidence_count:0},
+    {...task,id:"j",title:"Waiting",status:"waiting"},
+    {...task,id:"k",title:"Candidate",status:"agent"},
+];
+const writes=[];
+w.fetch=async (path,options)=>{
+  if (path.endsWith("/action")) {
+    writes.push([path,JSON.parse(options.body)]);
+    if (writes.length===1) {
+      Object.assign(cards[1],{version:8,title:"New cover"});
+      return {ok:false,status:409,json:async()=>({})};
+    }
+    Object.assign(cards[1],{status:"done",version:9});
+    return {ok:true,json:async()=>({id:"b",version:9})};
+  }
+  assert.equal(options.method,"GET");
+  const value=path.endsWith("?history=true") ? {items:cards,processed:20,as_of_ms:1700000000000}
+    : cards.find(c=>path.endsWith("/"+c.id));
+  return {ok:true,json:async()=>structuredClone(value)};
+};
+(async()=>{
+  w.eval(f.script); await tick();
+  const chosen=()=>find('.td-row[aria-current=true]').dataset.id;
+  assert.equal(chosen(),"a");
+  assert.equal(w.document.querySelectorAll('[data-td=finish]').length,2);
+  assert.ok(find("#td-selects").hidden);
+  await click("[data-td=filters]");
+  const project=find("[data-filter=project]");
+  project.value="Paper"; project.dispatchEvent(new w.Event("change",{bubbles:true}));
+  project.dispatchEvent(new w.KeyboardEvent("keydown",{key:"Escape",bubbles:true}));
+  await tick();
+  assert.ok(find("#td-selects").hidden);
+  assert.equal(w.document.activeElement,find("[data-td=filters]"));
+  assert.equal(find(".td-scope").textContent,"Paper");
+  assert.equal(find(".td-scope").hidden,false);
+  const finish="[data-td=finish][data-id=b]";
+  await click(finish);
+  assert.equal(find("dialog h3").textContent,cards[1].title);
+  assert.ok(!find("img"));
+  await click("dialog [data-td=close]");
+  assert.deepEqual(writes,[]);
+  assert.equal(chosen(),"a");
+  await click(finish);
+  await click("dialog [data-td=decide]");
+  assert.match(find("#td-problem").textContent,/变动/);
+  assert.equal(chosen(),"a");
+  assert.equal(find("dialog [data-td=decide]"),null);
+  await click("dialog [data-td=reload]");
+  await click(finish);
+  assert.equal(find("dialog h3").textContent,"New cover");
+  await click("dialog [data-td=decide]");
+  assert.deepEqual(writes,[7,8].map(version=>["/api/todos/b/action",{version,op:"done"}]));
+  assert.equal(chosen(),"a");
+  assert.equal(find(".td-detail h2").textContent,cards[0].title);
+  assert.equal(find("[data-filter=project]").value,"Paper");
+  assert.ok(!find(finish));
+  await click("[data-mode=verify]");
+  assert.equal(chosen(),"c");
+  assert.match(find(".td-row").textContent,/待定/);
+  assert.equal(find("[data-td=finish]"),null);
+  assert.equal(find('.td-row[data-id=h]'),null);
+})().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>w.close());
+"""
+    subprocess.run(
+        ["node", "-e", script], input=json.dumps(data), text=True, check=True, timeout=20, cwd=root,
+    )

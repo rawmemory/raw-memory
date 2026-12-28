@@ -72,7 +72,7 @@
   const revised = c => c.show_revision && !c.unavailable && !c.needs_review && c.next_step;
   const title = c => revised(c) || nice(c.title,150) || "未命名事项";
   const triage = x => priority.includes(x.status) ? "open" : ["reported","verify"].includes(x.status) ? "verify" : "history";
-  const due = c => c.trigger || (c.due_ms ? date(c.due_ms,true) : c.due) || (c.proposed_ms?date(c.proposed_ms,true)+" · 待定":"");
+  const due = c => c.trigger || (c.due_ms ? date(c.due_ms,true) : c.due) || (c.proposed_ms?"待定 "+date(c.proposed_ms,true):"");
   const source = x => sources[x] || x || "未知来源";
   const loading = text => `<div class="td-empty" role="status">${e(text)}</div>`;
   const reason = key => reasons[key] || "当前无法操作，请重新核对。";
@@ -175,9 +175,9 @@
     root.innerHTML=`<header class="td-bar">
       <h1>事项</h1><span id="td-fresh"></span>
       <div class="td-tools" role="group" aria-label="事项工具">
-        ${button("brief","今日简报","tonal")}${button("reviews","先看答复","text")}
+        ${button("brief","今日简报","text")}${button("reviews","先看答复","text")}
         ${button("sync","更新清单","text")}
-        ${button("tools","更多工具"+icon("m6 9 6 6 6-6"),"text",'aria-expanded="false" aria-controls="td-tools-panel"')}
+        ${button("tools","更多"+icon("m6 9 6 6 6-6"),"text",'aria-expanded="false" aria-controls="td-tools-panel"')}
       </div>
       </header>
       <div id="td-tools-panel" role="group" aria-label="更多工具" hidden>
@@ -187,12 +187,12 @@
         <span role="status"></span>${button("pause-scan","暂停整理","text md-btn--compact")}
       </div>
       <div id="td-notice" role="status" hidden></div>
-      <div class="td-panes">
-        <div class="td-rail md-surface-card" aria-label="事项清单">
+      <div class="td-panes md-surface-card">
+        <section class="td-rail" aria-label="事项清单">
           <div id="td-modes"></div><div id="td-filters"></div>
           <div id="td-list" aria-live="polite">${loading("正在核对清单…")}</div>
-        </div>
-        <article class="td-work md-surface-card" id="td-work" aria-label="事项详情" tabindex="-1">${loading("正在读取本机记录…")}</article>
+        </section>
+        <article class="td-work" id="td-work" aria-label="事项详情" tabindex="-1">${loading("正在读取本机记录…")}</article>
       </div><dialog class="td-dialog" aria-labelledby="td-dialog-title"></dialog>`;
     $("dialog").addEventListener("cancel",ev=>{ev.preventDefault(); if (!busy) dismiss();});
   }
@@ -224,14 +224,24 @@
   function filters() {
     const projects=Array.from(new Set(data.items.map(c=>c.project).filter(Boolean))).sort();
     if (!projects.includes(project)) project="";
-    $("#td-filters").innerHTML=`<div class="td-find">${icon("M18 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M16 15l5 6")}
-      <input id="td-search" type="search" maxlength="120" autocomplete="off" aria-label="搜索事项" placeholder="搜索事项和最新变化" value="${e(query)}">
+    const expanded=$("#td-selects") ? !$("#td-selects").hidden : !!(project||kind||filter);
+    $("#td-filters").innerHTML=`<div class="td-query"><div class="td-find">${icon("M18 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M16 15l5 6")}
+      <input id="td-search" type="search" maxlength="120" autocomplete="off" aria-label="搜索事项" placeholder="搜索事项" value="${e(query)}">
       ${data.more?"":button("lookup","查原文","text md-btn--compact")}</div>
-      <div class="td-selects">
+      ${button("filters",icon("M3 7h4m4 0h10M3 17h10m4 0h4M7 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M13 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0")+"筛选",
+        "text md-btn--compact",`aria-expanded="${expanded}" aria-controls="td-selects"`)}</div>
+      <div id="td-selects" class="td-selects" ${expanded?"":"hidden"}>
         <select aria-label="筛选项目" data-filter="project">${options({"":"全部项目",...Object.fromEntries(projects.map(p=>[p,p]))},project)}</select>
         <select aria-label="筛选状态" data-filter="status">${options({"":"状态",...Object.fromEntries([...priority,"verify","reported","elapsed","done","cancelled","ignored","merged"].map(k=>[k,status[k]]))},filter)}</select>
         <select aria-label="筛选信号" data-filter="kind">${options({"":"类型",...kinds},kind)}</select>
-      </div>`;
+      </div><button type="button" class="td-scope md-btn md-btn--text md-btn--compact" data-td="scope" hidden></button>`;
+  }
+  function showScope() {
+    const scope=$(".td-scope");
+    const labels=[project,status[filter],kinds[kind]].filter(Boolean);
+    scope.hidden=!labels.length || !$("#td-selects").hidden;
+    scope.textContent=labels.join(" · ");
+    scope.title="调整筛选";
   }
   function visibleCards(all=shown()) {
     const items=mode==="all"?all:all.filter(c=>triage(c)===mode);
@@ -239,8 +249,38 @@
       (a.due_ms||Infinity)-(b.due_ms||Infinity) || b.last_ms-a.last_ms);
     return items;
   }
+  // Only ordinary, verified owner tasks get a completion shortcut. All
+  // other rows open the inspector for evidence, review or handoff.
+  const canFinish = c => c?.status==="self" && c.owner==="self" && !c.busy &&
+    !c.needs_review && !c.unavailable && !c.conflicts?.length &&
+    Number.isInteger(c.version) && c.evidence_count>0;
+  function taskRow(c) {
+    const label=title(c);
+    const quick=canFinish(c);
+    const mark=quick
+      ? `<button type="button" class="md-icon-btn td-check" data-td="finish" data-id="${e(c.id)}"
+          aria-haspopup="dialog" aria-label="标记完成，${e(label)}" title="标记完成">
+          ${icon("M7 12l3 3 7-7")}</button>`
+      : `<span class="td-mark">${icon(c.status==="done"?"M5 12l5 5L20 7":
+        c.status==="waiting"?"M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2":
+        c.status==="agent"?"M12 3Q12 12 21 12Q12 12 12 21Q12 12 3 12Q12 12 12 3Z":
+        "M5 4h14v16H5zM9 9h6M9 14h4")}</span>`;
+    const when=due(c);
+    const rowStatus=mode!=="open"?status[c.status]:"";
+    const dateIcon=c.trigger?"M4 5h16l-5 7 5 6H4M4 3v18":"M3 6h18v15H3zM3 11h18M8 3v5M16 3v5";
+    return `<div class="td-item">${quick?mark:""}
+      <button type="button" data-td="pick" class="td-row" data-id="${e(c.id)}" aria-current="${c.id===selected}">
+        ${quick?"":mark}<strong>${e(label)}</strong>
+        <span class="td-row-meta">
+          ${rowStatus?`<span class="td-state">${e(rowStatus)}</span>`:""}
+          ${when?`<span class="td-when">${icon(dateIcon)}${e(nice(when,86))}</span>`:""}
+          <span>${e(c.project||"未归项目")}</span>
+        </span>
+      </button></div>`;
+  }
   function paintList({pick=true,reset=false,preserveDetail=false}={}) {
     if (!data || !$("#td-list")) return;
+    showScope();
     const all=shown(), items=visibleCards(all);
     const tabs=[["open","待处理"],["verify","待核实"],["all","全部"]];
     $("#td-modes").innerHTML=`<div class="md-seg" aria-label="查看范围">${tabs.map(([key,label])=>{
@@ -257,13 +297,7 @@
     list.innerHTML=items.slice(0,pageSize).map((c,i)=>{
       const head=(mode==="open" && c.status!==items[i-1]?.status)?
         `<h2 class="td-group">${e(status[c.status])} <span>${items.filter(v=>v.status===c.status).length}</span></h2>`:"";
-      const desc=revised(c)?(!c.trigger&&due(c) || "原任务 · "+c.title):
-        due(c) || (c.next_step!==c.title ? c.next_step : c.latest!==c.title ? c.latest : "");
-      return head+`<button type="button" data-td="pick" class="td-row" data-id="${e(c.id)}" aria-current="${c.id===selected}">
-        <span class="td-row-meta"><span>${e(c.project||"未归项目")}${mode!=="open"?" · "+e(status[c.status]):""}</span>
-        <time>${e(date(c.last_ms||c.changed))}</time></span>
-        <strong>${e(title(c))}</strong>${desc?`<span class="td-snippet">${e(nice(desc,86))}</span>`:""}
-      </button>`;
+      return head+taskRow(c);
     }).join("")+(items.length>pageSize?button("next","更多事项","text"):"");
     if (!items.length) {
       const empty=data.more && data.processed?"还没有整理完，未处理的材料可能包含新事项。":!data.as_of_ms?"先从已授权记录整理近 30 天的事项。":
@@ -417,7 +451,7 @@
       more.push(["done",c.status==="reported"?"我已核实完成":"标记完成"]);
     } else {
       if (root.dataset.trial==="local" && c.status==="agent") main='<span class="td-meta">试用中已关闭派发</span>';
-      if (c.manual!=="taken") main+=button("take",c.status==="self"?"确认由我负责":"我来做","filled");
+      if (c.manual!=="taken") main+=button("take",c.status==="self"?"确认接手":"我来做","filled");
       main+=button("done","标记完成",c.manual==="taken"?"filled":"outlined");
     }
     return {main,more};
@@ -452,7 +486,7 @@
       displayed.add(id);
       return `<div class="td-reply"><strong>Agent · ${e(verbs[q.response.outcome])}${q.response.partial?" · 节选":""}</strong><p>${e(q.response.quote)}</p></div>`;
     }
-    return `<section class="td-section"><h3>变化依据 <span>${fmt(c.evidence_count)} 条记录</span></h3>
+    return `<section class="td-section"><h3>依据 <span>${fmt(c.evidence_count)} 条</span></h3>
       <ol class="td-trail">${c.evidence.map((q,i)=>`<li class="${i===c.evidence.length-1?"td-latest":""}">
         <span class="td-dot" aria-hidden="true"></span>
         <div class="td-between"><strong>${e(roles[q.role]||"记录")} · ${e(verbs[q.event]||"记录")}</strong><time>${date(q.at,true)}</time></div>
@@ -499,7 +533,7 @@
       ${revised(c)?`<p class="td-original"><span>原任务</span> ${e(c.title)}</p>`:""}
       ${c.conflicts?.length?`<p class="td-warning">另一条变更可能影响这件事。请核对后再继续。</p>
         <div class="td-actions">${c.conflicts.filter(id=>data.items.some(i=>i.id===id)).map((id,i)=>button("conflict","查看可能的变更"+(i?" "+(i+1):""),"tonal",`data-id="${e(id)}"`)).join("")}</div>`:""}
-      ${incomplete?'<p class="td-warning">材料还未核对完。请先完成整理再交给会话。</p>':""}
+      ${incomplete && c.owner==="agent" && !closed.includes(c.status)?'<p class="td-warning">完成整理后才能交接。</p>':""}
       ${c.unavailable?'<p class="td-warning">有依据已失效。为避免恢复过时判断，已隐藏原来的安排。</p>':`
         <dl class="td-summary">
           <div><dt>负责人</dt><dd>${e(owners[c.owner]||"待确认")}</dd></div>
@@ -517,7 +551,8 @@
       ${attempts(c)}
       <div class="td-actions td-task-actions" role="group" aria-label="事项操作">${controls(c)}</div>
       ${c.evidence.length?evidence(c):""}
-      <details class="td-section"><summary>事项历史 · 第 ${c.version} 版</summary>
+      <details class="td-section"><summary>事项历史 · 第 ${c.version} 版
+        ${c.last_ms?`<time>最近记录 ${date(c.last_ms,true)}</time>`:""}</summary>
         ${[...c.history].reverse().map(h=>`<div class="td-history"><time>${date(h.at,true)}</time><span>${e(historyName(h.op))}</span><span>v${h.version}</span></div>`).join("")}
       </details></div>`;
   }
@@ -575,6 +610,10 @@
     if ($("dialog")?.open && $("#td-problem")) {
       const issue=$("#td-problem");
       issue.hidden=false; issue.textContent=err.message;
+      if (err.status===409 && $("dialog [data-td=decide]")) {
+        $(".td-dfoot").innerHTML=button("reload","刷新清单","tonal");
+        $("dialog [data-td=reload]").focus();
+      }
       if (preview) $("dialog [data-td=send]")?.setAttribute("disabled","");
     } else notice(err.message,true);
   }
@@ -1354,11 +1393,33 @@
     reject:["退回这份结果","保留本次产物，你可以修改要求后再决定是否派发。","退回修改"],
     repair:["重新核实","将移除原来的纠正，只保留还能核实的依据。请重新核实安排。","继续核对"]
   };
+  function confirmDecision(op,c) {
+    const approval=op==="done" && c.attempts?.filter(a=>!a.superseded).at(-1)?.status==="review";
+    const [label,hint,ok]=decisions[approval?"approve":op];
+    const context=[c.project,op==="done" && due(c)].filter(Boolean);
+    modal(label,`${context.length?`<p class="td-meta">${e(context.join(" · "))}</p>`:""}<h3>${e(title(c))}</h3><p>${hint}</p>`,
+      footer("decide",ok,`data-op="${op}"`,op==="cancel"?"danger":"filled"));
+    // A background detail refresh may update a list entry in place.
+    modalTask={...c};
+  }
   async function act(btn,ev) {
     const d=btn.dataset, c=modalTask||current;
     const op=d.td;
     switch(op) {
       case "tools": toggleTools($("#td-tools-panel").hidden); break;
+      case "scope": case "filters": {
+        const panel=$("#td-selects"), toggle=$('.td-query [data-td="filters"]');
+        panel.hidden=!panel.hidden;
+        toggle.setAttribute("aria-expanded",String(!panel.hidden));
+        showScope();
+        if (btn!==toggle) toggle.focus();
+        break;
+      }
+      case "finish": {
+        const item=data.items.find(row=>row.id===d.id);
+        if (canFinish(item)) confirmDecision("done",item);
+        break;
+      }
       case "mode":
         mode=d.mode; filter=""; filters(); paintList({reset:true});
         if (ev.detail===0) $('#td-modes [aria-pressed="true"]')?.focus();
@@ -1456,11 +1517,7 @@
       case "reopen": await change(op); break;
       case "take": case "done": case "reject": case "cancel": case "ignore": case "repair": {
         if (op==="take" && !c.busy) { await change(op); break; }
-        const approval=op==="done" && c.attempts.filter(a=>!a.superseded).at(-1)?.status==="review";
-        const [label,hint,ok]=decisions[approval?"approve":op];
-        modal(label,`<h3>${e(title(c))}</h3><p>${hint}</p>`,
-          footer("decide",ok,`data-op="${op}"`,op==="cancel"?"danger":"filled"));
-        modalTask=c;
+        confirmDecision(op,c);
         break;
       }
       case "decide": await change(d.op); break;
@@ -1526,6 +1583,12 @@
     if (ev.key==="Escape" && $("#td-tools-panel")?.hidden===false) {
       ev.preventDefault();
       toggleTools(false);
+      return;
+    }
+    if (ev.key==="Escape" && ev.target.closest("#td-selects")) {
+      ev.preventDefault();
+      const toggle=$('.td-query [data-td="filters"]');
+      toggle.click(); toggle.focus();
       return;
     }
     if (ev.target.id==="td-source-query" && ev.key==="Enter" && !ev.isComposing) {

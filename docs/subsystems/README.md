@@ -287,6 +287,13 @@ a task, return an artifact, and approve it. All mutations use a version.
 The UI keeps unsent material in memory only. The Agent API, MCP and
 collectors have no dispatch route. Diagnostics omit sensitive parameters.
 
+In the work list (REC-361), selecting a title opens the evidence inspector.
+The separate completion button is only available for an unambiguous, available
+self task without a running action. Confirm the displayed row and its version,
+even if the inspector shows another task. A conflict requires a refresh and
+fresh confirmation. Collapsed filters keep their selected values visible.
+Verify with `uv run pytest tests/test_work_inventory_trial.py`.
+
 Browser history checkpoints retain up to 32 low and 32 recent native ID
 and timestamp pairs to distinguish ID reuse from deletions. A missing
 tail alone cannot justify replay. For source comparisons, prefer the
