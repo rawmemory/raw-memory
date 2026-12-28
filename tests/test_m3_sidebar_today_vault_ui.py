@@ -69,6 +69,41 @@ def _run_jsdom_script(tmp_path: Path, name: str, script: str) -> dict:
     return json.loads(lines[-1])
 
 
+def test_workbench_restores_plugin_deeplinks_and_ignores_unknown_views(tmp_path: Path) -> None:
+    manifest = Path(__file__).resolve().parents[1] / "plugins/context-hub/plugin.json"
+    routes = list(json.loads(manifest.read_text(encoding="utf-8"))["deeplinks"].values())
+    routes.extend(["/#/organize", "/#/capture-health"])
+    script = r"""
+const { JSDOM } = require("jsdom");
+const { html } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+const dom = new JSDOM(html, {
+  url: "http://127.0.0.1:8765/#memory",
+  runScripts: "dangerously",
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.fetch = () => new Promise(() => {});
+    win.matchMedia = () => ({ matches: false, addEventListener() {} });
+  }
+});
+const w = dom.window;
+const visible = {};
+for (const route of ROUTES) {
+  w.history.replaceState(null, "", route);
+  w.restoreRouteFromHash();
+  visible[route] = Array.from(w.document.querySelectorAll("section.view:not(.hidden)"), el => el.id);
+}
+dom.window.close();
+console.log(JSON.stringify(visible));
+"""
+    unknown = "/#/unknown-view"
+    script = script.replace("ROUTES", json.dumps([*routes, unknown]))
+    views = _run_jsdom_script(tmp_path, "plugin_deeplinks", script)
+    for route in routes:
+        tab = route.removeprefix("/#/").split("/")[0].split("?")[0]
+        assert views[route] == [f"tab-{tab}"], route
+    assert views[unknown] == views[routes[-1]]
+
+
 def test_rec146_static_hygiene_and_zero_inline_handlers() -> None:
     node_bin = shutil.which("node")
     assert node_bin, "node binary required for JS syntax checks"

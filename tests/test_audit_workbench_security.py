@@ -744,12 +744,10 @@ def test_p2_6_l6_corrupt_json_backups_atomic_writes_and_l11_tempdir_healing(
 
 
 def test_p2_7_p2_8_plugin_manifest_deeplinks_curator_skill_and_web_readme() -> None:
-    core_js = (
-        _REPO_ROOT / "packages/eval/src/context_eval/workbench_assets/core.js"
-    ).read_text(encoding="utf-8")
-    m = re.search(r"const valid = new Set\(\[([^\]]+)\]\);", core_js)
-    assert m is not None
-    valid_tabs = set(re.findall(r'"([^"]+)"', m.group(1)))
+    # Validate the plugin's destinations against the actual view markup.
+    # The JSDOM test exercises route restoration for each of these links.
+    html = (_REPO_ROOT / "packages/eval/src/context_eval/workbench_assets/index.html").read_text(encoding="utf-8")
+    valid_tabs = set(re.findall(r'<section\b[^>]*\bid="tab-([^"]+)"', html))
 
     plugin_json = json.loads((_REPO_ROOT / "plugins/context-hub/plugin.json").read_text(encoding="utf-8"))
     assert "7-tool compact JIT MCP" in plugin_json["description"]

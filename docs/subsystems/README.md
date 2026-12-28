@@ -974,6 +974,9 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   when leaving the page.
 * Data Sources, capture warnings and native deep links share `#capture-health`.
   Abort ongoing comparisons on exit. Keep diagnostics separate from source edits.
+  Automatic organization and capture health can interrupt each other. Back
+  restores the previous view and its own return destination, including Settings.
+  Preserve unsaved edits. Ordinary navigation starts a new return path.
 * Local Agent setup, verification of an isolated sample and actual use in a new
   session are separate. The startup screen waits for the local service.
   The onboarding state decides whether to show the guide. Recheck dismissal

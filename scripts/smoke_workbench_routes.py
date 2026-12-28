@@ -144,7 +144,7 @@ def check(wb, html, width, output):
             )
             d = {"local": a} if "overview" in u else a
         if u.endswith("/api/todos/sources/alerts"):
-            d = dict(blocked=0, review=0, setup=0, paused=False, as_of_ms=int(time.time() * 1000))
+            d = dict(blocked=3, review=0, setup=0, paused=False, as_of_ms=int(time.time() * 1000))
         if u.endswith("/api/todos/sources/health"):
             now = int(time.time() * 1000)
             d = dict(
@@ -213,6 +213,33 @@ def check(wb, html, width, output):
             )
             == "true"
         )
+    # Either detail can interrupt the other. Back must pop just one level
+    # without dropping the unsaved time or sending another settings write.
+    def edit_settings():
+        p.locator('[data-sb-action="open-settings"]:visible').first.click()
+        p.locator('[data-settings-action="open-organize"]').click()
+        assert p.inner_text("#dream-back") == "返回设置"
+
+    edit_settings()
+    p.locator("#dc_time").select_option("22:30")
+    p.locator("#captureAlert").click()
+    p.locator(".ch-stats").wait_for()
+    p.locator("[data-ch=close]").click()
+    assert p.inner_text("#dream-back") == "返回设置"
+    assert p.locator("#dc_time").input_value() == "22:30"
+    p.locator("#dream-back").click()
+    assert p.locator('[data-settings-action="open-organize"]').is_visible()
+    p.keyboard.press("Escape")
+    assert p.url.endswith("#agents")
+    p.locator("#captureAlert").click()
+    p.locator(".ch-stats").wait_for()
+    edit_settings()
+    p.locator("#dream-back").click()
+    p.keyboard.press("Escape")
+    assert p.url.endswith("#capture-health")
+    p.locator("[data-ch=close]").click()
+    assert p.url.endswith("#agents")
+    assert posts == ["/api/v1/dream/config"], posts
     tab("memory")
     p.locator("#projectSel").wait_for(state="visible")
     p.locator("#projectSel").select_option("alpha-core")

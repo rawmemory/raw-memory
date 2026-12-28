@@ -163,6 +163,7 @@ async function openNativePermissionsWindow() {
 
 const STATE = {
   tab: "today",
+  returnRoute: null,
   sidebarMoreOpen: false,
   memAtlasGlobalCounts: null,
   memAtlasGlobalProfiles: null,
@@ -2707,7 +2708,14 @@ function loadDebugBenchmarks(opts = {}) {
   }).catch(() => null);
 }
 
-function switchTab(name, channelSource) {
+// A nested detail page owns its return path. Back restores the previous
+// path, including an explicit null for a page originally opened by URL.
+function workbenchOrigin() {
+  const source = document.getElementById("tab-" + STATE.tab);
+  return { tab: STATE.tab, scrollTop: source?.scrollTop || 0, parent: STATE.returnRoute };
+}
+
+function switchTab(name, channelSource, returnRoute) {
   if (name === "capture-health" && STATE.tab === name) return;
   if (name !== "feedback" && typeof _leaveBrowserSettings === "function" && !_leaveBrowserSettings(name, channelSource)) {
     _syncRouteHash();
@@ -2723,7 +2731,10 @@ function switchTab(name, channelSource) {
   }
   if (STATE.tab === "capture-health") unmountCaptureHealth();
   if (STATE.tab === "profiles") cancelProfileLoad();
-  if (name === "capture-health") rememberCaptureOrigin();
+  if (name === "capture-health" && returnRoute === undefined) {
+    returnRoute = { ...workbenchOrigin(), focus: document.activeElement };
+  }
+  STATE.returnRoute = returnRoute ?? null;
   dismissNonErrorToast();
   if (name === "query" || name === "benchmarks") {
     STATE.tab = "debug";

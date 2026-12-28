@@ -221,18 +221,11 @@ function captureRecoveryRows(data, labels, time, fmt, actions) {
 }
 
 
-let captureOrigin;
 let cancelHealthCheck;
-
-function rememberCaptureOrigin() {
-  const source = document.getElementById("tab-" + STATE.tab);
-  captureOrigin = { tab: STATE.tab, scroll: source?.scrollTop || 0, focus: document.activeElement };
-}
 
 function unmountCaptureHealth() {
   cancelHealthCheck?.();
   cancelHealthCheck = null;
-  captureOrigin = null;
   document.getElementById("tab-capture-health")?.replaceChildren();
 }
 
@@ -241,7 +234,8 @@ function showCaptureHealth(tools) {
   if (!host || host.firstElementChild) return;
   const page = document.createElement("div");
   page.className = "ch-health";
-  const backLabel = captureOrigin && captureOrigin.tab !== "warehouse" ? "返回" : "返回数据源";
+  const origin = STATE.returnRoute;
+  const backLabel = origin && origin.tab !== "warehouse" ? "返回" : "返回数据源";
   page.innerHTML = `<header><h2 id="ch-heading" tabindex="-1">采集健康</h2>
     <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch="refresh">刷新</button>
     <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch="close">${backLabel}</button></header>
@@ -251,10 +245,9 @@ function showCaptureHealth(tools) {
   let job;
   cancelHealthCheck = () => job?.abort();
   const dismiss = () => {
-    const origin = captureOrigin;
-    switchTab(origin?.tab || "warehouse");
+    switchTab(origin?.tab || "warehouse", undefined, origin?.parent ?? null);
     const source = document.getElementById("tab-" + STATE.tab);
-    if (source) source.scrollTop = origin?.scroll || 0;
+    if (source) source.scrollTop = origin?.scrollTop || 0;
     const focus = origin?.focus?.isConnected && origin.focus !== document.body ? origin.focus
       : source?.querySelector('[data-wh-action="capture-health"]');
     focus?.focus({preventScroll:true});

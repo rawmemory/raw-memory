@@ -504,7 +504,6 @@ const DREAM_CTRL_STATE = {
   reqSeq: 0,
   data: null,
   runs: [],
-  returnTo: null,
   configError: false,
   saving: false,
   triggering: false,
@@ -1664,20 +1663,14 @@ function bindDreamStatusEvents(host) {
 // Today and Settings both route to this one editor. Opening it never saves or runs a job.
 function openDreamSettings(fromSettings, focusSelector) {
   if (STATE.tab !== "organize") {
-    const tab = STATE.tab;
-    const source = document.getElementById("tab-" + tab);
-    const origin = { tab, fromSettings, focusSelector, scrollTop: source?.scrollTop || 0 };
-    switchTab("organize");
+    switchTab("organize", undefined, { ...workbenchOrigin(), fromSettings, focusSelector });
     if (STATE.tab !== "organize") return;
-    DREAM_CTRL_STATE.returnTo = origin;
   }
-  document.getElementById("dream-back").textContent = DREAM_CTRL_STATE.returnTo?.fromSettings ? "返回设置" : "返回今天";
   document.getElementById("dream-title").focus({ preventScroll: true });
 }
 
 function showDreamSettings() {
-  DREAM_CTRL_STATE.returnTo = null;
-  document.getElementById("dream-back").textContent = "返回今天";
+  document.getElementById("dream-back").textContent = STATE.returnRoute?.fromSettings ? "返回设置" : "返回今天";
   document.getElementById("tab-organize").scrollTop = 0;
   renderDreamStatusSlot();
   loadDreamControlStatus(false);
@@ -1685,9 +1678,9 @@ function showDreamSettings() {
 }
 
 function returnFromDreamSettings() {
-  const origin = DREAM_CTRL_STATE.returnTo;
+  const origin = STATE.returnRoute;
   const tab = origin?.tab || "today";
-  switchTab(tab);
+  switchTab(tab, undefined, origin?.parent ?? null);
   const source = document.getElementById("tab-" + tab);
   if (source && origin) source.scrollTop = origin.scrollTop;
   if (origin?.fromSettings) {
