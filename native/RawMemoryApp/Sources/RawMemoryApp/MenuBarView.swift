@@ -457,7 +457,7 @@ struct MenuBarView: View {
                         .disabled(vaultBusy)
                         .help("完全锁定并暂停 Agent 非明文代用")
 
-                        if vaultApprovals.hasKeychainPassphrase {
+                        if vaultApprovals.canUseTouchID {
                             Button {
                                 Task {
                                     let res = await vaultApprovals.unlockWithTouchID()
@@ -486,7 +486,7 @@ struct MenuBarView: View {
                             .disabled(vaultBusy)
                             .help("使用 Touch ID 解锁明文界面")
                         }
-                    } else if vaultApprovals.hasKeychainPassphrase {
+                    } else if vaultApprovals.canUseTouchID {
                         Button {
                             Task {
                                 isUpdatingVaultDelegate = true

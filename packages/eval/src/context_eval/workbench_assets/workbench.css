@@ -6247,6 +6247,18 @@
     font-size: 11px;
     color: var(--faint);
   }
+  .vault-auth-reconnect {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--line-2);
+  }
+  .vault-auth-reconnect summary {
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .vault-auth-reconnect p { margin: 8px 0; }
+  .vault-auth-reconnect .md-btn { display: block; margin-top: 10px; }
   .vault-auth-err {
     margin-top: 8px;
     font-size: 12px;
