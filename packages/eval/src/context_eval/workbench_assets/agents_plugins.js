@@ -2501,7 +2501,7 @@ function renderAgents() {
     ${pausedNoticeHtml}
     <div class="chub-local-scope-note">
       <div class="ag-scope-explainer" role="note">按本机客户端配置，无需逐个项目或会话接入。项目的信任设置仍可能限制调用。</div>
-      <strong>手动连接后，助手按提问选取授权片段，可能发送给模型服务。</strong>
+      <strong>手动连接本机助手后，它会按提问选取授权片段，可能发送给模型服务。</strong>
       <details data-ag-fold="scope" ${folds.has("scope") ? "open" : ""}>
         <summary>访问范围与验证</summary>
         <p>在新会话中试问一件你记得的事。先看有没有调用 Raw Memory，再核对时间和原文。</p>
