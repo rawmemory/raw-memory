@@ -410,8 +410,12 @@ SQLite sources. Compare indexed text digests, timestamps and roles for matched
 source IDs. Check source order only when present on both sides. Use the
 original step and its timestamped occurrences for reused local user steps.
 Report undated turns, pending bodies and identity conflicts separately.
+If an active indexed turn has no corresponding observation, keep it out of
+the matched sample. Mark the audit and owner comparison partial even when all
+observed turns match. Without a comparable file, retain `no_comparable_source`.
+Validate these counts in both projections. Use session hints only to locate gaps.
 This comparison cannot validate the parser itself or prove blob availability.
-Test with `uv run pytest tests/test_conversation_comparison.py tests/test_conversation_fidelity.py`.
+Test with `uv run pytest tests/test_conversation_comparison.py tests/test_conversation_fidelity.py tests/test_capture_codex_boundaries.py tests/test_owner_capture.py`.
 
 For explicit Codex comparisons on POSIX with at least four logical CPUs, 24 enrolled files
 and 32 MiB of total input, `capture_rollouts.py` uses up to three temporary

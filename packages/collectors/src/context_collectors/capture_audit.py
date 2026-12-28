@@ -47,7 +47,7 @@ _INCOMPLETE = (
     "changed_during_read", "read_errors", "incomplete_read", "pending_or_changed",
     "truncated", "backlog", "malformed_lines", "invalid_times", "untracked", "legacy", "duplicate",
     "missing_asset_signature", "pending_bodies", "identity_conflicts", "fidelity_gaps", "order_gaps",
-    "previously_tracked_unseen", "unrecognized_messages",
+    "previously_tracked_unseen", "unrecognized_messages", "indexed_only_turns",
     "compressed_changed_cursors", "compressed_unverified_cursors",
 )
 

@@ -496,6 +496,16 @@ def _score(
         stats["order_matched"] += int(row.order == entry.order)
 
 
+INDEX_ONLY_BUCKETS = ("indexed_only_unseen_session", "indexed_only_pending_session", "indexed_only_other")
+
+
+def verify_index_only_counts(stats: dict[str, int]) -> None:
+    """An enrolled session is a hint within 'other', never a fourth bucket."""
+    if (stats.get("indexed_only_turns", 0) != sum(stats.get(k, 0) for k in INDEX_ONLY_BUCKETS)
+            or stats.get("indexed_only_enrolled_session", 0) > stats.get("indexed_only_other", 0)):
+        raise ValueError
+
+
 def compare(
     root: Path, db: sqlite3.Connection, start: int, end: int, days: int, provider: str,
     factory: Callable[..., AIChatCollector],

@@ -410,10 +410,12 @@ const next=()=>new Promise(resolve=>setImmediate(resolve));
   select('ai_chat'); await next();
   assert.deepEqual(request[4].body,{collector:'ai_chat',provider:'antigravity'});
   request[4].send({...sample,sources:{compared:2,body_matched:5,role_matched:8,time_matched:6,
-    fully_matched:4,order_matched:6,order_compared:7}});
+    fully_matched:4,order_matched:6,order_compared:7,indexed_only_turns:3,indexed_only_other:3}});
   await next();assert.match(prompt(),/Antigravity/);
   assert.match(prompt(),/正文、时间和角色均一致4\s*\/\s*8/);
   assert.match(prompt(),/原始顺序一致6\s*\/\s*7/);
+  assert.match(prompt(),/仅在索引中找到3 条/);
+  assert.match(prompt(),/未计入.*不能据此判断.*丢失/);
   find('dialog [data-td="coverage"]').click(); await next();
   assert.equal(find('#td-compare-provider').value,'antigravity');
   find('#td-compare-provider').value='cursor';
@@ -433,6 +435,11 @@ const next=()=>new Promise(resolve=>setImmediate(resolve));
     through_ms:1700000000000,sources:{compared:6},cloud_receipts:receipts});
   await next();assert.match(prompt(),/2\s*\/\s*3/);assert.match(prompt(),/4\s*\/\s*5/);
   assert.doesNotMatch(prompt(),/6\s*\/\s*8/);
+  find('dialog [data-td="coverage"]').click(); await next();select('ai_chat');await next();
+  request.at(-1).send({status:'no_comparable_source',sources:{compared:0,pending_or_changed:1,
+    indexed_only_turns:2,indexed_only_pending_session:2}});
+  await next();assert.match(prompt(),/同步完成后重试/);assert.match(prompt(),/索引中有 2 条消息暂时无法核对/);
+  assert.doesNotMatch(prompt(),/已匹配|100%|0\s*\/\s*0/);
   find('dialog [data-td="coverage"]').click(); await next();select('browser');await next();
   const delayed=request.at(-1);
   assert.equal(delayed.signal.aborted,false);
@@ -590,6 +597,29 @@ def test_one_selected_provider_with_a_closed_aggregate_projection(personal, monk
     bogus["sources"][field] = 1
     bogus["provider"] = "cursor"
     assert client.post(ENDPOINT, json=request).json() == {"status": "comparison_failed"}
+
+
+def test_index_only_conversation_counts_are_separate_and_checked(personal, monkeypatch):
+    client, _ = personal
+    obj = example("ai_chat")
+    obj.update(status="compared", provider="codex")
+    stats = obj["sources"] = dict(
+        compared=1, fully_matched=2, body_matched=2, role_matched=2, time_matched=2,
+        order_matched=2, order_compared=2, indexed_only_turns=4, indexed_only_unseen_session=1,
+        indexed_only_pending_session=1, indexed_only_other=2, indexed_only_enrolled_session=1,
+        indexed_only_detail="not for display",
+    )
+    monkeypatch.setattr(capture_audit, "compare_capture", lambda *a, **kw: obj)
+    request = {"collector": "ai_chat"}
+    answer = client.post(ENDPOINT, json=request).json()
+    assert answer["status"] == "partial" and answer["counts"] == counts(2)
+    assert answer["sources"] == {k: v for k, v in stats.items() if k != "indexed_only_detail"}
+    for key, value in (
+        ("indexed_only_turns", 5), ("indexed_only_enrolled_session", 3),
+        ("indexed_only_pending_session", True), ("indexed_only_unseen_session", -1),
+    ):
+        obj["sources"] = {**stats, key: value}
+        assert client.post(ENDPOINT, json=request).json() == {"status": "comparison_failed"}
 
 
 @pytest.mark.parametrize("status", ["no_comparable_source", "partial"])

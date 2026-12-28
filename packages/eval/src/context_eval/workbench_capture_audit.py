@@ -6,7 +6,11 @@ from typing import Literal, Self
 
 from pydantic import model_validator
 
-from context_collectors.capture_conversations import ChatProvider
+from context_collectors.capture_conversations import (
+    INDEX_ONLY_BUCKETS,
+    ChatProvider,
+    verify_index_only_counts,
+)
 from context_hub.store import HubStore
 from context_hub.todo_model import Record
 
@@ -43,6 +47,7 @@ _FIELDS = {
         "owner_unmatched", "subagent_unmatched", "pending_bodies", "identity_conflicts",
         "fully_matched", "role_matched", "body_matched", "time_matched",
         "order_compared", "order_matched", "reused_steps",
+        "indexed_only_turns", *INDEX_ONLY_BUCKETS, "indexed_only_enrolled_session",
     ),
     "voice": (
         "missing_inbox", "no_transcript", "legacy", "legacy_without_text", "missing_asset_signature",
@@ -125,6 +130,10 @@ def compare(hub: HubStore, source: str, provider: ChatProvider | None = None) ->
         if verify and result.get("provider") != (provider or "codex"):
             raise ValueError
         stats = _numbers(result["sources"], _FLAGS + _FIELDS[source])
+        if source == "ai_chat":
+            verify_index_only_counts(stats)
+            if status == "compared" and stats.get("indexed_only_turns"):
+                status = "partial"
         extra = {}
         if source == "voice" and "cloud_receipts" in result:
             extra["cloud_receipts"] = _voice_history(result["cloud_receipts"])

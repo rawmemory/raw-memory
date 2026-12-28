@@ -15,7 +15,13 @@ from . import capture_audit as audit
 from . import capture_bookmarks, capture_codex_files, capture_messages
 from .browser import load_browser_config
 from .capture_browser_gaps import GAP_HINTS
-from .capture_conversations import _ALIASES, CONFLICT_FIELDS, PROVIDERS
+from .capture_conversations import (
+    _ALIASES,
+    CONFLICT_FIELDS,
+    INDEX_ONLY_BUCKETS,
+    PROVIDERS,
+    verify_index_only_counts,
+)
 from .registry import load_builtin_modules_config
 
 _COMPARABLE = {
@@ -50,8 +56,7 @@ _FIELDS = (
     "manifest_age_minutes", "chunks", "filtered", "retained", "files",
     *capture_codex_files.FIELDS,
     "unsafe_or_unavailable_database", "permission_denied", "sqlite_read_error", "snapshot_io_error",
-    "unsupported_history", "compressed_replacement_candidates", "indexed_only_turns",
-    "indexed_only_unseen_session", "indexed_only_pending_session", "indexed_only_other",
+    "unsupported_history", "compressed_replacement_candidates", *INDEX_ONLY_BUCKETS,
 )
 
 
@@ -155,10 +160,10 @@ def _projection(raw: dict, source: str, provider: str | None, start: int, end: i
             ):
                 status = "partial"
     if source == "ai_chat":
+        verify_index_only_counts(stats)
         if provider == "codex" and "active_files" in stats and (
             stats["active_files"] + stats["archived_files"] != stats["files"]
             or stats["compressed_files"] > stats["files"]
-            or stats.get("indexed_only_enrolled_session", 0) > stats.get("indexed_only_other", 0)
             or stats.get("compressed_replacement_candidates", 0) != sum(stats.get(k, 0) for k in (
                 "compressed_matching_cursors", "compressed_changed_cursors", "compressed_unverified_cursors",
             ))
@@ -167,8 +172,6 @@ def _projection(raw: dict, source: str, provider: str | None, start: int, end: i
         parts = [stats[k] for k in ("role_matched", "time_matched", "body_matched")]
         if (not sum(parts) - 2 * matched <= stats["fully_matched"] <= min(parts) <= max(parts) <= matched
                 or stats["compared"] > stats["files"]
-                or stats.get("indexed_only_turns", 0) != sum(stats.get(k, 0) for k in (
-                    "indexed_only_unseen_session", "indexed_only_pending_session", "indexed_only_other"))
                 or not stats["order_matched"] <= stats["order_compared"] <= matched):
             raise ValueError
     if source == "clipboard" and (stats["compared"] > stats["chunks"] or stats["retained"] != counts["eligible"]):
@@ -181,7 +184,7 @@ def _projection(raw: dict, source: str, provider: str | None, start: int, end: i
         raise ValueError
     remaining = counts["eligible"] - counts["deleted"]
     if status == "compared":
-        if any(stats.get(k) for k in (*audit._INCOMPLETE, "no_transcript", "missing_inbox", "indexed_only_turns")):
+        if any(stats.get(k) for k in (*audit._INCOMPLETE, "no_transcript", "missing_inbox")):
             status = "partial"
         elif not remaining:
             status = "withdrawn_only" if counts["deleted"] else "no_eligible_evidence"

@@ -1090,6 +1090,9 @@
   }
   function captureResult(id,days,a) {
     const sample=captureSample(id,days,a), r=a.cloud_receipts;
+    if (id==="ai_chat" && a.status==="no_comparable_source" && a.sources?.indexed_only_turns) {
+      return sample+loading("索引中有 "+fmt(a.sources.indexed_only_turns)+" 条消息暂时无法核对。");
+    }
     if (id!=="voice"||!r||!["compared","partial","no_comparable_source"].includes(a.status)) return sample;
     const result=r.eligible?`${fmt(r.matched)} / ${fmt(r.eligible)}`:"无可比样本";
     const names={unmatched:"未匹配",deleted:"已撤回",no_transcript:"标记无转写",silence:"静音跳过",
@@ -1175,6 +1178,12 @@
       hint=c.eligible?"先按来源编号匹配，再比较索引中的正文指纹、时间和角色。仅在双方都有序号时比较顺序。":
         "所选助手在这段时间内没有可比对话。日志、空记录和没有可用正文的条目不计入样本。";
       if (s.pending_bodies) hint+=" 正文待确认的数量不能用来判断漏采。";
+      if (s.indexed_only_turns) {
+        detail+=row("仅在索引中找到",fmt(s.indexed_only_turns)+" 条");
+        if (s.indexed_only_pending_session) detail+=row("其中会话待稳定",fmt(s.indexed_only_pending_session)+" 条");
+        if (s.indexed_only_unseen_session) detail+=row("其中未找到会话文件",fmt(s.indexed_only_unseen_session)+" 条");
+        hint+=" 仅在索引中找到的消息未计入可比样本，不能据此判断原文丢失。";
+      }
     } else if (id==="voice") {
       detail=row("明确无转写",fmt(s.no_transcript))+row("旧版结果未知",fmt(s.legacy))+
         row("其中缺少文本记录",fmt(s.legacy_without_text))+row("缺少文件指纹",fmt(s.missing_asset_signature));
