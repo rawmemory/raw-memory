@@ -433,7 +433,7 @@ async function run() {
   const localFilled = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
   const clientIds = Array.from(tab.querySelectorAll('.agent-card')).map((c) => c.dataset.clientId);
   const tab1Text = tab.textContent || '';
-  const hasAllBadges = ['已安装', '未安装', '已接入', '有新版', '记忆 · 知识库 · Vault T1'].every((s) => tab1Text.includes(s));
+  const hasAllBadges = !tab1Text.includes('未安装') && ['已安装', '未检测到', '已接入', '有新版', '记忆 · 知识库 · Vault T1'].every((s) => tab1Text.includes(s));
 
   tab.querySelector('[data-chub-action="install-all-local"]')?.click();
   await new Promise((r) => setTimeout(r, 80));

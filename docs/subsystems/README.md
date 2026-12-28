@@ -24,6 +24,8 @@ Authoritative map of Raw Memory's subsystems, source-of-truth files, core invari
 * `workbench_assets/agents_plugins.js` groups local clients by connection
   state. Keep unrecognized clients collapsed and restore keyboard focus
   when a client changes groups. Discovery leaves configuration untouched.
+  A denied application metadata probe in `agent_connect.py` is inconclusive.
+  Keep scanning other paths and use “未检测到” for undetected clients.
   Explicit setup, verification and disconnection are separate actions.
   A local configuration check and an isolated read do not establish that
   the host has loaded the tools. Pausing access preserves configuration.

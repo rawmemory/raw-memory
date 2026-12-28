@@ -235,6 +235,28 @@ def test_visibility_cache_never_waits_for_a_busy_reader_under_global_lock(monkey
     assert slot["snap"] is None
 
 
+@pytest.mark.parametrize("cached", [True, False])
+def test_denied_application_probe_does_not_hide_other_clients(tmp_path, monkeypatch, cached):
+    denied = tmp_path / "Denied.app"
+    visible = tmp_path / "Visible.app"
+    visible.mkdir()
+    probe = type(denied).exists
+
+    def exists(path):
+        if path == denied:
+            raise PermissionError("metadata denied")
+        return probe(path)
+
+    monkeypatch.setattr(type(denied), "exists", exists)
+    if not cached:
+        monkeypatch.setattr(agents.shutil, "which", lambda _: None)
+    monkeypatch.setattr(agents, "_HOST_PROBE_CACHE", {"ts": 0, "path_env": None, "bins": {}, "apps": {}})
+    blocked = SimpleNamespace(detect_bins=(), detect_app_paths=(str(denied),))
+    other = SimpleNamespace(detect_bins=(), detect_app_paths=(str(denied), str(visible)))
+    assert not agents._probe_host_installed_cached(blocked)
+    assert agents._probe_host_installed_cached(other)
+
+
 def test_host_probe_cannot_repopulate_after_invalidation(monkeypatch):
     spec = SimpleNamespace(detect_bins=("fake-cli",), detect_app_paths=())
     calls = []

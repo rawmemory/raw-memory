@@ -2151,7 +2151,7 @@ function _localClientRow(c, chub, paused, recovery) {
   const detail = STATE.agentsClientDetailOpen?.[c.id] === true;
   const status = suspended ? "已暂停" : check?.pending ? "验证中" : review ? "待核对"
     : verified ? "本机验证通过" : c.connected ? (upgrade ? "有新版" : "已配置")
-    : detected ? "已安装" : "未安装";
+    : detected ? "已安装" : "未检测到";
   const tone = suspended || review ? "amber" : verified ? "ok" : "";
   const busy = changing ? "disabled" : "";
   const client = `data-client-id="${id}" data-client-name="${name}"`;
