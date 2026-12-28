@@ -59,6 +59,7 @@ def test_workbench_edit_changes_both_prompts_but_cannot_authorize_writes(library
     assert old.id not in brief["inventory_memory_ids"]
     for prompt in (brief["prompt_text"], daily._build_stage2_synthesis_prompt(brief, {"episodes": []})):
         assert "[owner edit: favor a Markdown list]" in prompt
+        assert "For a matching owner edit favoring a Markdown list" in prompt
         assert "Review items" in prompt
         assert "OriginalIntro" not in prompt and "Stale update" not in prompt
     daily._validate_daily_inputs(hub, brief, False)
