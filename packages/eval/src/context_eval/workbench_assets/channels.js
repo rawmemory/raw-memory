@@ -7932,6 +7932,12 @@ function _renderWarehouseConfigModal() {
   const isIm = Boolean((ws && (ws.ui_views || []).includes("im_threads")) || (ch && (ch.ui_views || []).includes("im_threads")));
   const canToggleBuiltin = Boolean(ch && ch.toggleable);
   const canTogglePlugin = Boolean(!canToggleBuiltin && ch && ch.is_plugin && ch.plugin_id && !ch.builtin_official);
+  // Window samples describe the last collection, not the current macOS setting.
+  const windowSource = src === "window";
+  const windowPermissionWarning = windowSource && enabled && ws?.health_kind === "permission_denied"
+    && ws.window_accessibility?.needs_accessibility === true;
+  const statusLabel = windowPermissionWarning ? "最近采集未获辅助功能权限"
+    : ws ? ws.health_label : windowSource ? "等待采集状态" : src === "browser" ? "本机历史" : "就绪";
   const schema = _channelSettingsSchema(ch);
   const cfgObj = (ch && ch.config) || {};
 
@@ -8170,17 +8176,21 @@ function _renderWarehouseConfigModal() {
     <div class="wh-cfg-top">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <span class="origin-badge ${isOfficial ? "first-party" : "community"}">${ch?.separate_extension ? "独立扩展" : isOfficial ? "官方" : "社区"}</span>
-        <span class="muted">${esc(ws ? ws.health_label : src === "browser" ? "本机历史" : "就绪")}</span>
+        <span class="muted">${esc(statusLabel)}</span>
       </div>
       <div style="display:flex;align-items:center;gap:8px;">
         ${canToggleBuiltin ? `
-          <button type="button" class="md-switch ${enabled ? "on" : ""}" role="switch" aria-checked="${enabled ? "true" : "false"}" data-wh-cfg-action="toggle-builtin" data-source="${esc(src)}" data-next="${enabled ? "0" : "1"}" aria-label="设置模块是否可用"></button>
+          ${windowSource ? `<span class="muted">${enabled ? "采集已开启" : "采集已关闭"}</span>` : ""}
+          <button type="button" class="md-switch ${enabled ? "on" : ""}" role="switch" aria-checked="${enabled ? "true" : "false"}" data-wh-cfg-action="toggle-builtin" data-source="${esc(src)}" data-next="${enabled ? "0" : "1"}" aria-label="${windowSource ? "启用窗口焦点采集" : "设置模块是否可用"}"></button>
         ` : (canTogglePlugin ? `
           ${ch.capture_paused ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="toggle-plugin" data-plugin-id="${esc(ch.plugin_id)}" data-next="1" data-resume-capture="1">恢复采集</button>` : `<button type="button" class="md-switch ${enabled ? "on" : ""}" role="switch" aria-checked="${enabled ? "true" : "false"}" data-wh-cfg-action="toggle-plugin" data-plugin-id="${esc(ch.plugin_id)}" data-source="${esc(src)}" data-next="${enabled ? "0" : "1"}" aria-label="启用或暂停连接器"></button>`}
         ` : "")}
         <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-cfg-action="sync-one" data-source="${esc(src)}"${enabled ? "" : " disabled"}>立即同步</button>
       </div>
     </div>
+    ${windowPermissionWarning ? `<div class="wh-warn-bar" role="status">
+      <span>开启采集后可记录前台应用和停留时长。读取窗口标题和文档路径还需在「系统设置 → 隐私与安全性 → 辅助功能」中授权。若已授权，请切换窗口，等新记录采集后再查看。</span>
+    </div>` : ""}
     ${_channelAgentNotice()}
     ${src === "browser" ? "" : `<div class="wh-cfg-kpis">
       <div class="wh-cfg-kv"><div class="wh-cfg-k">有效 Context</div><div class="wh-cfg-v">${esc(_whFmtCount(ws ? ws.effective : 0))} 条</div></div>

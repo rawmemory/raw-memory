@@ -389,6 +389,38 @@ const dom = new JSDOM(data.html, {
   w.switchTab('channels', 'ai_chat');
   const debugStageAfterChannels = (doc.getElementById('tab-debug-raw-stage')?.innerHTML || '').trim();
 
+  // REC-338: the capture toggle is independent of the last collector's permission report.
+  const assert = require('node:assert/strict');
+  const focus = {source: 'window', toggleable: true, enabled: true};
+  st.channels = {channels: [focus]};
+  st.warehouse = {sources: []};
+  const dialog = doc.getElementById('whConfigModalBody');
+  const capture = () => dialog.querySelector('[data-wh-cfg-action="toggle-builtin"]');
+  w.openWarehouseConfig('window');
+  assert.match(dialog.textContent, /等待采集状态/);
+  const summary = {...focus, health_kind: 'permission_denied', health_label: '缺少辅助功能权限',
+    window_accessibility: {trusted: false, needs_accessibility: true}};
+  st.warehouse.sources = [summary];
+  w._renderWarehouseConfigModal();
+  assert.equal(capture().getAttribute('aria-checked'), 'true');
+  assert.equal(capture().getAttribute('aria-label'), '启用窗口焦点采集');
+  assert.match(capture().parentElement.textContent, /采集已开启/);
+  assert.match(dialog.textContent, /最近采集未获辅助功能权限/);
+  assert.match(dialog.textContent, /窗口标题/);
+  assert.match(dialog.textContent, /系统设置/);
+  summary.enabled = false;
+  summary.health_label = '已暂停';
+  w._renderWarehouseConfigModal();
+  assert.equal(capture().getAttribute('aria-checked'), 'false');
+  assert.match(capture().parentElement.textContent, /采集已关闭/);
+  assert.doesNotMatch(dialog.textContent, /最近采集未获|系统设置/);
+  Object.assign(summary, {enabled: true, health_label: '实时', health_kind: '',
+    window_accessibility: {trusted: true, needs_accessibility: false}});
+  w._renderWarehouseConfigModal();
+  assert.match(dialog.textContent, /实时/);
+  assert.doesNotMatch(dialog.textContent, /最近采集未获|系统设置/);
+  w.closeWarehouseConfig();
+
   console.log(JSON.stringify({
     errs: w.__errs,
     petals,
