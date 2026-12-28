@@ -339,8 +339,6 @@ const STATE = {
   timelineFeedbackChoice: {},
   showQuickMemoryForm: false,
   quickMemoryType: "preference",
-  cmdkOpen: false,
-  cmdkQuery: "",
   cmdkItems: [],
   cmdkSelectedIdx: 0,
   overview: null,
@@ -3121,10 +3119,7 @@ function _bindSidebarEvents() {
     const btn = ev.target instanceof Element ? ev.target.closest("[data-sb-action]") : null;
     if (!btn || !aside.contains(btn)) return;
     const act = btn.dataset.sbAction;
-    if (act === "open-cmdk") {
-      _installMarkdownSurfaceEnhancers();
-      if (typeof openCmdK === "function") openCmdK();
-    } else if (act === "cycle-theme") {
+    if (act === "cycle-theme") {
       cycleTheme();
     } else if (act === "reload-all") {
       reloadAll(true);

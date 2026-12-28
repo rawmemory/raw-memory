@@ -28,9 +28,6 @@
         </div>
         <div class="top-actions">
           <button type="button" class="sb-mobile-settings" data-sb-action="open-settings">设置</button>
-          <button type="button" class="md-icon-btn" id="cmdkBtn" data-sb-action="open-cmdk" title="搜索记忆 (⌘K)" aria-label="搜索记忆 (⌘K)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="20.5" y1="20.5" x2="16.35" y2="16.35"/></svg>
-          </button>
           <button type="button" class="md-icon-btn" id="themeBtn" data-sb-action="cycle-theme" title="切换浅色 / 深色主题" aria-label="切换浅色 / 深色主题">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
           </button>
@@ -137,26 +134,6 @@
     </div>
     <div class="vault-confirm-foot">
       <button type="button" class="md-btn md-btn--filled" id="vaultSaveConfirmOkBtn" data-vault-confirm-close="1">知道了</button>
-    </div>
-  </div>
-</div>
-
-<!-- Global ⌘K Floating Command & Memory Palette -->
-<div class="cmdk-bg hidden" id="cmdkModal" onclick="if(event.target===this) closeCmdK()">
-  <div class="cmdk-box">
-    <div class="cmdk-top">
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--muted);flex:none;"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-      <input id="cmdkInput" class="cmdk-input" type="text" placeholder="搜索记忆、决策、连接器会话、浏览记录…（支持中英文即时检索）" oninput="onCmdKInput(this.value)" />
-      <span class="kbd">ESC</span>
-    </div>
-    <div class="cmdk-body" id="cmdkBody"></div>
-    <div class="cmdk-foot" aria-hidden="true">
-      <span class="cmdk-foot-hints">
-        <span><kbd class="kbd">↑↓</kbd> 选择</span>
-        <span><kbd class="kbd">↵</kbd> 查看</span>
-        <span><kbd class="kbd">⌘↵</kbd> 复制</span>
-        <span><kbd class="kbd">ESC</kbd> 关闭</span>
-      </span>
     </div>
   </div>
 </div>

@@ -715,7 +715,7 @@ async function bootWorkbench(nudgePayload, opts = {}) {
     && !s1.win.document.body.classList.contains("has-star-nudge");
   s1.dom.window.close();
 
-  // 2. show: true + collision guards (onboarding, modal, cmdk, error prompt) + Star action
+  // 2. show: true + collision guards (onboarding, modal, error prompt) + Star action
   const s2 = await bootWorkbench({
     ok: true,
     show: true,
@@ -744,13 +744,6 @@ async function bootWorkbench(nudgePayload, opts = {}) {
   s2.win.__rmStarNudge.syncVisibility();
   const hiddenOnOnboarding = card2.classList.contains("hidden");
   ob.classList.add("hidden");
-
-  // Open cmdk -> card MUST hide
-  const cmdk = doc2.getElementById("cmdkModal");
-  cmdk.classList.remove("hidden");
-  s2.win.__rmStarNudge.syncVisibility();
-  const hiddenOnCmdk = card2.classList.contains("hidden");
-  cmdk.classList.add("hidden");
 
   // Native <dialog open> -> card MUST hide
   const nativeDlg = doc2.createElement("dialog");
@@ -838,7 +831,6 @@ async function bootWorkbench(nudgePayload, opts = {}) {
     closeAria,
     hiddenOnFeedbackModal,
     hiddenOnOnboarding,
-    hiddenOnCmdk,
     hiddenOnNativeDialog,
     hiddenOnError,
     restoredAfterClear,
@@ -865,7 +857,6 @@ async function bootWorkbench(nudgePayload, opts = {}) {
     assert res["closeAria"] == "关闭"
     assert res["hiddenOnFeedbackModal"] is True
     assert res["hiddenOnOnboarding"] is True
-    assert res["hiddenOnCmdk"] is True
     assert res["hiddenOnNativeDialog"] is True
     assert res["hiddenOnError"] is True
     assert res["restoredAfterClear"] is True

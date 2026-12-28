@@ -120,12 +120,13 @@ def test_rec146_static_hygiene_and_zero_inline_handlers() -> None:
     assert not inline_re.search(today_src), "today.js must not contain inline onclick/onchange/oninput/onkeydown"
     assert not inline_re.search(vault_src), "vault.js must not contain inline onclick/onchange/oninput/onkeydown"
 
-    # Sidebar markup in index.html: compact icon button #cmdkBtn, no clunky .sb-cmdk bar, zero inline handlers
+    # REC-365 retires the global palette, including dormant entry points.
     html_src = _HTML_PATH.read_text(encoding="utf-8")
     aside_match = re.search(r"<aside\b[^>]*>[\s\S]*?</aside>", html_src)
     assert aside_match is not None, "Missing <aside class='sidebar'> in index.html"
     aside_html = aside_match.group(0)
-    assert 'id="cmdkBtn"' in aside_html
+    assert "cmdkBtn" not in html_src and "cmdkModal" not in html_src
+    assert "open-cmdk" not in today_src + _CORE_JS.read_text(encoding="utf-8")
     assert 'class="sb-cmdk"' not in aside_html
     assert not inline_re.search(aside_html), "Sidebar header in index.html must use delegated events, not inline onclick"
 
@@ -161,6 +162,7 @@ const dom = new JSDOM(data.html, {
   beforeParse(win) {
     win.__errs = [];
     win.__atlasCalls = [];
+    win.__commandCalls = 0;
     win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
     win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
     win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
@@ -168,6 +170,7 @@ const dom = new JSDOM(data.html, {
     win.cancelAnimationFrame = (id) => clearTimeout(id);
     win.navigator.clipboard = { writeText: async () => {} };
     win.fetch = async (url) => {
+      if (String(url).startsWith('/api/command/search')) win.__commandCalls++;
       const u = String(url);
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
       if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: { returned: 42, memories_active: 18 } });
@@ -229,12 +232,11 @@ setTimeout(async () => {
   const cntBadges = doc.querySelectorAll('#sidebarNav .sb-cnt').length;
   const greenDots = doc.querySelectorAll('#sidebarNav .sb-dot').length;
 
-  // CmdK icon button opens #cmdkModal
-  const cmdkBefore = doc.getElementById('cmdkModal')?.classList.contains('hidden');
-  doc.getElementById('cmdkBtn')?.click();
-  const cmdkAfter = doc.getElementById('cmdkModal')?.classList.contains('hidden');
-  if (typeof w.closeCmdK === 'function') w.closeCmdK();
-
+  // Neither desktop shortcut may consume the key or request global results.
+  const shortcutsFree = [{metaKey:true}, {ctrlKey:true}].every(mod =>
+    doc.dispatchEvent(new w.KeyboardEvent("keydown", {key:"k", bubbles:true, cancelable:true, ...mod})));
+  const globalSearchGone = !doc.querySelector('#cmdkBtn,#cmdkModal,#cmdkInput,[data-sb-action="open-cmdk"]')
+    && typeof w.openCmdK === 'undefined';
   // No redundant "More" disclosure: 数据源 is primary nav and 项目档案 lives on the 项目 section header
   const hasMoreBtn = Boolean(doc.querySelector('.sb-more-btn'));
   const noSidebarProjects = !doc.querySelector('#sidebar #projectSel, #sidebar .sb-proj-section');
@@ -275,8 +277,7 @@ setTimeout(async () => {
     primaryLabels,
     cntBadges,
     greenDots,
-    cmdkBefore,
-    cmdkAfter,
+    shortcutsFree, globalSearchGone, commandCalls:w.__commandCalls,
     hasMoreBtn,
     projArchiveLabel,
     tabAfterArchive,
@@ -301,7 +302,8 @@ setTimeout(async () => {
     assert out["primaryLabels"] == ["今天", "事项", "知识", "记忆全景", "数据源", "接入 Agent", "加密资料库"]
     assert out["cntBadges"] == 0, "Sidebar must not display noisy numeric counter badges"
     assert out["greenDots"] == 0, "Sidebar must not display noisy green indicator dots"
-    assert out["cmdkBefore"] is True and out["cmdkAfter"] is False
+    assert out["shortcutsFree"] is True and out["globalSearchGone"] is True
+    assert out["commandCalls"] == 0
     assert out["hasMoreBtn"] is False
     assert "档案" in out["projArchiveLabel"]
     assert out["tabAfterArchive"] == "profiles"

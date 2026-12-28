@@ -1334,7 +1334,8 @@ async function run() {
   profTab.querySelector('[data-prof-action="toggle-list"][data-prof-key="alpha-proj:ptrs"]')?.click();
   const ptrsExpanded = profTab.querySelectorAll('.prof-sec')[0]?.querySelectorAll('li').length || 0;
 
-  // 7. CmdK calls formatReadableTitle when present
+  // Test the result renderer independently of the retired global palette.
+  doc.body.appendChild(doc.createElement('div')).id = "cmdkBody";
   w.formatReadableTitle = (raw, body) => raw === 'raw_snake_title' ? '人性化标题' : raw;
   w.eval("STATE.cmdkItems = [{ title: 'raw_snake_title', body: '正文', kind: '决策', group: '记忆', subtitle: 'alpha', privacy_tier: 'shareable', t_ms: Date.now() }]; STATE.cmdkSelectedIdx = 0; renderCmdK();");
   const cmdkText = doc.getElementById('cmdkBody')?.textContent || '';
@@ -1658,12 +1659,13 @@ async function run() {
   plTab.querySelector('[data-pl-action="select-detail"][data-plugin-id="cal.fail"]')?.click();
   const detailHasSwitch = Boolean(plTab.querySelector('.md-switch[data-pl-action="toggle-enabled"]'));
 
-  // 3. CmdK: Enter jumps, duplicate body hidden
-  w.eval("STATE.cmdkOpen = true; STATE.cmdkItems = [{ title: 'local_first_rule', body: '所有数据留在本机。', kind: '决策', group: '记忆', subtitle: 'alpha', privacy_tier: 'shareable', nav: 'memory', t_ms: Date.now() }]; STATE.cmdkSelectedIdx = 0; renderCmdK();");
+  // The result helpers still resolve exact targets without a global shortcut.
+  doc.body.appendChild(doc.createElement('div')).id = "cmdkBody";
+  w.eval("STATE.cmdkItems = [{ title: 'local_first_rule', body: '所有数据留在本机。', kind: '决策', group: '记忆', subtitle: 'alpha', privacy_tier: 'shareable', nav: 'memory', t_ms: Date.now() }]; STATE.cmdkSelectedIdx = 0; renderCmdK();");
   const cmdkPreviewText = doc.querySelector('.cmdk-preview')?.textContent || '';
   const cmdkBodyOccurrences = (cmdkPreviewText.match(/所有数据留在本机/g) || []).length;
-  doc.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-  const tabAfterCmdkEnter = w.eval('STATE.tab');
+  w.jumpCmdK(0);
+  const tabAfterCmdkJump = w.eval('STATE.tab');
 
   // 4. Vault: unlock card ABOVE pending requests, localized wrong-pw error, birth_date masking, T3 legend, Edit flow, busy decideVaultRequest, localized audit + preview toggle, preview link split
   w.switchTab('vault');
@@ -1765,7 +1767,7 @@ async function run() {
     failCardSubtitleHasRawNs,
     detailHasSwitch,
     cmdkBodyOccurrences,
-    tabAfterCmdkEnter,
+    tabAfterCmdkJump,
     unlockBeforePending,
     wrongPwErr,
     unlockedSub,
@@ -1808,7 +1810,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["failCardSubtitleHasRawNs"] is False
     assert out["detailHasSwitch"] is True
     assert out["cmdkBodyOccurrences"] == 1
-    assert out["tabAfterCmdkEnter"] == "memory"
+    assert out["tabAfterCmdkJump"] == "memory"
     assert out["unlockBeforePending"] is True
     assert out["wrongPwErr"] == "主口令不正确，请重试"
     assert "本地加密存储" in out["unlockedSub"]

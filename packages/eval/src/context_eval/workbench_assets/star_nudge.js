@@ -12,7 +12,6 @@
     "#onboardingOverlay",
     ".ob-overlay",
     ".modal-bg",
-    ".cmdk-bg",
     ".modal",
     ".chub-preview-backdrop",
     "[role='dialog']",
@@ -28,7 +27,6 @@
     "#onboardingOverlay",
     ".ob-overlay",
     ".modal-bg",
-    ".cmdk-bg",
     ".modal",
     ".chub-preview-backdrop",
     "dialog",
@@ -103,7 +101,7 @@
     if (
       typeof STATE !== "undefined"
       && STATE
-      && (STATE.cmdkOpen || STATE.settingsModalOpen || STATE.updateModalOpen)
+      && (STATE.settingsModalOpen || STATE.updateModalOpen)
     ) {
       return true;
     }

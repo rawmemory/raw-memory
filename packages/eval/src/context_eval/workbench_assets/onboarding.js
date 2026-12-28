@@ -497,9 +497,6 @@ async function openOnboardingOverlay(startStep, { automatic = false } = {}) {
   } else if (ONBOARDING_STATE.completed) {
     ONBOARDING_STATE.step = 1;
   }
-  if (typeof STATE !== "undefined" && STATE && STATE.cmdkOpen && typeof closeCmdK === "function") {
-    closeCmdK();
-  }
   ONBOARDING_STATE.returnStep = null;
   ONBOARDING_STATE.open = true;
   document.body.classList.toggle("has-ob-open", true);
@@ -952,7 +949,7 @@ function _bindOnboardingEvents(host) {
       if (!ONBOARDING_STATE.open) return;
       if (ev.isComposing || ev.keyCode === 229) return;
       if (
-        (typeof STATE !== "undefined" && (STATE.cmdkOpen || STATE.updateModalOpen))
+        (typeof STATE !== "undefined" && STATE.updateModalOpen)
         || (typeof FEEDBACK_UI !== "undefined" && FEEDBACK_UI && FEEDBACK_UI.open)
         || (typeof PERM_PRIMER_STATE !== "undefined" && PERM_PRIMER_STATE && PERM_PRIMER_STATE.open)
       ) {

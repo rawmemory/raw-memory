@@ -4430,31 +4430,8 @@ function promoteSelectedConnectorFeed(targetId, surface) {
   return promoteConnectorFeedToMemory(title, body, kind, refs);
 }
 
-// ==================== Global ⌘K Floating Command & Memory Palette ====================
-let _cmdkTimer = null;
+// Command search helpers. The Workbench no longer mounts the global palette (REC-365).
 let _cmdkReqSeq = 0;
-function openCmdK() {
-  if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE && ONBOARDING_STATE.open) return;
-  STATE.cmdkOpen = true;
-  const modal = document.getElementById("cmdkModal");
-  if (modal) modal.classList.remove("hidden");
-  const inp = document.getElementById("cmdkInput");
-  if (inp) { inp.value = STATE.cmdkQuery; setTimeout(() => inp.focus(), 10); }
-  fetchCmdK(STATE.cmdkQuery);
-}
-
-function closeCmdK() {
-  STATE.cmdkOpen = false;
-  const modal = document.getElementById("cmdkModal");
-  if (modal) modal.classList.add("hidden");
-}
-
-function onCmdKInput(val) {
-  STATE.cmdkQuery = val;
-  clearTimeout(_cmdkTimer);
-  _cmdkTimer = setTimeout(() => fetchCmdK(val), 120);
-}
-
 async function fetchCmdK(q) {
   const seq = ++_cmdkReqSeq;
   if (_cmdkAbortCtrl) {
@@ -4491,7 +4468,6 @@ function selectCmdK(idx, scrollRow) {
 function jumpCmdK(idx) {
   const it = STATE.cmdkItems[idx];
   if (!it) return;
-  closeCmdK();
   const topTabs = new Set(["today", "memory", "vault", "profiles", "agents", "plugins", "debug"]);
   if (it.nav === "memory" && it.id && typeof navigateToMemoryItem === "function") {
     const artKind = it.artifact_type
@@ -4596,41 +4572,3 @@ function renderCmdK() {
     </div>
   `;
 }
-
-document.addEventListener("keydown", (ev) => {
-  const obOpen = typeof ONBOARDING_STATE !== "undefined" && Boolean(ONBOARDING_STATE && ONBOARDING_STATE.open);
-  if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
-    ev.preventDefault();
-    if (obOpen) return;
-    if (STATE.cmdkOpen) closeCmdK(); else openCmdK();
-  } else if (!STATE.cmdkOpen) {
-    return;
-  } else if (ev.key === "Escape") {
-    ev.preventDefault();
-    ev.stopImmediatePropagation();
-    closeCmdK();
-  } else if (ev.key === "ArrowDown") {
-    ev.preventDefault();
-    selectCmdK((STATE.cmdkSelectedIdx || 0) + 1, true);
-  } else if (ev.key === "ArrowUp") {
-    ev.preventDefault();
-    selectCmdK((STATE.cmdkSelectedIdx || 0) - 1, true);
-  } else if (ev.key === "Enter" && !ev.isComposing) {
-    ev.preventDefault();
-    if (ev.metaKey || ev.ctrlKey || ev.shiftKey) {
-      copyCmdKForAgent(STATE.cmdkSelectedIdx || 0);
-    } else {
-      jumpCmdK(STATE.cmdkSelectedIdx || 0);
-    }
-  } else if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "c") {
-    const selText = typeof window !== "undefined" && window.getSelection ? String(window.getSelection() || "") : "";
-    const activeEl = document.activeElement;
-    const isInputSelection = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA")
-      && activeEl.selectionStart !== activeEl.selectionEnd;
-    if (!selText && !isInputSelection) {
-      ev.preventDefault();
-      copyCmdKForAgent(STATE.cmdkSelectedIdx || 0);
-    }
-  }
-});
-

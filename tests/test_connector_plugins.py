@@ -279,7 +279,7 @@ def test_workbench_session_merge_and_dom_smoke(tmp_path: Path) -> None:
     assert "renderPlugins" in wb_html
     assert "renderAgents" in wb_html
 
-    # Full Node JSDOM smoke test across Today, Agents, Connectors (all 3 tabs), Installed Plugin workspace, and Cmd+K
+    # Full Node JSDOM smoke test across Today, Agents, Connectors (all 3 tabs) and Installed Plugin workspace
     ext_dir = Path(__file__).resolve().parent.parent / "extensions" / "browser"
     if shutil.which("node") and (ext_dir / "node_modules" / "jsdom").is_dir():
         wb_timeline = client.get("/api/timeline/memory?range=all").json()
@@ -319,7 +319,7 @@ def test_workbench_session_merge_and_dom_smoke(tmp_path: Path) -> None:
             "  const plLen = (dom.window.document.getElementById('tab-plugins')?.innerHTML || '').length;\n"
             "  dom.window.eval('switchTab(\"channels\", \"im.demo\");');\n"
             "  await new Promise(r => setTimeout(r, 80));\n"
-            "  dom.window.eval('STATE.showChatConfig = true; renderChannels(); openCmdK();');\n"
+            "  dom.window.eval('STATE.showChatConfig = true; renderChannels();');\n"
             "  dom.window.eval('STATE.showChatConfig = false; toggleBatchMode(); batchSelectPreset(\"im.demo\", \"visible\"); toggleBatchMode();');\n"
             "  dom.window.eval('STATE.showChatDistill = true; STATE.distillData = {items:[], scanned_messages:2, pending_episodes:0}; STATE.distillChecked = {}; renderChannels();');\n"
             "  const chLen = (dom.window.document.getElementById('tab-channels')?.innerHTML || '').length;\n"

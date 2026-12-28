@@ -732,9 +732,9 @@ async function run() {
   profTab.querySelector('[data-md-action="copy-profile-md"]')?.click();
   const profCopiedMd = copiedLog[0] || '';
 
-  // ===== 5. Global Cmd+K Search =====
+  // Test result rendering independently of the retired global search UI.
+  doc.body.appendChild(doc.createElement('div')).id = "cmdkBody";
   w.eval(`
-    STATE.cmdkOpen = true;
     STATE.cmdkItems = [{
       title: '## **Markdown 搜索结果**',
       subtitle: '> [!NOTE] **副标题** [文档](https://rawmemory.app) \`code\`',

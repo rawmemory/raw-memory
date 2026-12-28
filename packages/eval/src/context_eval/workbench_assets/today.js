@@ -4327,8 +4327,6 @@ function _bindTodayActions(host) {
       } else if (hAct === "show-more-feed") {
         TODAY_PULSE_STATE.feedLimit += 15;
         renderTodayFeedSlot();
-      } else if (hAct === "open-cmdk") {
-        if (typeof openCmdK === "function") openCmdK();
       } else if (hAct === "open-all-memories") {
         switchTab("memory");
       } else if (hAct === "open-plugins") {
