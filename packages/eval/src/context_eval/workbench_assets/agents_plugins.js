@@ -1034,7 +1034,7 @@ function _clientCheckMessage(client, result, check) {
     if (expected && expected !== mode) return "配置已变化，请刷新状态后重新验证。";
     check.passed = true;
     const label = mode === "cli" ? "CLI" : `MCP · ${mode}`;
-    return `${label} 配置与当前资料库匹配，已读到隔离样例。请在 ${client.name} 新会话中问「${_agentTrialQuestion}」，确认实际调用。`;
+    return `${label} 配置与当前资料库匹配，已读到隔离样例。请在 ${client.name} 新会话中试问，查看实际调用和原文依据。`;
   }
   switch (result.status) {
     case "disconnected": return "连接已断开。请刷新状态，按需手动接入。";
@@ -2148,7 +2148,7 @@ function _renderPortableBriefTabHtml(chub) {
 }
 
 // Keep setup, local verification and use inside a client distinct.
-const _agentTrialQuestion = "用 Raw Memory 回顾近期工作并列出依据";
+const _agentTrialQuestion = "请调用 Raw Memory，找出我最近在做的一件事，列出时间、来源和可核对的原文出处。没调用、查不到或无法核实时，请直接说明。";
 
 function _localClientRow(c, chub, paused, recovery) {
   const id = esc(c.id);
@@ -2313,8 +2313,11 @@ function renderAgents() {
       ${pack ? `
         <div class="ap-sub-block">
           <div style="font-size:12px;font-weight:650;margin-bottom:6px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-            <span>本机模拟预览（≤1000 tokens · 仅含已开启来源）</span>
-            <span class="mono" style="font-size:11px;color:var(--muted);">决策 ${(pack.active_decisions || []).length} · 记忆 ${(pack.memories || []).length} · 情景 ${(pack.episodes || []).length}</span>
+            <span>本机模拟结果</span>
+            <span class="mono" style="font-size:11px;color:var(--muted);">${[
+              ["决策", pack.active_decisions], ["记忆", pack.memories],
+              ["情景", pack.episodes], ["原文", pack.raw_evidence]
+            ].filter(([, rows]) => Array.isArray(rows)).map(([name, rows]) => name + " " + fmtNum(rows.length)).join(" · ")}</span>
           </div>
           ${(pack.active_decisions || []).slice(0, 3).map(d => {
             const rawTopic = String(d.topic || "");
@@ -2342,7 +2345,13 @@ function renderAgents() {
             </div>
           `;
           }).join("")}
-          ${!(pack.active_decisions || []).length && !(pack.memories || []).length ? `<div style="font-size:12px;color:var(--muted);">这个时段还没有可用的决策或记忆。可以切换时间范围，或到「今天」录入。</div>` : ""}
+          ${pack.rendered_markdown ? `
+            <details data-ag-fold="preview" ${folds.has("preview") ? "open" : ""}>
+              <summary>查看本次选取的内容${Number.isFinite(pack.approx_tokens) ? "（约 " + fmtNum(pack.approx_tokens) + " tokens）" : ""}</summary>
+              <pre class="code-pre" style="max-height:260px;overflow:auto;">${esc(pack.rendered_markdown)}</pre>
+            </details>` : ""}
+          ${[pack.active_decisions, pack.memories, pack.episodes, pack.raw_evidence].every(rows => Array.isArray(rows) && !rows.length)
+            ? '<p class="chub-test-note">这次没找到相关记录。换个问法，或到数据源查看收录情况。</p>' : ""}
         </div>
       ` : ""}
       ${hotPreview ? `
@@ -2495,7 +2504,7 @@ function renderAgents() {
       <strong>手动连接后，助手按提问选取授权片段，可能发送给模型服务。</strong>
       <details data-ag-fold="scope" ${folds.has("scope") ? "open" : ""}>
         <summary>访问范围与验证</summary>
-        <p>验证后，按提示重启或新开会话，问「${esc(_agentTrialQuestion)}」，查看调用和依据。</p>
+        <p>在新会话中试问一件你记得的事。先看有没有调用 Raw Memory，再核对时间和原文。</p>
         <p>默认范围为记忆 · 知识库 · Vault T1。已接入的客户端可在「详情」中管理，云端需要单独授权。</p>
         <p>「测试连接」仅检查本机 MCP 服务。「验证连接」会核对客户端配置并读取隔离样例。</p>
       </details>

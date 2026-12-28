@@ -1045,3 +1045,13 @@ again on Copy, show changed text for review, and discard pending results when
 the scope, format, length or page changes. Preserve the preview for manual copy
 if the clipboard rejects the request. The external delivery rules also apply
 to preview. Verify with `tests/test_connect_hub_ui.py` and the offline route smoke.
+
+### Checking what a connected client can see (REC-366)
+
+The connection check reads an isolated sample. A local preview shows the
+returned sections, including raw-only matches, and escapes the selected text.
+Neither result is an invocation receipt. The sample question asks the client
+to retrieve a specific recent task, cite the time and original source and say
+if retrieval did not run or returned no verifiable evidence. Keep this separate
+from collector coverage and from the agent's optional follow-up reads.
+Verify with `tests/test_agent_client_verify_ui.py` and `tests/test_agent_pause_reads.py`.

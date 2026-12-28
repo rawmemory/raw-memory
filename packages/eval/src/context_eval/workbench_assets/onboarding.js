@@ -313,7 +313,7 @@ async function _obToggleLaunchAtLogin(enabled) {
       ONBOARDING_STATE.nativeLaunchAtLoginNote = String(res.statusNote);
       if (typeof showToast === "function") showToast(res.statusNote);
     } else if (res && res.ok) {
-      const msg = res.launchAtLogin ? "已开启开机自动启动，重启后自动后台守护" : "已关闭开机自动启动";
+      const msg = res.launchAtLogin ? "已开启登录时自动启动" : "已关闭开机自动启动";
       ONBOARDING_STATE.nativeLaunchAtLoginNote = msg;
       if (typeof showToast === "function") showToast(msg);
     } else if (res && !res.ok) {
@@ -1188,7 +1188,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
               <strong>暂未能扫描其他 AI 的已有记忆</strong>
               <span class="chip">可稍后重试</span>
             </div>
-            <p class="ob-cold-desc">这不影响正常使用 Raw Memory。你可以点击重试扫描，或直接进入工作台，之后随时可在「接入 AI → 导入已有记忆」中再次扫描。</p>
+            <p class="ob-cold-desc">可以重试，也可以先跳过。以后从「接入 Agent → 本机 Agent → 更多操作」导入。</p>
           </div>
         </div>
         <div class="ob-err-inline" data-testid="onboarding-discover-error">${esc(ai.error)}</div>
@@ -1263,7 +1263,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
       <div class="ob-tel-compact-row">
         <div class="ob-tel-copy">
           <strong>开机自动启动 Raw Memory（推荐）</strong>
-          <span class="ob-tel-inline-sub">电脑重启后自动在后台静默守护工作台与采集服务，无需再打开终端手动运行命令。</span>
+          <span class="ob-tel-inline-sub">登录后，工作台和采集服务会在后台运行。</span>
         </div>
         ${loginEnabled ? `<span class="chip ok">✓ 已开启</span>` : ""}
       </div>

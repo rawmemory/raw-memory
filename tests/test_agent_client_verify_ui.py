@@ -37,7 +37,7 @@ const dom = new JSDOM(html, {
       }
       if (url === '/api/agents/test') {
         handshakes.push(JSON.parse(opts.body));
-        return ok({ok:true, handshake:{ok:true, tool_count:2, latency_ms:1}});
+        return ok({ok:true, handshake:{ok:true, tool_count:2, latency_ms:1}, pack_preview:win.preview});
       }
       if (url === '/api/agents/uninstall') connected = false;
       if (url === '/api/agents/install') connected = true;
@@ -226,7 +226,7 @@ def test_local_client_groups_advanced_actions_and_explicit_trial(tmp_path: Path)
   assert.deepEqual(written, []);
   card('codex').querySelector('[data-chub-action=copy-text]').click();
   await tick();
-  assert.deepEqual(written, ['用 Raw Memory 回顾近期工作并列出依据']);
+  assert.deepEqual(written, ['请调用 Raw Memory，找出我最近在做的一件事，列出时间、来源和可核对的原文出处。没调用、查不到或无法核实时，请直接说明。']);
   assert.equal(handshakes.length, 0);
   assert.equal(details().getAttribute('aria-expanded'), 'true');
   button('codex','uninstall-client').focus();
@@ -275,11 +275,44 @@ def test_agent_status_unavailable_empty_and_invalid_do_not_offer_stale_actions(t
   assert(tab.querySelector('[role=alert]'));
   assert.equal(tab.querySelectorAll('[data-ag-action=install-client],[data-ag-action=toggle-clean-room]').length, 0);
   assert(!tab.textContent.includes('PRIVATE_DETAIL'));
-  assert.equal(tab.querySelectorAll('[role=tab]').length, 4);
+  assert.equal(tab.querySelectorAll('[role=tab]').length, 3);
   win.fetch=initial;
   tab.querySelector('[data-chub-action=refresh-overview]').click();
   await tick();
   assert(button('codex'));
   assert.equal(result('codex'), '');
+""",
+    )
+
+
+def test_agent_preview_shows_raw_only_result_without_claiming_client_access(tmp_path: Path) -> None:
+    _check(
+        tmp_path,
+        r"""
+  const win = dom.window;
+  const select = tab.querySelector('#agentTestProfile');
+  select.value = 'lite';
+  select.dispatchEvent(new win.Event('change', {bubbles:true}));
+  win.preview = {pack: {
+    active_decisions:[], memories:[], episodes:[], raw_evidence:[{id:'example'}],
+    approx_tokens:315, rendered_markdown:'<i>Example reference</i>',
+  }};
+  const preview = () => tab.querySelector('[data-ag-action="run-handshake"]:not([data-scroll-preview])');
+  preview().click();
+  await tick();
+  assert.equal(handshakes[0].include_pack, true);
+  assert.match(tab.textContent, /本机模拟结果/);
+  assert.match(tab.textContent, /原文 1/);
+  assert.match(tab.textContent, /315 tokens/);
+  assert.equal(tab.querySelector('[data-ag-fold="preview"] pre').textContent, '<i>Example reference</i>');
+  assert.equal(tab.querySelector('[data-ag-fold="preview"] i'), null);
+  assert.doesNotMatch(tab.textContent, /这次没找到相关记录/);
+  assert.equal(result('codex'), '');
+  assert.equal(probes.length, 0);
+  win.preview = {pack: {active_decisions:[], memories:[], episodes:[], raw_evidence:[]}};
+  preview().click();
+  await tick();
+  assert.match(tab.textContent, /这次没找到相关记录/);
+  assert.doesNotMatch(tab.textContent, /Example reference/);
 """,
     )
