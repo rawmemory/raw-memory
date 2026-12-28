@@ -113,6 +113,7 @@ class SkillCreateIn(BaseModel):
 
 
 class SkillUpdateIn(BaseModel):
+    expected_markdown: str | None = Field(default=None, max_length=256 * 1024)
     markdown: str = Field(..., min_length=10, max_length=64_000)
 
 
@@ -327,6 +328,10 @@ def build_skills_and_onboarding_router(
     @router.put("/api/v1/skills/{skill_id}")
     def update_skill(skill_id: str, body: SkillUpdateIn) -> dict[str, Any]:
         try:
+            if body.expected_markdown is not None:
+                current = get_skill_entry(skill_id, root)
+                if current is None or current.get("raw_markdown") != body.expected_markdown:
+                    raise HTTPException(status_code=409, detail="文件已更改或移除。请复制草稿，再刷新核对。")
             saved = save_skill_entry(root, skill_id, body.markdown, create_only=False)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None

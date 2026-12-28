@@ -1494,7 +1494,7 @@ function renderOnboardingOverlay() {
   } else if (step === 3) {
     bodyHtml = `
       <h1 class="ob-h1">选择要接入的助手</h1>
-      <p class="ob-lead">接入后，助手可以按需读取原文和 Markdown 记忆，也可能按自身设置将片段发送给模型服务。你可以随时断开连接。</p>
+      <p class="ob-lead">手动接入后，问起过去的事，助手可按需查阅获准的记忆和原文。它可能将片段发送给模型服务。你可以随时断开。</p>
 
       <div class="ob-ag-grid" data-testid="onboarding-clients-grid">
         ${showClients.length ? showClients.map((c) => {

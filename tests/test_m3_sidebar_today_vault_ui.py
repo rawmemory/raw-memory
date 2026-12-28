@@ -1028,7 +1028,7 @@ async function run() {
   agTab.querySelector('[data-ag-action="dismiss-slim-tip"]')?.click();
   const rec258SlimTipDismissed = !agTab.querySelector('.chub-slim-tip');
   agTab.querySelector('[data-ag-action="toggle-how"]')?.click();
-  const rec258HowOpensOnDemand = Boolean(agTab.querySelector('.ag-how-card') && agTab.querySelector('.chub-arch-map'));
+  const rec258HowOpensOnDemand = Boolean(doc.querySelector('dialog.ag-how-card[open] nav') && !agTab.querySelector('.ag-how-card'));
 
   console.log(JSON.stringify({
     errs: w.__errs,

@@ -4064,7 +4064,8 @@ async function loadConnectOverview(force) {
   try {
     const data = await _todayFetchJson("/api/v1/connect/overview");
     if (seq !== CONNECT_HUB_STATE.reqSeq) return CONNECT_HUB_STATE.overview;
-    if (data && (data.ok === true || data.sources || data.local || data.remote)) {
+    if (data && data.ok !== false && (data.ok === true || data.sources || data.local || data.remote)) {
+      CONNECT_HUB_STATE.overviewError = false;
       CONNECT_HUB_STATE.overview = data;
       CONNECT_HUB_STATE.loaded = true;
       const rem = data.remote || null;
@@ -4090,12 +4091,16 @@ async function loadConnectOverview(force) {
       if (typeof STATE !== "undefined" && STATE.tab === "agents" && typeof renderAgents === "function") {
         renderAgents();
       }
+    } else {
+      CONNECT_HUB_STATE.overviewError = true;
     }
   } catch (_) {
-    // Non-blocking: legacy mocks or older backends gracefully fall back to STATE.channels & STATE.agents.
+    if (seq === CONNECT_HUB_STATE.reqSeq) CONNECT_HUB_STATE.overviewError = true;
   } finally {
     if (seq === CONNECT_HUB_STATE.reqSeq) {
       CONNECT_HUB_STATE.loading = false;
+      if ((CONNECT_HUB_STATE.overviewError || typeof CONNECT_HUB_STATE.overview?.remote?.running !== "boolean") &&
+          typeof STATE !== "undefined" && STATE.tab === "agents" && typeof renderAgents === "function") renderAgents();
       if (CONNECT_HUB_STATE.pendingForce) {
         CONNECT_HUB_STATE.pendingForce = false;
         loadConnectOverview(true);

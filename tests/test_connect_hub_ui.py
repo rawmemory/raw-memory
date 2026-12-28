@@ -450,6 +450,38 @@ async function run() {
   const existingGrantChips = Array.from(tab.querySelectorAll('.chub-grant-row[data-grant-id="gr_existing"] .chip')).map((el) => el.textContent.trim());
   const formattedObjErr = w._formatInstallError({ client_id: 'zed', error: 'config write denied' });
 
+  const assert = require('node:assert/strict');
+  const chub = w._getChubState();
+  chub.overview.remote.tunnel_mode = "none";
+  w.renderAgents();
+  const mode = () => doc.getElementById('chubTunnelMode');
+  const start = () => tab.querySelector('[data-chub-action="remote-start"]');
+  assert.equal(mode().value, "cloudflared");
+  assert.match(start().textContent, /Cloudflare.*公网/);
+  assert.ok(!mode().closest("details").open);
+  assert.equal(tab.querySelectorAll(".chub-cloud-card[open]").length, 0);
+  assert.ok(tab.querySelector('[data-preset-id="grok"]').disabled);
+  chub.overview.remote.cloudflared_available = false;
+  w.renderAgents();
+  assert.equal(start(), null);
+  assert.ok(mode().closest("details").open);
+  chub.overview.remote.tailscale_available = true;
+  w.renderAgents();
+  assert.equal(mode().value, 'tailscale');
+  mode().value = 'none';
+  mode().dispatchEvent(new w.Event('change', { bubbles: true }));
+  assert.match(start().textContent, /本机调试/);
+  chub.overview.remote.cloudflared_available = true;
+  w.renderAgents();
+  assert.equal(mode().value, 'none');
+  assert.equal(w.__calls.filter(c=>c.method==='POST' && c.url.includes('/remote/')).length, 0);
+  chub.overviewError = true;
+  w.renderAgents();
+  assert.equal(start(), null);
+  assert.match(tab.textContent, /无法读取云端状态/);
+  chub.overviewError = false;
+  w.renderAgents();
+  mode().closest('details').open = true;
   // Switch tunnel mode to custom -> custom URL input appears, then back to cloudflared
   const selTunnel = doc.getElementById('chubTunnelMode');
   selTunnel.value = 'custom';
@@ -462,6 +494,13 @@ async function run() {
   // Start Remote MCP
   tab.querySelector('[data-chub-action="remote-start"]')?.click();
   await new Promise((r) => setTimeout(r, 80));
+  assert.equal(w.__calls.find(c=>c.url.endsWith('/remote/start')).body.tunnel_mode, 'cloudflared');
+  assert.equal(w.__calls.filter(c=>c.url.endsWith('/remote/token')).length, 0);
+  assert.ok(mode().closest('details').open);
+  assert.ok(tab.querySelector('[data-cloud-preset="claude_ai"]').textContent.includes('记忆写入'));
+  tab.querySelectorAll('[data-chub-change="custom-scope"]:checked').forEach(el=>el.click());
+  tab.querySelector('[data-chub-action="mint-custom-token"]').click();
+  assert.equal(w.__calls.filter(c=>c.url.endsWith('/remote/token')).length, 0);
   const endpointUrlShown = tab.querySelector('.chub-endpoint-url')?.textContent?.trim() || '';
 
   // Mint token on Grok card -> shows one-time token banner, copies token, and preserves read-only preset scopes
@@ -581,14 +620,16 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert {"gemini_cli", "opencode", "zed"}.issubset(set(out["clientIds"]))
     assert out["hasAllBadges"] is True
     assert out["installAllCalled"] is True
-    assert "云端安全隔离：仅开放允许共享的记忆与知识库" in out["privacyBannerTxt"]
+    assert "仅开放允许共享的记忆与知识库" in out["privacyBannerTxt"]
     assert "加密资料库密码/密钥" in out["privacyBannerTxt"]
     assert out["cloudCardNames"] == [
         "Grok / Grok Bot",
         "Meta Muse",
         "Claude.ai (Web / iOS)",
         "ChatGPT Connectors",
+        "其他助手 · 自定义权限",
     ]
+    assert len(out["cloudProtocols"]) == 4
     assert all("remote_mcp" not in p for p in out["cloudProtocols"])
     assert "`" not in out["cloudStepsText"]
     assert out["existingGrantChips"] == ["Claude.ai"]

@@ -785,10 +785,12 @@ async function run() {
   });
   await new Promise((r) => setTimeout(r, 260));
   const agTab = domAg.window.document.getElementById('tab-agents');
-  // REC-258: `? 工作原理` drawer starts collapsed and opens on demand
+  // REC-353: on-demand help covers permissions without layout changes
   agTab.querySelector('[data-ag-action="toggle-how"]')?.click();
   await new Promise((r) => setTimeout(r, 40));
-  const howStep1Desc = agTab.querySelector('.ag-how-step-desc')?.textContent?.trim() || '';
+  const help = domAg.window.document.querySelector('dialog.ag-how-card[open]');
+  const howStep1Desc = help?.textContent || '';
+  help?.querySelector('button').click();
   agTab.querySelector('[data-chub-action="set-tab"][data-chub-tab="remote"]')?.click();
   await new Promise((r) => setTimeout(r, 50));
   const endpointLblNone = agTab.querySelector('.chub-endpoint-lbl')?.textContent?.trim() || '';
@@ -822,5 +824,5 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["hasCliMcpCopy"] is True
     assert out["hasLintOpenBtn"] is True
     assert out["pausedQuickStartCard"] is False
-    assert "50 tokens" in out["howStep1Desc"]
+    assert "手动接入" in out["howStep1Desc"]
     assert out["endpointLblNone"] == "本机 /mcp 入口地址（仅调试）"

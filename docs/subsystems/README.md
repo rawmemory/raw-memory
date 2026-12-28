@@ -27,6 +27,24 @@ Authoritative map of Raw Memory's subsystems, source-of-truth files, core invari
   unsaved preferences and the schedule revision across in-session refreshes.
   Exercise with `uv run pytest tests/test_standalone_dream_ui.py tests/test_m3_sidebar_today_vault_ui.py`.
 
+### Agent setup and Skills (REC-353, REC-354, REC-355, REC-362)
+
+* Onboarding step 3 explains on-demand reads, model disclosure and disconnection.
+  The Agent help dialog opens only on request and restores focus without
+  replacing a draft or persisting an expanded page.
+* In `agents_plugins.js`, stopped mode `none` is a local debug default.
+  Offer a detected public option by name until the user chooses a mode.
+  Opening the page cannot start a service or issue a grant. Require explicit
+  actions, show key scopes beside issuance and preserve the distinction
+  between a running endpoint, an active grant and a recorded call.
+  Unknown status never establishes that publishing is possible.
+* `skills_center.js` pins edits to the original skill while the list reloads.
+  `PUT /api/v1/skills/{skill_id}` accepts optional `expected_markdown`.
+  A missing or different file at the pre-write check returns 409 and
+  leaves the draft in the editor. This is an optimistic check for stale
+  drafts and does not lock external editors.
+* Verify with `uv run pytest tests/test_connect_hub_ui.py tests/test_skills_and_onboarding.py tests/test_m3_atlas_channels_agents_ui.py tests/test_agent_client_verify_ui.py`.
+
 ### Local Agent connections and Vault unlock (REC-345, REC-346)
 
 * `workbench_assets/agents_plugins.js` groups local clients by connection

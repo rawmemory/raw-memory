@@ -90,7 +90,7 @@ def test_agent_cards_separate_handshake_and_out_of_order_samples(tmp_path: Path)
   const global = tab.querySelector('[data-ag-action="run-handshake"][data-scroll-preview]');
   assert.match(global.title, /仅测试本机 MCP 服务/);
   const guidance = tab.querySelector('.chub-local-scope-note').textContent;
-  assert.match(guidance, /手动连接/);
+  assert.match(guidance, /手动连接.*按提问选取授权片段/);
   assert.match(guidance, /仅检查本机 MCP 服务.*验证连接/);
   global.click();
   await tick();
