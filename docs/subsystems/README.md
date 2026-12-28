@@ -1118,3 +1118,12 @@ to retrieve a specific recent task, cite the time and original source and say
 if retrieval did not run or returned no verifiable evidence. Keep this separate
 from collector coverage and from the agent's optional follow-up reads.
 Verify with `tests/test_agent_client_verify_ui.py` and `tests/test_agent_pause_reads.py`.
+
+### Short evidence excerpts
+
+For multi-source recall, rank the full text first and keep the existing
+visibility and deduplication checks. At the fourth display slot a repeated
+source may yield to a stronger visible excerpt from the remaining two
+candidates. Keep the leading three, protected results and newly represented
+sources. Never query additional records for this step. Compare the first
+answer and evidence IDs separately when checking the two retrieval surfaces.
