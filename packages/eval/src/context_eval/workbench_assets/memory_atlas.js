@@ -4949,6 +4949,58 @@ function _maOpenMigration(trigger) {
   inspect();
 }
 
+// Map the browser's text caret back into the original Markdown. Walk in reading
+// order so repeated labels work, without serializing or editing the rendered DOM.
+function _maMdClickOffset(ev, surface, source, title) {
+  const raw = String(source || "").replace(/\r\n?/g, "\n");
+  const isTitle = surface.classList.contains("mdm-doc-title");
+  const shown = isTitle ? raw : _maStripDuplicateLeadingH1(raw, title);
+  let offset = raw.length - shown.length;
+  if (!ev.detail) return offset;
+  const caret = document.caretPositionFromPoint?.(ev.clientX, ev.clientY);
+  const range = caret ? null : document.caretRangeFromPoint?.(ev.clientX, ev.clientY);
+  const target = caret?.offsetNode || range?.startContainer;
+  if (target?.nodeType !== Node.TEXT_NODE || !surface.contains(target)) return offset;
+  const walker = document.createTreeWalker(surface, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.parentElement === surface || node.parentElement.closest(".md-code-head, .md-empty")) continue;
+    const start = raw.indexOf(node.data, offset);
+    if (start < 0) {
+      if (node === target) return offset;
+      continue;
+    }
+    if (node === target) return start + (caret?.offset ?? range.startOffset);
+    offset = start + node.length;
+    // Hidden link destinations may contain the same words as the next paragraph.
+    if (node.parentElement.closest("a, .md-blocked-link") && raw.startsWith("](", offset)) {
+      const suffix = raw.slice(offset, offset + 1027).match(/^\]\((?:[^()\n]|\([^()\n]*\))*\)/);
+      if (suffix) offset += suffix[0].length;
+    }
+  }
+  return offset;
+}
+
+function _maStartMdEdit(ev, surface) {
+  const card = STATE.maMdCardDetail?.card;
+  if (!card || card.rel_path !== STATE.maMdSelectedPath || _maMdBindingMissing(card)
+      || STATE.maMdConfirmDeletePath || STATE.maMdBusy || STATE.maMdOffline) return;
+  if (ev.target.closest("a, button, summary, input, select, textarea, [data-md-action]")
+      || ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey
+      || (ev.detail && window.getSelection()?.isCollapsed === false)) return;
+  const draft = STATE.maMdEditing && STATE.maMdEditDraft ? STATE.maMdEditDraft : card;
+  const isTitle = surface.classList.contains("mdm-doc-title");
+  const offset = _maMdClickOffset(ev, surface, isTitle ? draft.title : draft.body, draft.title);
+  STATE.maMdEditing = true;
+  STATE.maMdReadMode = "rendered";
+  STATE.maMdEditTab = "edit";
+  renderMemory();
+  const field = document.getElementById(isTitle ? "ma_md_ed_title" : "ma_md_ed_body");
+  if (field) {
+    field.setSelectionRange(offset, offset);
+    field.focus();
+  }
+}
+
 function _maBindEvents(host) {
   if (!host || host.dataset.maBound === "1") return;
   host.dataset.maBound = "1";
@@ -5649,10 +5701,12 @@ function _maBindEvents(host) {
     } else if (act === "md-set-read-mode") {
       STATE.maMdReadMode = btn.dataset.value === "source" ? "source" : "rendered";
       renderMemory();
+      host.querySelector('.mdm-sheet [data-value="rendered"], .mdm-sheet .mdm-extra summary')?.focus();
     } else if (act === "md-set-edit-tab") {
       _maCaptureMdEditDraft();
       STATE.maMdEditTab = btn.dataset.value === "preview" ? "preview" : "edit";
       renderMemory();
+      host.querySelector('article[data-ma-action="md-start-edit"], #ma_md_ed_body')?.focus();
     } else if (act === "md-set-create-tab") {
       _maCaptureMdCreateDraft();
       STATE.maMdCreateTab = btn.dataset.value === "preview" ? "preview" : "edit";
@@ -5705,20 +5759,14 @@ function _maBindEvents(host) {
       STATE.maMdConflictMsg = "";
       _maLoadMdCard(STATE.maMdSelectedPath || "");
     } else if (act === "md-start-edit") {
-      if (_maMdBindingMissing(STATE.maMdCardDetail?.card)) return;
-      STATE.maMdEditing = true;
-      STATE.maMdEditDraft = null;
-      STATE.maMdEditTab = "edit";
-      STATE.maMdConfirmDeletePath = "";
-      STATE.maMdConflictMsg = "";
-      renderMemory();
-      document.getElementById("ma_md_ed_body")?.focus();
+      _maStartMdEdit(ev, btn);
     } else if (act === "md-cancel-edit") {
       STATE.maMdEditing = false;
       STATE.maMdEditDraft = null;
       STATE.maMdEditTab = "edit";
       STATE.maMdConflictMsg = "";
       renderMemory();
+      host.querySelector('article[data-ma-action="md-start-edit"]')?.focus({ preventScroll: true });
     } else if (act === "md-save-edit") {
       _maCaptureMdEditDraft();
       _maSaveMdCardEdit();
@@ -5794,7 +5842,14 @@ function _maBindEvents(host) {
   });
 
   host.addEventListener("keydown", (ev) => {
-    if (ev.isComposing || !ev.target.closest(".mdm-only-shell")) return;
+    if (ev.isComposing) return;
+    if (ev.key === "Enter" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey
+        && ev.target.matches('[data-ma-action="md-start-edit"]')) {
+      ev.preventDefault();
+      ev.target.click();
+      return;
+    }
+    if (!ev.target.closest(".mdm-only-shell")) return;
     const menu = host.querySelector(".mdm-extra[open]");
     if (menu && ev.key === "Escape") {
       ev.preventDefault();
@@ -6290,6 +6345,7 @@ function _maSyncSidebarFromMdIndex(idx) {
 }
 
 function _maResetMdEditState() {
+  STATE.maMdReadMode = "rendered";
   STATE.maMdEditing = false;
   STATE.maMdEditDraft = null;
   STATE.maMdEditTab = "edit";
@@ -6987,12 +7043,10 @@ function _maRenderMarkdownView(opts) {
     </aside>
   `;
 
-  const renderModeSeg = () => `
-    <div class="md-seg mdm-view-seg" role="tablist" aria-label="文档查看模式">
-      <button type="button" class="md-seg-btn ${readMode === "rendered" ? "on" : ""}" role="tab" aria-selected="${readMode === "rendered" ? "true" : "false"}" data-ma-action="md-set-read-mode" data-value="rendered">阅读</button>
-      <button type="button" class="md-seg-btn ${readMode === "source" ? "on" : ""}" role="tab" aria-selected="${readMode === "source" ? "true" : "false"}" data-ma-action="md-set-read-mode" data-value="source">源码</button>
-    </div>
-  `;
+  const sourceButton = readMode === "source" ? "" : `
+    <button type="button" data-ma-action="md-set-read-mode" data-value="source">${isEnUi ? "View source" : "查看源码"}</button>`;
+  const backToReading = readMode !== "source" ? "" : `
+    <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-set-read-mode" data-value="rendered">${isEnUi ? "Back to text" : "返回正文"}</button>`;
 
   let detailHtml = "";
   if (STATE.maMdShowCreate) {
@@ -7068,9 +7122,15 @@ function _maRenderMarkdownView(opts) {
             </div>
           </div>
           <div class="mdm-sheet-acts">
-            ${renderModeSeg()}
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-copy-raw">复制</button>
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reveal" data-path="MEMORY.md" data-mode="editor">编辑器打开</button>
+            ${backToReading}
+            <details class="mdm-extra">
+              <summary class="md-btn md-btn--outlined md-btn--compact">更多 ${_MA_SVG.chevronDown}</summary>
+              <div class="mdm-extra-choices">
+                ${sourceButton}
+                <button type="button" data-ma-action="md-copy-raw">复制 Markdown</button>
+                <button type="button" data-ma-action="md-reveal" data-path="MEMORY.md" data-mode="editor">用编辑器打开</button>
+              </div>
+            </details>
           </div>
         </div>
         ${idx.legacy_notes_available && readMode !== "source" ? `
@@ -7130,21 +7190,21 @@ function _maRenderMarkdownView(opts) {
       ? (c.evidence_withheld ? "原始依据已撤回或受限，Agent 无法使用。" : "这条记忆已过期、尚未生效或受限，Agent 无法使用。")
       : inArchive ? "归档后 Agent 不再使用。恢复后会重新加入记忆目录。"
       : review ? "请对照下方依据核对内容。确认后，已连接的 Agent 才能使用。" : "";
+    const editable = unlinked || confirmDel ? "" : 'data-ma-action="md-start-edit" tabindex="0" aria-keyshortcuts="Enter"';
+    const editBody = editable ? `${editable} aria-label="${isEnUi ? "Click or press Enter to edit the text" : "点击或按回车编辑正文"}"` : "";
+    const editTitle = editable ? `${editable} title="${isEnUi ? "Click or press Enter to edit the title" : "点击或按回车编辑标题"}"` : "";
     if (STATE.maMdEditing && !unlinked) {
       const editTab = STATE.maMdEditTab === "preview" ? "preview" : "edit";
       const liveTitle = draftTitle || c.title || c.rel_path;
       detailHtml = `
         <section class="mv2-sheet ma-sheet mdm-sheet">
           <div class="mdm-sheet-hd">
-            <div>
-              <h2 class="mdm-doc-title">编辑 ${esc(liveTitle)}</h2>
-              <div class="mdm-path">${esc(c.rel_path)} · SHA-256 ${esc(String(c.sha256 || "").slice(0, 12))}</div>
+            <div class="mdm-hd-main">
+              ${editTab === "preview" ? `<h2 class="mdm-doc-title" ${editTitle}>${esc(liveTitle)}</h2>`
+                : `<input id="ma_md_ed_title" aria-label="记忆标题" class="mdm-doc-title" type="text" value="${esc(draftTitle)}" />`}
             </div>
             <div class="mdm-sheet-acts">
-              <div class="md-seg mdm-view-seg" role="tablist" aria-label="编辑与实时预览">
-                <button type="button" class="md-seg-btn ${editTab === "edit" ? "on" : ""}" role="tab" aria-selected="${editTab === "edit" ? "true" : "false"}" data-ma-action="md-set-edit-tab" data-value="edit">编辑</button>
-                <button type="button" class="md-seg-btn ${editTab === "preview" ? "on" : ""}" role="tab" aria-selected="${editTab === "preview" ? "true" : "false"}" data-ma-action="md-set-edit-tab" data-value="preview">预览</button>
-              </div>
+              ${editTab === "preview" ? "" : `<button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="md-set-edit-tab" data-value="preview">预览</button>`}
               <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-cancel-edit">取消</button>
               <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ma-action="md-save-edit">保存</button>
             </div>
@@ -7155,15 +7215,15 @@ function _maRenderMarkdownView(opts) {
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reload-card">重新加载最新版</button>
           </div>` : ""}
           ${editTab === "preview" ? `
-            <article class="md-prose mdm-prose">
+            <article class="md-prose mdm-prose" ${editBody}>
               ${_maRenderMdProse(_maStripDuplicateLeadingH1(draftBody, liveTitle), { resolveRelativeMdLink: false })}
             </article>
           ` : `
             <div class="mdm-form">
-              <input id="ma_md_ed_title" aria-label="记忆标题" class="mdm-input" type="text" value="${esc(draftTitle)}" />
               <textarea id="ma_md_ed_body" aria-label="记忆正文" class="mdm-textarea" rows="16">${esc(draftBody)}</textarea>
             </div>
           `}
+          <div class="mdm-path">${esc(c.rel_path)} · SHA-256 ${esc(String(c.sha256 || "").slice(0, 12))}</div>
         </section>
       `;
     } else {
@@ -7173,7 +7233,7 @@ function _maRenderMarkdownView(opts) {
         <section class="mv2-sheet ma-sheet mdm-sheet">
           <div class="mdm-sheet-hd">
             <div class="mdm-hd-main">
-              <h2 class="mdm-doc-title">${esc(c.title || c.rel_path)}</h2>
+              <h2 class="mdm-doc-title" ${editTitle}>${esc(c.title || c.rel_path)}</h2>
               <div class="mdm-meta-chips">
                 <span class="mdm-chip">${esc(kindLbl)}</span>
                 <span class="mdm-chip ${review || unlinked ? "mdm-chip--warn" : ""}">${esc(statusLbl)}</span>
@@ -7182,11 +7242,11 @@ function _maRenderMarkdownView(opts) {
               </div>
             </div>
             <div class="mdm-sheet-acts">
-              ${renderModeSeg()}
-              ${unlinked ? "" : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-start-edit">编辑</button>`}
+              ${backToReading}
               <details class="mdm-extra" ${confirmDel ? "hidden" : ""}>
                 <summary class="md-btn md-btn--outlined md-btn--compact">更多 ${_MA_SVG.chevronDown}</summary>
                 <div class="mdm-extra-choices">
+                  ${sourceButton}
                   <button type="button" data-ma-action="md-copy-raw">复制 Markdown</button>
                   ${unlinked ? "" : `<button type="button" data-ma-action="md-reveal" data-path="${esc(c.rel_path)}" data-mode="editor">用编辑器打开</button>`}
                   ${!unlinked && !inArchive && !review ? `<button type="button" data-ma-action="md-archive-card" data-path="${esc(c.rel_path)}">归档</button>` : ""}
@@ -7211,7 +7271,7 @@ function _maRenderMarkdownView(opts) {
           </div>` : ""}
           ${readMode === "source"
             ? `<pre class="mdm-pre">${esc(rawSource)}</pre>`
-            : `<article class="md-prose mdm-prose">${_maRenderMdProse(displayBody)}</article>`}
+            : `<article class="md-prose mdm-prose" ${editBody}>${_maRenderMdProse(displayBody)}</article>`}
           ${unlinked ? "" : evs.length ? `
             <details class="mdm-ev-box" ${review || evs.some(e => e.expanded) ? "open" : ""}>
               <summary>原始依据 · ${evs.length} 条${c.evidence_ids?.length > evs.length ? "（前 12 条）" : ""}</summary>

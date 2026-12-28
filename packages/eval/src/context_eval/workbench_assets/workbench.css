@@ -16178,6 +16178,24 @@
     .mdm-checkline > svg { display: none; }
   }
   .mdm-detail { min-width: 0; }
+  @media (min-width: 961px) {
+    body.native-macos .ma-topbar.mv2-topbar.mdm-topbar { padding-top: 41px; }
+    .mdm-topbar .mv2-header-l { min-height: 36px; }
+    .mdm-stage { --mdm-title-top: 20px; --mdm-title-line: 28px; }
+    .mdm-stage .mdm-item--toc { padding-top: calc(var(--mdm-title-top) - 9px); padding-bottom: 14px; }
+    .mdm-item--toc .mdm-file-labels { gap: 8px; }
+    .mdm-item--toc .mdm-item-meta { line-height: 21px; }
+    .mdm-item--toc .mdm-item-title { line-height: var(--mdm-title-line); }
+    .mdm-stage .mv2-sheet.ma-sheet.mdm-sheet { padding-top: var(--mdm-title-top); }
+  }
+  .mdm-sheet [data-ma-action="md-start-edit"] { cursor: text; user-select: text; -webkit-user-select: text; }
+  .mdm-sheet [data-ma-action="md-start-edit"]:focus-visible, .mdm-sheet input.mdm-doc-title:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px;
+  }
+  .mdm-sheet input.mdm-doc-title {
+    width: 100%; min-width: 0; padding: 0; background: transparent; border: 0; font-family: inherit;
+  }
+  .mdm-sheet #ma_md_ed_body { font-size: 14px; line-height: 1.75; }
   .mv2-sheet.ma-sheet.mdm-sheet { gap: 18px; }
   .mdm-sheet > * { flex: none; min-width: 0; }
   .mdm-caption, .mdm-conflict p { margin: 6px 0; color: var(--fg-2); font-size: 13px; line-height: 1.65; }
@@ -16222,8 +16240,8 @@
     .mdm-sheet .md-seg .md-seg-btn { min-height: 26px; }
   }
   .mdm-sheet-hd { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; flex-wrap: wrap; padding-bottom: 14px; border-bottom: 1px solid var(--md-sys-color-outline-variant); }
-  .mdm-hd-main { min-width: 0; flex: 1 1 280px; }
-  .mdm-doc-title { margin: 0; font-size: 20px; font-weight: 660; line-height: 1.34; letter-spacing: -0.018em; color: var(--fg); word-break: break-word; }
+  .mdm-hd-main { min-width: 0; flex: 1 1 150px; }
+  .mdm-sheet .mdm-doc-title { margin: 0; font-size: 20px; font-weight: 660; line-height: var(--mdm-title-line, 1.34); letter-spacing: -0.018em; color: var(--fg); word-break: break-word; }
   .mdm-meta-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
   .mdm-chip { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 500; background: color-mix(in srgb, var(--fg) 6%, transparent); color: var(--fg-2); }
   .mdm-chip--warn { background: color-mix(in srgb, var(--md-sys-color-warn) 16%, transparent); color: var(--fg); }

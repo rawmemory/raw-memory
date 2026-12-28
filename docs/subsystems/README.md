@@ -923,6 +923,12 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   `card` GET/PUT/DELETE, `cards` POST, `card/archive`, `reindex`, `reveal`) and `memory_atlas.js`
   provides the `Markdown` lens for browsing/editing `.md` files with `expected_sha256` `409` guards
   and one-click Finder / external-editor launch.
+- In the Markdown lens, clicking a writable title or body, or pressing Enter on
+  it, opens the draft. Preview resumes the same draft. Text selection and links
+  remain usable. Source inspection lives in More. Opening a draft never writes
+  to disk. Save still checks the original file hash, and a missing evidence
+  manifest keeps the card read-only. Covered by `tests/test_md_memory_consumers.py`,
+  `tests/test_portable_memory_ui.py` and `tests/test_markdown_offline_ui.py` (REC-357/360).
 - Verify with `uv run pytest tests/test_md_memory_consumers.py tests/test_md_memory_core.py tests/test_claude_memory_reliability.py tests/test_hub_v2_api_mcp.py tests/test_engineering_guards.py`.
 
 ### Legacy Dual-Projection Cutover & Cleanup (`REC-307`)
