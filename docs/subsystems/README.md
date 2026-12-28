@@ -704,6 +704,10 @@ Verify with `uv run pytest tests/test_context_flow_integrity.py tests/test_daily
 - `project_resolver.py` preserves explicit filters. A project miss cannot substitute global
   recent activity. Session indexes, portable briefs and local and remote context packs
   filter dynamic focus by project. Global preferences remain available.
+- Local MCP recall treats Wiki notes as optional. If a running reader cannot
+  import the Wiki integration, omit its results and finish normal filtering
+  and redaction of the core pack. Never fall back to direct file reads.
+  Verify all three local profiles with `tests/test_recall_grounding.py`.
 - `context_pack.py` budgets the rendered Markdown, including headings and verification labels.
   Profile excerpts share at most half of that budget. Structured results expose the same
   excerpts. The estimate excludes transport metadata and optional supplemental lookups.

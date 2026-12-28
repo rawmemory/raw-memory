@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import json
 
 import pytest
@@ -75,6 +76,32 @@ def _mcp(hub, query):
     if isinstance(result, tuple):
         return result[1]
     return json.loads("".join(block.text for block in result))
+
+
+@pytest.mark.parametrize(("profile", "tool", "budget_arg"), [
+    ("compact", "recall_memory", "max_tokens"),
+    ("lite", "recall", "budget"),
+    ("full", "get_context_pack", "max_tokens"),
+])
+def test_optional_wiki_import_failure_keeps_authorized_evidence(hub, monkeypatch, profile, tool, budget_arg):
+    key = _event(hub, "tide", "Tideglass is scheduled for Thursday.")
+    server = build_mcp_server(hub, profile=profile)
+    original = builtins.__import__
+
+    def missing_helper(name, globals=None, locals=None, fromlist=(), level=0):
+        if level == 1 and name == "knowledge_vault":
+            raise ImportError("cannot import name 'read_regular_bytes_bounded' from 'context_hub.atomic_io'")
+        return original(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", missing_helper)
+    args = {"query": "Tideglass", budget_arg: 3000}
+    _, result = asyncio.run(server.call_tool(tool, args))
+    assert key in {row["id"] for row in result["raw_evidence"]}
+    assert "knowledge_vault" not in result
+    assert "Thursday" in str(result)
+    assert hub.delete_raw(key)["deleted"]
+    _, after = asyncio.run(server.call_tool(tool, args))
+    assert key not in str(after) and "Thursday" not in str(after)
 
 
 @pytest.mark.parametrize("migrate_before_revision", [True, False])
