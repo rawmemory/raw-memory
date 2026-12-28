@@ -199,3 +199,22 @@ During ecosystem research (including `joeseesun/sip`, licensed under **`AGPL-3.0
    - All newly ingested external connector content MUST inherit Raw Memory's fail-closed **`local_only`** default privacy tier until explicitly allowed by the owner.
 3. **Product Scope Discipline**:
    - Raw Memory will **not** build an RSS reader, EPUB/PDF viewer, or podcast player. It remains focused on local-first multi-source context capture, privacy governance, encrypted Vault isolation, and cross-Agent memory consumption.
+
+## 10. Reviewing a Workbench change in context (REC-325)
+
+Compare the same task at desktop and narrow widths. Use the spacing of a
+neighboring control in the same role. In the memory header, for example,
+the project picker and archive action form one group (4 px). Use the
+existing header gaps (8 px between rows, 14 px between groups) to separate
+the group from search and the lens switcher. Let the group wrap when the
+window narrows. These values describe that header, not a new global scale.
+
+| User question | What to show | Regression to catch |
+| --- | --- | --- |
+| Which project am I looking at? | The selected value in Memory and the active scope in navigation. Use the local title style and normal text color for the name. | The selection silently filters the next task, or a long name hides the reset. |
+| Was anything captured? | Put the observation period beside the counts. Explain each gap with text, with semantic color as a second cue. | A failed read looks like zero activity, or an enabled switch implies granted access. |
+| Where did my work go? | For long settings, preserve a short route back. Keep the working controls reachable with the keyboard. | Status, retry and empty results look identical, or returning drops the current task. |
+
+Read the same content in light and dark themes. Use the existing semantic
+foreground and surface tokens. Compare the original action and the return
+path with an empty list, partial data, and a realistic amount of text.

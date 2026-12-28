@@ -537,3 +537,47 @@ def test_git_local_only_uses_explicit_repo(sandbox):
                 env={"HOME": str(root), "PATH": str(root / "bin")},
             )
     _exercise(sandbox, "git-local", {"repo_paths": [str(root / "picked")]})
+
+
+@pytest.mark.parametrize(
+    "zone, day, utc_hour, duration",
+    [
+        ("Asia/Shanghai", "2026-12-27", -8, 24),
+        ("UTC", "2026-12-27", 0, 24),
+        ("America/Los_Angeles", "2026-12-27", 8, 24),
+        ("America/Los_Angeles", "2026-03-08", 8, 23),
+        ("America/Los_Angeles", "2026-11-01", 7, 25),
+    ],
+)
+def test_bundled_calendar_floating_dates_keep_local_midnight(sandbox, monkeypatch, zone, day, utc_hour, duration):
+    # Exercise the installed archive in a fresh process with an explicit host zone.
+    monkeypatch.setattr(
+        "context_eval.plugin_manager.build_sanitized_plugin_env",
+        lambda **kwargs: {**build_sanitized_plugin_env(**kwargs), "TZ": zone},
+    )
+    midnight = int(datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp() * 1000)
+    hour = 3_600_000
+    instant = midnight + 12 * hour
+    dates = {
+        "floating": {"start_time": {"date": day, "timestamp": "0"}},
+        "same-day": {"start_time": day, "end_time": day},
+        "explicit": {"start_time": {"date": day, "timezone": "Asia/Shanghai"}},
+        "timed": {"start_time": {"timestamp": str(instant // 1000), "date": day}},
+    }
+    items = [{"event_id": key, "summary": key, **fields} for key, fields in dates.items()]
+    _command("lark-cli", {"calendar +agenda": {"items": items}})
+    manager = PluginManager(sandbox.store.data_dir)
+    pid = PREFIX + "lark-calendar"
+    connect_bundled(manager, pid, {"calendar_ids": ["selected"]})
+    receipt = manager.run_action(pid, "sync", workbench_url=sandbox.base_url)
+    assert receipt["ok"], receipt["notes"]
+    rows = {e["context"]["calendar_event_id"]: e for e in sandbox.ingested_events}
+    for key in ("floating", "same-day"):
+        row = rows[key]
+        assert row["context"]["all_day"] and "timezone" not in row["context"]
+        assert row["t_start"] == midnight + utc_hour * hour
+        assert row["t_end"] == row["t_start"] + duration * hour
+        assert row["valid_until"] == row["t_end"] + 2 * hour
+    assert rows["explicit"]["t_start"] == midnight - 8 * hour
+    assert rows["explicit"]["t_end"] == midnight + 16 * hour
+    assert rows["timed"]["t_start"] == instant

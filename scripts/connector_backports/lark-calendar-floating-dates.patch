@@ -1,0 +1,110 @@
+diff --git a/plugins/rawmemory-connector-lark-calendar/scripts/sync.py b/plugins/rawmemory-connector-lark-calendar/scripts/sync.py
+index 788b41e..46d3918 100644
+--- a/plugins/rawmemory-connector-lark-calendar/scripts/sync.py
++++ b/plugins/rawmemory-connector-lark-calendar/scripts/sync.py
+@@ -164,11 +164,24 @@ def _resolve_tz(tz_name: str) -> timezone:
+     return timezone.utc
+
+
++def _date_only(raw: Any) -> str:
++    if isinstance(raw, dict) and raw.get("timestamp") in (None, "", "0", 0):
++        return str(raw.get("date") or "").strip()
++    if isinstance(raw, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw.strip()):
++        return raw.strip()
++    return ""
++
++
++def _source_zone(raw: Any) -> str:
++    return str(raw.get("timezone") or "").strip() if isinstance(raw, dict) else ""
++
++
+ def _parse_lark_time(
+     raw: Any,
+     *,
+     is_end: bool = False,
+     fallback_tz: str = "",
++    date_zone: str = "UTC",
+ ) -> Tuple[int, bool, str]:
+     """Parse Lark Calendar/Task time objects into (epoch_ms, is_all_day, tz_name).
+
+@@ -177,19 +190,23 @@ def _parse_lark_time(
+     """
+     if raw is None or raw == "":
+         return 0, False, fallback_tz
++    tz_name = _source_zone(raw) or fallback_tz
++    date_str = _date_only(raw)
++    if date_str:
++        # A floating calendar date uses process-local civil time at each boundary.
++        # A fixed current offset would shift midnight across DST. Tasks retain UTC.
++        zone = tz_name or date_zone
++        try:
++            dt = datetime.strptime(date_str, "%Y-%m-%d")
++            if zone:
++                dt = dt.replace(tzinfo=_resolve_tz(zone))
++            if is_end:
++                dt += timedelta(days=1)
++            return int(dt.timestamp() * 1000), True, zone
++        except ValueError:
++            return 0, True, tz_name
+     if isinstance(raw, dict):
+-        tz_name = str(raw.get("timezone") or fallback_tz or "").strip()
+         is_all_day = bool(raw.get("is_all_day"))
+-        if raw.get("date") and raw.get("timestamp") in (None, "", "0", 0):
+-            date_str = str(raw["date"]).strip()
+-            try:
+-                tz = _resolve_tz(tz_name)
+-                dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=tz)
+-                if is_end:
+-                    dt = dt + timedelta(days=1)
+-                return int(dt.timestamp() * 1000), True, tz_name or "UTC"
+-            except ValueError:
+-                return 0, True, tz_name
+         for key in ("timestamp", "time", "iso"):
+             val = raw.get(key)
+             if val not in (None, "", "0", 0):
+@@ -197,17 +214,6 @@ def _parse_lark_time(
+                 if ms > 0:
+                     return ms, is_all_day, tz_name
+         return 0, is_all_day, tz_name
+-    if isinstance(raw, str):
+-        s = raw.strip()
+-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+-            tz = _resolve_tz(fallback_tz)
+-            try:
+-                dt = datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=tz)
+-                if is_end:
+-                    dt = dt + timedelta(days=1)
+-                return int(dt.timestamp() * 1000), True, fallback_tz or "UTC"
+-            except ValueError:
+-                return 0, True, fallback_tz
+     ms = parse_iso_to_ms(raw, 0)
+     return ms, False, fallback_tz
+
+@@ -269,7 +275,9 @@ def build_calendar_event(
+
+     now = now_override if now_override is not None else now_ms()
+     eid = str(item.get("event_id") or item.get("id") or item.get("uid") or "").strip()
+-    t_start, start_all_day, tz_name = _parse_lark_time(item.get("start_time") or item.get("start"))
++    t_start_raw = item.get("start_time") or item.get("start")
++    t_end_raw = item.get("end_time") or item.get("end")
++    t_start, start_all_day, tz_name = _parse_lark_time(t_start_raw, date_zone=_source_zone(t_end_raw))
+     if t_start <= 0:
+         if not is_closing or not eid:
+             return None
+@@ -277,11 +285,13 @@ def build_calendar_event(
+     if not eid:
+         eid = sha256_text(f"{calendar_id}|{summary}|{t_start}")[:24]
+
+-    t_end_raw = item.get("end_time") or item.get("end")
+-    t_end_val, end_all_day, end_tz = _parse_lark_time(t_end_raw, is_end=True, fallback_tz=tz_name)
++    t_end_val, end_all_day, end_tz = _parse_lark_time(
++        t_end_raw, is_end=True, fallback_tz=tz_name, date_zone=""
++    )
+     all_day = bool(start_all_day or end_all_day or item.get("is_all_day"))
+     if t_end_val <= 0 and all_day:
+-        local = datetime.fromtimestamp(t_start / 1000, _resolve_tz(tz_name))
++        floating = not tz_name and _date_only(t_start_raw)
++        local = datetime.fromtimestamp(t_start / 1000, None if floating else _resolve_tz(tz_name))
+         t_end_val = int((local + timedelta(days=1)).timestamp() * 1000)
+     t_end: Optional[int] = max(t_start, t_end_val) if t_end_val > 0 else None
+     effective_end = t_end if t_end is not None else (t_start + ONE_HOUR_MS)

@@ -164,7 +164,6 @@ async function openNativePermissionsWindow() {
 const STATE = {
   tab: "today",
   sidebarMoreOpen: false,
-  sidebarProjectsExpanded: false,
   memAtlasGlobalCounts: null,
   memAtlasGlobalProfiles: null,
   memAtlasGlobalActiveTotal: null,
@@ -344,6 +343,8 @@ const STATE = {
   cmdkItems: [],
   cmdkSelectedIdx: 0,
   overview: null,
+  profileRows: null,
+  profileError: false,
   benchmarks: null,
   channels: null,
   vault: null,
@@ -2297,9 +2298,7 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
       if (act === "copy-profile-md") {
         ev.stopPropagation();
         const slug = mdBtn.dataset.project || "";
-        const profs = (typeof STATE !== "undefined" && STATE.overview && Array.isArray(STATE.overview.project_profiles))
-          ? STATE.overview.project_profiles
-          : [];
+        const profs = STATE.profileRows || [];
         const prof = profs.find((p) => p && p.project === slug);
         if (prof) {
           const lines = [`# ${prof.display_name || prof.project}`, ""];
@@ -2416,9 +2415,7 @@ function _installMarkdownSurfaceEnhancers() {
       const res = origProfiles.apply(this, arguments);
       try {
         const el = document.getElementById("tab-profiles");
-        const profs = (typeof STATE !== "undefined" && STATE.overview && Array.isArray(STATE.overview.project_profiles))
-          ? STATE.overview.project_profiles
-          : [];
+        const profs = STATE.profileRows || [];
         if (!el || !profs.length) return res;
         const cards = el.querySelectorAll(".prof-grid > .prof-card");
         cards.forEach((cardEl, idx) => {
@@ -2586,6 +2583,8 @@ function scheduleSidebarRender() {
   });
 }
 
+const WORKBENCH_TABS = ["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug", "organize", "capture-health"];
+
 function _syncRouteHash() {
   try {
     const h = STATE.tab === "channels" && STATE.selectedChannel
@@ -2619,14 +2618,13 @@ function restoreRouteFromHash() {
       setTimeout(() => openFeedbackModal(fbOpts), 120);
       return;
     }
-    const valid = new Set(["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
-    if (!valid.has(tab)) return;
+    if (!WORKBENCH_TABS.includes(tab)) return;
     STATE.tab = tab;
     STATE.aiPairPending = raw === "channels/ai_chat?pair=1";
     if (tab === "channels" && parts[1]) {
       STATE.selectedChannel = decodeURIComponent(parts.slice(1).join("/"));
     }
-    ["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
+    WORKBENCH_TABS.forEach(t => {
       const el = document.getElementById("tab-" + t);
       if (el) el.classList.toggle("hidden", t !== STATE.tab);
     });
@@ -2644,8 +2642,7 @@ window.addEventListener("hashchange", () => {
       openFeedbackModal(_parseFeedbackHashOpts(raw));
       return;
     }
-    const valid = new Set(["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
-    if (!valid.has(tab)) return;
+    if (!WORKBENCH_TABS.includes(tab)) return;
     const chSrc = tab === "channels" && parts[1] ? decodeURIComponent(parts.slice(1).join("/")) : undefined;
     if (raw === "channels/ai_chat?pair=1") {
       switchTab(tab, chSrc);
@@ -2675,7 +2672,6 @@ function loadDebugOverview(opts = {}) {
       STATE.globalOverviewProjects = ov.projects;
       if (ov.project_profiles) STATE.globalOverviewProjectProfiles = ov.project_profiles;
     }
-    if (STATE.tab === "profiles" && typeof renderProfiles === "function") renderProfiles();
     if (STATE.tab === "debug") {
       if (STATE.debugSub === "memory" && typeof renderFidelityDebug === "function") {
         const fEl = document.getElementById("tab-debug-fidelity");
@@ -2691,7 +2687,6 @@ function loadDebugOverview(opts = {}) {
     scheduleSidebarRender();
     return ov;
   }).catch(() => {
-    if (STATE.tab === "profiles" && typeof renderProfiles === "function") renderProfiles();
     return null;
   });
 }
@@ -2713,10 +2708,7 @@ function loadDebugBenchmarks(opts = {}) {
 }
 
 function switchTab(name, channelSource) {
-  if (name === "capture-health" && typeof window.openCaptureHealth === "function") {
-    window.openCaptureHealth();
-    return;
-  }
+  if (name === "capture-health" && STATE.tab === name) return;
   if (name !== "feedback" && typeof _leaveBrowserSettings === "function" && !_leaveBrowserSettings(name, channelSource)) {
     _syncRouteHash();
     return;
@@ -2729,6 +2721,9 @@ function switchTab(name, channelSource) {
     openFeedbackModal();
     return;
   }
+  if (STATE.tab === "capture-health") unmountCaptureHealth();
+  if (STATE.tab === "profiles") cancelProfileLoad();
+  if (name === "capture-health") rememberCaptureOrigin();
   dismissNonErrorToast();
   if (name === "query" || name === "benchmarks") {
     STATE.tab = "debug";
@@ -2765,15 +2760,17 @@ function switchTab(name, channelSource) {
     STATE.sidebarMoreOpen = true;
   }
   _syncRouteHash();
-  ["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
+  WORKBENCH_TABS.forEach(t => {
     const el = document.getElementById("tab-" + t);
     if (el) el.classList.toggle("hidden", t !== STATE.tab);
   });
   _forceScrollNextNav = true;
   renderSidebar();
   if (STATE.tab === "today") loadTimeline();
+  if (STATE.tab === "organize") showDreamSettings();
+  if (STATE.tab === "capture-health") window.mountCaptureHealth();
   if (STATE.tab === "todos") window.openWorkInventory?.();
-  else window.closeWorkInventory?.();
+  else if (STATE.tab !== "capture-health") window.closeWorkInventory?.();
   if (STATE.tab === "knowledge" && typeof loadKnowledge === "function") loadKnowledge();
   if (STATE.tab === "warehouse" && typeof loadWarehouse === "function") loadWarehouse();
   if (STATE.tab === "memory") loadMemoryLibrary();
@@ -2805,11 +2802,7 @@ function switchTab(name, channelSource) {
   if (STATE.tab === "vault") loadVault();
   if (STATE.tab === "profiles") {
     _installMarkdownSurfaceEnhancers();
-    if (STATE.overview) {
-      renderProfiles();
-    } else {
-      loadDebugOverview();
-    }
+    loadProjectProfiles();
   }
   if (STATE.tab === "debug") {
     if (!STATE.overview) loadDebugOverview();
@@ -2900,9 +2893,8 @@ async function loadTimeline() {
 async function refreshTimelineAndOverview() {
   await loadTimeline();
   try {
-    if (STATE.tab === "debug" || STATE.tab === "profiles") {
-      await loadDebugOverview({ force: true });
-    }
+    if (STATE.tab === "debug") await loadDebugOverview({ force: true });
+    if (STATE.tab === "profiles") await loadProjectProfiles();
     if (typeof loadMemoryLibrary === "function") {
       await loadMemoryLibrary({ silent: true });
     } else if (typeof renderMemory === "function") {
@@ -2925,6 +2917,8 @@ async function reloadAll(announce) {
   safeRender(renderSidebar);
   if (STATE.tab === "todos") window.openWorkInventory?.();
   if (!STATE.timeline) safeRender(renderToday, "tab-today");
+  if (STATE.tab === "capture-health") safeRender(window.mountCaptureHealth, "tab-capture-health");
+  if (STATE.tab === "organize") safeRender(renderDreamStatusSlot, "tab-organize");
   try {
     if (typeof fetch !== "function") return;
     const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
@@ -3045,9 +3039,8 @@ async function reloadAll(announce) {
     const pBm = STATE.tab === "debug"
       ? loadDebugBenchmarks({ force: Boolean(announce) })
       : Promise.resolve();
-    const pOv = (STATE.tab === "debug" || STATE.tab === "profiles")
-      ? loadDebugOverview({ force: Boolean(announce) })
-      : Promise.resolve();
+    const pOv = STATE.tab === "profiles" ? loadProjectProfiles()
+      : STATE.tab === "debug" ? loadDebugOverview({ force: Boolean(announce) }) : Promise.resolve();
     const pUpd = fetch("/api/v1/app/update")
       .then(r => (r && r.ok ? r.json() : null))
       .then(u => {
@@ -3125,13 +3118,6 @@ function _bindSidebarEvents() {
       STATE.pluginOriginFilter = "all";
       switchTab("plugins");
       if (typeof renderPlugins === "function") renderPlugins();
-    } else if (act === "select-project") {
-      selectSidebarProject(btn.dataset.project || "");
-    } else if (act === "clear-project") {
-      selectSidebarProject("");
-    } else if (act === "toggle-projects") {
-      STATE.sidebarProjectsExpanded = !STATE.sidebarProjectsExpanded;
-      renderSidebar();
     } else if (act === "open-onboarding") {
       if (typeof openOnboardingOverlay === "function") openOnboardingOverlay();
     } else if (act === "open-feedback") {
@@ -3157,11 +3143,6 @@ function _bindSidebarEvents() {
     } else if (act === "check-update") {
       checkAppUpdateNow();
     }
-  });
-  aside.addEventListener("change", (ev) => {
-    const sel = ev.target instanceof Element ? ev.target.closest("#projectSel") : null;
-    if (!sel || !aside.contains(sel)) return;
-    setProjectScope(sel.value);
   });
   const scrollEl = aside.querySelector(".sb-scroll");
   if (scrollEl && scrollEl.dataset.sbScrollBound !== "1") {
@@ -3199,51 +3180,7 @@ function _scrollActiveSidebarTabIntoView(force = false) {
   }
 }
 
-function renderSidebar() {
-  _bindSidebarEvents();
-  const navEl = document.getElementById("sidebarNav");
-  const footEl = document.getElementById("sidebarFoot");
-  if (!navEl || !footEl) return;
-
-  const primaryItems = [
-    {
-      tab: "today",
-      label: "今天",
-      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`,
-    },
-    {
-      tab: "todos",
-      label: "事项",
-      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6.5 5 8.5 9 4M3 16l2 2 4-4M13 7h8M13 17h8"/></svg>`,
-    },
-    {
-      tab: "knowledge",
-      label: "知识",
-      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 11.2 16.5 6.8"/><path d="M7.5 12.8 16.5 17.2"/></svg>`,
-    },
-    {
-      tab: "memory",
-      label: "记忆全景",
-      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 0-7 7c0 2.5 1.3 4.7 3.3 6L9 19h6l.7-4c2-1.3 3.3-3.5 3.3-6a7 7 0 0 0-7-7z"/><line x1="9" y1="22" x2="15" y2="22"/></svg>`,
-    },
-    {
-      tab: "warehouse",
-      label: "数据源",
-      activeTabs: ["warehouse", "plugins", "channels"],
-      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v5m7.8 8.5-4.3-2.5M4.2 16.5l4.3-2.5"/></svg>`,
-    },
-    {
-      tab: "agents",
-      label: "接入 Agent",
-      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
-    },
-    {
-      tab: "vault",
-      label: "加密资料库",
-      ic: channelIconSvg("vault"),
-    },
-  ];
-
+function memoryProjectNames() {
   const ov = STATE.overview || {};
   const atlas = STATE.memAtlas || {};
   const atlasProfiles = atlas.project_profiles && typeof atlas.project_profiles === "object"
@@ -3266,7 +3203,7 @@ function renderSidebar() {
   } else {
     Object.keys(ovProfiles).forEach(k => { if (k && k !== "unassigned") profiledSet.add(k); });
   }
-  // Keep sidebar project ranking anchored to global curated counts (MD projects, memories, decisions, profiles).
+  // Keep memory project ranking anchored to global curated counts (MD projects, memories, decisions, profiles).
   const artifactCounts = {};
   if (STATE.memAtlasGlobalCounts && typeof STATE.memAtlasGlobalCounts === "object") {
     Object.entries(STATE.memAtlasGlobalCounts).forEach(([k, v]) => {
@@ -3321,7 +3258,7 @@ function renderSidebar() {
     }
   });
 
-  const SB_TOP_PROJECTS_CAP = 5;
+  const FALLBACK_PROJECTS = 5;
   const allRanked = Array.from(projMap.values()).sort((a, b) => {
     const aPri = (a.hasProfile || a.artifacts > 0) ? 1 : 0;
     const bPri = (b.hasProfile || b.artifacts > 0) ? 1 : 0;
@@ -3330,20 +3267,62 @@ function renderSidebar() {
     if (b.events !== a.events) return b.events - a.events;
     return a.idx - b.idx;
   });
-  // Curate sidebar projects: only show profiled / memory-backed projects instead of dumping hundreds of raw event slugs.
+  // Curate memory projects: only show profiled / memory-backed projects instead of dumping hundreds of raw event slugs.
   // On a brand-new workspace with zero curated projects yet, fall back to top 5 active event projects.
   const curatedRanked = allRanked.filter(p => p.hasProfile || p.artifacts > 0);
-  const projNames = (curatedRanked.length > 0 ? curatedRanked : allRanked.slice(0, SB_TOP_PROJECTS_CAP)).map(p => p.name);
+  const projNames = (curatedRanked.length > 0 ? curatedRanked : allRanked.slice(0, FALLBACK_PROJECTS)).map(p => p.name);
 
   if (STATE.project && !projNames.includes(STATE.project)) {
     projNames.unshift(STATE.project);
   }
-  const projExpanded = Boolean(STATE.sidebarProjectsExpanded);
-  const hasMoreProjs = projNames.length > SB_TOP_PROJECTS_CAP;
-  let visibleProjs = projExpanded ? projNames : projNames.slice(0, SB_TOP_PROJECTS_CAP);
-  if (!projExpanded && STATE.project && !visibleProjs.includes(STATE.project)) {
-    visibleProjs = [...projNames.slice(0, SB_TOP_PROJECTS_CAP - 1), STATE.project];
-  }
+  return projNames;
+}
+
+function renderSidebar() {
+  _bindSidebarEvents();
+  const navEl = document.getElementById("sidebarNav");
+  const footEl = document.getElementById("sidebarFoot");
+  if (!navEl || !footEl) return;
+
+  const primaryItems = [
+    {
+      tab: "today",
+      label: "今天",
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`,
+    },
+    {
+      tab: "todos",
+      label: "事项",
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6.5 5 8.5 9 4M3 16l2 2 4-4M13 7h8M13 17h8"/></svg>`,
+    },
+    {
+      tab: "knowledge",
+      label: "知识",
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 11.2 16.5 6.8"/><path d="M7.5 12.8 16.5 17.2"/></svg>`,
+    },
+    {
+      tab: "memory",
+      label: "记忆全景",
+      activeTabs: ["memory", "profiles"],
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 0-7 7c0 2.5 1.3 4.7 3.3 6L9 19h6l.7-4c2-1.3 3.3-3.5 3.3-6a7 7 0 0 0-7-7z"/><line x1="9" y1="22" x2="15" y2="22"/></svg>`,
+    },
+    {
+      tab: "warehouse",
+      label: "数据源",
+      activeTabs: ["warehouse", "plugins", "channels", "capture-health"],
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v5m7.8 8.5-4.3-2.5M4.2 16.5l4.3-2.5"/></svg>`,
+    },
+    {
+      tab: "agents",
+      label: "接入 Agent",
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
+    },
+    {
+      tab: "vault",
+      label: "加密资料库",
+      ic: channelIconSvg("vault"),
+    },
+  ];
 
   const prevNavScroll = navEl.scrollTop || 0;
   const prevNavScrollLeft = navEl.scrollLeft || 0;
@@ -3354,38 +3333,11 @@ function renderSidebar() {
         return `
           <button type="button" class="sb-item ${isActive ? "on" : ""}" data-sb-action="switch-tab" data-tab="${esc(it.tab)}">
             <span class="sb-ic">${it.ic}</span>
-            <span class="sb-name">${esc(it.label)}</span>
+            <span class="sb-name">${esc(it.label)}${it.tab === "memory" && STATE.project ? ` · ${esc(STATE.project)}` : ""}</span>
           </button>`;
       }).join("")}
     </nav>
 
-    <div class="sb-proj-section">
-      <div class="sb-sec sb-proj-head">
-        <span>项目</span>
-        <div style="display:inline-flex;align-items:center;gap:4px;">
-          ${STATE.project ? `<button type="button" class="sb-proj-clear" data-sb-action="clear-project" title="查看全部项目">全部</button>` : ""}
-          ${hasMoreProjs && projExpanded ? `<button type="button" class="sb-proj-clear" data-sb-action="toggle-projects" title="收起全部项目">收起</button>` : ""}
-          <button type="button" class="sb-proj-link ${STATE.tab === "profiles" ? "on" : ""}" data-sb-action="switch-tab" data-tab="profiles" title="管理项目档案">档案 ›</button>
-        </div>
-      </div>
-      <div class="sb-proj-list" role="list">
-        ${visibleProjs.length
-          ? visibleProjs.map(proj => `
-              <button type="button" class="sb-item sb-proj-item ${STATE.project === proj ? "on" : ""}" data-sb-action="select-project" data-project="${esc(proj)}" title="在记忆全景中查看「${esc(proj)}」">
-                <span class="sb-ic" aria-hidden="true">
-                  <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-                </span>
-                <span class="sb-name">${esc(proj)}</span>
-              </button>
-            `).join("")
-          : `<div class="sb-proj-empty">暂无活跃项目</div>`}
-      </div>
-      ${hasMoreProjs ? `
-        <button type="button" class="sb-proj-more" data-sb-action="toggle-projects" aria-expanded="${projExpanded ? "true" : "false"}">
-          <span>${projExpanded ? "收起项目" : `展开全部项目 (${projNames.length})`}</span>
-        </button>
-      ` : ""}
-    </div>
   `;
   if (prevNavScroll) navEl.scrollTop = prevNavScroll;
   if (prevNavScrollLeft) navEl.scrollLeft = prevNavScrollLeft;
@@ -3393,7 +3345,6 @@ function renderSidebar() {
   _scrollActiveSidebarTabIntoView(false);
 
   const upd = STATE.appUpdate;
-  const curVerTag = upd && upd.current_version ? _formatVersionTag(upd.current_version) : "";
   const latestVerTag = upd && upd.latest_version ? _formatVersionTag(upd.latest_version) : "";
   const showUpdPill = Boolean(upd && upd.update_available && !upd.dismissed && latestVerTag);
   const updPillHtml = showUpdPill ? `
@@ -3448,23 +3399,13 @@ function renderSidebar() {
   ` : "";
 
   footEl.innerHTML = `
-    <select id="projectSel" class="hidden" aria-hidden="true" tabindex="-1">
-      <option value="" ${STATE.project === "" ? "selected" : ""}>全部项目</option>
-      ${projNames.map(p => `<option value="${esc(p)}" ${STATE.project === p ? "selected" : ""}>${esc(p)}</option>`).join("")}
-    </select>
     ${updPillHtml}
     ${telInviteHtml}
     ${autostartPillHtml}
     <div class="sb-foot-row">
-      <button type="button" class="sb-engine-status sb-engine-btn" data-sb-action="check-update" title="${esc(curVerTag ? `本地引擎就绪 · ${curVerTag} · 点击检查更新` : "点击检查更新")}"><span class="sb-engine-dot" aria-hidden="true"></span><span>${STATE.appUpdateChecking ? "正在检查更新…" : "本地引擎就绪"}</span></button>
-      <div class="sb-foot-btns">
-        <button type="button" class="sb-debug-btn" data-sb-action="open-feedback" title="提交问题或建议">
-          <span>反馈</span>
-        </button>
-        <button type="button" class="sb-debug-btn ${STATE.settingsModalOpen || STATE.tab === "debug" ? "on" : ""}" data-sb-action="open-settings" title="应用设置与开发者调试">
+        <button type="button" class="sb-debug-btn ${STATE.settingsModalOpen || STATE.tab === "debug" || STATE.tab === "organize" ? "on" : ""}" data-sb-action="open-settings" title="应用设置与开发者调试">
           <span>设置</span>
         </button>
-      </div>
     </div>
   `;
 }
@@ -3886,6 +3827,9 @@ function _bindSettingsModalEvents() {
       try { localStorage.setItem("rm_theme", next); } catch (_) {}
       applyTheme();
       renderSettingsModal();
+    } else if (act === "open-organize") {
+      closeSettingsModal();
+      openDreamSettings(true);
     } else if (act === "open-onboarding") {
       closeSettingsModal();
       if (typeof openOnboardingOverlay === "function") openOnboardingOverlay();
@@ -3967,6 +3911,13 @@ function renderSettingsModal() {
       </div>
       <div class="settings-row">
         <div>
+          <div class="settings-row-t">自动整理</div>
+          <div class="settings-row-s">每日运行时间、整理方式与近期运行记录</div>
+        </div>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-settings-action="open-organize" aria-label="打开自动整理设置">管理</button>
+      </div>
+      <div class="settings-row">
+        <div>
           <div class="settings-row-t">新手引导与权限体检</div>
           <div class="settings-row-s">复查本地采集权限、客户端接入与默认配置</div>
         </div>
@@ -4000,7 +3951,7 @@ function renderSettingsModal() {
       <div class="settings-row">
         <div>
           <div class="settings-row-t">版本与问题反馈</div>
-          <div class="settings-row-s">${curVerTag ? `当前版本 ${esc(curVerTag)}` : "本地桌面引擎就绪"} · 诊断日志自动脱敏</div>
+          <div class="settings-row-s">${curVerTag ? `当前版本 ${esc(curVerTag)}` : "版本信息暂不可用"} · 诊断日志自动脱敏</div>
         </div>
         <div style="display:flex;gap:6px;">
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-settings-action="check-update">检查更新</button>
@@ -4397,7 +4348,7 @@ function closeUpdateModal() {
   const modal = document.getElementById("updateModal");
   if (modal) modal.classList.add("hidden");
   const opener = updateModalOpener?.isConnected ? updateModalOpener
-    : document.querySelector('[data-sb-action="check-update"]');
+    : document.querySelector('[data-sb-action="open-settings"]');
   opener?.focus();
   updateModalOpener = null;
 }

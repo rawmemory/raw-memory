@@ -686,7 +686,8 @@ async function mockFetch(url) {
 }
 setTimeout(async () => {
   const ctrl = w.eval('DREAM_CTRL_STATE');
-  ctrl.showSettings = true;
+  ctrl.loaded = true;
+  w.switchTab('organize');
   ctrl.data = {
     config: { enabled: true, runner_mode: 'openai_compat', model_tier: 'skill_auto', extraction_goal: '聚焦产品与架构决策', schedule_hour: 23, schedule_minute: 30, auto_triage_noise: true, openai_compat: {} },
     curator_skill: { name: 'context-curator', version: '3.0', is_user_override: false, default_goal: '默认目标', model_policy: { default_route: 'cloud_lightweight', escalation_policy: { allow_strong_escalation: true } } },
@@ -699,7 +700,7 @@ setTimeout(async () => {
     model_used: 'gemini-4-carbon-low', plan_summary: '[single_lightweight] 聚焦架构决策',
     input_tokens: 4200, output_tokens: 300,
   }];
-  const host = w.document.querySelector('#tab-today #dream-status-host');
+  const host = w.document.querySelector('#tab-organize #dream-status-host');
   if (!host) throw new Error('Missing daily settings host');
   w.renderDreamStatusSlot();
   const goalInput = w.document.getElementById('dc_extraction_goal');

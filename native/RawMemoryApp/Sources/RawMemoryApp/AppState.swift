@@ -74,7 +74,9 @@ final class AppState: ObservableObject {
     }
     @Published var collectorProcessRunning: Bool = false
     @Published var launchAtLogin: Bool = false
-    @Published var pausedUntil: Date? = nil
+    @Published var pausedUntil: Date? = nil {
+        didSet { engine.setCollectorPause(until: pausedUntil) }
+    }
     @Published var statusNote: String = "正在连接本地 Raw Memory 引擎…"
     @Published var sessionCapturedCount: Int = 0
     @Published var isSyncing: Bool = false

@@ -848,10 +848,10 @@ async function run() {
   await new Promise((r) => setTimeout(r, 180));
   const w = dom.window;
   const tab = w.document.getElementById('tab-today');
-  tab.querySelector('[data-dc-action="toggle-settings"]')?.click();
+  tab.querySelector('.hb-sched-pill').click();
   await new Promise((r) => setTimeout(r, 60));
   const feedTxt = tab.querySelector('#hb-feed-host')?.textContent || '';
-  const schedTxt = tab.querySelector('.dc-sched-note')?.textContent || '';
+  const schedTxt = w.document.querySelector('#tab-organize .dc-sched-note')?.textContent || '';
   console.log(JSON.stringify({ errs: w.__errs, feedTxt, schedTxt }));
   process.exit(0);
 }

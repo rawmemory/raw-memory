@@ -355,8 +355,8 @@ def _subject(query: str, text: str, labels: set[str], titles: list[str]) -> str:
 
 
 _DATE = re.compile(
-    r"\b(?:(?:next|this|last) week|(?:tomorrow|today|yesterday)(?: (?:morning|afternoon))?|next)\b|"
-    r"(?:今天|明天|昨天|[本这上下]周[一二三四五六日天])(?:上午|下午)?|[本这上下]周",
+    r"\b(?:(?:next|this|last) week|(?:tomorrow|today|yesterday)(?: (?:morning|afternoon|(?:at )?(?:noon|midday)))?|next)\b|"
+    r"(?:今天|明天|昨天|[本这上下]周[一二三四五六日天])(?: ?(?:上午|下午|中午))?|[本这上下]周",
     re.ASCII,
 )
 
@@ -366,11 +366,11 @@ def _calendar_window(phrase: str, at: int) -> tuple[int, int | None]:
         return at, None
     # Convert both local midnights separately, including 23- and 25-hour days.
     start = datetime.fromtimestamp(at / 1000).replace(hour=0, minute=0, second=0, microsecond=0)
-    half = phrase[-2:] if phrase.endswith(("上午", "下午")) else ""
-    phrase = phrase.removesuffix(half)
-    if phrase.endswith((" morning", " afternoon")):
-        phrase, part = phrase.split()
-        half = "上午" if part == "morning" else "下午"
+    part = phrase[-2:] if phrase.endswith(("上午", "下午", "中午")) else ""
+    phrase = phrase.removesuffix(part).rstrip()
+    if phrase.endswith((" morning", " afternoon", " noon", " midday")):
+        phrase, _, part = phrase.rpartition(" ")
+        phrase = phrase.removesuffix(" at")
     weekday = phrase[2] if len(phrase) == 3 and phrase[1] == "周" else ""
     phrase = phrase.removesuffix(weekday)
     days = 7 if phrase.endswith(("周", "week")) else 1
@@ -383,9 +383,14 @@ def _calendar_window(phrase: str, at: int) -> tuple[int, int | None]:
     if weekday:
         start += timedelta(days="一二三四五六日".index(weekday.replace("天", "日")))
         days = 1
-    if half == "下午":
-        start += timedelta(hours=12)
-    end = start + (timedelta(hours=12) if half else timedelta(days=days))
+    # Local noon is 11:00–13:00. Keep the existing halves unchanged.
+    if part in ("中午", "noon", "midday"):
+        start += timedelta(hours=11)
+        end = start + timedelta(hours=2)
+    else:
+        if part in ("下午", "afternoon"):
+            start += timedelta(hours=12)
+        end = start + (timedelta(hours=12) if part else timedelta(days=days))
     return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
 
 
@@ -449,6 +454,19 @@ def parse_overview(
     else:
         name = _subject(query, text, labels, normalized)
     if not name:
+        # A withdrawal can remove the last heading for an explicit project code.
+        # Keep that constraint on an otherwise complete, read-only meeting query
+        # so empty results cannot fall back to unrelated recent activity.
+        trimmed = query.strip()
+        prefix = _IDENTIFIER.match(trimmed)
+        if context_at is not None and prefix and _CODE.search(prefix[1]):
+            code = normalize_text(prefix[1])
+            agenda = parse_agenda(trimmed[prefix.end():], context_at)
+            if _valid(code) and agenda and agenda.meetings_only:
+                return Overview(
+                    code, _literal(code, normalized), ("calendar",),
+                    window=agenda.window, meetings_only=True,
+                )
         return None
     anchor = re.compile(rf"(?<![a-z0-9_.-]){re.escape(name)}(?![a-z0-9_-]|\.[a-z0-9])")
     if not anchor.search(text):

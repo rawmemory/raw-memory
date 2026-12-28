@@ -1,13 +1,15 @@
 """Dated meeting intent is narrower than a calendar or task lookup."""
 
+import time
 from datetime import datetime, timedelta
 
 import pytest
 
-from context_hub.mcp_server import execute_recall
+from context_hub import cli
+from context_hub.mcp_server import execute_expand, execute_recall
 from context_hub.models import RawEventIn, now_ms
-from context_hub.overview_query import parse_overview
-from context_hub.store import HubStore
+from context_hub.overview_query import parse_agenda, parse_overview
+from context_hub.store import HubStore, HubStoreError
 
 
 @pytest.fixture
@@ -25,11 +27,11 @@ def _at(days, hour):
     return int((today + timedelta(days=days)).timestamp() * 1000)
 
 
-def _add(store, key, source, kind, start, end=None, **flags):
+def _add(store, key, source, kind, start, end=None, *, subject="FenGate", **flags):
     event = RawEventIn(
         id=f"ev_plan_{key}", actor="owner", source=source, kind=kind,
         t_start=start, t_end=end, valid_until=(end or start) + 86_400_000,
-        content={"title": f"FenGate · {key}", "text": f"Details for {key}."},
+        content={"title": f"{subject} · {key}", "text": f"Details for {key}."},
         context={"status": "confirmed" if kind == "calendar_event" else "open",
                  "consumption_mode": "live_state", **flags},
         provenance={"connector": "fixture", "source_id": key},
@@ -132,8 +134,11 @@ def test_ordinary_notes_recaps_and_unparsed_modifiers_keep_normal_search():
     headings = ["Design · spec", "FenGate · studio"]
     for q in ("design notes", "FenGate 昨天会议总结", "FenGate 昨天会议纪要",
               "FenGate meeting summary yesterday", "FenGate tomorrow afternoon meeting minutes",
-              "FenGate 明天中午会议", "FenGate 本周四晚会议"):
+              "FenGate 明天中午会议总结", "FenGate 本周四晚会议",
+              "FenGate 明天中午会议纪要", "FenGate meetings tomorrow noon summary"):
         assert parse_overview(q, headings, context_at=now_ms()) is None
+    undated = parse_overview("FenGate 中午会议", headings, context_at=now_ms())
+    assert undated is None or undated.window is None
 
 
 @pytest.mark.parametrize("typed", ["fengate", "gate123", "ivy-hill"])
@@ -143,3 +148,87 @@ def test_dated_schedule_can_reuse_distinctive_spelling_from_exact_visible_headin
     assert parsed is not None and parsed.meetings_only and parsed.window
     assert parse_overview("design meetings tomorrow", ["Design · review"], context_at=now_ms()) is None
     assert parse_overview("design notes", ["DesignDocs · review"], context_at=now_ms()) is None
+
+
+@pytest.mark.parametrize("scenario", ["absent", "present", "withdrawn"])
+def test_noon_meeting_respects_project_kind_and_withdrawal(hub, scenario, capsys):
+    query = "FenGate 明天中午会议"
+    for key, days, hour in (("morning", 1, 9), ("afternoon", 1, 15), ("otherday", 2, 12)):
+        _add(hub, key, "calendar.local", "calendar_event", _at(days, hour))
+    _add(hub, "reminder", "calendar.local", "reminder", _at(1, 12))
+    _add(hub, "memo", "notes.manual", "note", _at(1, 12))
+    _add(hub, "sibling", "calendar.local", "calendar_event", _at(1, 12), subject="FenGateWest")
+    expected = []
+    if scenario != "absent":
+        item = _add(hub, "noon", "calendar.local", "calendar_event", _at(1, 12))
+        if scenario == "withdrawn":
+            assert hub.delete_raw(item)["deleted"]
+            with pytest.raises(HubStoreError):
+                execute_expand(hub, item_id=item, kind="raw")
+        else:
+            expected.append(item)
+    pack = execute_recall(hub, query=query, max_tokens=4000)
+    assert [r["id"] for r in pack["raw_evidence"]] == expected
+    assert [r["id"] for r in pack["live_context"]] == expected
+    assert all(r["title"] == "FenGate · noon" for r in pack["episodes"])
+    if not expected:
+        assert not pack["episodes"]
+    for key in ("morning", "afternoon", "otherday", "memo", "sibling", "reminder"):
+        assert f"ev_plan_{key}" not in str(pack)
+    assert cli.main(["--data-dir", str(hub.data_dir), "recall", query, "--budget", "1000"]) == 0
+    output = capsys.readouterr().out
+    assert ("FenGate · noon" in output) == bool(expected)
+    assert "FenGateWest" not in output and "FenGate · memo" not in output
+    if expected:
+        assert "Details for noon." in str(execute_expand(hub, item_id=expected[0], kind="raw"))
+        assert "FenGate · noon" in pack["rendered_markdown"]
+    else:
+        assert "ev_plan_noon" not in str(pack)
+
+
+def test_local_noon_boundaries_for_bare_and_named_meetings(hub):
+    lower, upper = _at(1, 11), _at(1, 13)
+    for key, start, end in (
+        ("touch", lower - 60_000, lower), ("overlap", lower - 60_000, lower + 60_000),
+        ("start", lower, None), ("last", upper - 1, None), ("end", upper, None),
+    ):
+        _add(hub, key, "calendar.local", "calendar_event", start, end)
+    for phrase in (
+        "明天中午会议", "明天 中午会议", "tomorrow noon meetings",
+        "meetings tomorrow midday", "meetings tomorrow at noon",
+    ):
+        agenda = parse_agenda(phrase, now_ms())
+        plan = parse_overview("FenGate " + phrase, ["FenGate · start"], context_at=now_ms())
+        for intent in (agenda, plan):
+            assert intent and intent.window == (lower, upper) and intent.meetings_only
+        for query in (phrase, "FenGate " + phrase):
+            pack = execute_recall(hub, query=query, max_tokens=4000)
+            for field in ("raw_evidence", "live_context"):
+                assert [r["id"] for r in pack[field]] == ["ev_plan_overlap", "ev_plan_start", "ev_plan_last"]
+
+
+@pytest.mark.parametrize("zone", ["Asia/Shanghai", "UTC", "America/Los_Angeles"])
+def test_noon_stays_on_the_requested_civil_day_across_dst(zone, monkeypatch):
+    if not hasattr(time, "tzset"):
+        pytest.skip("Needs a configurable local timezone")
+    try:
+        with monkeypatch.context() as env:
+            env.setenv("TZ", zone)
+            time.tzset()
+            for day in (datetime(2026, 3, 8), datetime(2026, 11, 1)):
+                previous = int((day - timedelta(hours=6)).timestamp() * 1000)
+                expected = tuple(int(day.replace(hour=h).timestamp() * 1000) for h in (11, 13))
+                for phrase in ("明天中午会议", "本周日中午会议", "meetings tomorrow at noon"):
+                    agenda = parse_agenda(phrase, previous)
+                    assert agenda and agenda.meetings_only and agenda.window == expected
+    finally:
+        time.tzset()
+
+
+def test_noon_lookup_after_last_heading_withdrawn_cannot_use_unrelated_recent_context(hub):
+    item = _add(hub, "noon", "calendar.local", "calendar_event", _at(1, 12))
+    _add(hub, "other", "calendar.local", "calendar_event", _at(1, 12), subject="Sunset")
+    assert hub.delete_raw(item)["deleted"]
+    pack = execute_recall(hub, query="FenGate 明天中午会议", max_tokens=4000)
+    assert not pack["raw_evidence"] and not pack["live_context"] and not pack["episodes"]
+    assert "Sunset" not in str(pack)

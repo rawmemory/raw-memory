@@ -496,7 +496,60 @@ final class EngineManager {
     private var isShuttingDown: Bool = false
     private var intentionalStopPids: Set<Int32> = []
     private var workbenchRestartTimes: [Date] = []
-    private var collectorRestartTimes: [Date] = []
+    // Shared by menu refresh, bootstrap, power changes and the supervisor.
+    // Read and write under processStateLock. The timer only wakes the manager.
+    struct CollectorRestartGate {
+        enum Action: Equatable {
+            case ignore
+            case circuitOpen(count: Int)
+            case respawn(delaySec: Double, attempt: Int)
+        }
+
+        private var restarts: [TimeInterval] = []
+        private var retryAt: TimeInterval?
+        var pausedUntil: Date?
+
+        func permitsStart(at uptime: TimeInterval, now: Date, enabled: Bool, shuttingDown: Bool) -> Bool {
+            guard enabled, !shuttingDown, (pausedUntil ?? .distantPast) <= now else { return false }
+            return retryAt.map { uptime >= $0 } ?? true
+        }
+
+        mutating func started(at uptime: TimeInterval) {
+            // Count only recovery starts, not initial launches or deliberate power-mode changes.
+            guard retryAt != nil else { return }
+            prune(at: uptime)
+            restarts.append(uptime)
+            retryAt = nil
+        }
+
+        mutating func unexpectedExit(at uptime: TimeInterval) -> Action {
+            prune(at: uptime)
+            if restarts.count >= EngineManager.supervisorMaxRestartsPerWindow, let first = restarts.first {
+                retryAt = first + EngineManager.supervisorWindowSec
+                return .circuitOpen(count: restarts.count)
+            }
+            let delay = min(16.0, pow(2.0, Double(restarts.count)))
+            retryAt = uptime + delay
+            return .respawn(delaySec: delay, attempt: restarts.count + 1)
+        }
+
+        private mutating func prune(at uptime: TimeInterval) {
+            restarts.removeAll { uptime - $0 >= EngineManager.supervisorWindowSec }
+        }
+    }
+
+    private var collectorGate = CollectorRestartGate()
+    func setCollectorPause(until: Date?) {
+        processStateLock.withLock { collectorGate.pausedUntil = until }
+    }
+
+    private func permitsCollectorStartLocked() -> Bool {
+        collectorGate.permitsStart(
+            at: ProcessInfo.processInfo.systemUptime, now: Date(),
+            enabled: _collectionEnabled, shuttingDown: isShuttingDown
+        )
+    }
+
     private var workbenchRespawnTask: Task<Void, Never>?
     private var collectorRespawnTask: Task<Void, Never>?
     private let session: URLSession
@@ -798,13 +851,15 @@ final class EngineManager {
 
     private func acquireOrCreateCollectorsStartTask() -> Task<Void, Never>? {
         return processStateLock.withLock {
-            if isShuttingDown {
+            if !permitsCollectorStartLocked() {
                 return nil
             }
             if let existing = collectorsStartTask {
                 return existing
             }
-            if collectorProcess?.isRunning == true {
+            // A reaped process stays registered until its asynchronous exit
+            // callback has set the backoff in the very same critical section.
+            if collectorProcess != nil {
                 return nil
             }
             let task = Task { [weak self] in
@@ -1471,34 +1526,23 @@ final class EngineManager {
         let status = terminated.terminationStatus
         let reasonRaw = terminated.terminationReason.rawValue
 
-        enum Action {
-            case ignore
-            case circuitOpen(count: Int)
-            case respawn(delaySec: Double, attempt: Int)
-        }
-
-        let action: Action = processStateLock.withLock {
-            if collectorProcess === terminated {
-                collectorProcess = nil
+        let action: CollectorRestartGate.Action = processStateLock.withLock {
+            defer { syncLogRotationTimerStateLocked() }
+            let intentional = intentionalStopPids.remove(pid) != nil
+            guard collectorProcess === terminated else { return .ignore }
+            collectorProcess = nil
+            guard !isShuttingDown, !intentional else { return .ignore }
+            let action = collectorGate.unexpectedExit(at: ProcessInfo.processInfo.systemUptime)
+            collectorRespawnTask?.cancel()
+            collectorRespawnTask = nil
+            if case .respawn(let delay, _) = action {
+                collectorRespawnTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    await self?.ensureCollectorsRunning()
+                }
             }
-            syncLogRotationTimerStateLocked()
-            if isShuttingDown || intentionalStopPids.remove(pid) != nil {
-                return .ignore
-            }
-            if collectorRespawnTask != nil {
-                return .ignore
-            }
-            let now = Date()
-            collectorRestartTimes = collectorRestartTimes.filter {
-                now.timeIntervalSince($0) < Self.supervisorWindowSec
-            }
-            if collectorRestartTimes.count >= Self.supervisorMaxRestartsPerWindow {
-                return .circuitOpen(count: collectorRestartTimes.count)
-            }
-            let attemptIdx = collectorRestartTimes.count
-            let delaySec = min(16.0, pow(2.0, Double(attemptIdx)))
-            collectorRestartTimes.append(now)
-            return .respawn(delaySec: delaySec, attempt: attemptIdx + 1)
+            return action
         }
 
         switch action {
@@ -1529,24 +1573,6 @@ final class EngineManager {
                 "collectors.err.log",
                 message: "collectors pid=\(pid) exited unexpectedly (status=\(status), reason=\(reasonRaw)); scheduling self-heal respawn in \(Int(delaySec))s (attempt \(attempt)/\(Self.supervisorMaxRestartsPerWindow))"
             )
-            let task = Task { [weak self] in
-                guard let self else { return }
-                defer {
-                    self.processStateLock.withLock {
-                        self.collectorRespawnTask = nil
-                    }
-                }
-                try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
-                guard !Task.isCancelled, !self.isAppShuttingDown() else { return }
-                await self.ensureCollectorsRunning()
-            }
-            processStateLock.withLock {
-                if isShuttingDown {
-                    task.cancel()
-                } else {
-                    collectorRespawnTask = task
-                }
-            }
         }
     }
 
@@ -1618,18 +1644,19 @@ final class EngineManager {
         }
     }
 
+    // Publish ownership and debit the retry atomically with posix_spawn.
+    // Even an immediate exit is delivered asynchronously on the reap queue.
     private func spawnOwnedCollectors(bin: URL) -> Bool {
         let proc = ManagedChildProcess()
         proc.executableURL = bin
         proc.currentDirectoryURL = dataDir
         let intervalInt = ProcessInfo.processInfo.isLowPowerModeEnabled ? 180 : 60
-        let intervalSec = String(intervalInt)
         if Self.isStandalone {
             proc.arguments = [
                 "-IBu", "-m", "context_eval.desktop_setup", "watch-collect-only",
                 "--data-dir", dataDir.path,
                 "--collector", Self.defaultWatchCollectors,
-                "--interval", intervalSec,
+                "--interval", String(intervalInt),
                 "--asr-mode", "existing_only",
             ]
         } else {
@@ -1637,7 +1664,7 @@ final class EngineManager {
                 "--data-dir", dataDir.path,
                 "watch",
                 "--collector", Self.defaultWatchCollectors,
-                "--interval", intervalSec,
+                "--interval", String(intervalInt),
             ]
         }
         proc.environment = buildChildEnvironment()
@@ -1646,46 +1673,31 @@ final class EngineManager {
         let errFH = openAppendLogHandle("collectors.err.log")
         proc.standardOutput = outFH ?? FileHandle.nullDevice
         proc.standardError = errFH ?? FileHandle.nullDevice
-        proc.terminationHandler = { [weak self] terminated in
-            self?.handleOwnedCollectorsExit(terminated)
-        }
+        proc.terminationHandler = { [weak self] in self?.handleOwnedCollectorsExit($0) }
 
-        let shouldAbortBeforeSpawn: Bool = processStateLock.withLock {
-            isShuttingDown || (collectorProcess?.isRunning == true)
-        }
-        if shouldAbortBeforeSpawn {
-            proc.terminationHandler = nil
+        defer {
             try? outFH?.close()
             try? errFH?.close()
-            return false
         }
-
         do {
-            try proc.run()
-            let abortedAfterSpawn: Bool = processStateLock.withLock {
-                if isShuttingDown {
-                    if proc.processIdentifier > 0 {
-                        intentionalStopPids.insert(proc.processIdentifier)
-                    }
-                    return true
+            let started = try processStateLock.withLock {
+                guard !isShuttingDown, collectorProcess == nil, permitsCollectorStartLocked() else { return false }
+                if Self.isStandalone {
+                    guard let owned = workbenchProcess,
+                          owned === verifiedWorkbenchProcess, owned.isRunning else { return false }
                 }
-                self.collectorProcess = proc
-                self.collectorIntervalSec = intervalInt
-                return false
+                try proc.run()
+                collectorProcess = proc
+                collectorIntervalSec = intervalInt
+                collectorGate.started(at: ProcessInfo.processInfo.systemUptime)
+                return true
             }
-            try? outFH?.close()
-            try? errFH?.close()
-            if abortedAfterSpawn {
-                terminateProcessGracefully(proc)
-                return false
-            }
+            guard started else { return false }
             ensureLogSleepObserversInstalled()
             syncLogRotationTimerState()
             return true
         } catch {
             proc.terminationHandler = nil
-            try? outFH?.close()
-            try? errFH?.close()
             return false
         }
     }

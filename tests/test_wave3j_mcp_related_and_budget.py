@@ -34,7 +34,7 @@ from context_hub.models import (
     RawEventIn,
     now_ms,
 )
-from context_hub.store import HubStore
+from context_hub.store import HubStore, HubStoreError
 
 
 def _wire_tokens(obj: Any) -> int:
@@ -801,3 +801,48 @@ def test_execute_recall_strict_wire_budget_under_worst_case_cjk_and_supplemental
         assert res["approx_tokens"] == wire_toks <= budget
         assert "13900139000" not in dumped
         assert "ops@example.com" not in dumped
+
+
+@pytest.mark.parametrize("prefix", [50, 60])
+@pytest.mark.parametrize("base", ["ev_rec332_", "ev_01K0000000000000000000000"])
+def test_mcp_budget_continuation_is_scoped_expandable_and_revocable(tmp_path, prefix, base):
+    # REC-332: shifting a fact by ten characters moves the cutoff from the
+    # final serialized response to the inner Context Pack.
+    with closing(HubStore(tmp_path)) as hub:
+        now = now_ms()
+        target = f"{base}4"
+        for i in range(8):
+            fact = "CITRUSFINGER" if i == 4 else f"BYSTANDER{i}"
+            _ingest(
+                hub, f"{base}{i}", actor="user", t_start=now - (i + 1) * 50000,
+                project="amber-v2" if i == 6 else "amber", context={"session_id": f"run{i}"},
+                title=f"RillStone 议程 {i}", text="RillStone " + "详" * prefix + fact + "客观测试议程" * 27,
+                tier="local_only" if i == 7 else "shareable",
+            )
+
+        def recall(budget, query="RillStone"):
+            result = mcp_server.execute_recall(hub, project="amber", query=query, max_tokens=budget)
+            assert _wire_tokens(result) == result["approx_tokens"] <= budget
+            for private in (f"{base}6", f"{base}7", "BYSTANDER6", "BYSTANDER7"):
+                assert private not in str(result)
+            return result
+
+        for budget in (1000, 1200, 2400):
+            result = recall(budget)
+            shown = [row["id"] for row in result["raw_evidence"]]
+            omitted = result.get("budget_truncated", {}).get("expand_ids", [])
+            assert shown + omitted == [f"{base}{i}" for i in range(6)]
+            if budget < 2400:
+                assert target in omitted
+                assert "CITRUSFINGER" not in str(result)
+                assert "CITRUSFINGER" in str(mcp_server.execute_expand(hub, item_id=target))
+            else:
+                assert not omitted and "CITRUSFINGER" in str(result)
+            specific = recall(budget, "RillStone CITRUSFINGER")
+            assert target in str(specific) and "CITRUSFINGER" in str(specific)
+            assert "budget_truncated" not in specific
+
+        hub.delete_raw(target)
+        with pytest.raises(HubStoreError):
+            mcp_server.execute_expand(hub, item_id=target)
+        assert target not in str(recall(1200))

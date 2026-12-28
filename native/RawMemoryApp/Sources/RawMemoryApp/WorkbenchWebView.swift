@@ -790,6 +790,7 @@ struct WorkbenchWindowView: View {
     @State private var routeToken: Int = 0
     @State private var pendingRoute: String? = nil
     @State private var hasMountedWebView: Bool = false
+    @State private var retryingLocalEngine = false
 
     private var nativeURL: URL {
         URL(string: "http://127.0.0.1:\(state.engine.port)/?native=1") ?? state.engine.baseURL
@@ -826,37 +827,26 @@ struct WorkbenchWindowView: View {
                     onRetry: state.restartEngineNow
                 )
             } else if !state.engineOnline && !hasMountedWebView {
-                VStack(spacing: 14) {
-                    ProgressView()
-                        .controlSize(.regular)
-                    Text("Raw Memory")
-                        .font(.system(size: 16, weight: .semibold))
-                    Text(state.statusNote)
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                    Text("首次启动约需 5–10 秒。本地引擎就绪后会自动打开设置向导。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.tertiary)
-                    HStack(spacing: 10) {
-                        Button("重试连接本地引擎") {
-                            Task {
-                                let ok = await state.engine.ensureRunning(preferAppOwned: true)
-                                state.engineOnline = ok
-                                state.engineHostMode = state.engine.hostMode
-                                if ok { reloadToken += 1 }
-                            }
+                StandaloneLaunchView(
+                    port: state.engine.port, busy: false, missingRuntime: false,
+                    restarting: retryingLocalEngine || state.isRestartingEngine,
+                    onRetry: {
+                        guard !retryingLocalEngine else { return }
+                        retryingLocalEngine = true
+                        Task { @MainActor in
+                            defer { retryingLocalEngine = false }
+                            let ok = await state.engine.ensureRunning(preferAppOwned: true)
+                            state.engineOnline = ok
+                            state.engineHostMode = state.engine.hostMode
+                            if ok { reloadToken += 1 }
                         }
-                        .buttonStyle(.borderedProminent)
-                        Button("提交离线诊断反馈") {
-                            openWindow(id: "offline-feedback")
-                            NSApp.activate(ignoringOtherApps: true)
-                        }
-                        .buttonStyle(.bordered)
+                    },
+                    externalStatus: state.statusNote,
+                    onDiagnostics: {
+                        openWindow(id: "offline-feedback")
+                        NSApp.activate(ignoringOtherApps: true)
                     }
-                    .padding(.top, 4)
-                }
-                .padding(24)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                )
             } else if !state.engineOnline && hasMountedWebView {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)

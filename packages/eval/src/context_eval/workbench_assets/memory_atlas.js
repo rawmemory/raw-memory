@@ -3592,6 +3592,17 @@ function _maRenderHistoryView(atlas, part, projectProfiles) {
 
 // ==================== Main Entry Renderer ====================
 
+function memoryProjectPicker() {
+  const options = memoryProjectNames().map(name =>
+    `<option value="${esc(name)}" ${STATE.project === name ? "selected" : ""}>${esc(name)}</option>`).join("");
+  return `<div class="ma-project-picker">
+    <select id="projectSel" aria-label="按项目筛选" title="切换项目范围">
+      <option value="">全部项目</option>${options}
+    </select>
+    <button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="project-profiles">项目档案</button>
+  </div>`;
+}
+
 function renderMemory() {
   _maStateInit();
   const el = document.getElementById("tab-memory");
@@ -3734,6 +3745,7 @@ function renderMemory() {
             <span class="mv2-count tnum">${esc(headerCountText)}</span>
           </div>
           ${!isGraph ? `
+            ${memoryProjectPicker()}
             <div class="md-seg mv2-lens-seg" role="tablist" aria-label="记忆层级">
               <button type="button" class="md-seg-btn ${effectiveLens === "about" ? "on" : ""}" role="tab" aria-selected="${effectiveLens === "about" ? "true" : "false"}" data-ma-action="set-lens" data-value="about">关于我</button>
               <button type="button" class="md-seg-btn ${effectiveLens === "projects" ? "on" : ""}" role="tab" aria-selected="${effectiveLens === "projects" ? "true" : "false"}" data-ma-action="set-lens" data-value="projects">活跃项目</button>
@@ -5097,6 +5109,8 @@ function _maBindEvents(host) {
           }
         }
       }
+    } else if (act === "project-profiles") {
+      switchTab("profiles");
     } else if (act === "clear-sidebar-project") {
       if (typeof selectSidebarProject === "function") {
         selectSidebarProject("");
@@ -5868,6 +5882,10 @@ function _maBindEvents(host) {
   host.addEventListener("change", (ev) => {
     const t = ev.target;
     if (!t) return;
+    if (t.id === "projectSel") {
+      if (STATE.project !== t.value) selectSidebarProject(t.value);
+      return;
+    }
     if (t.id === "ma_new_scope") {
       const projInp = document.getElementById("ma_new_proj");
       const projField = document.getElementById("ma_new_proj_field");
@@ -6760,6 +6778,7 @@ function _maRenderMarkdownOnlyPage(el) {
             <h1 class="mv2-title">记忆</h1>
             <span class="mv2-count tnum">${esc(countText)}</span>
           </div>
+          ${memoryProjectPicker()}
           ${pendingCnt > 0 || STATE.maMdFilterStatus === "needs_review" ? `
             <button
               type="button"

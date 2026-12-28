@@ -611,7 +611,7 @@ const dom = new JSDOM(payload.html, {
           markdown: golden,
         });
       }
-      if (u.startsWith('/api/debug/overview')) {
+      if (u.startsWith('/api/debug/overview') || u.startsWith('/api/memory/project-profiles')) {
         return ok({
           projects: [{ project: 'raw-memory', event_count: 10, memory_count: 1 }],
           project_profiles: [{

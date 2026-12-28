@@ -522,7 +522,7 @@
       </details></div>`;
   }
   function historyName(op) {
-    return status[op] || ({observed:"提取到依据",revised:"依据有修订",proposal:"收到建议",withdrawn:"依据撤回",
+    return status[op] || ({observed:"提取到依据",reclassified:"重新核对后不构成事项",revised:"依据有修订",proposal:"收到建议",withdrawn:"依据撤回",
       owner_stopped:"本人结束跟踪",historical_receipt:"收到旧版回执",cancel:"本人取消",take:"本人接手",edit:"纠正",
       merge:"合并",split:"拆分",split_from:"拆出",reopen:"重新打开",confirm:"本人核实",repair:"重新核对",
       wait:"改为等待",ignore:"忽略",reject:"退回",flagged:"从查漏中选入",unresolved_change:"有待核实的变更"})[op] || "更新";
@@ -1549,7 +1549,8 @@
     else return;
     paintList({reset:true});
   });
-  window.openCaptureHealth=()=>showCaptureHealth({
+  window.openCaptureHealth=()=>switchTab("capture-health");
+  window.mountCaptureHealth=()=>showCaptureHealth({
     checks: windows=>sourceChecks(windows,"ch-provider"),
     result: captureResult,
     providers: chatProviders,

@@ -171,6 +171,10 @@ def test_human_in_the_loop_debug_workbench_endpoints(tmp_path: Path) -> None:
     r_ov = client.get("/api/debug/overview")
     assert r_ov.status_code == 200
     ov = r_ov.json()
+    profiles = client.get("/api/memory/project-profiles")
+    assert profiles.status_code == 200
+    assert profiles.json() == {"project_profiles": ov["project_profiles"]}
+    assert client.get("/api/memory/project-profiles?project=missing").json() == {"project_profiles": []}
     assert ov["fidelity"]["total_unsupported_claims"] >= 1
     assert any("Vault" in it["unsupported_claims"] for it in ov["fidelity"]["items"])
 

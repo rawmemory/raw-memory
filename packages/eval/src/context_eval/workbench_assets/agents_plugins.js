@@ -320,7 +320,7 @@ async function installAllDetectedAgents() {
     const errs = Array.isArray(data.errors) ? data.errors : [];
     await loadAgents(true);
     if (cnt > 0) {
-      showToast(`已轻量接入 ${cnt} 个本机 Agent（新开会话即可生效）`);
+      showToast(`已轻量接入 ${cnt} 个本机 Agent（请在客户端新会话中验证）`);
     } else if (errs.length > 0) {
       showToast("部分 Agent 接入异常：" + _formatInstallError(errs[0]));
     } else {
@@ -2160,8 +2160,10 @@ function _localClientRow(c, chub, paused, recovery) {
   const expandedId = `agent-settings-${id}`;
   const showNext = canVerify && !check && chub.justInstalled === c.id;
   const method = c.default_channel_mode === "cli" ? "本地技能" : c.default_channel_mode === "lite" ? "MCP" : "";
+  const nextStep = canVerify && !check && !showNext
+    ? "已写入客户端配置。请验证连接，再在新会话中试用。" : "";
   const hint = invalid ? "配置无法读取，请检查配置文件后重新检测。"
-    : disabled ? "客户端已停用连接，请先检查客户端设置。" : "";
+    : disabled ? "客户端已停用连接，请先检查客户端设置。" : nextStep;
   return `
     <article class="agent-card ag-row ${c.connected && !review && !suspended ? "connected" : ""}" data-client-id="${id}">
       <div class="ag-row-line">
@@ -2487,6 +2489,11 @@ function renderAgents() {
       : (invalidDetected ? "请先检查异常配置" : allDetectedConnected ? "全部已接入 ✓"
         : pendingDetectedCount ? "一键接入全部" : "没有可接入的客户端"));
 
+  const tabPurpose = {
+    remote: "单独授权云端助手，管理可读范围和撤销权限。",
+    portable: "生成一次性简报，预览后手动带到其他会话。",
+    skills: "管理助手可用的技能和说明。安装技能不会自动授权访问资料。"
+  };
   const tabBarHtml = `
     <div class="chub-tab-bar chub-tab-bar--unified">
       <div class="md-seg" role="tablist" aria-label="Agent 接入通道">
@@ -2497,7 +2504,7 @@ function renderAgents() {
           云端 Agent${remoteRunning ? ` · ${fmtNum(remoteGrantsCnt)}` : ""}
         </button>
         <button type="button" class="md-seg-btn ${activeSubTab === "portable" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "portable" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="portable">
-          便携投喂
+          一次性简报
         </button>
         <button type="button" class="md-seg-btn ${activeSubTab === "skills" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "skills" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="skills">
           Skills (${fmtNum(skillsCount)})
@@ -2524,9 +2531,11 @@ function renderAgents() {
     <div class="agent-grid ag-local">
     ${pausedNoticeHtml}
     <div class="chub-local-scope-note">
+      <div class="ag-scope-explainer" role="note">按本机客户端配置，同一配置下的新会话可按需使用。无需逐个项目或会话接入，项目的信任设置仍可能限制调用。</div>
       <strong>手动连接本机助手后，它可以按需读取授权内容，也可能将内容发送给模型服务。</strong>
       <details data-ag-fold="scope" ${folds.has("scope") ? "open" : ""}>
         <summary>访问范围与验证</summary>
+        <p>先点「验证连接」，按客户端提示重启或新开会话，再问「${esc(_agentTrialQuestion)}」。在会话里查看工具调用和返回的依据。</p>
         <p>默认范围为记忆 · 知识库 · Vault T1。已接入的客户端可在「详情」中管理，云端需要单独授权。</p>
         <p>「测试连接」仅检查本机 MCP 服务。「验证连接」会核对单个客户端的配置并读取隔离样例。请在客户端新会话中确认实际调用。</p>
       </details>
@@ -2597,7 +2606,7 @@ function renderAgents() {
     <div class="tl-head">
       <div>
         <h1 class="tl-title">接入 Agent</h1>
-        ${activeSubTab === "local" ? "" : '<div class="tl-sub">云端连接只提供获准共享的内容。</div>'}
+        ${tabPurpose[activeSubTab] ? `<div class="tl-sub">${esc(tabPurpose[activeSubTab])}</div>` : ""}
       </div>
       <div class="tl-head-actions">
         ${headActionHtml}

@@ -498,13 +498,52 @@ async function submitVerdict(kind, id, verdict, noteId, project, summary) {
 }
 
 // ==================== View 4: Project Profiles ====================
+let profileRequest;
+
+function cancelProfileLoad() {
+  profileRequest?.abort();
+  profileRequest = null;
+}
+
+async function loadProjectProfiles() {
+  cancelProfileLoad();
+  const request = new AbortController();
+  profileRequest = request;
+  STATE.profileRows = null;
+  STATE.profileError = false;
+  renderProfiles();
+  const scope = STATE.project;
+  const timer = setTimeout(() => request.abort(), 12000);
+  try {
+    const url = "/api/memory/project-profiles" + (scope ? "?project=" + encodeURIComponent(scope) : "");
+    const result = await fetchJsonChecked(url, {signal: request.signal, maxRetries: 0, cache: "no-store"});
+    if (profileRequest !== request) return;
+    if (!Array.isArray(result?.project_profiles) || result.project_profiles.some(p => !p?.project)) {
+      throw new Error("Invalid project profiles");
+    }
+    STATE.profileRows = result.project_profiles;
+  } catch (_) {
+    if (profileRequest === request) STATE.profileError = true;
+  } finally {
+    clearTimeout(timer);
+    if (profileRequest === request) {
+      profileRequest = null;
+      if (STATE.tab === "profiles") renderProfiles();
+    }
+  }
+}
+
 function _bindProfilesEvents(host) {
   if (!host || host.dataset.profBound === "1") return;
   host.dataset.profBound = "1";
   host.addEventListener("click", (ev) => {
     const btn = ev.target instanceof Element ? ev.target.closest("[data-prof-action]") : null;
     if (!btn || !host.contains(btn)) return;
-    if (btn.dataset.profAction === "toggle-list") {
+    if (btn.dataset.profAction === "back") {
+      switchTab("memory");
+    } else if (btn.dataset.profAction === "retry") {
+      loadProjectProfiles();
+    } else if (btn.dataset.profAction === "toggle-list") {
       const key = btn.dataset.profKey || "";
       if (!key) return;
       if (!STATE.profileListExpanded) STATE.profileListExpanded = {};
@@ -568,15 +607,23 @@ function renderProfiles() {
   const el = document.getElementById("tab-profiles");
   if (!el) return;
   _bindProfilesEvents(el);
-  const profs = (STATE.overview || {}).project_profiles || [];
+  const profs = STATE.profileRows;
   const headHtml = `
     <div class="tl-head">
       <div>
         <h1 class="tl-title">项目档案</h1>
-        <div class="tl-sub">存放项目名称、仓库、域名与状态入口，方便 Agent 快速定位。</div>
+        <div class="tl-sub">${STATE.project ? esc(STATE.project) + " · " : ""}查看项目仓库、域名和进度入口，或回到项目记忆核对原文。</div>
       </div>
+      <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-prof-action="back">返回记忆全景</button>
     </div>
   `;
+  if (!profs) {
+    const status = STATE.profileError
+      ? '<div role="alert">未能读取项目档案。<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-prof-action="retry">重新加载</button></div>'
+      : '<div role="status">正在读取项目档案…</div>';
+    el.innerHTML = headHtml + status;
+    return;
+  }
   if (!profs.length) {
     el.innerHTML = `${headHtml}<div class="list"><div class="empty"><strong>暂无项目档案</strong>整理过项目仓库、域名或状态入口后，会显示在这里。</div></div>`;
     return;

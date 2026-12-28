@@ -21,7 +21,7 @@ def test_desktop_schedule_requires_separate_user_intent(tmp_path):
     html.write_text(_render_workbench_html(), encoding="utf-8")
     script = r"""
 const fs = require("node:fs"), assert = require("node:assert/strict"), {JSDOM} = require("jsdom");
-let state = "off", time = "23:30", revision = 1;
+let state = "off", time = "23:30", revision = 1, offline = false;
 const posts = [], errors = [];
 function status() {
   const [schedule_hour, schedule_minute] = time.split(":").map(Number);
@@ -35,6 +35,7 @@ function status() {
 async function mockFetch(url, options = {}) {
   const reply = (obj, code=200) => ({ok:code===200, status:code, json:async()=>obj, text:async()=>JSON.stringify(obj)});
   if (String(url)!=="/api/v1/dream/config") return reply({});
+  if (offline) return reply({detail:"offline"},503);
   if (options.method==="POST") {
     const body=JSON.parse(options.body);
     posts.push(body);
@@ -61,7 +62,6 @@ async function test() {
   await wait(40);
   const ctrl = w.eval("DREAM_CTRL_STATE");
   function draw() {
-    ctrl.showSettings=true;
     ctrl.data=status();
     w.renderDreamStatusSlot();
   }
@@ -73,6 +73,34 @@ async function test() {
     assert.equal(posts.length,count+1);
     return posts.at(-1);
   }
+  // The settings list and the shortcut must lead to the very same editor.
+  w.openSettingsModal();
+  el('[data-settings-action="open-organize"]').click();
+  assert.equal(w.location.hash,"#organize");
+  assert.ok(el("#settingsModal").classList.contains("hidden"));
+  assert.ok(!el("#tab-today #dc_time"));
+  assert.equal(w.document.querySelectorAll("#dc_time").length,1);
+  assert.equal(posts.length,0);
+  el("#dc_extraction_goal").value="draft";
+  el("#dc_extraction_goal").dispatchEvent(new w.Event("input",{bubbles:true}));
+  el("#dream-back").click();
+  assert.ok(!el("#settingsModal").classList.contains("hidden"));
+  w.closeSettingsModal();
+  el(".hb-sched-pill").click();
+  w.renderDreamStatusSlot();
+  assert.equal(el("#dc_extraction_goal").value,"draft");
+  offline=true;
+  await w.loadDreamControlStatus(true);
+  assert.ok(el('[data-dc-action="retry-config"]'));
+  assert.ok(!el("#dc_time"));
+  assert.doesNotMatch(el(".hb-sched-pill").textContent,/23:30/);
+  offline=false;
+  el('[data-dc-action="retry-config"]').click();
+  for (let i=0; i<100 && ctrl.loading; i++) await wait(5);
+  assert.equal(el("#dc_extraction_goal").value,"draft");
+  el('[data-dc-action="discard-settings"]').click();
+  assert.equal(el("#dc_extraction_goal").value,"");
+  assert.equal(posts.length,0);
   draw();
   assert.equal(el("#dc_enabled").getAttribute("aria-checked"),"false");
   assert.ok(el("#dc_time").disabled);
@@ -94,12 +122,17 @@ async function test() {
   p=await save();
   assert.ok(!("enabled" in p) && !("schedule_action" in p));
   el("#dc_time").value="05:30";
+  el("#dc_time").dispatchEvent(new w.Event("change",{bubbles:true}));
+  w.renderDreamStatusSlot();
+  assert.equal(el("#dc_time").value,"05:30");
   p=await save();
   assert.equal(p.schedule_action,"reschedule");
   assert.equal(time,"05:30");
   el("#dc_enabled").click();
   const previous=revision++;
   time="06:00"; // Another window saved its own change first.
+  await w.loadDreamControlStatus(true); // A poll must not rebase our draft onto its revision.
+  assert.equal(el("#dc_enabled").getAttribute("aria-checked"),"false");
   p=await save();
   assert.equal(Number(p.schedule_revision),previous);
   assert.equal(state,"configured");

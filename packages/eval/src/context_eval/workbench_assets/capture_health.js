@@ -135,8 +135,8 @@ function captureHealthContent(data, checks, labels, providers, actions=false) {
       <div>近 30 天事件<b>${sum("count_30d")}</b></div>
     </div>
     <p class="ch-note">近 48 小时写入 ${fmt(data.writes_48h)} 条，其中 ${fmt(data.older_than_30d)} 条发生在 30 天前，${fmt(data.future)} 条尚未发生。写入可能包含补采。</p>
-    ${captureRecoveryRows(data, labels, time, fmt, actions)}
     ${alerts.length ? `<section class="ch-warnings" aria-label="需要检查">${alerts.map(warning).join("")}</section>` : ""}
+    ${captureRecoveryRows(data, labels, time, fmt, actions)}
     ${web.length?`<details class="ch-verify"><summary>网页版 AI 对话${webGaps?" · "+webGaps+" 个站点有访问记录，未见实时采集标记":""}</summary><div class="ch-syncs">${webSummary}</div><p class="ch-note">按近 30 天支持的域名与对话来源分别计数。访问可能只是打开首页。历史导入不代表扩展正在采集，合并记录可能不再保留实时标记。</p></details>`:""}
     ${intervals()}
     ${bookmarkDevices(data.bookmark_devices)}
@@ -144,6 +144,7 @@ function captureHealthContent(data, checks, labels, providers, actions=false) {
        <div class="ch-syncs">${syncs.map(syncDetail).join("")}</div>
        <p class="ch-note">回执只覆盖已配置的同步范围。后台常驻采集可能没有同步回执。首次异常时间按本机开始记录后观察到的结果计算。</p></details>`:""}
     ${checks ? `<details class="ch-verify"><summary>与原始来源核对</summary>${checks}<div class="ch-result" aria-live="polite"></div></details>` : ""}
+    <h3>各渠道采集记录</h3>
     <div class="ch-columns"><span>来源与内容</span><span>近 30 天走势</span><span>48 小时</span><span>7 天</span><span>30 天</span><span>最近事件</span></div>
     ${data.channels.map(channel).join("")||'<p class="ch-note">近 30 天没有找到已发生的记录。</p>'}
     ${missing.length?`<p class="ch-note">近 30 天未观察到事件 · ${missing.join("、")}。请查看是否已启用或有符合条件的活动。</p>`:""}
@@ -220,26 +221,46 @@ function captureRecoveryRows(data, labels, time, fmt, actions) {
 }
 
 
+let captureOrigin;
+let cancelHealthCheck;
+
+function rememberCaptureOrigin() {
+  const source = document.getElementById("tab-" + STATE.tab);
+  captureOrigin = { tab: STATE.tab, scroll: source?.scrollTop || 0, focus: document.activeElement };
+}
+
+function unmountCaptureHealth() {
+  cancelHealthCheck?.();
+  cancelHealthCheck = null;
+  captureOrigin = null;
+  document.getElementById("tab-capture-health")?.replaceChildren();
+}
+
 function showCaptureHealth(tools) {
-  if (document.querySelector("dialog.ch-health")) return;
-  const dialog = document.createElement("dialog");
-  dialog.className = "ch-health";
-  dialog.setAttribute("aria-labelledby","ch-heading");
-  dialog.innerHTML = `<header><h2 id="ch-heading">采集健康</h2>
+  const host = document.getElementById("tab-capture-health");
+  if (!host || host.firstElementChild) return;
+  const page = document.createElement("div");
+  page.className = "ch-health";
+  const backLabel = captureOrigin && captureOrigin.tab !== "warehouse" ? "返回" : "返回数据源";
+  page.innerHTML = `<header><h2 id="ch-heading" tabindex="-1">采集健康</h2>
     <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch="refresh">刷新</button>
-    <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch="close">关闭</button></header>
+    <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch="close">${backLabel}</button></header>
     <div class="ch-body"></div>`;
-  const body = dialog.querySelector(".ch-body");
-  const refresh = dialog.querySelector('[data-ch="refresh"]');
+  const body = page.querySelector(".ch-body");
+  const refresh = page.querySelector('[data-ch="refresh"]');
   let job;
-  const close = ()=>{
-    job?.abort();
-    dialog.remove();
+  cancelHealthCheck = () => job?.abort();
+  const dismiss = () => {
+    const origin = captureOrigin;
+    switchTab(origin?.tab || "warehouse");
+    const source = document.getElementById("tab-" + STATE.tab);
+    if (source) source.scrollTop = origin?.scroll || 0;
+    const focus = origin?.focus?.isConnected && origin.focus !== document.body ? origin.focus
+      : source?.querySelector('[data-wh-action="capture-health"]');
+    focus?.focus({preventScroll:true});
   };
-  dialog.addEventListener("close",close,{once:true});
-  const dismiss = ()=>dialog.close ? dialog.close() : close();
-  dialog.querySelector('[data-ch="close"]').onclick = dismiss;
-  dialog.addEventListener("keydown",event=>{
+  page.querySelector('[data-ch="close"]').onclick = dismiss;
+  page.addEventListener("keydown",event=>{
     if (event.key!=="Escape" || event.isComposing) return;
     event.preventDefault();
     event.stopPropagation();
@@ -254,6 +275,7 @@ function showCaptureHealth(tools) {
       const data = await fetchJsonChecked("/api/todos/sources/health", {
         cache:"no-store", signal:job.signal, maxRetries:0, headers:{"X-Raw-Memory-Workbench":"todos"}
       });
+      if (job.signal.aborted) return;
       const labels = new Map((STATE.warehouse?.sources||[]).map(s=>[s.source,_whSourceLabel(s)]));
       body.innerHTML = captureHealthContent(data, tools.checks(data.capture_windows), labels, tools.providers, true);
       body.scrollTop = 0;
@@ -267,7 +289,6 @@ function showCaptureHealth(tools) {
   body.addEventListener("click", async event=>{
     const repair = event.target.closest("[data-recovery]")?.dataset.recovery;
     if (repair==="pair" || repair==="accessibility") {
-      dismiss();
       if (repair==="pair") {
         switchTab("channels","ai_chat");
         if (STATE.tab==="channels" && STATE.selectedChannel==="ai_chat") openAiPairingPanel();
@@ -292,7 +313,7 @@ function showCaptureHealth(tools) {
     controls.forEach(el=>el.disabled=true);
     refresh.disabled = true;
     job = new AbortController();
-    result.textContent = "正在核对，关闭窗口可停止。";
+    result.textContent = "正在核对，离开此页可停止。";
     const label = request.provider ? tools.providers[request.provider] : button.textContent;
     try {
       const data = await tools.compare(request,job.signal);
@@ -305,8 +326,7 @@ function showCaptureHealth(tools) {
     }
   });
   refresh.onclick = load;
-  document.body.append(dialog);
-  if (typeof dialog.showModal==="function") dialog.showModal();
-  else dialog.setAttribute("open","");
+  host.append(page);
+  page.querySelector("#ch-heading").focus({preventScroll:true});
   load();
 }

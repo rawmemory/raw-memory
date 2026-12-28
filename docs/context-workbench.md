@@ -294,9 +294,13 @@ uv run pytest tests/test_todo_board.py tests/test_todo_dispatch.py tests/test_co
 make check-all
 ```
 
-The synthetic matrix covers 37 cases with 25 expected outcomes in four
-categories. Its 58 readable rows and one withheld row exercise negative
-examples as well as merges, changes and cancellation. The test also reverses
+The synthetic matrix covers 49 cases with 29 expected outcomes in four
+categories. Its 70 readable rows and one withheld row exercise negative
+examples as well as merges, changes and cancellation. The local scan uses
+rules. Full MCP proposals are a separate, opt-in review mechanism. A rule
+upgrade invalidates only the inventory cursor. An untouched proposal with
+unchanged evidence disqualified by its new action boundary remains in audit
+history without becoming an empty review card. The test also reverses
 ingestion and uses single-row pages. Automated tests use temporary fixtures
 and mock hosts. A separate live trial on CLI 0.177.4 returned three titles
 without the revision and a single question with B's constraint. A Workbench

@@ -609,6 +609,7 @@ def test_skills_sync_agents_enforces_pause_gate_and_handles_value_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     hub_dir = _make_hub(tmp_path, "hub_sync_gate")
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     fake_home = tmp_path / "home_sync_gate"
     fake_home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
