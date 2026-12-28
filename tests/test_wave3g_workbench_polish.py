@@ -405,9 +405,8 @@ const dom = new JSDOM(payload.html, {
   // Open Settings modal -> verify settings-row-s elements render cleanly
   w.openSettingsModal();
   const settingsDescCount = doc.querySelectorAll('#settingsModalBody .settings-row-s').length;
-  const onboardingDesc = Array.from(doc.querySelectorAll('#settingsModalBody .settings-row-s'))
-    .map((el) => el.textContent.trim())
-    .find((t) => t.includes('默认配置')) || '';
+  const onboardingDesc = doc.querySelector('#settingsModalBody [data-settings-action="open-onboarding"]')
+    ?.closest('.settings-row')?.querySelector('.settings-row-s')?.textContent.trim() || '';
 
   console.log(JSON.stringify({
     errs: w.__errs,
@@ -431,4 +430,4 @@ const dom = new JSDOM(payload.html, {
         for s in out["scrolls"]
     )
     assert out["settingsDescCount"] >= 5
-    assert "复查本地采集权限、客户端接入与默认配置" in out["onboardingDesc"]
+    assert "采集权限" in out["onboardingDesc"] and "助手连接" in out["onboardingDesc"]
