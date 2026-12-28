@@ -749,7 +749,12 @@ function _channelSettingsSchema(ch) {
     ? { ...f, type: "text", default: Array.isArray(f.default) ? f.default : [] } : f);
 }
 
+function _chatMigrationNotice() {
+  return `<div class="wh-warn-bar" role="status">旧会话规则尚未迁移，已保留原配置。请先在原连接器完成迁移，再刷新并核对排除项。</div>`;
+}
+
 function renderPluginSettingsDrawer(pluginCh) {
+  if (pluginCh?.config_migration_pending) return _chatMigrationNotice();
   const schema = _channelSettingsSchema(pluginCh);
   const cfg = pluginCh.config || {};
   const ds = pluginCh.daemon_status || {};
@@ -2252,7 +2257,7 @@ async function _saveConnectorFields(form, pluginId) {
       maxRetries: 0, method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify(clearSecrets.length ? { config, clear_secrets: clearSecrets } : { config }),
     }).catch(error => {
-      if (error?.body?.detail?.code === "invalid_scope") return {detail: error.body.detail};
+      if (["invalid_scope", "pending_chat_migration"].includes(error?.body?.detail?.code)) return {detail: error.body.detail};
       throw error;
     });
     if (data?.ok === true && (!data.plugin_id || data.plugin_id === pluginId)) {
@@ -2265,6 +2270,10 @@ async function _saveConnectorFields(form, pluginId) {
         }
       }
       return true;
+    }
+    if (data?.detail?.code === "pending_chat_migration") {
+      showToast("旧会话规则尚未迁移。请先在原连接器完成迁移，再刷新核对。");
+      return false;
     }
     const field = fields.get(data?.detail?.field);
     if (data?.detail?.code === "invalid_scope" && field) {
@@ -6870,6 +6879,7 @@ function _warehouseResolveChannel(src) {
       capture_paused: Boolean(pl.capture_paused),
       ui_views: Array.isArray(pl.ui_views) ? pl.ui_views : ["raw_stream"],
       settings_schema: Array.isArray(pl.settings_schema) ? pl.settings_schema : [],
+      config_migration_pending: Boolean(pl.config_migration_pending),
       actions: Array.isArray(pl.actions) ? pl.actions : [],
       config: pl.config || {},
       last_run: pl.last_run || null,
@@ -8031,7 +8041,9 @@ function _renderWarehouseConfigModal() {
   const cfgObj = (ch && ch.config) || {};
 
   let bodySection = "";
-  if (isIm) {
+  if (ch?.config_migration_pending) {
+    bodySection = _chatMigrationNotice();
+  } else if (isIm) {
     const alCfg = (STATE.channels && STATE.channels.chat_allowlist) || {};
     const exclusions = new Set([...(alCfg.exclude_sessions || []),
       ...Object.keys(alCfg.session_tiers || {}).filter(k => alCfg.session_tiers[k] === "local_only")]);

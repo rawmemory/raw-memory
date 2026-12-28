@@ -143,6 +143,7 @@ from .plugin_conformance import verify_plugin_conformance
 from .plugin_manager import (
     BUILTIN_OFFICIAL_NAMESPACES,
     SYNC_ACTION_IDS,
+    PendingChatMigration,
     PluginManager,
     RegistryUpstreamError,
     is_builtin_module_enabled,
@@ -7002,6 +7003,7 @@ def build_channels_and_vault_router(
                     "installed_at_ms": int(pl.get("installed_at_ms") or 0),
                     "sync_interval_seconds": pl.get("sync_interval_seconds"),
                     "config": pl.get("config", {}),
+                    "config_migration_pending": bool(pl.get("config_migration_pending")),
                     "counts": counts,
                 }
             )
@@ -13929,11 +13931,19 @@ def build_channels_and_vault_router(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def pending_config_error() -> HTTPException:
+        return HTTPException(409, {
+            "code": "pending_chat_migration",
+            "message": "旧会话规则尚未迁移。请在原连接器完成迁移，刷新后再核对排除项。旧配置未更改。",
+        })
+
     @router.get("/api/plugins/{plugin_id}/config")
     def plugins_get_config(plugin_id: str) -> dict[str, Any]:
         try:
             cfg = plugin_mgr.public_config(plugin_id)
             return {"ok": True, "plugin_id": plugin_id, "config": cfg}
+        except PendingChatMigration:
+            raise pending_config_error() from None
         except FileNotFoundError:
             raise HTTPException(404, "未找到此连接器。") from None
         except Exception:
@@ -13954,6 +13964,8 @@ def build_channels_and_vault_router(
             return {"ok": True, "plugin_id": plugin_id, "config": saved}
         except sqlite3.OperationalError:
             raise
+        except PendingChatMigration:
+            raise pending_config_error() from None
         except FileNotFoundError:
             raise HTTPException(404, "未找到此连接器。") from None
         except ScopeError as exc:

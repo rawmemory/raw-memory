@@ -586,6 +586,15 @@ keys derive from the raw conversation and extractor version. Only oracle modes m
 summaries and observations. Profile cards are reader context and do not count as retrieved turns.
 Verify with `uv run pytest tests/test_conversation_retrieval.py tests/test_v10_leaderboard_optimizations.py`.
 
+### Desktop chat connector settings handoff (REC-319)
+
+If a standalone chat bridge now declares its own settings path but only the previous shared
+chat policy exists, the Workbench must wait for the owning connector to validate and migrate
+the file. It does not copy shared settings into a plugin based on manifest claims. Hide the
+settings form and return HTTP 409 on direct reads or edits until migration. The connector
+can still run its own migration. Retain the shared file and preserve omitted restrictions
+when the owner next saves. See `tests/test_chat_policy_handoff.py`.
+
 ### Offline transcription setup (REC-300)
 
 - The standalone build includes the locked audio runtime and runs an isolated import probe.
