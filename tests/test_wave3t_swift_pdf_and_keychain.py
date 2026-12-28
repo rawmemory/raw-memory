@@ -11,7 +11,7 @@ Verifies all 4 Wave 3T-7 fixes (`#582` P1-4, P1-5, P2-5, P2-6):
      - `decidePolicyFor navigationResponse` allows `blob:` subframe responses ONLY when
        `mimeType == "application/pdf"` and `canShowMIMEType == true` (cancelling HTML/SVG/JS).
   2. P1-5 (`VaultApprovalManager.swift` & `RawMemoryApp.entitlements`):
-     - `savePassphrase` and `saveBlindDelegatePassphrase` are atomic: try `SecItemUpdate` first,
+     - `savePassphrase` is create-only. `saveBlindDelegatePassphrase` tries `SecItemUpdate` first,
        call `SecItemAdd` ONLY on `errSecItemNotFound`, NEVER call `SecItemDelete` beforehand,
        and preserve existing secrets on unexpected `SecItemUpdate` errors.
      - `.userPresence` ACL fallback on file-based login Keychain emits a sanitized diagnostic
@@ -280,11 +280,13 @@ print("BLOB_VALIDATOR_OK")
 def test_p1_5_keychain_atomic_upsert_explicit_fallback_logging_and_entitlements() -> None:
     src = _VAULT_SWIFT.read_text(encoding="utf-8")
 
-    # 1. savePassphrase & saveBlindDelegatePassphrase NEVER delete before add; both use upsertKeychainItem
+    # 1. Never delete before add. Only the separate blind delegate permits updates (REC-346).
     save_master = _extract_swift_func(src, "static func savePassphrase(")
     assert "deletePassphrase" not in save_master
     assert "SecItemDelete" not in save_master
-    assert "upsertKeychainItem(" in save_master
+    assert "upsertKeychainItem(" not in save_master
+    assert "updateExistingKeychainItem(" not in save_master
+    assert "addKeychainItem(" in save_master
 
     save_delegate = _extract_swift_func(src, "static func saveBlindDelegatePassphrase(")
     assert "deleteBlindDelegatePassphrase" not in save_delegate
@@ -310,6 +312,8 @@ def test_p1_5_keychain_atomic_upsert_explicit_fallback_logging_and_entitlements(
     assert "var accessErr: Unmanaged<CFError>?" in add_fn
     assert "defer { _ = accessErr?.takeRetainedValue() }" in add_fn
     assert "errSecDuplicateItem" in add_fn
+    assert "updateExistingKeychainItem(" not in add_fn
+    assert "SecItemUpdate(" not in add_fn
     assert "acl_fallback=true" in add_fn
     assert "recordProtectionMode(.loginKeychainFallback" in add_fn
     assert "recordProtectionMode(.accessControl" in add_fn

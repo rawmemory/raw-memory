@@ -14,6 +14,28 @@ final class VaultUnlockTests: XCTestCase {
         return Receipts(defaults: isolated, buildID: "synthetic-build-a")
     }
 
+    func testDuplicateOrRefusedSaveNeverUpdatesExistingMasterOrFallsBackAfterDenial() throws {
+        let policy = try receipts()
+        for statuses in [[errSecDuplicateItem], [errSecUserCanceled], [errSecAuthFailed],
+                         [errSecInteractionNotAllowed], [errSecMissingEntitlement, errSecDuplicateItem]] {
+            var attempts = statuses[...]
+            let ok = VaultKeychainHelper.savePassphrase(
+                "fixture-only", account: "sample", receipts: policy,
+                add: { attrs in
+                    guard let result = attempts.popFirst() else {
+                        XCTFail("Unexpected save retry")
+                        return errSecAuthFailed
+                    }
+                    XCTAssertEqual(attrs[kSecAttrService as String] as? String, "app.rawmemory.vault.master")
+                    return result
+                }
+            )
+            XCTAssertFalse(ok)
+            XCTAssertTrue(attempts.isEmpty)
+            XCTAssertFalse(policy.matches("sample"))
+        }
+    }
+
     func testBuildReceiptIsPerLibraryAndNeverTransfersToBlindDelegation() throws {
         let saved = try receipts()
         saved.record("sample")
