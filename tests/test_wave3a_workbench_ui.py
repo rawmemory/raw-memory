@@ -364,7 +364,7 @@ const dom = new JSDOM(payload.html, {
     # Single non-redundant status chip per card
     assert out["agyBadges"] == ["有新版"]
     assert out["codexBadges"] == ["已安装"]
-    assert out["cursorBadges"] == ["未安装"]
+    assert out["cursorBadges"] == ["未检测到"]
     assert out["footMetaHasInlineNowrap"] is False
     assert out["footActsCount"] == 4
     # Plugins registry error humanized + Shift-Left privacy cleanup
