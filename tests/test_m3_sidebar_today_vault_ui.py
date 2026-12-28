@@ -2640,7 +2640,7 @@ def test_rec346_vault_unlock_requires_deliberate_keychain_interaction(tmp_path: 
 const { JSDOM } = require("jsdom");
 const assert = require("node:assert/strict");
 const data = JSON.parse(require("fs").readFileSync(process.argv[1], "utf-8"));
-let keychain = false, previous = false, rejectPassword = false;
+let keychain = false, previous = false, rejectPassword = false, initialized = true;
 let saves = 0, requests = 0;
 const touches = [], notices = [], saveChoices = [];
 const dom = new JSDOM(data.html, {
@@ -2666,7 +2666,7 @@ const dom = new JSDOM(data.html, {
     win.fetch = async (url) => {
       const path = String(url);
       const ok = body => ({ok: true, status: 200, json: async () => body});
-      if (path === "/api/vault/status") return ok({ initialized: true, unlocked: false });
+      if (path === "/api/vault/status") return ok({ initialized, unlocked: false });
       if (path === "/api/vault/unlock") {
         requests++;
         if (rejectPassword === "missingToken") return ok({unlocked: true});
@@ -2742,6 +2742,34 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick();
   assert.deepEqual(touches, [[true, false], [true, true], [false, false]]);
 
+  // A failed shortcut read invalidates the receipt. Metadata refresh must
+  // offer explicit recovery, never retry the secret or clear a typed password.
+  const original = pw();
+  original.value = "typed fixture";
+  previous = true;
+  await w.vaultTouchIDUnlock();
+  assert.equal(button("touch-id-unlock"), null);
+  assert.ok(button("confirm-keychain"));
+  assert.equal(box(), null);
+  assert.equal(pw(), original);
+  assert.equal(pw().value, "typed fixture");
+  assert.equal(d.activeElement, pw());
+  assert.match(d.getElementById("vaultAuthErr").textContent, /主口令/);
+  assert.equal(touches.length, 4);
+
+  initialized = false;
+  for (previous of [true, false]) {
+    await w.loadVault();
+    assert.equal(pw().dataset.authMode, "init");
+    assert.equal(button("touch-id-unlock"), null);
+    assert.equal(button("confirm-keychain"), null);
+    assert.equal(box(), null);
+  }
+  keychain = false;
+  await w.loadVault();
+  assert.equal(box().checked, false);
+  initialized = true;
+
   // A workbench update may precede the native update. Drop cached capabilities.
   for (previous of [undefined, "false"]) {
     for (keychain of [true, false]) {
@@ -2754,7 +2782,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
       await w.vaultTouchIDUnlock(true);
     }
   }
-  assert.equal(touches.length, 3);
+  assert.equal(touches.length, 4);
   pw().value = "fixture";
   await w.vaultAuth("unlock");
   assert.equal(saves, 1);
