@@ -205,7 +205,11 @@ def check(wb, html, width, output):
     tab("agents")
     p.locator(".ag-scope-explainer").wait_for(state="visible")
     grab("agents")
-    for sub in ["remote", "portable", "skills", "local"]:
+    p.locator('[data-ag-action="more-local"]').click()
+    p.locator('#agLocalActions [data-chub-tab="portable"]').click()
+    grab("brief")
+    p.locator('#tab-agents [data-chub-tab="local"]').click()
+    for sub in ["remote", "skills", "local"]:
         p.locator('#tab-agents [role=tab][data-chub-tab="' + sub + '"]').click()
         assert (
             p.locator('#tab-agents [role=tab][data-chub-tab="' + sub + '"]').get_attribute(

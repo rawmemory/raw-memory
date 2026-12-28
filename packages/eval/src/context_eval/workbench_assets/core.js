@@ -2729,6 +2729,14 @@ function switchTab(name, channelSource, returnRoute) {
     openFeedbackModal();
     return;
   }
+  if (STATE.tab === "agents" && name !== "agents" && typeof _resetBriefPreview === "function") {
+    const hub = _getChubState();
+    if (hub.tab === "portable") {
+      _resetBriefPreview(hub);
+      hub.tab = "local";
+      document.querySelector("#tab-agents .chub-brief-preview")?.remove();
+    }
+  }
   if (STATE.tab === "capture-health") unmountCaptureHealth();
   if (STATE.tab === "profiles") cancelProfileLoad();
   if (name === "capture-health" && returnRoute === undefined) {

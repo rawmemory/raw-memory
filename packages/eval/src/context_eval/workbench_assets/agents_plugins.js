@@ -25,9 +25,9 @@ function _getChubState() {
       lastMintedToken: null,
       testProfile: "",
       testRequest: null,
-      briefTarget: "instinct",
+      briefTarget: "generic_cloud",
       briefPreset: "compact",
-      briefProject: "",
+      briefProject: null,
       briefLoading: false,
       briefResult: null,
       hygieneBusy: false,
@@ -872,44 +872,71 @@ async function revokeRemoteMcpGrant(grantId, label) {
   }
 }
 
-async function exportPortableContextBrief() {
-  const chub = _getChubState();
-  if (chub.briefLoading) return;
-  const target = chub.briefTarget || "instinct";
-  const preset = chub.briefPreset || "compact";
-  const maxTokens = preset === "full" ? 4000 : 1500;
-  const format = target === "agents_md" ? "agents_md" : "markdown";
-  const project = String(chub.briefProject || "").trim() || null;
+function _resetBriefPreview(chub) {
+  chub.briefRequest = null;
+  chub.briefManualCopy = false;
+  chub.briefLoading = false;
+  chub.briefResult = null;
+}
 
+async function exportPortableContextBrief(copy = false) {
+  const chub = _getChubState();
+  if (chub.tab !== "portable" || chub.briefLoading || chub.briefProject == null) return;
+  const preview = chub.briefResult;
+  if (copy && !preview) return;
+  const target = chub.briefTarget || "generic_cloud";
+  const preset = chub.briefPreset || "compact";
+  const project = chub.briefProject || null;
+  if (project && !_collectBriefProjects().includes(project)) {
+    _resetBriefPreview(chub);
+    renderAgents();
+    showToast("请重新选择项目");
+    return;
+  }
+  // A different choice, including changing away and back, invalidates late responses.
+  const request = {
+    preset, max_tokens: preset === "full" ? 4000 : 1500, project,
+    target_agent: target, format: target === "agents_md" ? "agents_md" : "markdown",
+  };
+  chub.briefManualCopy = false;
+  chub.briefRequest = request;
   chub.briefLoading = true;
+  chub.briefResult = null;
   renderAgents();
   try {
     const data = await _apFetchJson("/api/v1/connect/brief/export", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        preset,
-        max_tokens: maxTokens,
-        project,
-        target_agent: target,
-        format,
-      }),
+      body: JSON.stringify(request),
     });
-    chub.briefResult = data;
-    const md = String(data.markdown || "");
-    if (md) {
-      try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-          await navigator.clipboard.writeText(md);
-        }
-      } catch (_) {}
+    if (chub.briefRequest !== request || chub.tab !== "portable") return;
+    if (!data?.ok || data.scrubbed !== true || typeof data.markdown !== "string" || !data.markdown.trim()
+        || (project && !data.project)) {
+      throw new Error("未能核实导出范围，请重新生成。");
     }
-    showToast("已生成并复制脱敏上下文包，可直接粘贴给目标 AI");
+    chub.briefResult = data;
+    if (copy) {
+      if (preview.markdown !== data.markdown || preview.project !== data.project) {
+        showToast("内容有变化，请核对新预览后再复制");
+      } else {
+        chub.briefManualCopy = !(await _chubCopyText(data.markdown, "已复制简报"));
+      }
+    }
   } catch (err) {
-    showToast("生成失败：" + String(err.message || err));
+    if (chub.briefRequest === request) showToast("未生成简报：" + String(err.message || err));
   } finally {
-    chub.briefLoading = false;
-    renderAgents();
+    if (chub.briefRequest === request) {
+      chub.briefLoading = false;
+      chub.briefRequest = null;
+      renderAgents();
+      const pre = document.querySelector("#tab-agents .chub-brief-pre");
+      if (pre && chub.briefManualCopy) {
+        pre.focus();
+        window.getSelection()?.selectAllChildren(pre);
+      } else {
+        document.querySelector('#tab-agents [data-chub-action="copy-brief"]')?.focus();
+      }
+    }
   }
 }
 
@@ -1517,6 +1544,10 @@ function _bindAgentsEvents(host) {
       if (cAct === "set-tab") {
         const nextTab = chubBtn.dataset.chubTab || "local";
         if (["local", "remote", "portable", "skills"].includes(nextTab)) {
+          if (chub.tab === "portable" || nextTab === "portable") {
+            _resetBriefPreview(chub);
+            chub.briefProject = STATE.project || null;
+          }
           chub.tab = nextTab;
           if (!chub.loaded && typeof loadConnectOverview === "function") {
             loadConnectOverview(false);
@@ -1525,6 +1556,7 @@ function _bindAgentsEvents(host) {
             loadSkillsLibrary(false);
           }
           renderAgents();
+          if (nextTab === "portable") host.querySelector("#chubBriefProject")?.focus();
         }
       } else if (cAct === "jump-sources") {
         _openRegularSourceDirectory();
@@ -1566,23 +1598,10 @@ function _bindAgentsEvents(host) {
         revokeRemoteMcpGrant(chubBtn.dataset.grantId || "", chubBtn.dataset.grantLabel || "");
       } else if (cAct === "copy-text") {
         _chubCopyText(chubBtn.dataset.copyValue || "", chubBtn.dataset.copyLabel || "已复制");
-      } else if (cAct === "set-brief-target") {
-        const nextTarget = chubBtn.dataset.briefTarget || "instinct";
-        if (["instinct", "generic_cloud", "agents_md"].includes(nextTarget)) {
-          chub.briefTarget = nextTarget;
-          renderAgents();
-        }
-      } else if (cAct === "set-brief-preset") {
-        const nextPreset = chubBtn.dataset.briefPreset || "compact";
-        if (["compact", "full"].includes(nextPreset)) {
-          chub.briefPreset = nextPreset;
-          renderAgents();
-        }
       } else if (cAct === "export-brief") {
         exportPortableContextBrief();
       } else if (cAct === "copy-brief") {
-        const md = (chub.briefResult && chub.briefResult.markdown) || "";
-        _chubCopyText(md, "已复制脱敏上下文包");
+        exportPortableContextBrief(true);
       }
       return;
     }
@@ -1727,9 +1746,13 @@ function _bindAgentsEvents(host) {
       chub.tunnelMode = t.value || "cloudflared";
       chub.tunnelModeDirty = true;
       renderAgents();
-    } else if (kind === "brief-project") {
-      chub.briefProject = t.value || "";
+    } else if (["brief-project", "brief-preset", "brief-target"].includes(kind)) {
+      _resetBriefPreview(chub);
+      if (kind === "brief-project") chub.briefProject = t.value;
+      if (kind === "brief-preset") chub.briefPreset = t.value;
+      if (kind === "brief-target") chub.briefTarget = t.value;
       renderAgents();
+      host.querySelector(`[data-chub-change="${kind}"]`)?.focus();
     } else if (kind === "custom-scope") {
       const sc = t.getAttribute("data-scope") || "";
       if (sc) {
@@ -2036,90 +2059,62 @@ function _renderRemoteAgentsTabHtml(chub) {
 }
 
 function _renderPortableBriefTabHtml(chub) {
-  const target = chub.briefTarget || "instinct";
-  const preset = chub.briefPreset || "compact";
   const projects = _collectBriefProjects();
-  const res = chub.briefResult;
-  const stats = (res && res.stats && typeof res.stats === "object") ? res.stats : {};
-  const memCnt = Number(stats.memories ?? stats.memories_count ?? 0);
-  const decCnt = Number(stats.decisions ?? stats.decisions_count ?? 0);
-  const knCnt = Number(stats.knowledge ?? stats.knowledge_pages ?? stats.knowledge_count ?? 0);
-  const approxTokens = Number((res && res.approx_tokens) || 0);
-  const scrubbed = res ? (res.scrubbed !== false) : true;
-  const mdText = (res && res.markdown) || "";
-
-  const targets = [
-    { id: "instinct", title: "Instinct", desc: "极简自然语言个人上下文投喂包" },
-    { id: "generic_cloud", title: "通用云端 Bot", desc: "适配任意不支持 MCP 的网页 / 移动端 AI" },
-    { id: "agents_md", title: "跨工具通用上下文（AGENTS.md）", desc: "跨工具标准项目与偏好说明文档" },
-  ];
-
+  const scope = chub.briefProject;
+  const selected = scope === "" || projects.includes(scope);
+  const target = chub.briefTarget;
+  const res = selected && chub.briefResult;
+  const stats = res?.stats || {};
+  const counts = [
+    [stats.memories ?? stats.memories_count, "条记忆"],
+    [stats.decisions ?? stats.decisions_count, "条决策"],
+    [stats.knowledge ?? stats.knowledge_count, "篇知识"],
+  ].filter(([n]) => Number.isFinite(n)).map(([n, label]) => fmtNum(n) + " " + label);
   return `
-    <div class="chub-privacy-banner" role="note" aria-label="便携投喂脱敏说明">
-      <svg class="chub-privacy-ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-      </svg>
-      <span>脱敏导出：仅包含已开启来源沉淀的记忆、决策与知识库摘要，自动移除排除内容与加密资料库中的敏感信息。</span>
-    </div>
-
     <section class="md-surface-card ap-card chub-brief-card">
-      <div class="chub-field-lbl">1. 选择目标 AI / 格式</div>
-      <div class="chub-target-grid">
-        ${targets.map((t) => `
-          <button
-            type="button"
-            class="chub-target-btn ${target === t.id ? "is-selected" : ""}"
-            data-chub-action="set-brief-target"
-            data-brief-target="${esc(t.id)}"
-            aria-pressed="${target === t.id ? "true" : "false"}"
-          >
-            <strong class="chub-target-title">${esc(t.title)}</strong>
-            <span class="chub-target-desc">${esc(t.desc)}</span>
-          </button>
-        `).join("")}
-      </div>
-
+      <strong>一次性简报</strong>
+      <div class="chub-field-lbl">临时在未连接的对话中使用。可能包含个人偏好，复制前请核对全文。</div>
       <div class="chub-brief-controls">
-        <div class="chub-brief-ctrl-group">
-          <span class="chub-field-lbl">2. 篇幅预算</span>
-          <div class="md-seg" role="tablist" aria-label="上下文篇幅预算">
-            <button type="button" class="md-seg-btn ${preset === "compact" ? "on" : ""}" data-chub-action="set-brief-preset" data-brief-preset="compact">精简 1.5k tokens</button>
-            <button type="button" class="md-seg-btn ${preset === "full" ? "on" : ""}" data-chub-action="set-brief-preset" data-brief-preset="full">完整 4k tokens</button>
-          </div>
-        </div>
-
-        <div class="chub-brief-ctrl-group chub-brief-proj-group">
-          <label class="chub-field-lbl" for="chubBriefProject">3. 项目筛选（可选）</label>
+        <label class="chub-brief-ctrl-group chub-brief-proj-group">
+          <span class="chub-field-lbl">范围</span>
           <select id="chubBriefProject" class="chub-select" data-chub-change="brief-project">
-            <option value="" ${!chub.briefProject ? "selected" : ""}>全部项目（全局画像 + 活跃项目）</option>
-            ${projects.map((p) => `<option value="${esc(p)}" ${chub.briefProject === p ? "selected" : ""}>${esc(p)}</option>`).join("")}
+            <option disabled ${!selected ? "selected" : ""}>选择项目</option>
+            ${projects.map(p => `<option value="${esc(p)}" ${scope === p ? "selected" : ""}>${esc(p)}</option>`).join("")}
+            <option value="" ${scope === "" ? "selected" : ""}>全部项目与个人画像</option>
           </select>
-        </div>
-
-        <button
-          type="button"
-          class="md-btn md-btn--filled chub-brief-export-btn"
-          data-chub-action="export-brief"
-          ${chub.briefLoading ? "disabled" : ""}
-        >${chub.briefLoading ? "生成中…" : "生成并复制上下文包"}</button>
+        </label>
+        <label class="chub-brief-ctrl-group">
+          <span class="chub-field-lbl">格式</span>
+          <select class="chub-select" data-chub-change="brief-target">
+            <option value="generic_cloud" ${target === "generic_cloud" ? "selected" : ""}>通用文本</option>
+            <option value="agents_md" ${target === "agents_md" ? "selected" : ""}>AGENTS.md</option>
+            <option value="instinct" ${target === "instinct" ? "selected" : ""}>Instinct</option>
+          </select>
+        </label>
+        <label class="chub-brief-ctrl-group">
+          <span class="chub-field-lbl">篇幅</span>
+          <select class="chub-select" data-chub-change="brief-preset">
+            <option value="compact" ${chub.briefPreset === "compact" ? "selected" : ""}>精简</option>
+            <option value="full" ${chub.briefPreset === "full" ? "selected" : ""}>详细</option>
+          </select>
+        </label>
+        <button type="button" class="md-btn ${res ? "md-btn--outlined" : "md-btn--filled"} chub-brief-export-btn"
+          data-chub-action="export-brief" ${chub.briefLoading || !selected ? "disabled" : ""}>
+          ${chub.briefLoading ? "正在核对…" : res ? "刷新预览" : "生成预览"}
+        </button>
       </div>
     </section>
-
-    <div class="tl-group-lbl">实时脱敏预览</div>
-    <section class="md-surface-card ap-card chub-brief-preview">
-      ${res ? `
+    ${res ? `
+      <section class="md-surface-card ap-card chub-brief-preview">
         <div class="chub-brief-stats-bar">
           <div class="chub-brief-stats tnum">
-            <span>${fmtNum(memCnt)} 条记忆 · ${fmtNum(decCnt)} 条决策 · ${fmtNum(knCnt)} 篇知识${approxTokens ? ` · ~${fmtNum(approxTokens)} tokens` : ""}</span>
-            <span class="chip ok">${scrubbed ? "已脱敏" : "仅允许共享"}</span>
+            <span>${esc(counts.join(" · "))}</span><span class="chip ok">已脱敏</span>
           </div>
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="copy-brief">复制全文</button>
+          <button type="button" class="md-btn md-btn--filled md-btn--compact" data-chub-action="copy-brief">复制全文</button>
         </div>
-        <pre class="code-pre chub-brief-pre">${esc(mdText)}</pre>
-      ` : `
-        <div class="chub-empty-note">点击上方「生成并复制上下文包」，即可预览脱敏后的 Markdown 上下文并一键复制到剪贴板。</div>
-      `}
-    </section>
+        ${chub.briefManualCopy ? '<p role="status">未能自动复制。请选中下方文字，按 ⌘C 或用系统菜单复制。</p>' : ""}
+        <pre class="code-pre chub-brief-pre" tabindex="0">${esc(res.markdown)}</pre>
+      </section>` : ""}
   `;
 }
 
@@ -2491,7 +2486,6 @@ function renderAgents() {
 
   const tabPurpose = {
     remote: "单独授权云端助手，管理可读范围和撤销权限。",
-    portable: "生成一次性简报，预览后手动带到其他会话。",
     skills: "管理助手可用的技能和说明。安装技能不会自动授权访问资料。"
   };
   const tabBarHtml = `
@@ -2503,9 +2497,6 @@ function renderAgents() {
         <button type="button" class="md-seg-btn ${activeSubTab === "remote" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "remote" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="remote">
           云端 Agent${remoteRunning ? ` · ${fmtNum(remoteGrantsCnt)}` : ""}
         </button>
-        <button type="button" class="md-seg-btn ${activeSubTab === "portable" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "portable" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="portable">
-          一次性简报
-        </button>
         <button type="button" class="md-seg-btn ${activeSubTab === "skills" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "skills" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="skills">
           Skills (${fmtNum(skillsCount)})
         </button>
@@ -2516,6 +2507,7 @@ function renderAgents() {
         <div class="chub-local-acts" id="agLocalActions" ${chub.moreLocal ? "" : "hidden"}>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="refresh-overview">重新检测</button>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="open-memory-import">导入已有记忆</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="set-tab" data-chub-tab="portable">复制一次性简报</button>
           ${slimTipHtml}
           ${!hasNoClients ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="install-all-local"
             ${bulkBtnDisabled ? "disabled" : ""}>${bulkBtnLabel}</button>` : ""}
@@ -2615,7 +2607,9 @@ function renderAgents() {
 
     ${howDrawerHtml}
 
-    ${tabBarHtml}
+    ${activeSubTab === "portable"
+      ? '<button type="button" class="md-btn md-btn--text" data-chub-action="set-tab" data-chub-tab="local">返回本机 Agent</button>'
+      : tabBarHtml}
 
     ${tabBodyHtml}
 

@@ -350,9 +350,10 @@ const dom = new JSDOM(data.html, {
         return ok({ ok: true, revoked_id: gid });
       }
       if (u.startsWith('/api/v1/connect/brief/export')) {
+        if (win.__delayBrief) await new Promise(resolve => {win.__finishBrief = resolve;});
         return ok({
-          ok: true,
-          markdown: '# Portable Context Brief\n- Prefer concise summaries',
+          ok: true, project: body.project,
+          markdown: win.__overrideBrief || '# Portable Context Brief\n- Prefer concise summaries',
           approx_tokens: 1420,
           stats: { memories: 12, decisions: 3, knowledge: 4 },
           scrubbed: true,
@@ -483,10 +484,19 @@ async function run() {
   await new Promise((r) => setTimeout(r, 80));
   const stopCalled = w.__calls.some((c) => c.method === 'POST' && c.url === '/api/v1/connect/remote/stop');
 
-  // 3. Tab 3 (Portable Brief): target switch, budget switch, project select, export & preview
-  tab.querySelector('[data-chub-action="set-tab"][data-chub-tab="portable"]')?.click();
-  await new Promise((r) => setTimeout(r, 40));
-  tab.querySelector('[data-chub-action="set-brief-preset"][data-brief-preset="full"]')?.click();
+  // Temporary handoff is a secondary local action. Never write during preview.
+  const action = a => tab.querySelector('[data-chub-action="' + a + '"]');
+  const choose = (k, v) => {
+    const control = tab.querySelector('[data-chub-change="brief-' + k + '"]');
+    control.value = v;
+    control.dispatchEvent(new w.Event('change', { bubbles:true }));
+  };
+  const tick = () => new Promise(resolve => setTimeout(resolve, 40));
+  tab.querySelector('[data-chub-tab="local"]').click();
+  tab.querySelector('[data-ag-action="more-local"]').click();
+  tab.querySelector('#agLocalActions [data-chub-tab="portable"]').click();
+  const disabledWithoutScope = action('export-brief').disabled;
+  choose('preset', 'full');
   const projSel = doc.getElementById('chubBriefProject');
   projSel.value = 'alpha-core';
   projSel.dispatchEvent(new w.Event('change', { bubbles: true }));
@@ -496,6 +506,34 @@ async function run() {
   const briefCall = w.__calls.find((c) => c.method === 'POST' && c.url === '/api/v1/connect/brief/export');
   const briefStatsTxt = tab.querySelector('.chub-brief-stats')?.textContent?.trim() || '';
   const briefPreviewTxt = tab.querySelector('.chub-brief-pre')?.textContent?.trim() || '';
+
+  const copiedBefore = w.__copied.length;
+  const notices = [];
+  w.showToast = text => notices.push(text);
+  w.__overrideBrief = 'Changed export';
+  action('copy-brief').click();
+  await tick();
+  const rechecked = w.__copied.length === copiedBefore &&
+    tab.querySelector('.chub-brief-pre').textContent === 'Changed export';
+  action('copy-brief').click();
+  await tick();
+  const copiedOnce = w.__copied.length === copiedBefore + 1 && w.__copied.at(-1) === 'Changed export';
+  w.navigator.clipboard.writeText = async () => { throw Error('denied'); };
+  action('copy-brief').click();
+  await tick();
+  const denied = notices.at(-1)?.includes('请手动复制') && !!tab.querySelector('.chub-brief-pre');
+  choose('target', 'agents_md');
+  const cleared = !action('copy-brief') && !tab.querySelector('.chub-brief-pre');
+  w.__delayBrief = true;
+  action('export-brief').click();
+  await tick();
+  choose('project', '');
+  choose('project', 'alpha-core');
+  w.__finishBrief();
+  await tick();
+  const ignoredLate = !action('copy-brief') && !action('export-brief').disabled;
+  tab.querySelector('[data-chub-tab="local"]').click();
+  const returned = !!tab.querySelector('[role="tab"][data-chub-tab="local"][aria-selected="true"]');
 
   console.log(JSON.stringify({
     errs: w.__errs,
@@ -521,6 +559,7 @@ async function run() {
     grantsCountAfterRevoke,
     revokeCalled,
     stopCalled,
+    disabledWithoutScope, rechecked, copiedOnce, denied, cleared, ignoredLate, returned,
     briefCallBody: briefCall?.body || null,
     briefStatsTxt,
     briefPreviewTxt,
@@ -533,11 +572,10 @@ run().catch((e) => { console.error(e); process.exit(1); });
     out = _run_jsdom_script(tmp_path, "agents_connect_hub", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
     assert out["xssTriggered"] is False
-    assert len(out["segLabels"]) == 4
+    assert len(out["segLabels"]) == 3
     assert "本机 Agent" in out["segLabels"][0]
     assert "云端 Agent" in out["segLabels"][1]
-    assert "一次性简报" in out["segLabels"][2]
-    assert "Skills" in out["segLabels"][3]
+    assert "Skills" in out["segLabels"][2]
     assert out["localFilled"] == ["测试连接"]
     assert len(out["clientIds"]) == 9
     assert {"gemini_cli", "opencode", "zed"}.issubset(set(out["clientIds"]))
@@ -570,9 +608,12 @@ run().catch((e) => { console.error(e); process.exit(1); });
         "preset": "full",
         "max_tokens": 4000,
         "project": "alpha-core",
-        "target_agent": "instinct",
+        "target_agent": "generic_cloud",
         "format": "markdown",
     }
     assert "12 条记忆 · 3 条决策 · 4 篇知识" in out["briefStatsTxt"]
     assert "已脱敏" in out["briefStatsTxt"]
     assert "# Portable Context Brief" in out["briefPreviewTxt"]
+    assert not any("Portable Context Brief" in s for s in out["copied"])
+    for flag in ("disabledWithoutScope", "rechecked", "copiedOnce", "denied", "cleared", "ignoredLate", "returned"):
+        assert out[flag], flag

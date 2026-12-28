@@ -4044,9 +4044,9 @@ const CONNECT_HUB_STATE = {
   lastMintedToken: null,
   testProfile: "",
   testRequest: null,
-  briefTarget: "instinct",
+  briefTarget: "generic_cloud",
   briefPreset: "compact",
-  briefProject: "",
+  briefProject: null,
   briefLoading: false,
   briefResult: null,
 };

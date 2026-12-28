@@ -999,3 +999,13 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
 * Recheck `md_edit_shas` on dispatch, retry and commit. Never add these IDs to
   the writable inventory. Run `uv run pytest tests/test_workbench_edit_feedback.py
   tests/test_daily_receipt_privacy.py tests/test_file_native_curation.py`.
+
+### One-time context handoff (REC-356)
+
+Open the one-time brief from Local Agent → More actions. With no active project,
+choose the scope before previewing. Project filters can still include profile
+information. Rendering a preview never writes the clipboard. Check the export
+again on Copy, show changed text for review, and discard pending results when
+the scope, format, length or page changes. Preserve the preview for manual copy
+if the clipboard rejects the request. The external delivery rules also apply
+to preview. Verify with `tests/test_connect_hub_ui.py` and the offline route smoke.
