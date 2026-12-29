@@ -317,3 +317,21 @@ def test_full_note_at_same_mtime_survives_late_retry_and_tail_is_searchable(tmp_
         assert hub.ingest_event(note(short, "local_only"))["status"] == "updated"
         assert hub.get_raw("ev_retry")["body_char_len"] == len(body)
         assert not hub.list_raw(q=marker, agent=True)
+
+
+def test_late_note_retry_preserves_tail_when_parser_counted_trailing_whitespace(tmp_path):
+    from contextlib import closing
+
+    body = "plain text " * 12000 + "CedarMeadow"
+    suffix = "\n...[truncated]"
+    short = body[:120000-len(suffix)] + suffix
+
+    def note(text):
+        item = _long_doc_event("ev_whitespace", title="Draft", text=text, privacy="shareable").model_dump()
+        item["context"] = {"char_len": len(body + "\n\n")}
+        return item
+
+    with closing(HubStore(tmp_path)) as hub:
+        assert hub.ingest_event(note(body))["status"] == "created"
+        assert hub.ingest_event(note(short))["status"] == "existing"
+        assert hub.list_raw(q="CedarMeadow")[0]["id"] == "ev_whitespace"

@@ -646,6 +646,11 @@ home = Path.home()
 mode = (home / "mode").read_text()
 with (home / "calls.txt").open("a") as log:
     print(" ".join(sys.argv[1:]), file=log)
+if sys.argv[1:3] == ["search", "commits"]:
+    print(json.dumps([{"sha": "c"*40, "repository": {"nameWithOwner": "sample/one"},
+                       "author": {"id": 42}, "commit": {"message": "Own work",
+                       "committer": {"date": "2023-11-14T22:13:20Z"}}}]))
+    exit()
 assert sys.argv[1] == "api"
 if sys.argv[2] == "user":
     print("91" if mode == "switched" else "42")
@@ -688,11 +693,12 @@ print(json.dumps(rows))
     cli.chmod(0o700)
 
 
-def _history_run(sandbox, repos):
+def _history_run(sandbox, repos, *, personal=False):
     _history_cli()
     manager = PluginManager(sandbox.store.data_dir)
     pid = PREFIX + "github"
-    connect_bundled(manager, pid, {"sync_prs": False, "sync_issues": False, "commit_repos": repos})
+    connect_bundled(manager, pid, {"sync_prs": False, "sync_issues": False,
+                                    "sync_commits": personal, "commit_repos": repos})
     checkpoint = manager.plugin_state_root / pid / "checkpoint.json"
 
     def run(mode):
@@ -909,3 +915,19 @@ def test_resident_note_upgrade_restores_only_clipped_content_and_keeps_tombstone
         assert page["total_chars"] == len(body)
     assert sync()["updated"] == 0
     assert len(sandbox.store.list_raw()) == 2
+
+
+def test_github_personal_and_repository_checkpoints_are_independent(sandbox):
+    run = _history_run(sandbox, ["sample/one"], personal=True)
+    result, first = run("start")
+    assert result["created"] == 101
+    assert next(iter(first["commit_pages"].values()))["page"] == 2
+    personal = first["personal_search"]
+    assert personal["head"] == personal["floor"] and not personal["fresh"]
+    error, held = run("429")
+    assert not error["ok"] and held["commit_pages"] == first["commit_pages"]
+    assert held["personal_search"] == personal
+    done, last = run("resume")
+    assert done["created"] == 1
+    assert last["personal_search"] == personal
+    assert "complete" in next(iter(last["commit_pages"].values()))
