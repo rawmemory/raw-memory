@@ -35,11 +35,11 @@ SDK_PATCH = "sdk-capture-receipt.patch"
 BACKPORTS = {
     SDK_PATCH: "9870aa929dc425e08ff40f3af7ca0d629a02426a166ad95f4f91dffd5eff50dc",
     "github-incremental.patch": "b47fbfb63edfe0d3c5ef81ba58c2f8e3c9bce42d474e7391a906306b64198455",
-    "github-capture-receipt.patch": "817cbe48ee836d866046f0d147e0ff3437e7bcb0f3213519522b7d6fe749a42b",
+    "github-capture-receipt.patch": "7aad8ac32d7027603605f4a07dc11c0e266f9a66857cbb33dec6591633398b74",
     "obsidian-capture-receipt.patch": "b149cbeddfda8b39a9b42ed8fcb392fd85dde982615496f7aa68bd8df36d3b45",
     "obsidian-full-body.patch": "84104f458d955322b5a393cbb0426457d793c6d92a3f1918119096ed4b2fc9d9",
     CALENDAR_PATCH: CALENDAR_PATCH_SHA256,
-    "github-coverage.patch": "47922d42d02201aecdbab7831fdc261e602cd3e3ee0c67a39b508a8becce45b6",
+    "github-coverage.patch": "21fb4eff1633209d7a2605482de22d4c29d1657f5c8a4721bacfe52bce7dea08",
     "obsidian-coverage.patch": "1d1ef50fcb6925c71776b007c721511d79f883bc97f228666107043025e3edf0",
 }
 

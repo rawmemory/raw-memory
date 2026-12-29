@@ -161,7 +161,7 @@
 +        turn = checkpoint.get("commit_turn", 0)
 +        index = turn % len(keys) if type(turn) is int and turn >= 0 else 0
 +        key = keys[index]
-+        page_events, cursor, problem = _commit_page(rt, commit_repos[index], history[key], pmap)
++        page_events, repo_cursor, problem = _commit_page(rt, commit_repos[index], history[key], pmap)
 +        if problem:
 +            notes.append("repo_commits_" + problem)
 +            failed_feeds.add("repo_commits")
@@ -171,7 +171,7 @@
 +            added = [ev for ev in page_events if ev["provenance"]["source_id"] not in present]
 +            events.extend(added)
 +            counts["commits"] += len(added)
-+            history[key] = cursor
++            history[key] = repo_cursor
 +        if any("complete" not in state for state in history.values()):
 +            notes.append("repo_commits_pending")
 +        elif not problem:

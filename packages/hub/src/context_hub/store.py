@@ -3210,7 +3210,9 @@ class HubStore:
                         and event["t_start"] <= existing["t_start"]
                         and len(truncation) < len(full_body) < (existing["body_char_len"] or 0)
                         and full_body.endswith(truncation)
-                        and context.get("char_len") == existing["body_char_len"]):
+                        and type(context.get("char_len")) is int
+                        and (context["char_len"] == existing["body_char_len"]
+                             or context["char_len"] == old_ctx.get("char_len") > existing["body_char_len"])):
                     prior_body = self._resolve_full_body(existing)
                     older_snapshot = (len(prior_body) == existing["body_char_len"]
                                       and prior_body.startswith(full_body[:-len(truncation)]))

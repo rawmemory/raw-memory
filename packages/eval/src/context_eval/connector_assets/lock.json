@@ -1,7 +1,7 @@
 {
   "backports": {
-    "github-capture-receipt.patch": "817cbe48ee836d866046f0d147e0ff3437e7bcb0f3213519522b7d6fe749a42b",
-    "github-coverage.patch": "47922d42d02201aecdbab7831fdc261e602cd3e3ee0c67a39b508a8becce45b6",
+    "github-capture-receipt.patch": "7aad8ac32d7027603605f4a07dc11c0e266f9a66857cbb33dec6591633398b74",
+    "github-coverage.patch": "21fb4eff1633209d7a2605482de22d4c29d1657f5c8a4721bacfe52bce7dea08",
     "github-incremental.patch": "b47fbfb63edfe0d3c5ef81ba58c2f8e3c9bce42d474e7391a906306b64198455",
     "lark-calendar-floating-dates.patch": "39e11a0c1a5a9417f403e1647f9a3b11ac7338e4e396cd566f580ed0c6bc5857",
     "obsidian-capture-receipt.patch": "b149cbeddfda8b39a9b42ed8fcb392fd85dde982615496f7aa68bd8df36d3b45",
@@ -18,7 +18,7 @@
     "git-local.json": "22df560091c1fbbdb2183d8f932708241031e10e09fe2fcae86eeefab19082c9",
     "git-local.py.txt": "f9cdcd044e783768a2446a777e315f1e725820ad27bc56bdcd2b2ac9b0aeed7c",
     "github.json": "f64e02e6ad9de3ddcb4ec7a61cd89553c7db99b4a0f270fb9f9dae13232b9a84",
-    "github.py.txt": "a52dbaa1ded2eb4678d63c89aca09489581b14bd4f60a6754a0b85cdf137812c",
+    "github.py.txt": "c12a98bdf6bab7f96567bf90a12bb560ce4f2fcfeec959d716454d756d5359df",
     "lark-calendar.json": "e2bdb7a6884bd4677fa81caf6a006687526d3f11e9dd441bdb9239648c46249f",
     "lark-calendar.py.txt": "e3991aaa64c4eb9fde1e75483db4ea17c0f20e09b585c597d539636abd333e7e",
     "lark-docs.json": "14ef1b10b3de8ada72f8623efd59b6e1afc64c7ee6d874bbd2863a73652dc706",
@@ -43,7 +43,7 @@
     "apple-calendar": "68d685506b2168cb71e2229528b18639ccfa4e024996bee34d2e5595d1535931",
     "filesystem": "39fefd63d4872269793cce83a3a8fe781c5253621c7bb0e63c62de7e7bf1d2f2",
     "git-local": "c7edbc4a5a27b440b8eac76214b87c9c8797b5166bace76b13b858ff4d004f62",
-    "github": "46d2459bd61aa7dad987ae00b41c0060e3cd3818f0bcea250383ae4418a78624",
+    "github": "a227d6e0800ba1a4981cb70a70491553364cb0570821c16825e6d6ab92641133",
     "lark-calendar": "9d67d108945de729d5d1810e241f7749e0e08f988afa8c0f0bf217080e58472a",
     "lark-docs": "12ee599d7afbec88d40dfa86c74d44be71b1711cbd7193172c94ab4250dc56ff",
     "lark-im": "700dd0ac8a3610537d2ea7bd43c1b19363e7cfb65e063ae0a600526325c6dae0",
