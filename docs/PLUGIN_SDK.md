@@ -305,3 +305,55 @@ raw-memory-eval plugin pack ./rawmemory-connector-demo --out-dir ./dist
 | `first_incomplete_ms` | 上次完整同步后首次发现未完成的时间，Unix 毫秒。恢复后清除 |
 
 账号或选择范围变化时请隔离累计值。宿主另行记录本轮连续失败的首次观测时间。权限检查和配置动作不能覆盖同步回执。工作台只展示已观测到的时间和数量，不能由此推定漏采条数或完整率。
+
+## 本机采集回执
+
+`sync`、`sync_now`、`sync_once` 和手动 `sync_inbox` 动作可以在标准输出的单个 JSON 摘要中加入顶层 `capture_receipt`。下面这轮同步提交了 4 条事件，另有 2 条还在等待下载。
+
+```json
+{
+  "status": "degraded",
+  "ingest": {"submitted": 4, "created": 2, "updated": 1, "existing": 1, "deleted_skipped": 0},
+  "capture_receipt": {
+    "schema": "capture-receipt-v1",
+    "scope": "incremental",
+    "submitted": 4,
+    "created": 2,
+    "updated": 1,
+    "existing": 1,
+    "deleted_skipped": 0,
+    "unavailable": 2,
+    "limits": ["cloud_placeholder", "partial"]
+  }
+}
+```
+
+| 回执字段 | 填写要求 |
+| --- | --- |
+| `schema` | 必填，固定为 `capture-receipt-v1` |
+| `scope` | 必填。增量同步用 `incremental`，当前快照用 `snapshot`，受查询条数限制的样本用 `sample` |
+| `submitted`、`created`、`updated`、`existing`、`deleted_skipped` | 必填，与本轮 `ingest` 逐项一致。提交数等于新增、更新、已存在和因撤回跳过四项之和 |
+| `discovered`、`read`、`parsed` | 可选。同一范围、同一计量单位下发现、已读、已解析的条数，从左到右不得递增 |
+| `filtered`、`excluded`、`pending`、`failed`、`unavailable`、`truncated` | 可选。分别记录被过滤、按设置排除、待处理、失败、当前不可读、正文被截断的条数。不同阶段可能重叠，不要相加推算总数 |
+| `limits` | 可选。无重复的数组，仅接受 `source_cap`、`cloud_placeholder`、`pagination`、`unreadable`、`time_budget`、`partial`、`content_truncated` |
+
+所有计数使用小于 2⁵³ 的非负整数。未知项请省略，只有确认零条时才填 0。不要加路径、账号、原始标识、正文、错误信息或其他字段。重复键、未知字段、超出 65,536 个字符的摘要、来源不符或数目不平都会使本轮回执失效。正常退出且摘要为 `ok` 或 `success` 时可提供回执。正常退出但只完成一部分时请用 `degraded`，并在 `limits` 中加入 `partial`。超时、执行失败和测试夹具不能提供有效的实采回执。旧版没有回执的同步仍可运行。
+
+SDK 在发送到本机的事件批次中使用本轮宿主下发的临时标记。同进程 Hub 在提交成功后独立累计接收结果。只有实际接收了事件且两边计数相符才标记 `matched`，不一致标记 `mismatch` 并拒收该回执。零提交、未回传标记或接收端在另一进程时标记 `unobserved`。这些状态由宿主生成，插件不能自行确认。请勿记录或转发临时标记。
+
+本机所有者可以查看最近 48 小时内最后一次适用的同步回执。宿主在 `last_syncs` 保存这份记录，普通动作、健康列表及权限检查不展示或刷新它。停用和隐私暂停期间不提供回执，重装、版本或配置变化后需重新同步。出现限制时，`gap_since_ms` 是宿主在最近 48 小时内首次看到本轮连续同类信号的时间。范围、动作或信号变化后单独计时。该时间不能确定实际中断起点。一次回执只能说明该轮的处理情况，判断上游覆盖率还需要独立的来源清单。
+
+### 上游独立清单
+
+对账程序应单独读取已授权的上游快照。SDK 提供纯函数 `build_capture_reference`。来源、采集器与闭区间必须和[本机完整性检查](context-integrity.md)完全相同。清单不随同步回执上传。示例假设独立快照有一个普通笔记。
+
+```python
+reference = build_capture_reference(
+    source="sample.notes", connector="sample-reader",
+    since_ms=start_ms, through_ms=finish_ms, snapshot_ms=snapshot_ms,
+    total=1, complete=True,
+    items=[dict(source_id=note_id, kind="note", t_start=modified_ms, body=text, title=title)],
+)
+```
+
+函数按来源、采集器、原生标识计算键，正文和标题仅以 SHA-256 摘要进入清单。版本化记录还要提供相同的 `version`。对 `excluded`、`withdrawn`、`expired` 项只传入 `source_id` 和 `state`。如果只能遍历样本，保留默认 `complete=False`，不要把插件已提交的条数或本地数据库条数当作来源总量。

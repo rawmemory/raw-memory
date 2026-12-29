@@ -5,7 +5,7 @@
   "icon": "doc",
   "id": "rawmemory-connector-obsidian",
   "license": "MIT",
-  "max_body_chars": 120000,
+  "max_body_chars": 2097152,
   "platforms": [
     "darwin",
     "linux",

@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
-from . import __version__
+from . import __version__, delivery_witness
 from .agent_pause import paused, paused_result
 from .atomic_io import atomic_write_text, read_json_dict_safe, read_regular_bytes_bounded
 from .browser_ingest import (
@@ -906,7 +906,10 @@ def create_app(
         binding = undo_binding(origin, request.headers.get("x-rawmemory-revoke-token"))
         legacy_origin = legacy_undo_origin(request.headers, _load_extension_pairing) if role == "extension" else ""
         if not legacy_origin:
-            return store.ingest_batch(validated, _browser_undo=binding)
+            result = store.ingest_batch(validated, _browser_undo=binding)
+            delivery_witness.record_batch(request.headers.get(delivery_witness.HEADER), store.data_dir,
+                                          validated, result)
+            return result
         created: list[tuple[str, str]] = []
         try:
             return store.ingest_batch(validated, _legacy_created=created)

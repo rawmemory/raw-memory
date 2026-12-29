@@ -34,6 +34,9 @@ FTS_CHUNK_SIZE = 1200
 FTS_CHUNK_OVERLAP = 160
 MAX_FTS_CHUNKS_PER_EVENT = 48
 MAX_BLOB_FTS_CHUNKS = 512
+# Adapt the window width only for documents that exhaust the natural splits.
+# Preserve the row budget and bound tokenizer work separately from blob storage.
+MAX_ADAPTIVE_FTS_CHARS = 2 * 1024 * 1024
 MAX_BLOB_BYTES = 32 * 1024 * 1024  # 32 MiB hard cap on blob read/verify/write
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 _DARWIN_SYSTEM_SYMLINK_DIRS: frozenset[Path] = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})
@@ -112,6 +115,21 @@ def chunk_text_with_offsets(
             break
         next_start = max(start + 1, end - overlap)
         start = next_start
+    if (chunk_size == FTS_CHUNK_SIZE and overlap == FTS_CHUNK_OVERLAP
+            and max_chunks == MAX_BLOB_FTS_CHUNKS and end < total):
+        # Keep the exact old offsets whenever they already cover the document.
+        # Even adversarial newline placement cannot exhaust this second pass.
+        limit = min(total, MAX_ADAPTIVE_FTS_CHARS)
+        stride = (limit - overlap + max_chunks - 1) // max_chunks
+        chunks.clear()
+        for start in range(0, limit, stride):
+            raw_piece = cleaned[start:min(start + stride + overlap, limit)]
+            piece = raw_piece.strip()
+            if piece:
+                offset = stripped_left + start + len(raw_piece) - len(raw_piece.lstrip())
+                chunks.append((offset, piece))
+            if start + stride + overlap >= limit:
+                break
     return chunks
 
 

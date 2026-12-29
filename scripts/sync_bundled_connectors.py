@@ -31,20 +31,32 @@ RECOVERY_INVENTORY = "f0c16781af527f6db7be68e081e1327a81dccb83a9516cc4b81dbd7ca4
 # upstream set includes it. Nothing under scripts/ is executed by the client.
 CALENDAR_PATCH = "lark-calendar-floating-dates.patch"
 CALENDAR_PATCH_SHA256 = "39e11a0c1a5a9417f403e1647f9a3b11ac7338e4e396cd566f580ed0c6bc5857"
+SDK_PATCH = "sdk-capture-receipt.patch"
+BACKPORTS = {
+    SDK_PATCH: "9870aa929dc425e08ff40f3af7ca0d629a02426a166ad95f4f91dffd5eff50dc",
+    "github-incremental.patch": "b47fbfb63edfe0d3c5ef81ba58c2f8e3c9bce42d474e7391a906306b64198455",
+    "github-capture-receipt.patch": "817cbe48ee836d866046f0d147e0ff3437e7bcb0f3213519522b7d6fe749a42b",
+    "obsidian-capture-receipt.patch": "b149cbeddfda8b39a9b42ed8fcb392fd85dde982615496f7aa68bd8df36d3b45",
+    "obsidian-full-body.patch": "84104f458d955322b5a393cbb0426457d793c6d92a3f1918119096ed4b2fc9d9",
+    CALENDAR_PATCH: CALENDAR_PATCH_SHA256,
+    "github-coverage.patch": "47922d42d02201aecdbab7831fdc261e602cd3e3ee0c67a39b508a8becce45b6",
+    "obsidian-coverage.patch": "1d1ef50fcb6925c71776b007c721511d79f883bc97f228666107043025e3edf0",
+}
 
 
-def _calendar_driver(data: bytes) -> str:
-    patch = ROOT / "scripts" / "connector_backports" / CALENDAR_PATCH
+def _apply_backport(data: bytes, name: str) -> str:
+    patch = ROOT / "scripts" / "connector_backports" / name
     if patch.resolve() != patch or not patch.is_file() or patch.stat().st_size > 65536:
-        raise ValueError("Unexpected calendar backport")
+        raise ValueError("Unexpected connector backport")
     delta = patch.read_bytes()
-    if _sha(delta) != CALENDAR_PATCH_SHA256:
-        raise ValueError("Unreviewed calendar backport")
-    # Strip the upstream a/plugins/<id>/scripts/ prefix in an isolated directory.
+    if _sha(delta) != BACKPORTS[name]:
+        raise ValueError("Unreviewed connector backport")
+    # Strip only the reviewed upstream directory prefix in an isolated directory.
+    target, strip = ("rm_plugin_sdk.py", "-p2") if name == SDK_PATCH else ("sync.py", "-p4")
     with tempfile.TemporaryDirectory() as work:
-        driver = Path(work) / "sync.py"
+        driver = Path(work) / target
         driver.write_bytes(data)
-        subprocess.run(["git", "apply", "--no-index", "-p4", "-"], input=delta, cwd=work, check=True)
+        subprocess.run(["git", "apply", "--no-index", strip, "-"], input=delta, cwd=work, check=True)
         return driver.read_text(encoding="utf-8")
 
 
@@ -164,7 +176,7 @@ def _driver(slug: str, data: bytes, recovery: dict[str, bytes]) -> bytes:
         text = _replace(text, 'ics_roots = [rt.data_dir / "inbox" / "calendar"]', "ics_roots = []")
         text = _replace(text, "if i and (root.is_symlink()", "if (root.is_symlink()")
     if slug == "lark-calendar":
-        text = _calendar_driver(data)
+        text = _apply_backport(data, CALENDAR_PATCH)
         # A user-selected list replaces the implicit primary calendar.
         text = _trim(
             text,
@@ -248,6 +260,13 @@ PluginRuntime = guarded_runtime(PluginRuntime, _read_regular, ConnectorPolicyErr
 
 def main() -> int:""",
     )
+    if slug in ("github", "obsidian"):
+        text = _apply_backport(text.encode(), f"{slug}-coverage.patch")
+        text = _apply_backport(text.encode(), f"{slug}-capture-receipt.patch")
+    if slug == "obsidian":
+        text = _apply_backport(text.encode(), "obsidian-full-body.patch")
+    if slug == "github":
+        text = _apply_backport(text.encode(), "github-incremental.patch")
     compile(text, slug, "exec")
     return text.encode()
 
@@ -318,6 +337,9 @@ def import_sources(source: Path, recovery_source: Path) -> dict[str, bytes]:
             ):
                 raise ValueError("Incompatible recovery manifest or SDK")
             m["version"] = RECOVERY_VERSION
+        if slug == "obsidian":
+            # Existing resident Markdown eligibility is capped at 2 MiB of input.
+            m["max_body_chars"] = 2 * 1024 * 1024
         files[f"{slug}.py.txt"] = _driver(slug, base[f"{directory}/scripts/sync.py"], recovery)
         # Do not import arbitrary actions, executables, capabilities, environment or paths.
         files[f"{slug}.json"] = _json(
@@ -343,12 +365,16 @@ def import_sources(source: Path, recovery_source: Path) -> dict[str, bytes]:
                 if key in m
             }
         )
+    # Preserve the base SDK parity checks above and its device-bound delivery runtime.
+    sdk = _apply_backport(files["rm_plugin_sdk.py.txt"], SDK_PATCH)
+    compile(sdk, SDK_PATCH, "exec")
+    files["rm_plugin_sdk.py.txt"] = sdk.encode()
     scope_source = (EVAL / "bundled_scope.py").read_bytes()
     lock = {
         "source": "https://github.com/BENZEMA216/rawmemory-connectors",
         "version": VERSION,
         "upstream_sha256": {k: _sha(v) for k, v in base.items()},
-        "backports": {CALENDAR_PATCH: CALENDAR_PATCH_SHA256},
+        "backports": BACKPORTS,
         "recovery_version": RECOVERY_VERSION,
         "recovery_sha256": {k: _sha(v) for k, v in recovery.items()},
         "files": {k: _sha(v) for k, v in files.items()},

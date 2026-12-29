@@ -1,0 +1,221 @@
+--- a/plugins/rawmemory-connector-github/scripts/sync.py
++++ b/plugins/rawmemory-connector-github/scripts/sync.py
+@@ -26,6 +26,7 @@
+ import threading
+ import time
+ from concurrent.futures import Future, ThreadPoolExecutor
++from datetime import datetime, timezone
+ from pathlib import Path
+ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+@@ -51,7 +52,7 @@
+ GH_SEARCH_MAX_CONCURRENCY = 1
+ GH_SECONDARY_RATE_LIMIT_BACKOFF_S = 1.0
+ GH_SECONDARY_RATE_LIMIT_JITTER_S = 0.5
+-_FEED_KEYS = frozenset({"prs", "reviewed_prs", "issues", "commits", "stars", "workflow_runs", "releases"})
++_FEED_KEYS = frozenset({"prs", "reviewed_prs", "issues", "commits", "repo_commits", "stars", "workflow_runs", "releases"})
+ CLOSED_STATES = frozenset({"closed", "merged"})
+ _GH_AUTH_ERROR_MARKERS = (
+     "gh auth login",
+@@ -953,6 +954,88 @@
+     return False
+
+
++COMMIT_PAGE_SIZE = 100
++COMMIT_WINDOW_MS = 30 * 86400000
++
++
++def _account_digest(rt: PluginRuntime) -> str:
++    rt.ensure_active()
++    rc, raw, _ = run_cmd_safe(["gh", "api", "user", "--jq", ".id"], timeout_s=8)
++    return sha256_text(raw.strip()) if rc == 0 and re.fullmatch(r"[1-9][0-9]{0,19}", raw.strip()) else ""
++
++
++def _commit_page(rt, repo, previous, project_map):
++    """Read one page from a fixed default-branch snapshot. Never follow response links."""
++    rt.ensure_active()
++    now = now_ms()
++    base = f"repos/{repo}/commits"
++    page = previous.get("page", 1)
++    if type(page) is not int or not 1 <= page <= 1000000:
++        return [], None, "invalid_cursor"
++    if page == 1:
++        # Resolve the head separately. Resuming by page against a moving branch
++        # would shift offsets and miss commits on a force push.
++        rc, raw, err = run_cmd_safe(["gh", "api", base + "?per_page=1", "--jq", ".[0].sha"], timeout_s=8)
++        if rc:
++            return [], None, _classify_gh_error(rc, err)[0]
++        head, since = raw.strip(), now - COMMIT_WINDOW_MS
++        if not re.fullmatch(r"[0-9a-f]{40}", head):
++            return [], None, "invalid_response"
++        if previous.get("complete") == sha256_text(head):
++            return [], previous, ""
++    else:
++        head, since = previous.get("head"), previous.get("since")
++        if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
++                or type(since) is not int or not 0 < since < now):
++            return [], None, "invalid_cursor"
++        # A stalled run must not grant access to an arbitrarily old history.
++        if since < now - COMMIT_WINDOW_MS - 86400000:
++            return _commit_page(rt, repo, {}, project_map)
++    start = datetime.fromtimestamp(since / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++    rt.ensure_active()
++    rows = _gh_json(["api", f"{base}?sha={head}&since={start}&per_page={COMMIT_PAGE_SIZE}&page={page}"])
++    if not isinstance(rows, list):
++        return [], None, rows
++    if len(rows) > COMMIT_PAGE_SIZE:
++        return [], None, "invalid_response"
++    seen = set()
++    scoped = []
++    for row in rows:
++        sha = row.get("sha")
++        commit = row.get("commit")
++        if (not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha) or sha in seen
++                or not isinstance(commit, dict) or not isinstance(commit.get("message"), str)
++                or not isinstance(commit.get("committer"), dict)):
++            return [], None, "invalid_response"
++        uri = f"https://api.github.com/{base}/{sha}"
++        if not isinstance(row.get("url"), str) or row["url"].casefold() != uri.casefold():
++            return [], None, "repo_mismatch"
++        actual = row["url"].split("/")[4:6]
++        timestamp = parse_iso_to_ms(commit["committer"].get("date"), 0)
++        if timestamp <= 0:
++            return [], None, "invalid_response"
++        seen.add(sha)
++        if not now - COMMIT_WINDOW_MS <= timestamp <= now:
++            continue
++        canonical = "/".join(actual)
++        scoped.append({
++            "sha": sha, "repository": {"full_name": canonical},
++            "commit": commit, "author": row.get("author"),
++            "url": f"https://github.com/{canonical}/commit/{sha}",
++        })
++    items = build_commit_events(rt, scoped, project_map=project_map)
++    if len(items) != len(scoped):
++        return [], None, "incomplete_rows"
++    if len(rows) == COMMIT_PAGE_SIZE:
++        fingerprint = sha256_text("".join(sorted(seen)))
++        if previous.get("fingerprint") == fingerprint:
++            return [], None, "repeated_page"
++        cursor = {"head": head, "since": since, "page": page + 1, "fingerprint": fingerprint}
++    else:
++        cursor = {"complete": sha256_text(head)}
++    return items, cursor, ""
++
++
+ from bundled_scope import guarded_runtime
+ from rm_plugin_sdk import ConnectorPolicyError, _read_regular
+
+@@ -1014,6 +1097,7 @@
+         max_repos = 8
+
+     configured_repos = parse_csv_list(cfg.get("repos"))
++    commit_repos = list(dict.fromkeys(repo.casefold() for repo in cfg["commit_repos"]))
+     want_workflows = cfg.get("sync_workflows") is True
+     want_releases = cfg.get("sync_releases") is True
+     raw_repos = cfg.get("repos")
+@@ -1105,7 +1189,7 @@
+             f"user/repos?per_page={max_repos}&sort=pushed&direction=desc&affiliation=owner,collaborator,organization_member",
+         ]
+
+-    if not queries and not (want_workflows or want_releases):
++    if not queries and not (want_workflows or want_releases or commit_repos):
+         rt.emit_summary(
+             status="not_configured",
+             ingest={"submitted": 0, "created": 0, "updated": 0, "existing": 0},
+@@ -1115,6 +1199,10 @@
+
+     expected = cfg.get("expected_user_id")
+     if not _check_account(rt, expected):
++        return 0
++    account = _account_digest(rt) if commit_repos else ""
++    if commit_repos and (not account or checkpoint.get("commit_account", account) != account):
++        rt.emit_summary(status="auth_required", notes=["github_verify_account"])
+         return 0
+     discovered_repos: List[str] = []
+     pushed_repos: List[Dict[str, Any]] = []
+@@ -1168,6 +1256,9 @@
+                 if repo_s:
+                     discovered_repos.append(repo_s)
+         elif name == "commits":
++            if len(rows) == limit:
++                # The personal feed is a recent sample, never a history proof.
++                notes.append("personal_commits_recent_limit")
+             evs = build_commit_events(rt, rows, project_map=pmap)
+             for ev in evs:
+                 repo_s = str((ev.get("context") or {}).get("repo") or "")
+@@ -1251,6 +1342,35 @@
+         if want_releases and repos_ready and "releases" not in failed_feeds:
+             healthy_feeds.add("releases")
+
++    # Repository history is separately approved. The personal @me query and
++    # workflow/release allowlist never authorize reading other authors.
++    history = {}
++    if commit_repos:
++        keys = [sha256_text(repo) for repo in commit_repos]
++        saved = checkpoint.get("commit_pages", {})
++        if not isinstance(saved, dict) or not all(isinstance(v, dict) for v in saved.values()):
++            rt.emit_summary(status="degraded", notes=["repo_commits_invalid_cursor"])
++            return 0
++        history = {key: saved.get(key, {}) for key in keys}
++        turn = checkpoint.get("commit_turn", 0)
++        index = turn % len(keys) if type(turn) is int and turn >= 0 else 0
++        key = keys[index]
++        page_events, cursor, problem = _commit_page(rt, commit_repos[index], history[key], pmap)
++        if problem:
++            notes.append("repo_commits_" + problem)
++            failed_feeds.add("repo_commits")
++        else:
++            # The same commit can arrive in the personal and repository feeds.
++            present = {ev["provenance"]["source_id"] for ev in events if ev["kind"] == "commit"}
++            added = [ev for ev in page_events if ev["provenance"]["source_id"] not in present]
++            events.extend(added)
++            counts["commits"] += len(added)
++            history[key] = cursor
++        if any("complete" not in state for state in history.values()):
++            notes.append("repo_commits_pending")
++        elif not problem:
++            healthy_feeds.add("repo_commits")
++
+     if not healthy_feeds and notes and all(n.endswith("_auth_required") for n in notes):
+         rt.emit_summary(
+             status="auth_required",
+@@ -1259,6 +1379,9 @@
+         )
+         return 0
+     # Account selection can change while the per-feed requests are in flight.
++    if commit_repos and _account_digest(rt) != account:
++        rt.emit_summary(status="auth_required", notes=["github_verify_account"])
++        return 0
+     if not _check_account(rt, expected):
+         return 0
+
+@@ -1291,6 +1414,13 @@
+                 for ev in submitted_events if ev["kind"] == "star"}
+         star_times = {k: v for k, v in star_times.items() if k in (known_stars or {}) or k in sent}
+     ingest = rt.post_events(submitted_events)
++    rt.ensure_active()
++    progress = {}
++    if commit_repos:
++        if page_after:
++            history[key] = saved.get(key, {})
++            healthy_feeds.discard("repo_commits")
++        progress = {"commit_pages": history, "commit_account": account, "commit_turn": (index + 1) % len(keys)}
+     sync_now = now_ms()
+     for feed in sorted(healthy_feeds - failed_feeds):
+         if feed in _FEED_KEYS and (not page_after or counts.get(feed, 0) == pre_truncation_counts.get(feed, 0)):
+@@ -1298,13 +1428,13 @@
+     rt.save_checkpoint(
+         {
+             "page_after": page_after,
++            **progress,
+             "last_sync_ms": checkpoint.get("last_sync_ms", 0) if notes or page_after else sync_now,
+             "feed_sync_ms": feed_sync_ms,
+             "counts": counts,
+             "star_times": dict(sorted(star_times.items(), key=lambda p: -p[1])[:1000]),
+         }
+     )
+-    # The CLI's bounded feeds have no verified total for all of the user's activity.
+     extra: Dict[str, Any] = {"counts": counts, "capture_health": {"fetched": len(events)}}
+     if truncated_count > 0:
+         extra["truncated_count"] = truncated_count

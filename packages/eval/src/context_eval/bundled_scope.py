@@ -32,6 +32,7 @@ PATHS = {
     "ics_dirs",
     "watch_paths",
     "vault_paths",
+    "download_vault_paths",
     "repo_paths",
     "mail_dirs",
     "manifest_dirs",
@@ -48,12 +49,14 @@ FIELDS = {
     "obsidian": [
         _items("vault_paths", "笔记库目录", "~/Notes/Work", required=True),
         _items("exclude_folders", "额外排除的文件夹", "Private"),
+        _items("download_vault_paths", "允许分批下载云端 Markdown 的已选库（可留空，每轮最多 3 篇）", "~/Notes/Work"),
     ],
     "github": [
         _switch("sync_prs", "我提交或评审的合并请求", True),
         _switch("sync_issues", "我创建的议题", True),
         _switch("sync_commits", "我提交的代码记录"),
         _switch("sync_stars", "我收藏的仓库"),
+        _items("commit_repos", "补采默认分支所有作者近 30 天的提交（最多 8 个仓库）", "owner/repo"),
         _items("repos", "额外读取工作流和发布记录的仓库", "owner/repo"),
     ],
     "filesystem": [
@@ -140,7 +143,7 @@ FIXED = {
 }
 ANY_OF = {
     "apple-calendar": ("use_apple_calendar_jxa", "include_reminders", "ics_dirs"),
-    "github": ("sync_prs", "sync_issues", "sync_commits", "sync_stars", "repos"),
+    "github": ("sync_prs", "sync_issues", "sync_commits", "sync_stars", "repos", "commit_repos"),
     "git-local": ("sync_commits", "sync_tags", "sync_worktrees"),
     "releases": ("manifest_dirs", "repos", "vercel_projects", "asc_apps"),
     "mail": ("mail_dirs", "enable_gmail_cli", "enable_gmail_api", "enable_lark_mail_cli"),
@@ -148,6 +151,7 @@ ANY_OF = {
     "lark-docs": ("sync_edited_docs", "sync_commented_docs", "sync_opened_docs", "wiki_space_ids"),
 }
 _PATTERNS = {
+    "commit_repos": r"[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9_][a-zA-Z0-9_.-]*",
     "allow_chat_ids": r"oc_[a-zA-Z0-9_-]+",
     "exclude_chat_ids": r"oc_[a-zA-Z0-9_-]+",
     "repos": r"[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9_][a-zA-Z0-9_.-]*",
@@ -204,10 +208,25 @@ def _directory(value: str, key: str, data_dir: Path) -> str:
             )
         ):
             raise ScopeError(key)
+        # The app-specific iCloud container is below Library. Only accept
+        # a named vault there, never its parent or arbitrary app containers.
+        library = home / "Library"
+        cloud = library / "Mobile Documents"
+        if library == path or library in path.parents:
+            marker = path / ".obsidian"
+            if (
+                key not in ("vault_paths", "download_vault_paths")
+                or not any(
+                    base in path.parents
+                    for base in (cloud / "iCloud~md~obsidian" / "Documents", cloud / "com~apple~CloudDocs")
+                )
+                or marker.is_symlink()
+                or not marker.is_dir()
+            ):
+                raise ScopeError(key)
         if any(
             p == path or p in path.parents
             for p in (
-                home / "Library",
                 Path("/System"),
                 Path("/Library"),
                 Path("/etc").resolve(),
@@ -264,6 +283,18 @@ def normalize_scope(slug: str, raw: dict[str, Any], data_dir: Path) -> dict:
         out[key] = value
     if slug in ANY_OF and not any(out[k] for k in ANY_OF[slug]):
         raise ScopeError(ANY_OF[slug][0])
+    if slug == "obsidian":
+        if not set(out["download_vault_paths"]) <= set(out["vault_paths"]):
+            raise ScopeError("download_vault_paths")
+        if not out["download_vault_paths"]:
+            del out["download_vault_paths"]
+    if slug == "github":
+        if len(out["commit_repos"]) > 8 or any(
+            repo.lower().endswith(".git") for repo in out["commit_repos"]
+        ):
+            raise ScopeError("commit_repos")
+        if not out["commit_repos"]:
+            del out["commit_repos"]
     if slug == "mail":
         if out["enable_gmail_api"] and out["enable_gmail_cli"]:
             raise ScopeError("enable_gmail_api")
@@ -296,7 +327,10 @@ def runtime_options(slug: str, approved: dict, defaults: dict) -> dict:
             set(defaults.get("exclude_folders", [])) | set(approved["exclude_folders"])
         )
     if slug == "github":
+        cfg["commit_repos"] = approved.get("commit_repos", [])
         cfg.update(sync_workflows=bool(cfg["repos"]), sync_releases=bool(cfg["repos"]))
+    if slug == "obsidian":
+        cfg["download_vault_paths"] = approved.get("download_vault_paths", [])
     if slug == "mail":
         cfg.update(
             enable_gmail_api=approved.get("enable_gmail_api") is True,
@@ -360,8 +394,13 @@ def guarded_runtime(base, read_regular, error):
                 _require_enabled(read_regular, self.data_dir, self.plugin_id, self.source_namespace)
                 raw = _controls(read_regular, self.config_path)
                 required = {f["key"] for f in FIELDS[slug]}
-                if slug == "mail" and "enable_gmail_api" not in raw:
-                    required.remove("enable_gmail_api")
+                optional = {
+                    "mail": "enable_gmail_api",
+                    "obsidian": "download_vault_paths",
+                    "github": "commit_repos",
+                }.get(slug)
+                if optional and optional not in raw:
+                    required.remove(optional)
                 if set(raw) != required:
                     raise ScopeError("config")
                 checked = normalize_scope(slug, raw, self.data_dir)

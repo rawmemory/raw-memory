@@ -259,3 +259,61 @@ def test_raw_chunks_fts_privacy_cascade_delete_backfill_and_rebuild(tmp_path: Pa
         assert store.search_context("银杏叶七号", agent=True)["raw_matches"] == []
     finally:
         store.close()
+
+
+def test_wide_chunks_keep_the_full_document_within_the_row_budget():
+    from context_hub.blob_store import MAX_ADAPTIVE_FTS_CHARS, MAX_BLOB_FTS_CHUNKS
+
+    for text in ("X" * MAX_ADAPTIVE_FTS_CHARS, ("abc " * 151 + "\n\n") * 1800):
+        pairs = chunk_text_with_offsets(text)
+        assert 1 < len(pairs) <= MAX_BLOB_FTS_CHUNKS
+        through = 0
+        for offset, piece in pairs:
+            assert not text[through:offset].strip()
+            assert text.startswith(piece, offset)
+            through = offset + len(piece)
+        assert through == len(text.rstrip())
+    assert len(chunk_text_with_offsets("x" * 5000, max_chunks=2)) == 2
+
+
+def test_full_note_at_same_mtime_survives_late_retry_and_tail_is_searchable(tmp_path):
+    import asyncio
+    from contextlib import closing
+
+    from context_hub.blob_store import MAX_BLOB_FTS_CHUNKS
+
+    marker = "CanyonSaffron"
+    body = ("filler letter " * 51000) + "The final invoice belongs to " + marker
+    suffix = "\n...[truncated]"
+    short = body[:120000-len(suffix)] + suffix
+
+    def note(text, tier="shareable"):
+        payload = _long_doc_event("ev_retry", title="Ledger", text=text, privacy=tier).model_dump()
+        payload["context"] = {"char_len": len(body)}
+        return payload
+
+    with closing(HubStore(tmp_path)) as hub:
+        assert hub.ingest_event(note(short))["status"] == "created"
+        assert not hub.search_context(marker, agent=True)["raw_matches"]
+        assert hub.ingest_event(note(body))["status"] == "updated"
+        assert hub.ingest_event(note(short))["status"] == "existing"
+        with hub._tx(False) as db:
+            rows = db.execute("SELECT COUNT(*) FROM raw_chunks_fts WHERE raw_id='ev_retry'").fetchone()[0]
+            assert 1 < rows <= MAX_BLOB_FTS_CHUNKS
+        assert hub.list_raw(q=marker)[0]["id"] == "ev_retry"
+        pack = hub.get_context_pack(query=marker, max_tokens=1200, agent=True)
+        hit, = pack["raw_evidence"]
+        assert hit["offset"] > 700000 and marker in hit["snippet"]
+        assert body.startswith(hit["snippet"], hit["offset"])
+
+        async def expand_tail():
+            server = build_mcp_server(hub, profile="compact")
+            _, result = await server.call_tool("expand_evidence", {
+                "id": "ev_retry", "offset": hit["offset"], "limit": 600,
+            })
+            return result
+
+        assert marker in str(asyncio.run(expand_tail()))
+        assert hub.ingest_event(note(short, "local_only"))["status"] == "updated"
+        assert hub.get_raw("ev_retry")["body_char_len"] == len(body)
+        assert not hub.list_raw(q=marker, agent=True)

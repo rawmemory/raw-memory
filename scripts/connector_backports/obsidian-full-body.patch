@@ -1,0 +1,146 @@
+--- a/plugins/rawmemory-connector-obsidian/scripts/sync.py
++++ b/plugins/rawmemory-connector-obsidian/scripts/sync.py
+@@ -46,8 +46,11 @@
+ PARSER_VERSION = 3
+ MAX_CHECKPOINT_ENTRIES = 50000
+ MAX_INVENTORY_FILES = 50000
+ IDLE_VERIFY_SLICE = 16
++LEGACY_BODY_CHARS = 120000
++# Stop before reading the next note, allowing one bounded event past this watermark.
++STAGED_PAYLOAD_BYTES = 8 * 1024 * 1024
+ DEFAULT_SCAN_TIMEOUT_S = 8.0
+ MIN_SCAN_TIMEOUT_S = 1.0
+ MAX_SCAN_TIMEOUT_S = 30.0
+
+@@ -824,16 +827,24 @@
+     seen_mtimes: Dict[str, int] = dict(ckpt.get("seen_mtimes") or {}) if isinstance(ckpt.get("seen_mtimes"), dict) else {}
+     seen_sizes: Dict[str, int] = dict(ckpt.get("seen_sizes") or {}) if isinstance(ckpt.get("seen_sizes"), dict) else {}
+     seen_hashes: Dict[str, str] = dict(ckpt.get("seen_hashes") or {}) if isinstance(ckpt.get("seen_hashes"), dict) else {}
+     seen_skipped: Dict[str, int] = dict(ckpt.get("seen_skipped") or {}) if isinstance(ckpt.get("seen_skipped"), dict) else {}
++    # The old checkpoint can prove a file was seen but not that its tail was saved.
++    # Leave unselected, inaccessible and unacknowledged entries eligible on a later run.
++    checked = ckpt.get("full_body_checked", [])
++    if not isinstance(checked, list) or any(not isinstance(k, str) for k in checked):
++        raise RuntimeError("Invalid full body checkpoint")
++    full_body_checked = set(checked)
+     if not rt.is_fixture_mode and ckpt.get("parser_version") != PARSER_VERSION:
+         # Re-evaluate notes once on parser/metadata upgrade without duplicating unchanged hashes.
+         seen_mtimes.clear()
+         seen_sizes.clear()
+         seen_skipped.clear()
++        full_body_checked.clear()
+
+     identities: Dict[Path, str] = {}
+     dirty_candidates: List[Tuple[int, int, str, Path, str, str]] = []
++    recheck_candidates = []
+     verify_candidates: List[Tuple[int, int, str, Path, str, str]] = []
+     verify_pages: Dict[Path, Tuple[str, int, int, int]] = {}
+     notes_msg: List[str] = []
+     degraded = False
+@@ -932,9 +943,14 @@
+                     and sid in seen_hashes
+                     and (sid not in seen_sizes or seen_sizes.get(sid) == size)
+                 )
+                 is_known_skipped = seen_skipped.get(sid) == mtime_ns
+-                if is_known_valid or is_known_skipped:
++                if (is_known_valid and not is_known_skipped and size > LEGACY_BODY_CHARS
++                        and sid not in full_body_checked):
++                    # Byte length is only a cheap upper bound. Compare the full normalized
++                    # hash before posting, so large multibyte files are not replayed.
++                    recheck_candidates.append((mtime_ns, size, vname, vdir, rel, sid))
++                elif is_known_valid or is_known_skipped:
+                     unchanged_rows.append((mtime_ns, size, rel, sid))
+                 else:
+                     dirty_candidates.append((mtime_ns, size, vname, vdir, rel, sid))
+
+@@ -949,8 +965,9 @@
+                     verify_candidates.append((mtime_ns, size, vname, vdir, rel, sid))
+             else:
+                 offsets[key] = 0
+
++        dirty_candidates.extend(recheck_candidates)
+         notes_msg.append(
+             f"vaults_ok={ok_vaults}, vaults_skipped={skipped_vaults}, "
+             f"total_discovered={total_inventory}, dirty_candidates={len(dirty_candidates)}"
+             + (f", dataless_skipped={total_dataless}" if total_dataless > 0 else "")
+@@ -958,15 +975,16 @@
+         if total_dataless:
+             notes_msg.append(f"icloud_dataless_only_vaults={dataless_only_vaults}")
+
+     events: List[Dict[str, Any]] = []
++    staged_bytes = 0
+     skipped_unchanged = 0
+     skipped_empty = 0
+     verify_consumed: Dict[Path, int] = {}
+
+     # Always process Priority 1 (new / modified / unindexed) candidates first
+     for mtime_ns, size, vname, vdir, rel, sid in dirty_candidates:
+-        if len(events) >= max_files:
++        if len(events) >= max_files or staged_bytes >= STAGED_PAYLOAD_BYTES:
+             degraded = True
+             limits.append("pagination")
+             notes_msg.append("vault_delivery_pending")
+             break
+@@ -987,15 +1005,20 @@
+             if not rt.is_fixture_mode:
+                 seen_skipped[sid] = mtime_ns
+             continue
+         ev_hash = str((ev.get("provenance") or {}).get("content_hash") or "")
++        if size > LEGACY_BODY_CHARS and rt.max_body_chars >= 2 * 1024 * 1024:
++            full_body_checked.add(sid)
++        else:
++            full_body_checked.discard(sid)
+         if not rt.is_fixture_mode and ev_hash and seen_hashes.get(sid) == ev_hash:
+             seen_mtimes[sid] = mtime_ns
+             seen_sizes[sid] = size
+             seen_skipped.pop(sid, None)
+             skipped_unchanged += 1
+             continue
+         events.append(ev)
++        staged_bytes += len(json.dumps(ev, ensure_ascii=False).encode("utf-8"))
+         seen_mtimes[sid] = mtime_ns
+         seen_sizes[sid] = size
+         seen_skipped.pop(sid, None)
+         if ev_hash:
+@@ -1003,9 +1026,10 @@
+
+     # Only run lightweight Priority 2 rolling hash verification when we still have budget & time
+     if not rt.is_fixture_mode and len(events) < max_files and not dirty_candidates:
+         for mtime_ns, size, vname, vdir, rel, sid in verify_candidates:
+-            if len(events) >= min(max_files, IDLE_VERIFY_SLICE) or time.monotonic() - t0 > verify_budget_s:
++            if (len(events) >= min(max_files, IDLE_VERIFY_SLICE)
++                    or staged_bytes >= STAGED_PAYLOAD_BYTES or time.monotonic() - t0 > verify_budget_s):
+                 break
+             verify_consumed[vdir] = verify_consumed.get(vdir, 0) + 1
+             identity = identities.get(vdir, vname)
+             mtime = mtime_ns / 1_000_000_000.0
+@@ -1018,14 +1042,19 @@
+                 seen_skipped[sid] = mtime_ns
+                 skipped_empty += 1
+                 continue
+             ev_hash = str((ev.get("provenance") or {}).get("content_hash") or "")
++            if size > LEGACY_BODY_CHARS and rt.max_body_chars >= 2 * 1024 * 1024:
++                full_body_checked.add(sid)
++            else:
++                full_body_checked.discard(sid)
+             if ev_hash and seen_hashes.get(sid) == ev_hash:
+                 # A checkpoint alone cannot prove delivery after a Hub rebuild.
+                 # Reconcile the small rolling slice via idempotent Hub ingest.
+                 # The Hub honors tombstones and existing audience restrictions.
+                 verified += 1
+             events.append(ev)
++            staged_bytes += len(json.dumps(ev, ensure_ascii=False).encode("utf-8"))
+             seen_mtimes[sid] = mtime_ns
+             seen_sizes[sid] = size
+             seen_skipped.pop(sid, None)
+             if ev_hash:
+@@ -1060,8 +1089,9 @@
+                 "seen_mtimes": seen_mtimes,
+                 "seen_sizes": seen_sizes,
+                 "seen_hashes": seen_hashes,
+                 "seen_skipped": seen_skipped,
++                "full_body_checked": sorted(full_body_checked.intersection(seen_hashes)),
+                 "parser_version": PARSER_VERSION,
+                 "offsets": offsets,
+                 "bindings": bindings,
+                 "next_vault": turn,

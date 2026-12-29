@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import shutil
+import subprocess
 import sys
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 from fastapi import APIRouter, FastAPI
@@ -129,7 +132,16 @@ def test_recovery_sources_do_not_expand_the_catalog_or_replace_the_delivery_sdk(
     assert set(versions) == set(lock["packages"]) == set(scope.FIELDS)
     assert {slug for slug, version in versions.items() if version == "0.3.4"} == changed
     assert lock["recovery_version"] == "0.3.4"
-    assert lock["files"]["rm_plugin_sdk.py.txt"] == lock["upstream_sha256"]["sdk/rm_plugin_sdk.py"]
+    # Removing exactly the pinned receipt additions restores the reviewed delivery SDK.
+    sdk = manager.root.parent / "rm_plugin_sdk.py"
+    sdk.write_bytes(bundles._asset("rm_plugin_sdk.py.txt", lock))
+    name = "sdk-capture-receipt.patch"
+    patch = (Path(__file__).resolve().parents[1] / "scripts" / "connector_backports" / name).read_bytes()
+    assert hashlib.sha256(patch).hexdigest() == lock["backports"][name]
+    subprocess.run(
+        ["git", "apply", "--no-index", "--reverse", "-p2", "-"], cwd=sdk.parent, input=patch, check=True
+    )
+    assert hashlib.sha256(sdk.read_bytes()).hexdigest() == lock["upstream_sha256"]["sdk/rm_plugin_sdk.py"]
     assert set(lock["recovery_sha256"]) == {
         "LICENSE",
         "release-set.json",
@@ -627,3 +639,46 @@ def test_in_flight_action_rechecks_builtin_permission(manager, files):
     set_builtin_module_config(manager.root, "notes.obsidian", enabled=False)
     with pytest.raises(PermissionError, match="privacy_review_required"):
         action.ensure_active()
+
+
+def test_explicit_recovery_scopes_do_not_reinterpret_legacy_selection(manager, files):
+    legacy = {"sync_prs": True, "sync_issues": True, "sync_stars": False,
+              "sync_commits": True, "repos": ["Sample/CI"]}
+    assert scope.normalize_scope("github", legacy, manager.root) == legacy
+    assert scope.runtime_options("github", legacy, {"commit_repos": ["unapproved/all"]})["commit_repos"] == []
+    for bad in (["../all"], ["Sample/Other.git"], ["owner/r?arg=x"], [f"r/{i}" for i in range(9)]):
+        with pytest.raises(scope.ScopeError):
+            scope.normalize_scope("github", {"commit_repos": bad}, manager.root)
+    selected = files / "Selected"
+    extra = files / "Unselected"
+    selected.mkdir()
+    extra.mkdir()
+    obsidian = {"vault_paths": [str(selected)], "exclude_folders": []}
+    assert scope.normalize_scope("obsidian", obsidian, manager.root) == obsidian
+    assert scope.runtime_options("obsidian", obsidian, {"download_vault_paths": [str(selected)]})["download_vault_paths"] == []
+    pid = scope.PREFIX + "obsidian"
+    bundles.connect_bundled(manager, pid, obsidian)
+    with pytest.raises(scope.ScopeError):
+        manager.save_config(pid, {"download_vault_paths": [str(extra)]})
+    manager.save_config(pid, {"download_vault_paths": [str(selected)]})
+    flight = _runtime(manager, pid)
+    flight.ensure_active()
+    manager.save_config(pid, {"download_vault_paths": []})
+    with pytest.raises(PermissionError, match="privacy_review_required"):
+        flight.ensure_active()
+
+
+def test_cloud_vault_under_library_needs_a_specific_folder_and_local_marker(manager, monkeypatch):
+    home = manager.root.parent / "home"
+    monkeypatch.setenv("HOME", str(home))
+    parent = home / "Library" / "Mobile Documents" / "iCloud~md~obsidian" / "Documents"
+    vault = parent / "Chosen"
+    vault.mkdir(parents=True)
+    for path in (home / "Library", parent, vault):
+        with pytest.raises(scope.ScopeError):
+            scope.normalize_scope("obsidian", {"vault_paths": [str(path)]}, manager.root)
+    (vault / ".obsidian").mkdir()
+    result = scope.normalize_scope("obsidian", {"vault_paths": [str(vault)]}, manager.root)
+    assert result["vault_paths"] == [str(vault.resolve())]
+    with pytest.raises(scope.ScopeError):
+        scope.normalize_scope("filesystem", {"watch_paths": [str(vault)]}, manager.root)

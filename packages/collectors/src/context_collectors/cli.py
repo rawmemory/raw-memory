@@ -1176,6 +1176,18 @@ def main(argv: list[str] | None = None) -> int:
     audit_p.add_argument("--settle-minutes", type=int, default=10)
     audit_p.add_argument("--provider", choices=PROVIDERS, help="One local ai_chat provider (default: codex)")
 
+    integrity_p = sub.add_parser("integrity", help="Audit one source, its local ledger and index without syncing",
+                                 allow_abbrev=False)
+    repair_p = sub.add_parser("repair-fts", help="Preview or confirm a targeted local search index repair",
+                              allow_abbrev=False)
+    for option in (integrity_p, repair_p):
+        option.add_argument("--source", required=True)
+        option.add_argument("--connector", required=True)
+        option.add_argument("--since-ms", required=True, type=int)
+        option.add_argument("--through-ms", required=True, type=int)
+    repair_p.add_argument("--confirm", help="Digest of a previously reviewed preview for the same local data")
+    integrity_p.add_argument("--reference", type=Path, help="Independent capture-reference-v1 file")
+
     doc_p = sub.add_parser("doctor", help="Inspect local core channel availability & health without mutating state")
     doc_p.add_argument(
         "--collector",
@@ -1370,6 +1382,22 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(json.dumps(result, sort_keys=True))
         return 0
+
+    if args.command == "repair-fts":
+        from .capture_chain_repair import repair
+
+        if args.hub_url or args.workbench_url or args.token:
+            result = {"status": "local_only"}
+        else:
+            result = repair(resolved_data_dir, source=args.source, connector=args.connector, since_ms=args.since_ms,
+                            through_ms=args.through_ms, confirm=args.confirm)
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["status"] in {"clean", "preview", "repaired"} else 2
+
+    if args.command == "integrity":
+        from .capture_integrity import run
+
+        return run(args, resolved_data_dir)
 
     if args.command == "audit":
         from .capture_audit import compare_capture

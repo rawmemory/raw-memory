@@ -63,7 +63,7 @@ from context_collectors.clipcontext import ClipContextCollector
 from context_collectors.registry import get_channel_spec_by_source, list_channel_specs
 from context_collectors.runtime import DirectHubSink, HubCheckpointStore, run_collector
 from context_collectors.window import WindowFocusCollector
-from context_hub import browser_context
+from context_hub import browser_context, delivery_witness
 from context_hub.agent_pause import paused as agent_paused
 from context_hub.atomic_io import (
     atomic_write_json,
@@ -6565,6 +6565,8 @@ def build_channels_and_vault_router(
         }
         if len(event_ids) == 1:
             payload["event_id"] = event_ids[0]
+        delivery_witness.record_batch(request.headers.get(delivery_witness.HEADER), store.data_dir,
+                                      validated_events, counts)
         return payload
 
     @router.post("/api/v2/events/revoke")

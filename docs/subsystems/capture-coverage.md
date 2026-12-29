@@ -96,3 +96,47 @@
 | 撤回后旧设备又传一次怎么办？ | 本机接到撤回后，停止检索、展开及引用相关证据。旧副本重放不得恢复可见性。重连先核对撤回与权限，再处理积压记录。离线副本及外部 Agent 已收到的对话无法保证同步清除。 |
 
 接入验收可复用上述三段样本。额外检查同编号不同账号互不覆盖、写入中断不推进进度，以及撤回 43 后从另一设备重放仍不可读。采集缺口、用户主动排除和待下载原件分开统计。
+
+## 核对字段与上游清单
+
+```sh
+.venv/bin/python -IB scripts/audit_capture_coverage.py --source-dir "$HUB" \
+  --collector window,clipboard,browser --since-ms "$START_MS" --through-ms "$END_MS" \
+  --compare --fields
+
+.venv/bin/python -IB scripts/audit_capture_manifest.py --source-dir "$HUB" --manifest "$REFERENCE"
+```
+
+`--fields` 限于显式选择的渠道。它检查索引中已收到的记录，`independent_total` 始终为空，不能从中推出上游有多少条。即使访问历史相符，字段检查也不会给出全渠道成功。首次拒绝和连续拒绝的起点都限于当前窗口内有记录的时刻。没有焦点事件的时间段仍无法判断。
+
+- 窗口只看实际窗口标题和权限状态。应用名、自动生成的摘要、空标题不算可用标题。
+- 剪贴板列出最新复制时间和有文本长度的条数。文件更新时间、进程启动、旧队列排空都不足以证明新复制成功。验证恢复要让一条合法的新复制经过上游归档、检查点和入库。零样本不能推断丢失了几条。
+- 网页把同一设备、配置档、标签页、文档和访问的阅读进度与正文关联。按预览、直接快照、截断、间接来源、空正文、撤回、过期、无法核实分别计数。无正文按前台停留时长分组，达到 30 秒也可能是列表或未授权页面。历史访问、停留和字数估计都不能直接充当应采正文总数。无阅读进度的页面另列。
+
+### 独立清单约定
+
+每份 UTF-8 JSON 只覆盖一个 `source` 和一个 `connector`。在授权范围内由上游原始记录独立生成，禁止用 Hub 索引、采集器输出或同一解析器反推期望值。多账户的稳定 ID 应包含账号作用域。上游无法枚举全量、有分页遗漏、只取部分账号或仓库时，必须设 `complete=false`。对账器无法证明出具方的声明本身可信。清单和摘要也应仅保留在本机。
+
+下例展示如何从上游导出的一条合成记录生成可比项。时间均为毫秒，起止两端均包含。快照时间须覆盖截止时间且不晚于现在。最多 90 天、100,000 项、32 MiB。调用方应在导出前后确认权限和上游快照未发生变化。
+
+```python
+from hashlib import sha256
+import json
+
+source, connector = "example.sample", "reader"
+key = json.dumps([source, connector, "account-a/42"], ensure_ascii=False, separators=(",", ":"))
+reference = {
+    "schema": "capture-reference-v1", "source": source, "connector": connector,
+    "since_ms": 1700000000000, "through_ms": 1700000059999, "snapshot_ms": 1700000061000,
+    "complete": False, "total": 1,
+    "items": [{
+        "key": sha256(key.encode()).hexdigest(), "state": "expected",
+        "kind": "entry", "version": "v1", "t_start": 1700000010000,
+        "body_sha256": sha256("synthetic fixture".encode()).hexdigest()
+    }]
+}
+```
+
+- `total` 表示来源声明的清单总项数，包含排除、撤回、过期。按约定生成标准化正文或标题，在入库前独立计算 UTF-8 字节摘要。可同时提供 `body_sha256`、`title_sha256`、`window_title_sha256`。至少提供一项。对话、复制、消息、转写片段和阅读正文必须校验正文，窗口必须校验窗口标题。索引有版本而清单没有提供 `version`，或仅提供标题却有未核实的正文时，保留为待复核。窗口的自动摘要除外。输出 `fields_requested` 表示实际要求的字段范围。
+- `excluded`、`withdrawn`、`expired` 项只提供 `key` 和 `state`。撤回要有删除记录或冷重建保留的删除凭据，过期要有对应期限。排除项只核对是否仍在本地有效索引中。该检查无法证明所有外部副本都被删除。
+- 退出 0 表示来源声明完整、有可核验样本、要求的字段均相符且没有未解释的差异。退出 1 表示需复核，含零样本、部分清单和重复标识。退出 2 表示检查不可用，含权限变化、格式错误或读取期间发生变化。输出只含状态、时间和计数。另用 `audit_raw_context.py` 核对原始归档到索引，注意该命令的结束时间不包含端点。

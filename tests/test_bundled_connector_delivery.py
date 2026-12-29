@@ -74,6 +74,8 @@ def _exercise(server, slug, config, *, warning=None):
     assert not (Path.home() / "calls.txt").exists()
     first = manager.run_action(pid, "sync", workbench_url=server.base_url)
     check(first)
+    received = manager.read_capture_receipt(pid, source=result["source_namespace"])
+    assert received.get("delivery_verification") == "matched", received
     assert first["created"] >= 1, first.get("notes")
     assert PRIVATE not in str(first)
     rows = server.store.list_raw(sources=[result["source_namespace"]], agent=True)
@@ -295,12 +297,58 @@ with patch.object(http.client, 'HTTPSConnection', Gmail):
         report = json.loads(proc.stdout)
         assert report["status"] == "ok" and report["ingest"]["created"] == created
         assert report["capture_health"]["fetched"] == report["capture_health"]["eligible"] == 1
+        assert report["capture_receipt"] == {
+            "schema": "capture-receipt-v1", "scope": "incremental",
+            "submitted": 1, "created": created, "updated": 0, "existing": 1 - created, "deleted_skipped": 0,
+        }
     assert all(
         event["privacy"]["tier"] == "local_only" and event["privacy"]["device_bound"]
         for event in sandbox.ingested_events
     )
     assert VISIBLE in str(sandbox.store.list_raw(sources=["email.local"]))
     assert not sandbox.store.list_raw(sources=["email.local"], agent=True)
+
+
+def test_personal_query_at_the_limit_is_a_sample_with_no_denominator(sandbox):
+    rows = [
+        {
+            "sha": f"{n:012x}" + "c" * 28,
+            "repository": {"nameWithOwner": "sample/docs"},
+            "commit": {"message": VISIBLE, "committer": {"date": datetime.now(UTC).isoformat()}},
+        }
+        for n in range(30)
+    ]
+    _command("gh", {"search commits": rows})
+    manager = PluginManager(sandbox.store.data_dir)
+    pid = PREFIX + "github"
+    connect_bundled(manager, pid, {"sync_prs": False, "sync_issues": False, "sync_commits": True})
+    folder = manager.plugins_dir / pid
+    env = build_sanitized_plugin_env(
+        data_dir=manager.root,
+        workbench_url=sandbox.base_url,
+        plugin_dir=folder,
+        config_path=manager.resolve_config_path(manager._load_manifest(folder)),
+        state_dir=manager.resolve_state_dir(pid),
+        plugin_device_bound=True,
+    )
+    proc = subprocess.run(
+        [sys.executable, "-IB", str(folder / "scripts/bundled_sync.py")],
+        env=env,
+        cwd=folder,
+        timeout=15,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert VISIBLE not in proc.stdout and "sample/docs" not in proc.stdout
+    report = json.loads(proc.stdout)
+    assert report["status"] == "degraded" and "personal_commits_recent_limit" in report["notes"]
+    assert report["capture_receipt"] == {
+        "schema": "capture-receipt-v1", "scope": "sample",
+        "limits": ["source_cap", "partial"], "parsed": 30,
+        "submitted": 30, "created": 30, "updated": 0, "existing": 0, "deleted_skipped": 0,
+    }
+    assert len(sandbox.ingested_events) == 30
 
 
 def test_github_only_requests_selected_activity(sandbox):
@@ -581,3 +629,283 @@ def test_bundled_calendar_floating_dates_keep_local_midnight(sandbox, monkeypatc
     assert rows["explicit"]["t_start"] == midnight - 8 * hour
     assert rows["explicit"]["t_end"] == midnight + 16 * hour
     assert rows["timed"]["t_start"] == instant
+
+
+def _history_cli():
+    """Serve cursor-sensitive REST responses without invoking gh or the network."""
+    script = Path.home() / "provider.py"
+    script.write_text(
+        """
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+home = Path.home()
+mode = (home / "mode").read_text()
+with (home / "calls.txt").open("a") as log:
+    print(" ".join(sys.argv[1:]), file=log)
+assert sys.argv[1] == "api"
+if sys.argv[2] == "user":
+    print("91" if mode == "switched" else "42")
+    exit()
+route = urlsplit(sys.argv[2])
+assert route.path in {"repos/sample/one/commits", "repos/sample/two/commits"}
+query = parse_qs(route.query)
+if query["per_page"] == ["1"]:
+    print(("a" if mode == "start" else "b") * 40)
+    exit()
+assert query["per_page"] == ["100"] and "since" in query
+page = int(query["page"][0])
+if mode in ("403", "429"):
+    print("HTTP " + mode + " IgnoredLobelia", file=sys.stderr)
+    exit(1)
+if mode == "invalid":
+    print("[{}]")
+    exit()
+if mode == "wrong":
+    base = "repos/other/private/commits"
+else:
+    base = route.path
+rows = []
+if page == 2 or mode == "repeat":
+    assert query["sha"] == ["a" * 40]
+start = 100 if page == 2 and mode != "repeat" else 0
+n = 100 if (mode in ("start", "repeat") and not start) else 1
+date = datetime.now(timezone.utc) - timedelta(days=4)
+for index in range(start, start+n):
+    if mode == "late":
+        index = 120
+    sha = f"{index:012x}" + "f" * 28
+    rows.append({"sha": sha, "url": "https://api.github.com/" + base + "/" + sha,
+                 "commit": {"message": "Example work item", "committer": {"date": date.isoformat()}}})
+print(json.dumps(rows))
+"""
+    )
+    cli = Path.home() / "bin" / "gh"
+    cli.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$HOME/provider.py\" \"$@\"\n")
+    cli.chmod(0o700)
+
+
+def _history_run(sandbox, repos):
+    _history_cli()
+    manager = PluginManager(sandbox.store.data_dir)
+    pid = PREFIX + "github"
+    connect_bundled(manager, pid, {"sync_prs": False, "sync_issues": False, "commit_repos": repos})
+    checkpoint = manager.plugin_state_root / pid / "checkpoint.json"
+
+    def run(mode):
+        (Path.home() / "mode").write_text(mode)
+        result = manager.run_action(pid, "sync", workbench_url=sandbox.base_url)
+        assert PRIVATE not in str(result)
+        assert PRIVATE not in str(manager._load_state())
+        state = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
+        for secret in [PRIVATE, "Example work item", "sample/one", "sample/two"]:
+            assert secret not in str(state)
+        return result, state
+
+    return run
+
+
+def test_github_resumes_fixed_snapshot_and_rechecks_late_pushes(sandbox, monkeypatch):
+    run = _history_run(sandbox, ["Sample/One"])
+    first, state = run("start")
+    assert first["status"] == "degraded" and "repo_commits_pending" in first["notes"]
+    assert first["created"] == 100
+    pages = state["commit_pages"]
+    assert next(iter(pages.values()))["page"] == 2
+    assert "repo_commits" not in state["feed_sync_ms"]
+    for mode in ("403", "429", "repeat", "invalid", "wrong", "switched"):
+        result, state = run(mode)
+        assert not result["ok"]
+        assert state["commit_pages"] == pages
+        assert len(sandbox.ingested_events) == 100
+    with monkeypatch.context() as scope:
+        scope.setattr(sandbox.store, "ingest_batch", lambda batch: {"created": 0})
+        receipt, state = run("resume")
+        assert not receipt["ok"]
+        assert state["commit_pages"] == pages
+    done, state = run("resume")
+    assert done["ok"] and done["created"] == 1
+    assert "repo_commits" in state["feed_sync_ms"]
+    late, state = run("late")
+    assert late["ok"] and late["created"] == 1
+    assert len({r["provenance"]["source_id"] for r in sandbox.ingested_events}) == 102
+    again, _ = run("late")
+    assert again["ok"] and again["created"] == 0
+    calls = (Path.home() / "calls.txt").read_text()
+    assert "search" not in calls and "releases" not in calls and "actions" not in calls
+
+
+def test_github_same_sha_in_two_repositories_is_two_events(sandbox):
+    run = _history_run(sandbox, ["sample/one", "sample/two"])
+    assert run("small")[0]["status"] == "degraded"
+    assert run("small")[0]["ok"]
+    assert len({r["provenance"]["source_id"] for r in sandbox.ingested_events}) == 2
+
+
+def test_obsidian_recheck_honors_exclusions_and_tombstones(sandbox):
+    vault = Path.home() / "Vault"
+    secret = vault / "Group" / "Private"
+    secret.mkdir(parents=True)
+    (secret / "Hidden.md").write_text(PRIVATE)
+    (vault / "Link.md").symlink_to(secret / "Hidden.md")
+    (vault / "Keep.md").write_text("# Example\n\nResident note for verification.")
+    pid = PREFIX + "obsidian"
+    manager = PluginManager(sandbox.store.data_dir)
+    connect_bundled(manager, pid, {"vault_paths": [str(vault)], "exclude_folders": ["group/private"]})
+    first = manager.run_action(pid, "sync", workbench_url=sandbox.base_url)
+    assert first["created"] == 1 and PRIVATE not in str(sandbox.ingested_events)
+    stored, = sandbox.store.list_raw()
+    sandbox.store.delete_raw(stored["id"])
+    result = manager.run_action(pid, "sync", workbench_url=sandbox.base_url)
+    assert result["ok"] and result["created"] == 0
+    assert len(sandbox.ingested_events) == 2 and not sandbox.store.list_raw()
+    assert sandbox.batch_results[-1]["deleted_skipped"] == 1
+
+
+def test_obsidian_opt_in_batches_and_resume_without_reading_placeholder_bodies(sandbox, monkeypatch, capsys):
+    """Exercise the installed entry point with synthetic FileProvider flags."""
+    import runpy
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    pid = PREFIX + "obsidian"
+    manager = PluginManager(sandbox.store.data_dir)
+    vault, other = Path.home() / "Owned", Path.home() / "Other"
+    private = vault / "Secret"
+    private.mkdir(parents=True)
+    other.mkdir()
+    connect_bundled(manager, pid, {"vault_paths": [str(vault), str(other)], "exclude_folders": ["secret"]})
+    folder = manager.plugins_dir / pid
+    state = manager.plugin_state_root / pid
+    monkeypatch.setenv("RAW_MEMORY_PLUGIN_DIR", str(folder))
+    monkeypatch.setenv("RAW_MEMORY_PLUGIN_STATE_DIR", str(state))
+    monkeypatch.setenv("RAW_MEMORY_PLUGIN_CONFIG", str(manager.resolve_config_path(manager._load_manifest(folder))))
+    monkeypatch.setenv("RAW_MEMORY_WORKBENCH_URL", sandbox.base_url)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "argv", ["sync"])
+    with patch.dict(sys.modules):
+        sys.modules.pop("rm_plugin_sdk", None)
+        sys.modules.pop("bundled_scope", None)
+        main = runpy.run_path(str(folder / "scripts" / "bundled_sync.py"))["main"]
+    module = main.__globals__
+    assert not module["is_cloud_dataless"](SimpleNamespace(st_blocks=0, st_size=42, st_flags=0))
+    assert module["is_cloud_dataless"](SimpleNamespace(st_flags=0x40000000))
+    cloud = [vault / f"Cloud-{i}.md" for i in range(4)]
+    for item in [*cloud, other / "Ignored.md", private / "Excluded.md"]:
+        item.write_text("# Cloud\n\nPending download sample.")
+    (vault / "Alias.md").symlink_to(private / "Excluded.md")
+    (vault / "Local.md").write_text("# Test\n\nA local note.")
+    pending = {p.stat().st_ino for p in Path.home().rglob("*.md") if p.name != "Local.md"}
+    module["is_cloud_dataless"] = lambda st: st.st_ino in pending
+    module["sys"] = SimpleNamespace(platform="darwin")
+    calls = []
+
+    def stub(cmd, timeout_s):
+        assert cmd[:2] == ["/usr/bin/brctl", "download"] and timeout_s <= 2
+        assert Path(cmd[-1]) in cloud
+        calls.append(Path(cmd[-1]))
+        return (1 if len(calls) == 1 else 0, PRIVATE, PRIVATE)
+
+    def scan(root, exclude, **kwargs):
+        data = module["scan_vault_inventory_direct"](root, exclude)
+        return data["files"], data, None
+
+    module["run_cmd_safe"] = stub
+    module["scan_vault_inventory_isolated"] = scan
+
+    def tick():
+        assert main() == 0
+        raw = capsys.readouterr().out.strip().splitlines()[-1]
+        assert PRIVATE not in raw and str(vault) not in raw
+        return json.loads(raw)
+
+    initial = tick()
+    assert initial["status"] == "degraded" and initial["ingest"]["created"] == 1
+    assert initial["dataless_skipped"] == 5 and not calls
+    assert initial["capture_receipt"] == {
+        "schema": "capture-receipt-v1", "scope": "incremental",
+        "limits": ["cloud_placeholder", "partial"], "discovered": 6,
+        "read": 1, "parsed": 1, "unavailable": 5, "filtered": 0, "failed": 0, "pending": 0,
+        "submitted": 1, "created": 1, "updated": 0, "existing": 0, "deleted_skipped": 0,
+    }
+    manager.save_config(pid, {"download_vault_paths": [str(vault)]})
+    fresh = tick()
+    assert fresh["download_requested"] == 2 and fresh["download_failed"] == 1
+    assert fresh["capture_receipt"]["unavailable"] == 5
+    assert len(calls) == 3
+    now = module["now_ms"]()
+    module["now_ms"] = lambda: now + 1800001
+    # Even after cooldown, a slow request cannot starve the remaining note.
+    checkpoint = json.loads((state / "checkpoint.json").read_text())
+    assert len(checkpoint["download_attempts"]) == 3
+    assert tick()["download_requested"] == 3
+    assert calls[3] not in calls[:3]
+    assert tick()["download_requested"] == 1
+    assert set(calls) == set(cloud)
+    assert tick()["download_requested"] == 0
+    pending.remove(cloud[0].stat().st_ino)
+    recovered = tick()
+    assert recovered["ingest"]["created"] == 1 and recovered["dataless_skipped"] == 4
+    assert recovered["capture_receipt"]["unavailable"] == 4
+    before = json.loads((state / "checkpoint.json").read_text())
+    assert len(before["seen_hashes"]) == 2
+    assert "Cloud-" not in str(before) and str(vault) not in str(before)
+    pending.add(cloud[0].stat().st_ino)
+    assert tick()["dataless_skipped"] == 5
+    after = json.loads((state / "checkpoint.json").read_text())
+    assert after["seen_hashes"] == before["seen_hashes"]
+    assert len(sandbox.store.list_raw()) == 2
+    local = vault / "Local.md"
+    mtime, size = local.stat().st_mtime_ns, local.stat().st_size
+    local.write_text("# Corrected\n\nChanged since scan, recheck later.")
+    with pytest.raises(OSError, match="note_not_stable"):
+        module["build_note_event"](None, 0, "sample", vault, "Local.md", expected=(mtime, size))
+
+
+def test_resident_note_upgrade_restores_only_clipped_content_and_keeps_tombstones(sandbox):
+    """Exercise the previous manifest cap, then the reviewed package on the same Hub."""
+    vault = Path.home() / "Vault"
+    vault.mkdir()
+    body = "# Oak\n\n" + "small forest " * 21000 + "CeruleanTundra"
+    (vault / "Oak.md").write_text(body)
+    (vault / "Elm.md").write_text(body + "Withdrawn")
+    (vault / "Pine.md").write_text("# Pine\n\nA brief local decision")
+    pid = PREFIX + "obsidian"
+    manager = PluginManager(sandbox.store.data_dir)
+    connect_bundled(manager, pid, {"vault_paths": [str(vault)]})
+    path = manager._plugin_dir(pid) / "manifest.json"
+    current = path.read_bytes()
+    assert json.loads(current)["max_body_chars"] == 2 * 1024 * 1024
+    path.write_text(json.dumps(dict(json.loads(current), max_body_chars=120000)))
+
+    def sync():
+        action = manager.run_action(pid, "sync", workbench_url=sandbox.base_url, timeout_s=40)
+        assert action["ok"], action.get("notes")
+        receipt = manager.read_capture_receipt(pid, source="notes.obsidian")
+        assert receipt["delivery_verification"] == "matched", receipt
+        return receipt["capture_receipt"]
+
+    assert sync()["truncated"] == 2
+    rows = {r["content"]["path"]: r["provenance"]["source_id"] for r in sandbox.ingested_events}
+    ids = {r["provenance"]["source_id"]: r["id"] for r in sandbox.store.list_raw()}
+    rid = ids[rows["Oak.md"]]
+    assert sandbox.store.get_raw_content(rid, offset=119980)["text"].endswith("...[truncated]")
+    sandbox.store.delete_raw(ids[rows["Elm.md"]])
+    checkpoint = manager.resolve_state_dir(pid) / "checkpoint.json"
+    prior = json.loads(checkpoint.read_bytes())
+    prior.pop("full_body_checked", None)
+    checkpoint.write_text(json.dumps(prior))
+    path.write_bytes(current)
+    report = sync()
+    assert report["submitted"] == 2 and report["updated"] == 1 and report["deleted_skipped"] == 1
+    assert "truncated" not in report
+    assert len(sandbox.store.list_raw()) == 2
+    for agent in (False, True):
+        page = sandbox.store.get_raw_content(rid, offset=270000, agent=agent)
+        assert page["storage"] == "blob" and page["text"] == body[270000:]
+        assert page["total_chars"] == len(body)
+    assert sync()["updated"] == 0
+    assert len(sandbox.store.list_raw()) == 2

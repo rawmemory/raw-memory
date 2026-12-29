@@ -62,7 +62,11 @@ from context_collectors.registry import (
     set_builtin_module_config as set_builtin_module_config,
 )
 from context_hub.atomic_io import atomic_write_json, ensure_valid_tempdir, read_json_dict_safe
+from context_hub.delivery_witness import observe_delivery
+from context_hub.dream_runner import is_capture_privacy_paused
 from context_hub.models import now_ms
+
+from . import plugin_receipts
 
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
 SOURCE_NS_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$")
@@ -1087,7 +1091,7 @@ class ConnectorManifest(BaseModel):
     separate_extension: bool = Field(default=False, strict=True)
     consumption_mode: Literal["narrative", "live_state", "hybrid"] = "narrative"
     default_ttl_hours: int | None = Field(default=None, ge=1, le=2160)
-    max_body_chars: int = Field(default=32768, ge=512, le=262144)
+    max_body_chars: int = Field(default=32768, ge=512, le=2 * 1024 * 1024)
     rate_cap_per_sync: int = Field(default=500, ge=10, le=10000)
     ui_views: list[
         Literal["im_threads", "social_feed", "article_reader", "other_feeds", "raw_stream", "status_only"]
@@ -1376,7 +1380,7 @@ def parse_action_stdout_report(stdout: str) -> dict[str, Any] | None:
             continue
         try:
             obj = json.loads(cand)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(obj, dict) and (
             "status" in obj or "ingest" in obj or "notes" in obj or "created" in obj or "error" in obj
@@ -1580,7 +1584,7 @@ class PluginManager:
             # must not move the delivery clock or clear a failure.
             for plugin_id, record in runs.items():
                 if isinstance(record, dict) and record.get("action") in DELIVERY_ACTION_IDS:
-                    syncs.setdefault(plugin_id, record)
+                    syncs.setdefault(plugin_id, plugin_receipts.without_capture(record))
             raw_desired = obj.get("daemon_desired")
             daemon_desired = (
                 {str(k): v for k, v in raw_desired.items() if isinstance(v, bool)}
@@ -1628,6 +1632,8 @@ class PluginManager:
                 overrides.pop(plugin_id, None)
             else:
                 overrides[plugin_id] = tier
+            if overrides != state["privacy_overrides"]:
+                self._invalidate_capture(state, plugin_id)
             state["privacy_overrides"] = overrides
             self._save_state(state)
         return self.get_plugin(plugin_id)
@@ -1696,7 +1702,7 @@ class PluginManager:
             return 0
         try:
             return max(0, int(value))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 0
 
     @staticmethod
@@ -1716,7 +1722,108 @@ class PluginManager:
             return True
         return rec_status == "interrupted"
 
-    def _record_last_run(self, plugin_id: str, record: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _invalidate_capture(state: dict, plugin_id: str) -> None:
+        sync = state["last_syncs"].get(plugin_id)
+        if isinstance(sync, dict) and "capture_revision" in sync:
+            state["last_syncs"][plugin_id] = {
+                **plugin_receipts.without_capture(sync), "capture_revision": "",
+            }
+
+    def _capture_context(
+        self, manifest: ConnectorManifest, state: dict[str, Any]
+    ) -> tuple[str, int, str]:
+        """Bind an observation to this installation, public policy and config revision.
+
+        File metadata detects scope edits without reading or hashing credentials.
+        Never migrate configs, make backups or probe a live source on this path.
+        """
+        pid, source = manifest.id, manifest.source_namespace
+        if is_capture_privacy_paused(self.root, read_only=True):
+            return "paused", 0, ""
+        if state.get("_corrupt") or self.plugins_dir.is_symlink() or self._plugin_dir(pid).is_symlink():
+            return "unknown", 0, ""
+        if self._capture_paused(manifest, state):
+            return "paused", 0, ""
+        if state["enabled"].get(pid) is not True:
+            return "disabled", 0, ""
+        override = state.get("privacy_overrides", {}).get(pid)
+        if override not in (None, "local_only", "redacted", "shareable"):
+            return "unknown", 0, ""
+        module = {}
+        if source in BUILTIN_OFFICIAL_NAMESPACES:
+            config, corrupt = load_builtin_modules_config(self.root, read_only=True)
+            if corrupt:
+                return "unknown", 0, ""
+            module = config["modules"].get(source, {})
+            if not is_builtin_module_enabled(self.root, source, read_only=True):
+                return "disabled", 0, ""
+            if manifest.default_device_bound and module.get("privacy_tier") not in (None, "shareable"):
+                return "paused", 0, ""
+        installed = state.get("meta", {}).get(pid, {}).get("installed_at_ms", 0)
+        if not plugin_receipts.count(installed):
+            return "unknown", 0, ""
+        if not installed:
+            # Some pre-versioned installations have no installation time.
+            # Expose their legacy status but never assign them a new receipt.
+            return "", 0, ""
+
+        def revision(path: Path) -> tuple[int, ...] | None:
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                return None
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("Invalid file type")
+            return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
+        parts = [
+            pid, source, manifest.version, installed, override, module,
+            revision(self._plugin_dir(pid) / "manifest.json"),
+            revision(self.resolve_config_path(manifest)),
+            revision(self.root / "privacy_pause.json"),
+        ]
+        return "", installed, hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+    def read_capture_receipt(
+        self, plugin_id: str, *, source: str, now: int | None = None
+    ) -> dict[str, Any]:
+        """Read only the owner's latest applicable delivery observation."""
+        try:
+            pdir = self._plugin_dir(plugin_id)
+            if self.plugins_dir.is_symlink() or pdir.is_symlink():
+                return {"status": "unknown"}
+            manifest = self._load_manifest(pdir)
+            if manifest.id != plugin_id or source != manifest.source_namespace:
+                return {"status": "unknown"}
+            state, corrupt = read_json_dict_safe(self.state_path, backup_invalid=False)
+            if corrupt or not state:
+                return {"status": "unknown"}
+            blocked, installed, stamp = self._capture_context(manifest, state)
+            if blocked:
+                return {"status": blocked}
+            run = state.get("last_syncs", {}).get(plugin_id)
+            if run is None:
+                old = state.get("last_runs", {}).get(plugin_id)
+                if not isinstance(old, dict) or old.get("action") not in DELIVERY_ACTION_IDS:
+                    return {"status": "no_run"}
+                run = plugin_receipts.without_capture(old)
+            if not isinstance(run, dict) or run.get("action") not in DELIVERY_ACTION_IDS:
+                return {"status": "unknown"}
+            if not stamp and "capture_receipt" in run:
+                return {"status": "stale"}
+            if not any(a.id == run["action"] for a in manifest.actions):
+                return {"status": "stale"}
+            return plugin_receipts.project(
+                run, revision=stamp, installed=installed, now=now_ms() if now is None else now,
+            )
+        except (OSError, AttributeError, KeyError, ValueError, TypeError, RecursionError):
+            return {"status": "unknown"}
+
+    def _record_last_run(
+        self, plugin_id: str, record: dict[str, Any], *,
+        capture: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         clean_record = dict(record)
         is_interrupted = self._is_graceful_sigterm_record(clean_record)
         rec_rc = clean_record.get("returncode")
@@ -1759,6 +1866,7 @@ class PluginManager:
                         }
                         if isinstance(rec_rc, int) and not isinstance(rec_rc, bool):
                             preserved["last_interrupted_returncode"] = rec_rc
+                        preserved = plugin_receipts.without_capture(preserved)
                         state.setdefault("last_runs", {})[plugin_id] = preserved
                         state["last_syncs"][plugin_id] = preserved
                         self._save_state(state)
@@ -1797,7 +1905,22 @@ class PluginManager:
                     "consecutive_degraded": consecutive_degraded,
                 }
                 state.setdefault("last_runs", {})[plugin_id] = enriched
-                state["last_syncs"][plugin_id] = enriched
+                sync = enriched
+                if capture:
+                    # A concurrent reinstall or change of scope invalidates
+                    # even a perfectly balanced acknowledgement.
+                    stamp = ""
+                    with contextlib.suppress(OSError, AttributeError, KeyError, ValueError, TypeError):
+                        manifest = self._load_manifest(self._plugin_dir(plugin_id))
+                        _, installed, stamp = self._capture_context(manifest, state)
+                    if stamp and stamp == capture["capture_revision"]:
+                        sync = plugin_receipts.with_gap(
+                            {**enriched, **capture}, previous,
+                            revision=stamp, installed=installed,
+                        )
+                    else:
+                        sync = {**enriched, "capture_revision": ""}
+                state["last_syncs"][plugin_id] = sync
                 self._save_state(state)
                 return enriched
             if is_interrupted:
@@ -2572,22 +2695,37 @@ class PluginManager:
                 passthrough_keys=manifest.env_passthrough,
             )
 
+            delivery = action_id in DELIVERY_ACTION_IDS
+            capture: dict[str, Any] = {}
+            if delivery and not corrupt:
+                # Legacy connectors can run without receipt support. A missing
+                # scope or an unreadable setting must never certify their run.
+                with contextlib.suppress(OSError, AttributeError, KeyError, ValueError, TypeError):
+                    _, _, stamp = self._capture_context(manifest, self._load_state(read_only=True))
+                    if stamp:
+                        capture["capture_revision"] = stamp
+            watch = (observe_delivery(self.root, manifest.source_namespace, manifest.id, env)
+                     if delivery else contextlib.nullcontext())
+            run_tag = None
             t0 = time.monotonic()
             try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(pdir),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s,
-                    env=env,
-                    check=False,
-                )
+                with watch as observed:
+                    run_tag = env.get("RAW_MEMORY_CAPTURE_RUN") if delivery else None
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(pdir),
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_s,
+                        env=env,
+                        check=False,
+                    )
             except subprocess.TimeoutExpired as exc:
                 dur_ms = int((time.monotonic() - t0) * 1000)
                 raw_out = exc.stdout if isinstance(exc.stdout, str) else ((exc.stdout or b"").decode("utf-8", errors="replace"))
                 raw_err = exc.stderr if isinstance(exc.stderr, str) else ((exc.stderr or b"").decode("utf-8", errors="replace"))
-                if private_output:
+                if (private_output or "capture_receipt" in raw_out
+                        or (run_tag and (run_tag in raw_out or run_tag in raw_err))):
                     raw_out = raw_err = ""
                 notes = [f"Action '{action_id}' timed out after {timeout_s:.0f}s"]
                 last_run = {
@@ -2603,7 +2741,7 @@ class PluginManager:
                     "duration_ms": dur_ms,
                     "trigger": trigger,
                 }
-                last_run = self._record_last_run(plugin_id, last_run)
+                last_run = self._record_last_run(plugin_id, last_run, capture=capture)
                 self._append_plugin_log(
                     plugin_id,
                     f"action={action_id} trigger={trigger} status=timeout rc=124 dur={dur_ms}ms note={notes[0]}",
@@ -2622,7 +2760,9 @@ class PluginManager:
                     "stdout": raw_out[-4000:],
                     "stderr": raw_err[-2000:],
                 }
-            except OSError as exc:
+            except (OSError, UnicodeError) as exc:
+                if isinstance(exc, UnicodeError) or (run_tag and run_tag in str(exc)):
+                    private_output = True
                 dur_ms = int((time.monotonic() - t0) * 1000)
                 notes = ["启动失败。请检查连接器配置。"] if private_output else [f"Failed to execute action '{action_id}': {exc}"]
                 last_run = {
@@ -2638,7 +2778,7 @@ class PluginManager:
                     "duration_ms": dur_ms,
                     "trigger": trigger,
                 }
-                last_run = self._record_last_run(plugin_id, last_run)
+                last_run = self._record_last_run(plugin_id, last_run, capture=capture)
                 self._append_plugin_log(
                     plugin_id,
                     f"action={action_id} trigger={trigger} status=exec_error rc=127 dur={dur_ms}ms err={notes[0]}",
@@ -2661,6 +2801,8 @@ class PluginManager:
             dur_ms = int((time.monotonic() - t0) * 1000)
             stdout_full = proc.stdout or ""
             stderr_full = proc.stderr or ""
+            if run_tag and (run_tag in stdout_full or run_tag in stderr_full):
+                private_output = True
             parsed = parse_action_stdout_report(stdout_full)
             parsed_status = str((parsed or {}).get("status") or "").strip().lower()
             ingest_raw = (parsed or {}).get("ingest")
@@ -2696,6 +2838,29 @@ class PluginManager:
                 notes.append(stderr_full.strip().splitlines()[-1][:300])
             if is_sigterm_interrupted and not notes:
                 notes.append("Interrupted by graceful shutdown (SIGTERM)")
+            # Validate before credential-bearing plugins lose all raw output.
+            # Never forward the JSON envelope, even when it failed validation.
+            if "capture_receipt" in (parsed or {}) or "capture_receipt" in stdout_full:
+                receipt = plugin_receipts.parse_receipt(
+                    stdout_full, plugin_id=plugin_id, source=manifest.source_namespace,
+                )
+                if receipt is None or proc.returncode != 0 or not capture or observed is None:
+                    if capture and proc.returncode == 0 and (ok or status == "degraded"):
+                        capture["capture_invalid"] = True
+                    private_output = True
+                else:
+                    verification = observed.result(receipt)
+                    capture["delivery_verification"] = verification
+                    if verification in ("matched", "unobserved"):
+                        capture.update(
+                            capture_receipt=receipt, submitted=receipt["submitted"],
+                            deleted_skipped=receipt["deleted_skipped"],
+                        )
+                    else:
+                        capture["capture_invalid"] = True
+                    stdout_full = stderr_full = ""
+                    ingest = {k: v for k, v in ingest.items()
+                              if k in (*plugin_receipts.TOTALS, "batches") and plugin_receipts.count(v)}
             if private_output:
                 # Generic plugins can accidentally print their config in errors, notes and subprocess output.
                 notes = []
@@ -2703,13 +2868,13 @@ class PluginManager:
                 if status not in NON_OK_ACTION_STATUSES and status not in {"ok", "success", "interrupted"}:
                     status = "ok" if ok else "error"
                 ingest = {k: v for k, v in ingest.items()
-                          if k in {"created", "existing", "updated", "deleted_skipped"} and isinstance(v, int)}
+                          if k in {"created", "existing", "updated", "deleted_skipped"} and plugin_receipts.count(v)}
                 parsed = {k: v for k, v in (parsed or {}).items()
-                          if k in {"created", "existing", "updated"} and isinstance(v, int)}
+                          if k in {"created", "existing", "updated"} and plugin_receipts.count(v)}
 
-            created = int(ingest.get("created") or (parsed or {}).get("created") or 0)
-            updated = int(ingest.get("updated") or (parsed or {}).get("updated") or 0)
-            existing = int(ingest.get("existing") or (parsed or {}).get("existing") or 0)
+            created = self._nonneg_int(ingest.get("created") or (parsed or {}).get("created"))
+            updated = self._nonneg_int(ingest.get("updated") or (parsed or {}).get("updated"))
+            existing = self._nonneg_int(ingest.get("existing") or (parsed or {}).get("existing"))
 
             last_run = {
                 "at_ms": now_ms(),
@@ -2727,7 +2892,7 @@ class PluginManager:
             metrics = capture_counters((parsed or {}).get("capture_health"))
             if metrics and action_id in DELIVERY_ACTION_IDS:
                 last_run["capture_health"] = metrics
-            last_run = self._record_last_run(plugin_id, last_run)
+            last_run = self._record_last_run(plugin_id, last_run, capture=capture)
 
             log_parts = [
                 f"action={action_id}",
@@ -3238,7 +3403,8 @@ class PluginManager:
             "config_migration_pending": migration_pending,
             "config": {} if migration_pending else _public_config(raw, config),
             "daemon_status": dstat,
-            "last_run": _public_run_summary(last_run) if sensitive else last_run,
+            "last_run": (_public_run_summary(last_run) if sensitive
+                         else plugin_receipts.without_capture(last_run)),
             "log_tail": log_tail,
             "counts": counts_map.get(manifest.source_namespace, {"total": 0, "shareable": 0, "local_only": 0}),
             "platform_supported": _platform_key() in manifest.platforms,
@@ -3374,7 +3540,8 @@ class PluginManager:
                 "installed_at_ms": installed_at_ms,
                 "sync_interval_seconds": manifest.sync_interval_seconds,
                 "daemon_status": dstat_fast,
-                "last_run": _public_run_summary(last_run) if _sensitive_keys(manifest.model_dump()) else last_run,
+                "last_run": (_public_run_summary(last_run) if _sensitive_keys(manifest.model_dump())
+                             else plugin_receipts.without_capture(last_run)),
             }
             if enabled and is_daemon_only and not daemon_running and not privacy_paused:
                 existing_dh = self._read_daemon_health_doc(manifest.id)
@@ -3459,6 +3626,7 @@ class PluginManager:
                     state["privacy_overrides"].pop(plugin_id, None)
                 state["enabled"][plugin_id] = bool(enabled)
                 if not enabled:
+                    self._invalidate_capture(state, plugin_id)
                     # Revert to manifest default upon future re-enable (auto_start=True resumes, auto_start=False stays off).
                     state.setdefault("daemon_desired", {}).pop(plugin_id, None)
                 self._save_state(state)

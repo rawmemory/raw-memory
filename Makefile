@@ -1,7 +1,7 @@
 # Raw Memory — Unified Engineering & Release Makefile (inspired by yetone/magpie)
 # Run from repo root: `make check-all`, `make test-ui`, `make app`, `make deploy-local`
 
-.PHONY: lint shell-check import-gate test test-ui guard check-all wheel app app-install deploy-local ext-test edge-test clean-dist
+.PHONY: check-integrity lint shell-check import-gate test test-ui guard check-all wheel app app-install deploy-local ext-test edge-test clean-dist
 
 WORKBENCH_JS := $(wildcard packages/eval/src/context_eval/workbench_assets/*.js)
 SIGN_IDENTITY ?= -
@@ -18,6 +18,14 @@ import-gate:
 
 test:
 	uv run pytest -q
+
+check-integrity:
+	uv run pytest -q tests/test_integrity_e2e.py tests/test_delivery_witness.py tests/test_fts_owner_cli.py \
+		tests/test_plugin_receipts.py tests/test_bundled_capture_receipt.py \
+		tests/test_bundled_connector_delivery.py tests/test_capture_chain.py \
+		tests/test_capture_chain_repair.py tests/test_raw_chunks_fts_and_snippets.py \
+		tests/test_capture_manifest.py tests/test_capture_to_agent_acceptance.py \
+		tests/test_capture_coverage.py tests/test_capture_audit.py
 
 guard:
 	uv run pytest tests/test_engineering_guards.py -q

@@ -12,7 +12,7 @@ from pathlib import Path
 from context_hub.cloud_files import safe_directory
 
 from . import capture_audit as audit
-from . import capture_bookmarks, capture_codex_files, capture_messages
+from . import capture_bookmarks, capture_codex_files, capture_fields, capture_messages
 from .browser import load_browser_config
 from .capture_browser_gaps import GAP_HINTS
 from .capture_conversations import (
@@ -298,12 +298,14 @@ def _selections(channels: Iterable[str], providers: Iterable[str], plugin_source
 def report(root: Path, channels: Iterable[str], *, providers: Iterable[str] = (),
            plugin_sources: Iterable[str] = (), compare: bool = False, daily: bool = False,
            im_archive: Path | None = None, bookmark_snapshot: bool = False,
-           since_ms: int, through_ms: int) -> dict:
+           since_ms: int, through_ms: int, fields: bool = False) -> dict:
     if (type(since_ms) is not int or type(through_ms) is not int
             or not 0 < since_ms <= through_ms <= time.time_ns() // 1_000_000
             or through_ms - since_ms > 90 * audit.DAY):
         raise ValueError
     selections = list(_selections(channels, providers, plugin_sources))
+    if fields and not (compare and any(c in capture_fields.CHANNELS for c, *_ in selections)):
+        raise ValueError
     if im_archive is not None and not (compare and any(channel == "im" for channel, *_ in selections)):
         raise ValueError
     if bookmark_snapshot and not (compare and any(channel == "browser" for channel, *_ in selections)):
@@ -350,6 +352,16 @@ def report(root: Path, channels: Iterable[str], *, providers: Iterable[str] = ()
                     row["status"] = "no_comparable_source"
                 else:
                     row["status"] = "index_only"
+                if fields and channel in capture_fields.CHANNELS:
+                    _check_selection(root, source)
+                    with audit._read_index(root) as db:
+                        db.execute("BEGIN")
+                        details = capture_fields.inspect(db, channel, since_ms, through_ms)
+                        if _inventory(db, channel, source, provider, since_ms, through_ms, daily) != snapshot:
+                            row["status"] = "archive_changed"
+                            continue
+                    _check_selection(root, source)
+                    row["field_receipts"] = details
                 row["indexed_events"] = snapshot
             except audit._Blocked:
                 row["status"] = "disabled_or_paused"
@@ -371,7 +383,7 @@ def report(root: Path, channels: Iterable[str], *, providers: Iterable[str] = ()
     statuses = {row["status"] for row in rows}
     if statuses == {"disabled_or_paused"}:
         return {**result, "status": "disabled_or_paused"}
-    if statuses <= {"observed_match"}:
+    if not fields and statuses <= {"observed_match"}:
         status = "observed_match"
     elif statuses <= {"index_only"}:
         status = "index_only"

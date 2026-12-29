@@ -3202,6 +3202,18 @@ class HubStore:
                 # verified status, a newly attached playback file or media tags.
                 metadata_changed = signal_changed = False
                 older_snapshot = False
+                # A delayed, length-capped note retry can follow a full edition
+                # at the same file mtime. Keep the full bytes, but still apply
+                # stricter access in the shared stale-delivery branch below.
+                truncation = "\n...[truncated]"
+                if (event["kind"] == existing["kind"] == "note"
+                        and event["t_start"] <= existing["t_start"]
+                        and len(truncation) < len(full_body) < (existing["body_char_len"] or 0)
+                        and full_body.endswith(truncation)
+                        and context.get("char_len") == existing["body_char_len"]):
+                    prior_body = self._resolve_full_body(existing)
+                    older_snapshot = (len(prior_body) == existing["body_char_len"]
+                                      and prior_body.startswith(full_body[:-len(truncation)]))
                 if mv3:
                     older_snapshot = browser_ingest.is_older_delivery(old_payload, event)
                     metadata_changed = not older_snapshot
@@ -5419,7 +5431,7 @@ class HubStore:
             return
         rows = conn.execute(
             """SELECT r.id, r.title, r.body_text, r.body_blob_sha256, r.project,
-                      (SELECT json_group_array(anchor) FROM event_anchors WHERE event_id = r.id) AS anchors
+                      json_extract(r.event_json, '$.anchors') AS anchors
                FROM json_each(?) x
                CROSS JOIN raw_events r ON r.id = x.value
                WHERE r.deleted = 0""",
@@ -5430,7 +5442,7 @@ class HubStore:
             full_body = self._resolve_full_body(row)
             if len(full_body) <= FTS_CHUNK_SIZE:
                 continue
-            anchors_list = json.loads(row["anchors"] or "[]")
+            anchors_list = current_anchors(json.loads(row["anchors"] or "[]"), row["project"])
             header = "\n".join(
                 [str(row["title"] or ""), str(row["project"] or ""), " ".join(anchors_list)]
             )
@@ -8193,18 +8205,13 @@ class HubStore:
                     str(row["id"]): row
                     for row in conn.execute(
                         f"""SELECT id, revision, title, project, body_text,
+                                   json_extract(event_json, '$.anchors') AS anchors,
                                    body_blob_sha256, privacy_tier, deleted
                             FROM raw_events
                             WHERE id IN ({ph})""",
                         batch_ids,
                     ).fetchall()
                 }
-                anchors_by_id: dict[str, list[str]] = defaultdict(list)
-                for arow in conn.execute(
-                    f"SELECT event_id, anchor FROM event_anchors WHERE event_id IN ({ph})",
-                    batch_ids,
-                ).fetchall():
-                    anchors_by_id[str(arow["event_id"])].append(str(arow["anchor"]))
 
             prepared: list[dict[str, Any]] = []
             for rid in batch_ids:
@@ -8225,7 +8232,7 @@ class HubStore:
                     )
                     continue
                 full_body = self._resolve_full_body(ev_row)
-                anchors = anchors_by_id.get(rid) or []
+                anchors = current_anchors(json.loads(ev_row["anchors"] or "[]"), ev_row["project"])
                 header = f"{str(ev_row['title'] or '')}\n{ev_row['project'] or ''}\n{' '.join(anchors)}"
                 canonical_rows = self._build_canonical_raw_fts_rows(rid, full_body, header=header)
                 prepared.append(

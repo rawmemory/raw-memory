@@ -231,9 +231,14 @@ def refresh_headers(
 
     eff_blobs = blobs if blobs is not None else blob_store_for_conn(conn)
     blob_col = ", r.body_blob_sha256" if has_blob else ""
+    # The anchor relation is a set. Its index sorts and deduplicates values,
+    # which changes phrase positions. Match replay's stable serialized order.
+    anchor_sql = "(SELECT json_group_array(anchor) FROM event_anchors WHERE event_id = r.id)"
+    if any(col[1] == "event_json" for col in conn.execute("PRAGMA table_info(raw_events)")):
+        anchor_sql = f"COALESCE(json_extract(r.event_json, '$.anchors'), {anchor_sql})"
     rows = conn.execute(
         f"""SELECT r.id, r.title, r.body_text, r.project,
-                   (SELECT json_group_array(anchor) FROM event_anchors WHERE event_id = r.id) AS anchors{blob_col}
+                   {anchor_sql} AS anchors{blob_col}
             FROM json_each(?) x
             CROSS JOIN raw_events r ON r.id = x.value
             WHERE r.deleted = 0""",
@@ -249,7 +254,7 @@ def refresh_headers(
         full_body = resolve_raw_body(body_text, blob_sha, eff_blobs) or ""
         first = (chunk_text(full_body, max_chunks=1) or [""])[0]
         if key in heads:
-            anchors_list = [str(a) for a in json.loads(anchors_raw or "[]") if isinstance(a, str)]
+            anchors_list = current_anchors(json.loads(anchors_raw or "[]"), project)
             terms = index_tokens("\n".join([title, project, " ".join(anchors_list), first]))
             conn.execute(
                 "UPDATE raw_fts SET tokens=? WHERE rowid=? AND raw_id=?",

@@ -1,0 +1,77 @@
+--- a/plugins/rawmemory-connector-obsidian/scripts/sync.py
++++ b/plugins/rawmemory-connector-obsidian/scripts/sync.py
+@@ -842,4 +842,6 @@
+         turn = 0
+
++    limits: List[str] = []
++    inventory_known = True
+     total_inventory = 0
+     total_dataless = 0
+@@ -854,4 +856,8 @@
+         inv = scan_vault_inventory_direct(rt.fixture_dir, exclude, max_files)
+         total_inventory = len(inv["files"])
++        total_dataless = inv["dataless"]
++        inventory_known = not inv.get("incomplete", False)
++        if not inventory_known:
++            limits.append("partial")
+         for mtime_ns, size, rel in inv["files"]:
+             sid = f"obsidian:{sha256_text(f'demo-vault:{rel}')[:32]}"
+@@ -889,4 +895,6 @@
+             if time.monotonic() - t0 > scan_budget_s:
+                 degraded = True
++                inventory_known = False
++                limits.append("time_budget")
+                 notes_msg.append("scan_time_budget_reached")
+                 break
+@@ -895,4 +903,6 @@
+             rows, inventory, warn = scan_vault_inventory_isolated(vdir, exclude, timeout_s=scan_timeout_s)
+             if warn:
++                inventory_known = False
++                limits.append("time_budget" if warn == "vault_scan_timeout" else "unreadable")
+                 skipped_vaults += 1
+                 degraded = True
+@@ -900,4 +910,5 @@
+                 continue
+             if inventory["incomplete"]:
++                inventory_known = False
+                 degraded = True
+                 notes_msg.append("vault_inventory_incomplete")
+@@ -957,8 +968,10 @@
+         if len(events) >= max_files:
+             degraded = True
++            limits.append("pagination")
+             notes_msg.append("vault_delivery_pending")
+             break
+         if not rt.is_fixture_mode and time.monotonic() - t0 > ingest_budget_s:
+             degraded = True
++            limits.append("time_budget")
+             notes_msg.append("ingest_time_budget_reached (再次点击同步将继续增量补齐剩余笔记)")
+             break
+@@ -1057,7 +1070,27 @@
+         )
+
++    # Dirty delivery and idle verification are mutually exclusive. A download
++    # request never counts as a read. A skipped vault has no known denominator.
++    read = len(events) + skipped_unchanged + skipped_empty
++    counts = {
++        "read": read, "parsed": read - skipped_empty,
++        "filtered": skipped_empty + skipped_unchanged, "failed": read_errors,
++    }
++    if inventory_known:
++        counts["discovered"] = total_inventory + total_dataless
++    if inventory_known or total_dataless:
++        counts["unavailable"] = total_dataless
++    if total_dataless:
++        limits.append("cloud_placeholder")
++    if read_errors:
++        limits.append("unreadable")
++    if dirty_candidates:
++        counts["pending"] = len(dirty_candidates) - read - read_errors
++
+     rt.emit_summary(
+         status="degraded" if degraded else "ok",
+         ingest=ingest,
++        capture_counts=counts,
++        capture_limits=limits,
+         notes=notes_msg,
+         extra={

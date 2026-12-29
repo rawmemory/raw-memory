@@ -1,0 +1,136 @@
+--- a/plugins/rawmemory-connector-github/scripts/sync.py
++++ b/plugins/rawmemory-connector-github/scripts/sync.py
+@@ -33,6 +33,7 @@
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ from rm_plugin_sdk import (  # noqa: E402
+     PluginRuntime,
++    fully_acknowledged,
+     is_low_signal_empty,
+     now_ms,
+     parse_csv_list,
+@@ -964,6 +965,37 @@
+     return sha256_text(raw.strip()) if rc == 0 and re.fullmatch(r"[1-9][0-9]{0,19}", raw.strip()) else ""
+
+
++def _personal_window(cursor, account, now):
++    """Resume only an acknowledged personal search window for this CLI identity."""
++    if not isinstance(cursor, dict) or set(cursor) != {"account", "floor", "since", "until", "head", "fresh"}:
++        return False
++    if not account or cursor["account"] != account or type(cursor["fresh"]) is not bool:
++        return False
++    if any(type(cursor[k]) is not int or not 0 < cursor[k] <= now for k in ("floor", "since", "until", "head")):
++        return False
++    return cursor["floor"] <= cursor["since"] <= cursor["until"] <= cursor["head"]
++
++
++def _personal_advance(cursor, account, started, dates, limit, retry):
++    """Use inclusive seconds. Never skip unseen commits sharing a page boundary."""
++    if cursor and cursor["fresh"]:
++        return dict(cursor, fresh=False)
++    if retry:
++        if len(dates) < limit:
++            return dict(cursor, since=cursor["head"], until=cursor["head"])
++        # A full second cannot be split using search alone. Keep the gap
++        # open and interleave fresh samples so new work is never starved.
++        return dict(cursor, since=min(dates[-1], cursor["until"] - 1), fresh=True)
++    if not dates:
++        return cursor
++    if not cursor:
++        return dict(account=account, floor=started, since=started, until=started, head=started, fresh=False)
++    head = max(cursor["head"], max(dates))
++    if len(dates) == limit and min(dates) >= cursor["since"] and head > cursor["since"]:
++        return dict(cursor, until=head, head=head)
++    return dict(cursor, since=head, until=head, head=head)
++
++
+ def _commit_page(rt, repo, previous, project_map):
+     """Read one page from a fixed default-branch snapshot. Never follow response links."""
+     rt.ensure_active()
+@@ -1201,7 +1233,20 @@
+     expected = cfg.get("expected_user_id")
+     if not _check_account(rt, expected):
+         return 0
+-    account = _account_digest(rt) if commit_repos else ""
++    started = now_ms() // 1000
++    personal = "commits" in queries
++    account = _account_digest(rt) if commit_repos or personal else ""
++    cursor = checkpoint.get("personal_search") if personal else None
++    if personal and "personal_search" in checkpoint and not _personal_window(cursor, account, started):
++        rt.emit_summary(status="auth_required", notes=["github_verify_personal_scope"])
++        return 0
++    retry = bool(cursor and cursor["until"] > cursor["since"] and not cursor["fresh"])
++    if retry:
++        bounds = [datetime.fromtimestamp(cursor[k], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++                  for k in ("since", "until")]
++        queries["commits"].extend(["--order", "asc", "committer-date:" + "..".join(bounds)])
++    personal_dates, personal_ids = [], set()
++    personal_valid = True
+     if commit_repos and (not account or checkpoint.get("commit_account", account) != account):
+         rt.emit_summary(status="auth_required", notes=["github_verify_account"])
+         return 0
+@@ -1259,11 +1304,35 @@
+                 if repo_s:
+                     discovered_repos.append(repo_s)
+         elif name == "commits":
++            if len(rows) > limit:
++                failed_feeds.add(name)
++                notes.append("personal_commits_oversize")
++                continue
++            if account:
++                for row in rows:
++                    commit = row.get("commit") or {}
++                    committer = commit.get("committer") if isinstance(commit, dict) else None
++                    stamp = parse_iso_to_ms(committer.get("date"), 0) if isinstance(committer, dict) else 0
++                    author = row.get("author")
++                    uid = author.get("id") if isinstance(author, dict) else None
++                    if not re.fullmatch(r"[0-9a-fA-F]{40}", str(row.get("sha") or "")) or not _repo_slug(_repo_name(row)):
++                        personal_valid = False
++                    if uid is not None and re.fullmatch(r"[1-9][0-9]{0,19}", str(uid)) and sha256_text(str(uid)) != account:
++                        rt.emit_summary(status="auth_required", notes=["github_verify_personal_scope"])
++                        return 0
++                    personal_dates.append(stamp // 1000)
++                if retry and (not personal_valid or personal_dates != sorted(personal_dates) or any(
++                    not cursor["since"] <= d <= cursor["until"] for d in personal_dates
++                )):
++                    failed_feeds.add(name)
++                    notes.append("personal_commits_invalid_page")
++                    continue
+             if len(rows) == limit:
+                 # The personal feed is a recent sample, never a history proof.
+                 notes.append("personal_commits_recent_limit")
+             evs = build_commit_events(rt, rows, project_map=pmap)
+-            for ev in evs:
++            personal_ids = {ev["provenance"]["source_id"] for ev in evs}
++            for ev in ([] if retry else evs):
+                 repo_s = str((ev.get("context") or {}).get("repo") or "")
+                 if repo_s:
+                     discovered_repos.append(repo_s)
+@@ -1386,7 +1455,7 @@
+         )
+         return 0
+     # Account selection can change while the per-feed requests are in flight.
+-    if commit_repos and _account_digest(rt) != account:
++    if account and _account_digest(rt) != account:
+         rt.emit_summary(status="auth_required", notes=["github_verify_account"])
+         return 0
+     if not _check_account(rt, expected):
+@@ -1428,6 +1497,19 @@
+             history[key] = saved.get(key, {})
+             healthy_feeds.discard("repo_commits")
+         progress = {"commit_pages": history, "commit_account": account, "commit_turn": (index + 1) % len(keys)}
++    if personal:
++        delivered = {ev["provenance"]["source_id"] for ev in submitted_events if ev["kind"] == "commit"}
++        if (account and personal_valid and fully_acknowledged(ingest, len(submitted_events))
++                and "commits" in healthy_feeds - failed_feeds and personal_ids <= delivered
++                and len(personal_ids) == len(personal_dates)
++                and all(0 < d <= started for d in personal_dates)):
++            cursor = _personal_advance(cursor, account, started, personal_dates, limit, retry)
++        if cursor:
++            progress["personal_search"] = cursor
++            if cursor["until"] > cursor["since"]:
++                notes.append("personal_commits_pending")
++                limits.append("pagination")
++                healthy_feeds.discard("commits")
+     sync_now = now_ms()
+     for feed in sorted(healthy_feeds - failed_feeds):
+         if feed in _FEED_KEYS and (not page_after or counts.get(feed, 0) == pre_truncation_counts.get(feed, 0)):

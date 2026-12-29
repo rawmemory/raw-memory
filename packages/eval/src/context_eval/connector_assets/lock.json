@@ -1,6 +1,13 @@
 {
   "backports": {
-    "lark-calendar-floating-dates.patch": "39e11a0c1a5a9417f403e1647f9a3b11ac7338e4e396cd566f580ed0c6bc5857"
+    "github-capture-receipt.patch": "817cbe48ee836d866046f0d147e0ff3437e7bcb0f3213519522b7d6fe749a42b",
+    "github-coverage.patch": "47922d42d02201aecdbab7831fdc261e602cd3e3ee0c67a39b508a8becce45b6",
+    "github-incremental.patch": "b47fbfb63edfe0d3c5ef81ba58c2f8e3c9bce42d474e7391a906306b64198455",
+    "lark-calendar-floating-dates.patch": "39e11a0c1a5a9417f403e1647f9a3b11ac7338e4e396cd566f580ed0c6bc5857",
+    "obsidian-capture-receipt.patch": "b149cbeddfda8b39a9b42ed8fcb392fd85dde982615496f7aa68bd8df36d3b45",
+    "obsidian-coverage.patch": "1d1ef50fcb6925c71776b007c721511d79f883bc97f228666107043025e3edf0",
+    "obsidian-full-body.patch": "84104f458d955322b5a393cbb0426457d793c6d92a3f1918119096ed4b2fc9d9",
+    "sdk-capture-receipt.patch": "9870aa929dc425e08ff40f3af7ca0d629a02426a166ad95f4f91dffd5eff50dc"
   },
   "files": {
     "LICENSE": "ff443ec7d6a04c88d77c5f5d624ec76bfab20e5098359a2ae33844d55b2823bc",
@@ -11,7 +18,7 @@
     "git-local.json": "22df560091c1fbbdb2183d8f932708241031e10e09fe2fcae86eeefab19082c9",
     "git-local.py.txt": "f9cdcd044e783768a2446a777e315f1e725820ad27bc56bdcd2b2ac9b0aeed7c",
     "github.json": "f64e02e6ad9de3ddcb4ec7a61cd89553c7db99b4a0f270fb9f9dae13232b9a84",
-    "github.py.txt": "051346aea2bde8be02a8dc0f6d1fd6f4ad42896ce5f4a2ac22df381d3e4e05e3",
+    "github.py.txt": "a52dbaa1ded2eb4678d63c89aca09489581b14bd4f60a6754a0b85cdf137812c",
     "lark-calendar.json": "e2bdb7a6884bd4677fa81caf6a006687526d3f11e9dd441bdb9239648c46249f",
     "lark-calendar.py.txt": "e3991aaa64c4eb9fde1e75483db4ea17c0f20e09b585c597d539636abd333e7e",
     "lark-docs.json": "14ef1b10b3de8ada72f8623efd59b6e1afc64c7ee6d874bbd2863a73652dc706",
@@ -24,28 +31,28 @@
     "linear.py.txt": "6fd8e96da971215de310441015baa5e433762bbfbe9b93cdf47ced7be9b11588",
     "mail.json": "77517be3d8e6a734322d9c8ce70c772f6c736aa7eaf8d9a542986ef648e397f4",
     "mail.py.txt": "39d25a32045e23a48a8a8caccf61b2105619b994464a48ae80480eb34d7d8d07",
-    "obsidian.json": "52a81d8e47e7f0ec690509d7ee4394e027a41544c49e2a22743e7cca1fa8be0f",
-    "obsidian.py.txt": "ec29737dc0766a5968eb323b1e2dd5fa81a20bb97176ba352a5591012bd97f10",
+    "obsidian.json": "e8ed9913038cb619bd5fe28697374edc90d303141250bec845fd696029958d4b",
+    "obsidian.py.txt": "fda72e9aff23951205db2fa464047db2c710036adab3d969a65f0cf5d1bf0cfc",
     "releases.json": "fb4d44c9f3aa5cf9d54dceacf6cd76c59bb9dbb9d1f3b322d9ca10edb64bd401",
     "releases.py.txt": "c878bf73ae5058cc591c8f389612011c8fcdbfccc2c43a06b48231a7e421a4a2",
-    "rm_plugin_sdk.py.txt": "b01498ce4bfa9ff6a9c6813e4da5a0168e9f4074b520bd1fba2d4b47ddbf4d1e",
+    "rm_plugin_sdk.py.txt": "0bef130a93b8f778d54d6860bcb2464ba9d36df793245570b6f55a61d9cf0763",
     "things.json": "f27184a4fc9683152fcbb8b8c2e846a9a0c6a8fc95433e4cec683d98ae581f60",
     "things.py.txt": "a58940d330ffb416750198b14654e7cd5c7a19e673c4a156adff13f5036bf6d9"
   },
   "packages": {
-    "apple-calendar": "44ccf3d47f01cc783c2d914a4e674e9fef0325222ce7e6a74313d8753d308520",
-    "filesystem": "421512c0ff90f21d6cdb6f34cccb021d7603c349509bfdedb0133b0fa9a0547a",
-    "git-local": "8842e8492cc51d8382405d44e63c3d044a385b83aadadc7c91cfddc7fe06848b",
-    "github": "0fc4d9f5d7522dfc033552628c432a1b837699268e4a8a6ecd0ca225f3ce2b9b",
-    "lark-calendar": "aa2d9f22222b7d31db27586876f6ff349790751ce5e5f164a2c329c9c75db25d",
-    "lark-docs": "18bd639a314cb636bad4f489beb32db59cf2051d3141fc2a7bd0f5fc7b6fd1b0",
-    "lark-im": "7e311c7fcf5f2471c092733dcbe29b588170cfea8efe1094373f371dc11a03f7",
-    "lark-meetings": "78a321f5de1521d774a763d087afb3e93bb337e24fc98728d87834b80c7b9a42",
-    "linear": "04260065f792aedd72135192722fef3abc6ae482b480c08c88b2ec30abc97500",
-    "mail": "db08c3a1603801d91dedc41817b49d5f7f052f5271456f4200b053f8f13e6526",
-    "obsidian": "238e74dcb9595139014bfc4e757f9001dfda2ff8ab1815ec3d9f464674062d69",
-    "releases": "5c7faff62451a490bc394524be0d6b4b03f1e2e926fa243e8bd9c1ec2c074eb6",
-    "things": "5ed5e7d311d04786a125b827d0e56b371ff2e193aadf35d7ee8416830bf2917d"
+    "apple-calendar": "68d685506b2168cb71e2229528b18639ccfa4e024996bee34d2e5595d1535931",
+    "filesystem": "39fefd63d4872269793cce83a3a8fe781c5253621c7bb0e63c62de7e7bf1d2f2",
+    "git-local": "c7edbc4a5a27b440b8eac76214b87c9c8797b5166bace76b13b858ff4d004f62",
+    "github": "46d2459bd61aa7dad987ae00b41c0060e3cd3818f0bcea250383ae4418a78624",
+    "lark-calendar": "9d67d108945de729d5d1810e241f7749e0e08f988afa8c0f0bf217080e58472a",
+    "lark-docs": "12ee599d7afbec88d40dfa86c74d44be71b1711cbd7193172c94ab4250dc56ff",
+    "lark-im": "700dd0ac8a3610537d2ea7bd43c1b19363e7cfb65e063ae0a600526325c6dae0",
+    "lark-meetings": "2ee09c0891b8a3583707a4d1681d99771223ee44f82619d4bf0dfb681e3491c3",
+    "linear": "e81b2a1747ed907998a9b4400678ccd89236eb0a58b1cdc0c1f861eaf6c6ee12",
+    "mail": "c4ad912feefec2785634ad1091054fc355ff800c3d277c36acda9c8f0dc761cd",
+    "obsidian": "45e6bc1d857e0cafd83e0d65feacfff8eba178a966c35a0267eb1b7cfb901353",
+    "releases": "f59fd5b7992525e0a7fcae8b8a9103af33119645f739e0b141a0fb200be9bfbb",
+    "things": "d8cded40efef487bf79cf8b059268af332c44f54589393c5396dea120c470edf"
   },
   "recovery_sha256": {
     "LICENSE": "ff443ec7d6a04c88d77c5f5d624ec76bfab20e5098359a2ae33844d55b2823bc",
@@ -62,7 +69,7 @@
     "sdk/rm_plugin_sdk.py": "d4c381d610132046cdf6bd6e2a2df7311f903f62721d5c85fa375007c3dd6764"
   },
   "recovery_version": "0.3.4",
-  "scope_sha256": "2d2ee4ee191a30d6c5f30f47c76dda86197a90fb2dd66da28dd72ed6152ce5ac",
+  "scope_sha256": "9ea5b4b749a0a63f50179fadd06440ff1099edffd92891e57133197c47173503",
   "source": "https://github.com/BENZEMA216/rawmemory-connectors",
   "upstream_sha256": {
     "LICENSE": "ff443ec7d6a04c88d77c5f5d624ec76bfab20e5098359a2ae33844d55b2823bc",

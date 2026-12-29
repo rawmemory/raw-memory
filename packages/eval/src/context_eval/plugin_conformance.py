@@ -37,6 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from context_hub import delivery_witness
 from context_hub.atomic_io import ensure_valid_tempdir, read_regular_bytes_bounded
 from context_hub.models import RawEventIn
 from context_hub.store import HubStore
@@ -627,6 +628,8 @@ class _SandboxIngestServer:
                     return
 
                 res = parent.store.ingest_batch(models)
+                delivery_witness.record_batch(self.headers.get(delivery_witness.HEADER),
+                                              parent.store.data_dir, models, res)
                 with parent._lock:
                     parent.ingested_events.extend(events_raw)
                     parent.batch_results.append(res)
