@@ -4,6 +4,16 @@
 
 This repository follows **Trunk-Based single-repo development** and **Magpie-style institutional engineering discipline**. Every AI coding agent and human contributor must read this file together with [LESSONS.md](LESSONS.md) and [docs/code-standards.md](docs/code-standards.md) before changing code.
 
+## Raw Memory development skills
+
+At the start of every Raw Memory development task, read and apply **all three** project skills in this checkout, including for fixes and reviews.
+
+- [project-goals](.agents/skills/project-goals/SKILL.md) sets priorities and defines the user outcome to measure.
+- [design-principles](.agents/skills/design-principles/SKILL.md) guides tradeoffs, defaults and failure handling.
+- [empirical-research](.agents/skills/empirical-research/SKILL.md) guides how to establish a baseline, test the idea before implementation and verify the result.
+
+Match the check to the task. For a bug fix, reproduce the failure and repeat the same steps after the fix. Keep the skills unchanged unless a concrete problem warrants a revision.
+
 ## 1. Required Pre-Edit Reading
 1. **Subsystem Contracts**: Before changing any documented subsystem, read [docs/subsystems/README.md](docs/subsystems/README.md) and trace the linked source files.
 2. **Code Standards**: Write and review every change against [docs/code-standards.md](docs/code-standards.md).
